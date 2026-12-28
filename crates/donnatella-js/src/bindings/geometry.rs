@@ -1,7 +1,7 @@
 //! Bindings for the measurements in `crate::geometry`.
 
 use super::{Cap, ElCap, element_cap, node_to_js};
-use crate::geometry::ElementBox;
+use crate::geometry::{Boxes, ElementBox};
 use crate::{
     host::DomHost,
     scroll::{Alignment, scrolling_element},
@@ -10,6 +10,7 @@ use boa_engine::object::JsObject;
 use boa_engine::object::builtins::JsArray;
 use boa_engine::{Context, JsArgs, JsNativeError, JsResult, JsValue, js_string};
 use donnatella_dom::{DOCUMENT_NODE, NodeId};
+use donnatella_layout::box_tree::Position;
 
 pub(super) fn check_visibility(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let element = element_cap(this, ctx)
@@ -114,17 +115,22 @@ pub(super) fn client_top(
     whole(measured(cap).filter(|b| b.display.is_some()).map_or(0.0, |b| b.unzoomed(b.border[0])))
 }
 
-/// The nearest positioned ancestor, else the body.
-fn containing_element(cap: &ElCap) -> Option<donnatella_dom::NodeId> {
-    let boxes = cap.host.element_boxes();
-    if !boxes.contains_key(&cap.node) || is_named(cap, "body") || is_named(cap, "html") {
+/// The nearest eligible offset parent, including table ancestors of static elements.
+fn containing_element(cap: &ElCap, boxes: &Boxes) -> Option<NodeId> {
+    let own = boxes.get(&cap.node)?;
+    let doc = cap.host.doc.borrow();
+    if own.position == Some(Position::Fixed) || doc.document_element() == Some(cap.node)
+        || doc.is_html_element(cap.node, "body")
+    {
         return None;
     }
-    let doc = cap.host.doc.borrow();
     let mut parent = doc.parent(cap.node);
     while let Some(node) = parent {
-        if doc.element_name(node) == Some("body") || boxes.get(&node).is_some_and(|b| b.positioned)
-        {
+        if doc.is_html_element(node, "body") || boxes.get(&node).is_some_and(|ancestor| {
+            ancestor.is_positioned()
+                || !own.is_positioned() && ancestor.display.is_some()
+                    && ["td", "th", "table"].iter().any(|tag| doc.is_html_element(node, tag))
+        }) {
             return Some(node);
         }
         parent = doc.parent(node);
@@ -138,21 +144,23 @@ pub(super) fn offset_parent(
     cap: &ElCap,
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
-    match containing_element(cap) {
+    match containing_element(cap, &cap.host.element_boxes()) {
         Some(node) => node_to_js(&cap.host, node, ctx),
         None => Ok(JsValue::null()),
     }
 }
 
-/// Position relative to the padding edge of a positioned offset parent,
-/// otherwise to the document.
+/// Position relative to the offset parent's padding edge. A static body uses
+/// the document origin in the existing body fallback.
 fn offset(cap: &ElCap) -> (f64, f64) {
     let Some(own) = measured(cap) else {
         return (0.0, 0.0);
     };
-    let parent = containing_element(cap)
-        .and_then(|node| cap.host.element_boxes().get(&node).copied())
-        .filter(|b| b.positioned);
+    let boxes = cap.host.element_boxes();
+    let parent = containing_element(cap, &boxes)
+        .and_then(|node| boxes.get(&node).filter(|parent| {
+            parent.is_positioned() || !cap.host.doc.borrow().is_html_element(node, "body")
+        }));
     match parent {
         Some(p) => (
             own.unscrolled[0] - p.unscrolled[0] - p.border[3],

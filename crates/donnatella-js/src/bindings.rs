@@ -969,13 +969,19 @@ fn build_element_object(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsObject> {
             accessor("content", el_get_template_content, None)?;
         }
         accessor("title", el_get_title, Some(el_set_title))?;
+        if host.doc.borrow().element_namespace(node) == Some(&Namespace::Html) {
+            for (name, get) in [
+                ("offsetWidth", geometry::offset_width as ElementGetter),
+                ("offsetHeight", geometry::offset_height),
+                ("offsetLeft", geometry::offset_left),
+                ("offsetTop", geometry::offset_top),
+                ("offsetParent", geometry::offset_parent),
+            ] {
+                accessor(name, get, None)?;
+            }
+        }
         for (name, get) in [
-            ("offsetWidth", geometry::offset_width as ElementGetter),
-            ("offsetHeight", geometry::offset_height),
-            ("offsetLeft", geometry::offset_left),
-            ("offsetTop", geometry::offset_top),
-            ("offsetParent", geometry::offset_parent),
-            ("clientWidth", geometry::client_width),
+            ("clientWidth", geometry::client_width as ElementGetter),
             ("clientHeight", geometry::client_height),
             ("clientLeft", geometry::client_left),
             ("clientTop", geometry::client_top),

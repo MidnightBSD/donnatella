@@ -52,13 +52,17 @@ pub(crate) struct ElementBox {
     pub display: Option<Display>,
     pub(crate) base_select_listbox: bool,
     pub(crate) custom_select_picker: bool,
-    pub positioned: bool,
+    pub position: Option<Position>,
     pub border_box: bool,
     pub iframe_zoom: Option<f64>,
     pub unscrolled: [f64; 2],
 }
 
 impl ElementBox {
+    pub fn is_positioned(&self) -> bool {
+        !matches!(self.position, None | Some(Position::Static))
+    }
+
     pub fn unzoomed(&self, length: f64) -> f64 {
         length / self.iframe_zoom.unwrap_or(1.0)
     }
@@ -651,7 +655,7 @@ impl DomHost {
             &doc, &page, width, Some(height), metrics, &sizes, &unavailable,
             &HashSet::new(), &HashSet::new(), &|_| None,
         );
-        let boxes = element_boxes(&doc, &tree, &mut PseudoBoxes::new());
+        let boxes = element_boxes(&doc, &tree, &page.elements, &mut PseudoBoxes::new());
         let mut found = *boxes.get(&node)?;
         let fixed = std::iter::successors(Some(node), |&node| above(node)).any(|node| {
             page.elements.get(&node).and_then(|style| style.get("position"))
@@ -691,7 +695,7 @@ impl DomHost {
             &|_| None,
         );
         let mut pseudo_boxes = PseudoBoxes::new();
-        let mut boxes = element_boxes(&doc, &tree, &mut pseudo_boxes);
+        let mut boxes = element_boxes(&doc, &tree, &page.elements, &mut pseudo_boxes);
         geometry.scrollports = donnatella_layout::apply_scroll_offsets(&mut tree, &geometry.element_scroll);
         geometry.element_scroll = geometry.scrollports.iter().filter_map(|(&node, port)| {
             (port.offset != [0.0; 2]).then_some((node, port.offset))
@@ -701,7 +705,7 @@ impl DomHost {
             (donnatella_render::content_height(&tree) - height).max(0.0),
         ];
         if !geometry.element_scroll.is_empty() {
-            let mut visual = element_boxes(&doc, &tree, &mut PseudoBoxes::new());
+            let mut visual = element_boxes(&doc, &tree, &page.elements, &mut PseudoBoxes::new());
             for (&id, rect) in &mut visual {
                 if let Some(original) = boxes.get(&id) {
                     rect.unscrolled = [original.x, original.y];
@@ -779,11 +783,16 @@ impl DomHost {
 
 }
 
-fn element_boxes(doc: &Document, tree: &BoxTree, pseudos: &mut PseudoBoxes) -> HashMap<NodeId, ElementBox> {
+fn element_boxes(
+    doc: &Document,
+    tree: &BoxTree,
+    styles: &BTreeMap<NodeId, donnatella_css::ComputedStyle>,
+    pseudos: &mut PseudoBoxes,
+) -> HashMap<NodeId, ElementBox> {
     let mut own = HashMap::new();
     let mut runs = HashMap::new();
     collect(&tree.root, 0.0, &mut own, &mut runs, pseudos);
-    include_inline(doc, donnatella_dom::DOCUMENT_NODE, &mut own, &runs);
+    include_inline(doc, DOCUMENT_NODE, styles, &mut own, &runs);
     for rect in own.values_mut() {
         rect.unscrolled = [rect.x, rect.y];
     }
@@ -820,7 +829,7 @@ fn collect(
         display: Some(props.display),
         base_select_listbox: node.is_base_select_listbox(),
         custom_select_picker: node.custom_select_picker,
-        positioned: props.position != Position::Static,
+        position: Some(props.position),
         border_box: props.box_sizing == BoxSizing::BorderBox,
         iframe_zoom: (props.iframe_zoom != 1.0).then_some(props.iframe_zoom),
         ..rect
@@ -849,21 +858,24 @@ fn collect(
 fn include_inline(
     doc: &Document,
     node: NodeId,
+    styles: &BTreeMap<NodeId, donnatella_css::ComputedStyle>,
     own: &mut HashMap<NodeId, ElementBox>,
     runs: &HashMap<NodeId, ElementBox>,
 ) {
     for &child in doc.children(node) {
-        include_inline(doc, child, own, runs);
+        include_inline(doc, child, styles, own, runs);
     }
-    if own.contains_key(&node) || doc.element_name(node).is_none() {
+    if own.contains_key(&node) || doc.element_name(node).is_none()
+        || styles.get(&node).and_then(|style| style.get("display")) == Some("contents")
+    {
         return;
     }
     let mut bounds = runs.get(&node).copied();
     for child in doc.children(node) {
-        if let Some(rect) = own.get(child) {
+        if let Some(rect) = own.get(child).or_else(|| runs.get(child)) {
             match &mut bounds {
                 Some(bounds) => bounds.union(rect),
-                None => bounds = Some(ElementBox { display: None, positioned: false, margin: [0.0; 4], padding: [0.0; 4], border: [0.0; 4], ..*rect }),
+                None => bounds = Some(ElementBox { display: None, position: None, margin: [0.0; 4], padding: [0.0; 4], border: [0.0; 4], ..*rect }),
             }
         }
     }

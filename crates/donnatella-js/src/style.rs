@@ -254,6 +254,7 @@ fn computed_value(cap: &ElCap, name: &str) -> String {
         "appearance" => Some("none"),
         "ruby-align" => Some("space-around"),
         "float" => Some("none"),
+        "position" => Some("static"),
         "vertical-align" => Some("baseline"),
         "unicode-bidi" => Some("normal"),
         "white-space" => Some("normal"),
@@ -287,7 +288,6 @@ fn computed_value(cap: &ElCap, name: &str) -> String {
         "width" => px(rect.content_width()),
         "height" => px(rect.content_height()),
         "box-sizing" => "content-box".to_string(),
-        "position" if !rect.positioned => "static".to_string(),
         "display" => match rect.display {
             None | Some(Display::Inline) => "inline",
             Some(Display::InlineBlock) => "inline-block",

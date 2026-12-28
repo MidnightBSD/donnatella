@@ -50,6 +50,61 @@ fn cssom_scroll_preserves_offset_geometry_and_dispatches_one_event_per_target() 
 }
 
 #[test]
+fn cssom_offsets_use_static_table_cells_and_preserve_positioned_ancestors() {
+    let mut engine = engine_with(r#"
+        <!doctype html><style>
+          body { margin: 19px 23px; }
+          table { border-spacing: 0; border: 4px solid; margin: 13px 31px; }
+          td, th { border: 3px solid; padding: 5px 7px; vertical-align: top; }
+          #relative { position: relative; padding: 1px 2px; }
+          #absolute { position: absolute; top: 9px; left: 11px; }
+          #fixed { position: fixed; top: 17px; left: 21px; }
+        </style>
+        <div id=ordinary>Outside the table</div>
+        <table id=table><tr id=row>
+          <th id=head><div id=header>Header</div></th>
+          <td id=cell><div id=child>Cell <span id=inline>inline</span></div>
+          <div id=relative><div id=inside>Positioned ancestor</div></div>
+          <div id=absolute></div><div id=fixed></div><div hidden><div id=hidden></div></div></td>
+        </tr></table>
+        <svg id=foreign></svg>
+    "#);
+    engine.eval(r#"
+        const byId = id => document.getElementById(id);
+        const check = (ok, description) => { if (!ok) throw Error(description); };
+        for (const [child, parent] of [["child", "cell"], ["header", "head"]]) {
+            const node = byId(child);
+            check(node.offsetParent === byId(parent), child + " offsetParent");
+            check(node.offsetTop === 5 && node.offsetLeft === 7, child + " offsets");
+        }
+        for (const id of ["head", "cell", "row"]) {
+            check(byId(id).offsetParent === byId("table"), id + " table offsetParent");
+        }
+        check(byId("inline").offsetParent === byId("cell") && byId("inline").getClientRects().length === 1,
+              "inline text produces an associated box");
+        check(byId("foreign").offsetParent === undefined, "SVG elements have no HTMLElement offsets");
+        check(byId("table").offsetParent === document.body && byId("ordinary").offsetParent === document.body,
+              "ordinary body fallback");
+        check(byId("ordinary").offsetLeft === 23, "static body uses the document origin");
+        check(byId("inside").offsetParent === byId("relative") && byId("inside").offsetLeft === 2,
+              "positioned ancestor takes precedence");
+        check(byId("relative").offsetParent === document.body && byId("absolute").offsetParent === document.body,
+              "positioned elements do not use the table fallback");
+        check(byId("fixed").offsetParent === null && byId("fixed").offsetTop === 17 &&
+              byId("fixed").offsetLeft === 21, "fixed offsets use the viewport");
+        check(byId("hidden").offsetParent === null && byId("hidden").offsetTop === 0 &&
+              byId("hidden").offsetLeft === 0, "no associated box");
+        byId("cell").style.position = "relative";
+        check(byId("absolute").offsetParent === byId("cell"), "positioned table cell is still a containing block");
+        document.body.style.position = "relative";
+        check(byId("ordinary").offsetParent === document.body && byId("ordinary").offsetLeft === 0,
+              "positioned body keeps its padding-edge offsets");
+        check(getComputedStyle(byId("relative")).position === "relative" &&
+              getComputedStyle(byId("absolute")).position === "absolute", "computed positions");
+    "#).unwrap();
+}
+
+#[test]
 fn document_get_element_by_id_and_text() {
     let mut e = engine_with("<html><body><p id='x'>hello</p></body></html>");
     let v = e
