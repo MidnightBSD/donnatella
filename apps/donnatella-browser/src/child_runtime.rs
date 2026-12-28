@@ -346,6 +346,7 @@ impl Child {
                     Source::Object(source) => source.navigation_image.clone(),
                     _ => None,
                 },
+                initial_blank: matches!(source, Source::InitialBlank { .. }),
                 network_get: match source {
                     Source::Object(source) => source.network_get,
                     Source::Url(_) | Source::Refresh(..) => document.url.as_deref().is_some_and(embedded::is_http_url),
@@ -2548,7 +2549,13 @@ mod tests {
     }
 
     #[test]
-    fn srcdoc_reload_reuses_response_and_preserves_history() {
+    fn srcdoc_refresh_and_scripted_reload_reuse_the_inline_history_response() {
+        for scripted in [false, true] {
+            check_srcdoc_reload(scripted);
+        }
+    }
+
+    fn check_srcdoc_reload(scripted: bool) {
         let parent_url = "https://example.test/parent";
         let parent = donnatella_html::parse("<iframe id=frame srcdoc='original'></iframe>");
         let node = parent.get_element_by_id("frame").unwrap();
@@ -2559,29 +2566,54 @@ mod tests {
             Source::Inline { markup, inherited_base: parent_url }, parent_url, None,
             ScriptSettings::for_frame(true, None), [120, 80], (None, None),
             &|_| panic!("inline reload must not fetch"), &|_| None).unwrap();
+        let mut state = crate::frames::FrameState::default();
+        if scripted {
+            let blank = children.render(node, 0, Source::InitialBlank { inherited_base: parent_url },
+                parent_url, None, ScriptSettings::for_frame(true, None), [120, 80], (None, None),
+                &|_| panic!("a deferred placeholder must not fetch"), &|_| None).unwrap();
+            state.history.publish_entry(node, host.clone(), blank.history_entry.as_ref().unwrap());
+        }
         let first = render(&mut children, 0);
         let token = first.document_token.clone();
         let entry = first.history_entry.clone().unwrap();
-        let mut state = crate::frames::FrameState::default();
         state.history.publish_entry(node, host, &entry);
         let engine = children.slots.get_mut(&node).unwrap().document.engine_mut().unwrap();
-        engine.eval("history.replaceState({value: 1}, '')").unwrap();
+        engine.eval(if scripted {
+            "history.pushState({value: 1}, '', 'about:srcdoc#kept')"
+        } else {
+            "history.replaceState({value: 1}, '')"
+        }).unwrap();
         for edit in engine.take_history_edits() { state.history.edit(node, edit); }
         assert!(state.history.position(node).state.is_some());
         state.content.push(first.into_frame(crate::frames::FrameSlot {
             node, name: None, src: None, bounds: [0., 0., 120., 80.],
         }));
-        assert!(!state.reload_srcdoc(node, &Arc::new(()), "about:srcdoc"), "stale token");
-        assert!(state.reload_srcdoc(node, &token, "about:srcdoc"));
-        assert!(!state.reload_srcdoc(node, &token, "about:srcdoc"), "old document invalidated");
+        let reload = |state: &mut crate::frames::FrameState, token: &Arc<()>| {
+            if scripted {
+                state.reload_srcdoc(node, token)
+            } else {
+                state.replace_srcdoc(node, token, "about:srcdoc")
+            }
+        };
+        assert!(!reload(&mut state, &Arc::new(())), "stale token");
+        assert!(reload(&mut state, &token));
+        assert!(!reload(&mut state, &token), "old document invalidated");
         let history = state.history.render_snapshot();
-        assert_eq!(history[&node].position.length, 1);
-        assert!(history[&node].position.state.is_none(), "refresh replaces the history entry");
-        assert_eq!(history[&node].restored.as_ref().unwrap().response.markup.as_ref(), markup);
+        assert_eq!(history[&node].position.length, if scripted { 2 } else { 1 });
+        assert_eq!(history[&node].position.state.is_some(), scripted);
+        assert_eq!(history[&node].position.index, usize::from(scripted));
+        let url = if scripted { "about:srcdoc#kept" } else { "about:srcdoc" };
+        let retained = history[&node].restored.as_ref().unwrap();
+        assert_eq!(retained.response.markup.as_ref(), markup);
+        assert_eq!(retained.url, url);
         children.set_history(history, &parent);
         let second = render(&mut children, state.child_epochs[&node]);
         assert!(!Arc::ptr_eq(&token, &second.document_token));
         assert_eq!(second.document.text_content(second.document.get_element_by_id("value").unwrap()), "boot");
+        assert_eq!(second.document.url.as_deref(), Some(url));
+        let engine = children.slots.get_mut(&node).unwrap().document.engine_mut().unwrap();
+        let expression = if scripted { "history.state.value === 1" } else { "history.state === null" };
+        assert!(engine.eval(expression).unwrap().to_boolean());
     }
 
     #[test]

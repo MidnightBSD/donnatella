@@ -1367,6 +1367,7 @@ pub(crate) fn load_iframe_documents(
             let (navigation, parent_url, base, url, sandbox, initiator) = match iframe_loads.select(
                 parent, node, parent_url, &parent_base,
                 navigated_urls.get(&node).map(String::as_str), posted_responses.contains_key(&node), epoch,
+                children.restored_document_matches(node, parent),
             ) {
                 Load::Deferred | Load::Failed => return children.render_frame_fallback(
                     node, epoch, connection, parent, &parent_base, viewport, container_margins,
@@ -1993,6 +1994,7 @@ pub(crate) fn load_nested_navigation(
         inherited_origin,
         blank_initiator: initiator,
         network_get: source.network_get,
+        initial_blank: false,
         navigation_image: source.navigation_image.clone(),
     });
     Some(child_history::Entry { response, url, state: None, viewport_offset: None })
@@ -2016,6 +2018,7 @@ pub(crate) fn load_nested_post_response(
         document: source.document.clone(), markup: source.markup.clone(),
         refresh_header: source.refresh_header.clone(), inherited_origin: false, blank_initiator: None,
         network_get: false,
+        initial_blank: false,
         navigation_image: source.navigation_image.clone(),
     });
     Some(child_history::Entry { response, url, state: None, viewport_offset: None })
@@ -3333,7 +3336,7 @@ mod object_tests {
         let url = "https://example.test/receipt";
         let document = parse_embedded_document(markup, url, url, "text/html", true, (None, None));
         let entry = child_history::Entry {
-            response: Arc::new(child_history::Response { document, markup: Arc::from(markup), refresh_header: None, inherited_origin: false, blank_initiator: None, network_get: false, navigation_image: None }),
+            response: Arc::new(child_history::Response { document, markup: Arc::from(markup), refresh_header: None, inherited_origin: false, blank_initiator: None, network_get: false, initial_blank: false, navigation_image: None }),
             url: format!("{url}#receipt"),
             state: None,
             viewport_offset: None,

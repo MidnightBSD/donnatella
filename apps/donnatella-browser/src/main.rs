@@ -3558,7 +3558,7 @@ fn render_frameset(
         let scripts = ScriptSettings { enabled: doc.scripting_enabled, opaque_origin: false, forms_allowed: true, meta_refresh_allowed: true, link_policy: crate::page_runtime::LinkPolicy::Unrestricted };
         frame_loads.collect_initial_navigation(doc, node, Some(engine));
         let child = match frame_loads.select(doc, node, parent_url, &parent_base,
-            urls.get(&node).map(String::as_str), responses.contains_key(&node), epoch)
+            urls.get(&node).map(String::as_str), responses.contains_key(&node), epoch, false)
         {
             Load::Start { navigation, parent_url, base, url, initiator, .. } => {
                 let refresh_referrer = children.refresh_referrer(node);
@@ -5054,7 +5054,7 @@ fn navigate_scripted_child(
     match request {
         donnatella_js::NavigationRequest::Load { url, replace, initiator } => {
             if replace && page.borrow().child_frames(target.source).lock().unwrap()
-                .reload_srcdoc(target.source.node(), &target.token, &url)
+                .replace_srcdoc(target.source.node(), &target.token, &url)
             {
                 rerender_page(page);
                 return ChildGet::Document;
@@ -5084,6 +5084,10 @@ fn reload_child(
     referrer: Option<refresh_referrer::RefreshReferrer>,
 ) -> ChildGet {
     let node = target.source.node();
+    if page.borrow().child_frames(target.source).lock().unwrap().reload_srcdoc(node, &target.token) {
+        rerender_page(page);
+        return ChildGet::Document;
+    }
     let Some(parent) = with_document(page, |doc| doc.clone()) else { return ChildGet::Rejected };
     let parent_security = parent.url.clone().unwrap_or_default();
     let (worker, child_security, mut reload) = {
@@ -5146,6 +5150,7 @@ fn parse_frame_reload(parent: &Document, node: NodeId, response: embedded::Embed
             inherited_origin: false,
             blank_initiator: None,
             network_get: true,
+            initial_blank: false,
             navigation_image: None,
         }),
         url: response.url,
@@ -7350,6 +7355,7 @@ mod child_reload_tests {
                 inherited_origin: false,
                 blank_initiator: None,
                 network_get: true,
+                initial_blank: false,
                 navigation_image: None,
             }),
             url: url.into(),

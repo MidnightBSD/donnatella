@@ -1015,18 +1015,29 @@ impl FrameState {
         self.child_epochs[&node]
     }
 
-    /// Reload a retained inline document without treating about:srcdoc as a fetch.
-    pub(crate) fn reload_srcdoc(&mut self, node: NodeId, token: &Arc<()>, url: &str) -> bool {
-        if !self.has_child_document(node, token) { return false; }
-        let Some((_, entry, _)) = self.history.traversal(node, 0) else { return false };
-        if !entry.response.inherited_origin || entry.response.network_get
-            || entry.response.document.url.as_deref() != Some("about:srcdoc")
-            || entry.url != url || !crate::fragment::same_document(&entry.url, "about:srcdoc")
-        { return false; }
+    fn retained_srcdoc(&self, node: NodeId, token: &Arc<()>) -> Option<crate::child_history::Entry> {
+        if !self.has_child_document(node, token) { return None; }
+        let (_, entry, _) = self.history.traversal(node, 0)?;
+        (entry.response.inherited_origin && !entry.response.network_get
+            && entry.response.document.url.as_deref() == Some("about:srcdoc")
+            && crate::fragment::same_document(&entry.url, "about:srcdoc"))
+            .then_some(entry)
+    }
+
+    /// A declarative refresh replaces the current entry with the inline response.
+    pub(crate) fn replace_srcdoc(&mut self, node: NodeId, token: &Arc<()>, url: &str) -> bool {
+        let Some(entry) = self.retained_srcdoc(node, token).filter(|entry| entry.url == url) else { return false };
         self.inline_posts.clear_frame(node);
         self.history.begin_document(node, crate::child_history::Update::Replace, Some(entry), None);
         self.reset_scroll(node);
         self.urls.remove(&node);
+        true
+    }
+
+    /// Scripted reload recreates the document from its inline response and keeps its history state.
+    pub(crate) fn reload_srcdoc(&mut self, node: NodeId, token: &Arc<()>) -> bool {
+        let Some(entry) = self.retained_srcdoc(node, token) else { return false };
+        self.commit_reload(node, entry);
         true
     }
 

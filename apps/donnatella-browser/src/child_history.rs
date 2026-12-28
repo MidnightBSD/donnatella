@@ -25,6 +25,7 @@ pub(crate) struct Response {
     pub inherited_origin: bool,
     pub blank_initiator: Option<NavigationInitiator>,
     pub network_get: bool,
+    pub initial_blank: bool,
     pub navigation_image: Option<(String, donnatella_render::DecodedImageResource)>,
 }
 
@@ -134,7 +135,12 @@ impl Histories {
     ) -> Option<Commit> {
         if let Some(timeline) = self.slots.get_mut(&node) {
             timeline.host = host;
-            let update = timeline.pending.take()?;
+            let update = timeline.pending.take().or_else(|| {
+                // The placeholder of a deferred frame shares its host with
+                // the eventual authored document but is replaced on commit.
+                let current = &timeline.entries[timeline.current];
+                (current.response.initial_blank && !entry.response.initial_blank).then_some(Update::Replace)
+            })?;
             timeline.refresh_referrer = None;
             timeline.update(entry.clone(), update);
             return matches!(update, Update::Traverse(_)).then(|| Commit {

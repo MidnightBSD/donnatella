@@ -84,6 +84,7 @@ impl FrameLoads {
         override_url: Option<&str>,
         posted: bool,
         epoch: u64,
+        restored: bool,
     ) -> Load {
         let source = InlineSource::read(parent, node).expect("HTML frame or iframe");
         if posted || override_url.is_some() {
@@ -125,6 +126,7 @@ impl FrameLoads {
         }
         let lazy = iframe && parent.scripting_enabled
             && !posted
+            && !restored
             && override_url.is_none()
             && (slot.url.as_deref().is_some_and(|url| !crate::embedded::is_about_blank(url))
                 || matches!(slot.source, InlineSource::IframeSrcdoc(..)))
@@ -250,7 +252,7 @@ mod tests {
         let parent = "https://example.test/";
         let mut loads = FrameLoads::default();
         let navigation = |loads: &mut FrameLoads, doc: &Document| {
-            let Load::Start { navigation, sandbox, .. } = loads.select(doc, node, parent, parent, None, false, 0) else {
+            let Load::Start { navigation, sandbox, .. } = loads.select(doc, node, parent, parent, None, false, 0, false) else {
                 panic!("eager frame should render");
             };
             (navigation, sandbox)
@@ -279,6 +281,32 @@ mod tests {
     }
 
     #[test]
+    fn restored_srcdoc_starts_without_another_lazy_visibility_update() {
+        let doc = donnatella_html::parse("<iframe id=target srcdoc='retained' loading=lazy></iframe>");
+        let node = doc.get_element_by_id("target").unwrap();
+        let mut loads = FrameLoads::default();
+        let parent = "https://example.test/parent";
+        assert!(matches!(loads.select(&doc, node, parent, parent, None, false, 0, false), Load::Deferred));
+        let first = loads.deferred()[&node];
+        loads.window_loaded = true;
+        loads.begin_pass(&doc, HashMap::from([(node, first)]));
+        assert!(matches!(loads.select(&doc, node, parent, parent, None, false, 0, false),
+            Load::Start { navigation, .. } if navigation == first));
+        loads.note_result(node, first, Some(true));
+        assert_eq!(loads.take_completed(), [(node, first)]);
+        loads.begin_pass(&doc, HashMap::new());
+        let Load::Start { navigation: reload, .. } =
+            loads.select(&doc, node, parent, parent, None, false, 1, true)
+        else {
+            panic!("the retained response should start as an explicit navigation");
+        };
+        assert_ne!(reload, first);
+        assert!(!loads.is_current(&doc, node, first));
+        loads.note_result(node, reload, Some(true));
+        assert_eq!(loads.take_completed(), [(node, reload)]);
+    }
+
+    #[test]
     fn a_stale_visibility_update_cannot_release_a_replacement_navigation() {
         let mut doc =
             donnatella_html::parse("<iframe id=target src=first.html loading=lazy></iframe>");
@@ -290,7 +318,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            loads.select(&doc, node, original, original, None, false, 0),
+            loads.select(&doc, node, original, original, None, false, 0, false),
             Load::Deferred
         ));
         let old = loads.deferred()[&node];
@@ -298,7 +326,7 @@ mod tests {
         doc.set_attribute(node, "src", "second.html");
         loads.begin_pass(&doc, HashMap::from([(node, old)]));
         assert!(matches!(
-            loads.select(&doc, node, updated, updated, None, false, 0),
+            loads.select(&doc, node, updated, updated, None, false, 0, false),
             Load::Deferred
         ));
         let new = loads.deferred()[&node];
@@ -308,7 +336,7 @@ mod tests {
         loads.begin_pass(&doc, HashMap::from([(node, new)]));
         let Load::Start {
             navigation, url, ..
-        } = loads.select(&doc, node, original, original, None, false, 0)
+        } = loads.select(&doc, node, original, original, None, false, 0, false)
         else {
             panic!("the matching visibility update should release the navigation");
         };
@@ -321,7 +349,7 @@ mod tests {
         assert_eq!(loads.take_completed(), vec![(node, new)]);
         loads.begin_pass(&doc, HashMap::new());
         assert!(matches!(
-            loads.select(&doc, node, updated, updated, None, false, 0),
+            loads.select(&doc, node, updated, updated, None, false, 0, false),
             Load::Start { .. }
         ));
         loads.note_result(node, new, Some(true));
