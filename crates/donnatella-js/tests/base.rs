@@ -77,3 +77,77 @@ fn xhtml_nodes_share_the_live_document_base_uri() {
         Some(true)
     );
 }
+
+#[test]
+fn active_base_stays_frozen_across_same_document_url_changes() {
+    let mut doc = donnatella_html::parse(
+        "<base href='assets/'><a href='guide.html'>Guide</a>",
+    );
+    doc.set_url(Some("https://example.test/original/page.html".into()));
+    let mut engine = JsEngine::new(doc).unwrap();
+    engine.set_child_history_length(1);
+    assert_eq!(
+        engine.eval(r#"
+            (() => {
+                const origin = location.origin;
+                const active = document.querySelector('base');
+                const link = document.querySelector('a');
+                history.pushState({}, '', '/first/page.html');
+                if (location.pathname !== '/first/page.html' ||
+                    active.href !== origin + '/first/assets/' ||
+                    document.baseURI !== origin + '/original/assets/' ||
+                    link.href !== origin + '/original/assets/guide.html') return false;
+
+                const frame = document.body.appendChild(document.createElement('iframe'));
+                if (frame.contentDocument.baseURI !== document.baseURI) return false;
+
+                const ignored = document.createElement('base');
+                ignored.href = 'later/';
+                document.head.appendChild(ignored);
+                ignored.href = 'later-update/';
+                if (document.baseURI !== origin + '/original/assets/') return false;
+
+                active.href = 'updated/';
+                history.replaceState({}, '', '/second/page.html');
+                if (document.baseURI !== origin + '/first/updated/') return false;
+
+                const wrapper = document.createElement('div');
+                wrapper.innerHTML = '<base href="earlier/">';
+                document.head.insertBefore(wrapper, active);
+                history.pushState({}, '', '/third/page.html');
+                if (document.baseURI !== origin + '/second/earlier/') return false;
+                wrapper.remove();
+                if (document.baseURI !== origin + '/third/updated/') return false;
+
+                active.href = 'data:,invalid-base';
+                history.replaceState({}, '', '/fourth/page.html');
+                if (document.baseURI !== origin + '/third/page.html') return false;
+
+                active.removeAttribute('href');
+                if (document.baseURI !== origin + '/fourth/later-update/') return false;
+                ignored.remove();
+                return document.baseURI === document.URL;
+            })()
+        "#).unwrap().as_boolean(),
+        Some(true),
+    );
+}
+
+#[test]
+fn xhtml_base_href_uses_the_legacy_document_query_encoding() {
+    let mut doc = donnatella_xml::parse(
+        r#"<html xmlns="http://www.w3.org/1999/xhtml">
+              <head><base href="path?value=ß"/></head><body/>
+            </html>"#,
+    ).unwrap();
+    doc.set_url(Some("https://example.test/docs/page.xhtml".into()));
+    doc.character_encoding = "windows-1252";
+    let mut engine = JsEngine::new(doc).unwrap();
+    assert_eq!(
+        engine.eval(r#"
+            document.querySelector('base').href === 'https://example.test/docs/path?value=%DF' &&
+            document.baseURI === 'https://example.test/docs/path?value=%DF'
+        "#).unwrap().as_boolean(),
+        Some(true),
+    );
+}

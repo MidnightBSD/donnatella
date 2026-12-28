@@ -29,7 +29,7 @@ or test-run logs; git history and commit messages hold those.
 - `HTMLHtmlElement`/`HeadElement`/`BodyElement`, live `document.head`/`body`, checked document mutations with `DOMException`.
 - Legacy body `bgcolor`, `text` and `background` are presentation hints. The body’s `link`, `alink` and `vlink` define document-level CSS link system colors. A top-level link uses the active color while the pointer is held. History-based visited styling and active pointer styling inside child documents remain open.
 - `document.title`, `HTMLTitleElement.text` and `HTMLMetaElement` reflection; standalone SVG titles.
-- `base` `href`/`target` drive `baseURI`, links, images and navigation.
+- `base` `href`/`target` drive `baseURI`, links, images and navigation. The document keeps the first base URL across same-document address changes and freezes a new URL when the first `href` changes or another base becomes first. The base element's own `href` getter continues to resolve against the current fallback URL.
 - `q`/`blockquote` `cite`, `ins`/`del` `cite`/`dateTime`, `time`, `data`; anchor/area URL properties and `relList`; `map.areas`; `div align`, `pre width`.
 - `DocumentFragment`, `importNode` (documents rejected). Open: Attr-node imports, scoped custom element registries.
 - `element.attributes` is a `NamedNodeMap` of `Attr` nodes (`getAttributeNode`, `setAttributeNode`, `createAttribute` and their namespace forms). `childNodes`, `children` and `getElementsByTagName`/`ClassName` are live.

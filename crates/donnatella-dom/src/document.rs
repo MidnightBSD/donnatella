@@ -39,6 +39,7 @@ pub struct FrameInitialization {
     pub base_href: Option<String>,
     /// The document or inherited base used when resolving the authored href.
     pub fallback_base_url: Option<String>,
+    pub base_encoding: &'static str,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -131,6 +132,8 @@ pub struct Document {
     pointer_active: Option<NodeId>,
     /// Inherited fallback base for an inline child document such as iframe srcdoc.
     pub inherited_base_url: Option<String>,
+    // Preserve the active base's resolution context when the document URL changes.
+    frozen_base: Option<(NodeId, String)>,
     referrer: Option<std::sync::Arc<ReferrerMetadata>>,
     /// Whether scripting is enabled (affects `<noscript>` parsing and the
     /// `document` object exposed to ECMAScript).
@@ -253,6 +256,7 @@ impl Document {
             fragment_target: None,
             pointer_active: None,
             inherited_base_url: None,
+            frozen_base: None,
             referrer: None,
             scripting_enabled: true,
         }
@@ -627,10 +631,10 @@ impl Document {
             sandbox: iframe
                 .then(|| self.content_attribute(node, "sandbox").map(str::to_owned))
                 .flatten(),
-            base_href: self.get_elements_by_tag_name("base").into_iter()
-                .filter(|&base| self.is_html_element(base, "base"))
-                .find_map(|base| self.content_attribute(base, "href").map(str::to_owned)),
-            fallback_base_url: self.inherited_base_url.clone().or_else(|| self.url.clone()),
+            base_href: self.first_base_href().map(|(_, href)| href.to_owned()),
+            fallback_base_url: self.frozen_base_fallback().map(str::to_owned)
+                .or_else(|| self.inherited_base_url.clone()).or_else(|| self.url.clone()),
+            base_encoding: self.character_encoding,
         };
         self.frame_connections.get_mut(&node).unwrap().initialization = FrameInitializationState::Pending(initialization);
     }
@@ -824,6 +828,7 @@ impl Document {
                 self.textarea_children_changed(p);
             }
             self.arena[child as usize].parent = None;
+            self.refresh_frozen_base(None);
             if let Some(previous) = previous_prolog {
                 self.update_stylesheet_prolog(&previous);
             }
@@ -1012,6 +1017,7 @@ impl Document {
             children.push(child);
         }
         self.log_child(parent, child, true);
+        self.refresh_frozen_base(None);
         if let Some(previous) = previous_prolog {
             self.update_stylesheet_prolog(&previous);
         }
@@ -1574,6 +1580,43 @@ impl Document {
             .map(|a| a.value.as_str())
     }
 
+    /// The first connected HTML base element with an href, in tree order.
+    pub fn first_base_href(&self) -> Option<(NodeId, &str)> {
+        let mut pending = vec![DOCUMENT_NODE];
+        while let Some(node) = pending.pop() {
+            if self.is_html_element(node, "base") {
+                if let Some(href) = self.content_attribute(node, "href") {
+                    return Some((node, href));
+                }
+            }
+            pending.extend(self.children(node).iter().rev().copied());
+        }
+        None
+    }
+
+    /// The address against which the active base href was frozen, if it
+    /// differs from the document's current fallback context.
+    pub fn frozen_base_fallback(&self) -> Option<&str> {
+        self.frozen_base.as_ref().map(|(_, fallback)| fallback.as_str())
+    }
+
+    /// A history state edit changes the address without changing :target.
+    pub fn set_url_without_fragment_target(&mut self, url: Option<String>) {
+        if self.url != url && self.frozen_base.is_none() {
+            self.frozen_base = self.inherited_base_url.as_ref().or(self.url.as_ref())
+                .and_then(|fallback| self.first_base_href().map(|(owner, _)| (owner, fallback.clone())));
+        }
+        self.url = url;
+    }
+
+    fn refresh_frozen_base(&mut self, changed_href: Option<NodeId>) {
+        if let Some((owner, _)) = &self.frozen_base {
+            if changed_href == Some(*owner) || self.first_base_href().map(|(node, _)| node) != Some(*owner) {
+                self.frozen_base = None;
+            }
+        }
+    }
+
     /// Read an unnamespaced content attribute by its local name.
     pub fn content_attribute(&self, id: NodeId, name: &str) -> Option<&str> {
         self.attributes(id)?.iter()
@@ -1654,6 +1697,9 @@ impl Document {
     }
 
     fn update_null_namespace_attribute(&mut self, id: NodeId, name_lc: &str, replaced: bool, null_namespace: bool) {
+        if null_namespace && name_lc == "href" && self.is_html_element(id, "base") {
+            self.refresh_frozen_base(Some(id));
+        }
         if name_lc == "popover" { self.popover_attribute_changed(id); }
         if name_lc == "declare" && !replaced {
             self.activated_object_declarations.remove(&id);
@@ -1791,6 +1837,9 @@ impl Document {
                     self.reflected_target_changed(id, &removed.name);
                     if removed.name == "popover" { self.popover_attribute_changed(id); }
                     self.embedded_resource_attribute_changed(id, &removed.name);
+                    if removed.name == "href" && self.is_html_element(id, "base") {
+                        self.refresh_frozen_base(Some(id));
+                    }
                     if removed.name == "disabled" && self.is_html_element(id, "link") {
                         self.explicitly_enabled_stylesheet_links.insert(id);
                     }

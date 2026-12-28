@@ -920,7 +920,7 @@ fn build_ui(app: &Application) {
                             if let Some(url) = &url { page.url = url.clone(); }
                         }
                         if let Some(url) = url {
-                            with_document(&tab.page, |doc| doc.url = Some(url.clone()));
+                            with_document(&tab.page, |doc| doc.set_url_without_fragment_target(Some(url.clone())));
                             if current_tab(&tabs, &notebook).is_some_and(|current| current.id == tab_id) {
                                 url_entry.set_text(&url);
                             }

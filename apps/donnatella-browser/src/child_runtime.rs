@@ -1081,7 +1081,7 @@ impl ChildDocuments {
                     if change.update_fragment_target {
                         doc.set_url(Some(new_url.clone()));
                     } else {
-                        doc.url = Some(new_url.clone());
+                        doc.set_url_without_fragment_target(Some(new_url.clone()));
                     }
                 }
                 let revealed = activate && crate::fragment::reveal_details(doc, new_url);
@@ -1098,7 +1098,7 @@ impl ChildDocuments {
                         if change.update_fragment_target {
                             doc.set_url(Some(new_url.clone()));
                         } else {
-                            doc.url = Some(new_url.clone());
+                            doc.set_url_without_fragment_target(Some(new_url.clone()));
                         }
                     }
                     declaration

@@ -2197,7 +2197,7 @@ fn reflect_url(doc: &Document, node: NodeId, attribute: &str) -> JsResult2<JsVal
     } else {
         donnatella_render::resolve_document_base(doc, fallback_url.as_ref())
     };
-    let parsed = if attribute == "href" && doc.is_html_element(node, "link") {
+    let parsed = if is_base || (attribute == "href" && doc.is_html_element(node, "link")) {
         donnatella_net::Url::parse_with_base_and_encoding(value, base.as_ref(), doc.character_encoding)
     } else {
         donnatella_net::Url::parse_with_base(value, base.as_ref())
@@ -4056,8 +4056,7 @@ fn history_edit(args: &[JsValue], cap: &Cap, ctx: &mut Context, replace: bool) -
                     "The history URL cannot change this document's origin", ctx));
             }
         };
-        // State edits do not scroll or select a different :target.
-        doc.url = Some(url.clone());
+        doc.set_url_without_fragment_target(Some(url.clone()));
         url
     };
     if !replace {

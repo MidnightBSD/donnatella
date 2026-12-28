@@ -17,7 +17,7 @@ pub enum AncestorReveal {
 impl Document {
     /// Set the current document address and the element matched by `:target`.
     pub fn set_url(&mut self, url: Option<String>) {
-        self.url = url;
+        self.set_url_without_fragment_target(url);
         self.refresh_fragment_target();
     }
 

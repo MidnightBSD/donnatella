@@ -471,7 +471,9 @@ pub(crate) fn ensure_initial_frame(
     let base = initialization
         .base_href
         .as_deref()
-        .and_then(|href| donnatella_net::Url::parse_with_base(href, fallback_url.as_ref()).ok())
+        .and_then(|href| {
+            donnatella_net::Url::parse_with_base_and_encoding(href, fallback_url.as_ref(), initialization.base_encoding).ok()
+        })
         .filter(|url| !matches!(url.scheme(), "data" | "javascript"))
         .or(fallback_url);
     let initial_url = initialization

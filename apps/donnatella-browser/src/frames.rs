@@ -988,7 +988,7 @@ impl FrameState {
         let Some(url) = edits.last().map(|(edit, _)| edit.url.clone()) else { return };
         for edit in edits { self.history.edit(node, edit); }
         let Some(frame) = self.child_mut(node) else { return };
-        frame.document.url = Some(url.clone());
+        frame.document.set_url_without_fragment_target(Some(url.clone()));
         frame.base_url = crate::embedded::document_base_url(&frame.document);
         let base = frame.base_url.clone();
         if let Some(focus) = self.focused_element.as_mut().filter(|focus| focus.frame == node) {
@@ -1600,7 +1600,7 @@ impl FrameContent {
             document.set_url(Some(url.clone()));
             Some(url.split_once('#').map_or("", |(_, fragment)| fragment))
         } else {
-            document.url = Some(url);
+            document.set_url_without_fragment_target(Some(url));
             None
         };
         let paint = self.paint_document(document.clone(), fragment, restored_offset, restored_regions, metrics)?;
