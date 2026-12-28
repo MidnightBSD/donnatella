@@ -696,7 +696,7 @@ fn parse_pseudo_class(p: &mut SelParser) -> Result<PseudoClass, SelectorError> {
                 _ => Err(SelectorError("invalid :dir() argument".into())),
             },
             "lang" => {
-                let ranges: Vec<String> = arg_str.split(',')
+                let ranges: Vec<String> = crate::values::tokens_to_string(&args).split(',')
                     .map(|range| range.trim().trim_matches(['"', '\'']).to_ascii_lowercase())
                     .collect();
                 if ranges.iter().any(|range| range.is_empty() || range.contains(char::is_whitespace)) {
