@@ -507,7 +507,7 @@ fn sheet_disabled(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult2<J
     let host = document_host(&sheet.document);
     let disabled = sheet.current(&host) && {
         let doc = host.doc.borrow();
-        doc.stylesheet_disabled_for_set(sheet.node, doc.preferred_stylesheet_set())
+        doc.stylesheet_disabled_for_set(sheet.node, doc.active_stylesheet_set())
     };
     Ok(disabled.into())
 }

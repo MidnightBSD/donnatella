@@ -50,7 +50,8 @@ or test-run logs; git history and commit messages hold those.
 
 - `<style>` and `<link rel=stylesheet>` cascade in document order; `disabled`, media, preferred/alternate sets, HTTP `Default-Style`, `load`/`error` events.
 - CSSOM: `sheet`, live `document.styleSheets`, `CSSRuleList` with `insertRule`/`deleteRule`/`addRule`/`removeRule`, `MediaList`; cross-origin rules throw `SecurityError`.
-- Open: user selection of alternate sets; full parser/render blocking; nested rule lists; imported sheet objects; shadow-root sheet lists; constructed sheets; CORS stylesheet requests; advanced media query evaluation; CSS rule parsing has incomplete selector/at-rule validation.
+- The browser’s Page style menu switches among associated titled stylesheets for the top-level document and restores its preferred set through Page default. Untitled sheets continue to apply, subject to disabled state and media; the selection survives same-document navigation and resets when a new document loads.
+- Open: full parser/render blocking; nested rule lists; imported sheet objects; shadow-root sheet lists; constructed sheets; CORS stylesheet requests; advanced media query evaluation; CSS rule parsing has incomplete selector/at-rule validation.
 
 ### Text-level and legacy elements
 

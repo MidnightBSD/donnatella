@@ -69,6 +69,7 @@ pub struct Document {
     stylesheet_rule_overrides: BTreeMap<NodeId, String>,
     track_stylesheet_associations: bool,
     preferred_stylesheet_set: std::sync::OnceLock<String>,
+    selected_stylesheet_set: Option<String>,
     stylesheet_media_overrides: BTreeMap<NodeId, String>,
     frame_connections: BTreeMap<NodeId, FrameConnection>,
     commandfor_revisions: BTreeMap<NodeId, u64>,
@@ -173,6 +174,7 @@ impl Document {
             stylesheet_rule_overrides: BTreeMap::new(),
             track_stylesheet_associations: false,
             preferred_stylesheet_set: std::sync::OnceLock::new(),
+            selected_stylesheet_set: None,
             stylesheet_media_overrides: BTreeMap::new(),
             frame_connections: BTreeMap::new(),
             commandfor_revisions: BTreeMap::new(),
@@ -386,6 +388,24 @@ impl Document {
 
     pub fn preferred_stylesheet_set(&self) -> Option<&str> {
         self.preferred_stylesheet_set.get().map(String::as_str)
+    }
+
+    pub fn selected_stylesheet_set(&self) -> Option<&str> {
+        self.selected_stylesheet_set.as_deref()
+    }
+
+    pub fn active_stylesheet_set(&self) -> Option<&str> {
+        self.selected_stylesheet_set().or_else(|| self.preferred_stylesheet_set())
+    }
+
+    /// Set the document's user-selected title, or return to its preferred set.
+    pub fn set_selected_stylesheet_set(&mut self, title: Option<String>) -> bool {
+        let title = title.filter(|title| !title.is_empty());
+        if self.selected_stylesheet_set == title {
+            return false;
+        }
+        self.selected_stylesheet_set = title;
+        true
     }
 
     /// Initialize a new document's preferred set before sheets associate.
@@ -1514,15 +1534,15 @@ impl Document {
 
     pub fn style_element_disabled(&self, node: NodeId) -> bool {
         self.is_css_style_element(node)
-            && self.stylesheet_disabled_for_set(node, self.preferred_stylesheet_set())
+            && self.stylesheet_disabled_for_set(node, self.active_stylesheet_set())
     }
 
-    pub fn stylesheet_disabled_for_set(&self, node: NodeId, preferred: Option<&str>) -> bool {
+    pub fn stylesheet_disabled_for_set(&self, node: NodeId, active: Option<&str>) -> bool {
         (self.is_html_element(node, "link") && self.content_attribute(node, "disabled").is_some())
             || self.stylesheet_disabled_override(node).unwrap_or_else(|| {
                 self.tree_root(node) == DOCUMENT_NODE
                     && self.content_attribute(node, "title")
-                        .is_some_and(|title| !title.is_empty() && Some(title) != preferred)
+                        .is_some_and(|title| !title.is_empty() && Some(title) != active)
             })
     }
 

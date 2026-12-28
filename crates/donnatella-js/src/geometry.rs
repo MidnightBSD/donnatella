@@ -215,6 +215,25 @@ impl crate::JsEngine {
         Ok(())
     }
 
+    pub fn stylesheet_set_titles(&self) -> Vec<String> {
+        let doc = self.host.doc.borrow();
+        let geometry = self.host.geometry.borrow();
+        let sheets = geometry.sheets.borrow();
+        donnatella_render::stylesheet_set_titles(&doc, &|url| sheets.get(url).is_some_and(Option::is_some))
+    }
+
+    /// Select a currently associated set, or restore the document default.
+    pub fn select_stylesheet_set(&self, title: Option<String>) -> bool {
+        if title.as_ref().is_some_and(|title| !self.stylesheet_set_titles().contains(title)) {
+            return false;
+        }
+        if self.host.doc.borrow_mut().set_selected_stylesheet_set(title) {
+            self.host.mark_dirty();
+            return true;
+        }
+        false
+    }
+
     /// Use the same resource cache for the rendered page and script measurements.
     pub fn author_stylesheets(&self, document: &Document, viewport: ImageViewport) -> String {
         self.host.stylesheets(document, &self.host.geometry.borrow(), viewport)

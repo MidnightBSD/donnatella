@@ -29,6 +29,7 @@ mod form_state;
 mod media;
 mod form_widgets;
 mod page_runtime;
+mod page_styles;
 mod prefetch;
 mod dialog_input;
 mod forms;
@@ -129,6 +130,7 @@ enum InboxMsg {
         disclosure_states: Vec<(NodePath, bool)>,
         /// Fields a script rewrote: (path, what was typed, what it is now).
         script_values: Vec<(NodePath, String, String)>,
+        style_sets: page_styles::StyleSets,
     },
     #[cfg(feature = "media")]
     MediaLoaded {
@@ -563,16 +565,22 @@ fn build_ui(app: &Application) {
     let mi_new_tab = Button::with_label("New tab");
     let mi_close_tab = Button::with_label("Close tab");
     let mi_source = Button::with_label("View source (Ctrl+U)");
+    let popover = gtk4::Popover::new();
+    let mi_styles = page_styles::menu_item(&popover, {
+        let tabs = tabs.clone();
+        let notebook = notebook.clone();
+        move || current_tab(&tabs, &notebook).map(|tab| tab.page)
+    });
     let mi_private = gtk4::ToggleButton::with_label("Private mode");
     let mi_devtools = gtk4::ToggleButton::with_label("Developer tools (F12)");
     let mi_about = Button::with_label("About");
     menu_box.append(&mi_new_tab);
     menu_box.append(&mi_close_tab);
     menu_box.append(&mi_source);
+    menu_box.append(&mi_styles);
     menu_box.append(&mi_private);
     menu_box.append(&mi_devtools);
     menu_box.append(&mi_about);
-    let popover = gtk4::Popover::new();
     popover.set_child(Some(&menu_box));
     menu_btn.set_popover(Some(&popover));
 
@@ -774,6 +782,7 @@ fn build_ui(app: &Application) {
                                 p.content_type = content_type;
                                 p.refresh_header = refresh_header;
                                 p.default_style = default_style;
+                                p.style_sets = Default::default();
                                 p.loading_document = false;
                                 p.pending_fragment_scroll = Some(FragmentScroll::NewDocument);
                                 record_history(&mut p, &url, history);
@@ -1237,6 +1246,7 @@ fn build_ui(app: &Application) {
                         disclosure_toggles,
                         disclosure_states,
                         script_values,
+                        style_sets,
                     } => {
                         eprintln!("[donnatella] inbox Rendered tab={} seq={} {}x{} title={:?}", tab_id, seq, width, height, title);
                         let tab = tabs.borrow().iter().find(|t| t.id == tab_id).cloned();
@@ -1250,6 +1260,7 @@ fn build_ui(app: &Application) {
                             None => continue,
                         }
                         if let Some(tab) = tab {
+                            tab.page.borrow_mut().style_sets = style_sets;
                             tab.page.borrow_mut().forms.pending_disclosure_toggles.retain(|pending| {
                                 !disclosure_toggles.iter().any(|sent| sent.0 == pending.0 && sent.3 == pending.3)
                             });
@@ -1421,6 +1432,7 @@ fn make_tab(
         content_type: String::new(),
         refresh_header: None,
         default_style: None,
+        style_sets: Default::default(),
         last_width: Cell::new(0.0),
         viewport_height: Cell::new(0.0),
         device_pixel_ratio: Cell::new(f64::from(scrolled.scale_factor())),
@@ -2056,6 +2068,7 @@ impl RenderRequest {
 
 enum PageCmd {
     Render(RenderRequest),
+    SelectStylesheetSet(Option<String>),
     #[cfg(feature = "media")]
     MediaClock(Vec<(NodeId, Option<media::ClockSample>)>, Vec<media::MediaResult>),
     #[cfg(feature = "media")]
@@ -2432,6 +2445,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     let mut dirty = false;
                     match command {
                         Ok(PageCmd::Render(next)) => { request = next; break; }
+                        Ok(PageCmd::SelectStylesheetSet(title)) => {
+                            dirty = engine.select_stylesheet_set(title);
+                        }
                         Ok(PageCmd::FragmentUrl { url, .. }) => {
                             engine.host.doc.borrow_mut().set_url(Some(url));
                         }
@@ -2541,6 +2557,10 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 };
                 match command {
                     Ok(PageCmd::Render(request)) => request,
+                    Ok(PageCmd::SelectStylesheetSet(title)) => {
+                        repaint |= engine.select_stylesheet_set(title);
+                        continue;
+                    }
                     #[cfg(feature = "media")]
                     Ok(PageCmd::SeekMediaControl(action)) => {
                         let request = action.request;
@@ -3131,6 +3151,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             disclosure_toggles: forms.pending_disclosure_toggles.clone(),
             disclosure_states,
             script_values,
+            style_sets: page_styles::StyleSets::current(&engine),
         });
         #[cfg(feature = "media")]
         {
@@ -3461,6 +3482,7 @@ fn render_frameset(
         tab_id, seq, pixels: packed_pixels(surface), blink_pixels: blink.map(packed_pixels),
         tables: Vec::new(), width: w, height: h, title, disclosure_toggles: Vec::new(), disclosure_states: Vec::new(),
         script_values: Vec::new(), deferred_images: Vec::new(), deferred_iframes: Vec::new(), scrollports: HashMap::new(), viewport_scroll: None,
+        style_sets: page_styles::StyleSets::current(engine),
     });
     true
 }

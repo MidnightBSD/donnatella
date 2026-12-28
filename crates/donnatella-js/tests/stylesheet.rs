@@ -224,3 +224,50 @@ fn media_rule_queries_update_paint_without_replacing_rules() {
             throw Error('edits to an orphaned media rule');
     "#).unwrap();
 }
+
+#[test]
+fn user_stylesheet_selection_updates_live_cssom_and_geometry() {
+    let mut doc = donnatella_html::parse(
+        "<style id=preferred title=Preferred>p { color: red }</style>
+         <link id=alternate rel='alternate stylesheet' title=Alternate href=/alternate.css>
+         <style id=inline title=Alternate>p { color: blue }</style>
+         <link rel='alternate stylesheet' title=Missing href=/missing.css>
+         <p id=text>text</p>",
+    );
+    doc.set_url(Some("https://example.test/document".into()));
+    let mut engine = JsEngine::new(doc).unwrap();
+    engine.set_stylesheet_resource_loader(Rc::new(|url| {
+        (url == "https://example.test/alternate.css").then(|| StylesheetResource {
+            origin_clean: true,
+            text: "p { color: green }".into(),
+        })
+    }));
+    engine.pump_stylesheet_tasks().unwrap();
+    assert_eq!(engine.stylesheet_set_titles(), ["Preferred", "Alternate"]);
+    assert!(!engine.select_stylesheet_set(Some("Missing".into())));
+    engine.eval(r#"
+        const preferred = document.getElementById('preferred');
+        const alternate = document.getElementById('alternate');
+        const inline = document.getElementById('inline');
+        const sheet = alternate.sheet;
+        const text = document.getElementById('text');
+        if (preferred.disabled || !alternate.sheet.disabled || !inline.disabled ||
+            getComputedStyle(text).color !== 'rgb(255, 0, 0)')
+            throw Error('preferred set');
+    "#).unwrap();
+    assert!(engine.select_stylesheet_set(Some("Alternate".into())));
+    engine.eval(r#"
+        if (!preferred.disabled || alternate.disabled || sheet.disabled || inline.disabled ||
+            alternate.sheet !== sheet || getComputedStyle(text).color !== 'rgb(0, 0, 255)')
+            throw Error('alternate set');
+        inline.disabled = true;
+        if (getComputedStyle(text).color !== 'rgb(0, 128, 0)')
+            throw Error('author-disabled sheet still applies');
+    "#).unwrap();
+    assert!(engine.select_stylesheet_set(None));
+    engine.eval(r#"
+        if (preferred.disabled || !sheet.disabled || !inline.disabled ||
+            getComputedStyle(text).color !== 'rgb(255, 0, 0)')
+            throw Error('restored preferred set');
+    "#).unwrap();
+}

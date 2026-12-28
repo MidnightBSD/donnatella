@@ -155,6 +155,18 @@ pub fn preferred_stylesheet_candidate<'a>(
     Some(title)
 }
 
+/// List the distinct titles of associated document sheets in document order.
+pub fn stylesheet_set_titles(doc: &Document, resource_available: &dyn Fn(&str) -> bool) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    author_sheets(doc).into_iter().filter_map(|(node, sheet)| {
+        let title = doc.content_attribute(node, "title").filter(|title| !title.is_empty())?;
+        if matches!(&sheet, AuthorSheet::Linked { url } if !resource_available(url)) {
+            return None;
+        }
+        seen.insert(title).then(|| title.to_owned())
+    }).collect()
+}
+
 /// Collect active style and link sheets in document order. The caller supplies
 /// its resource loader, including the document's file-access policy and cache.
 pub fn collect_author_css(
@@ -175,6 +187,7 @@ pub fn collect_author_css(
         doc.record_preferred_stylesheet(title);
         Some(title)
     });
+    let active = doc.selected_stylesheet_set().or(preferred);
     let preferred_probe = preferred_probe.into_inner();
     let load = |url: &str| preferred_probe.get(url).cloned().unwrap_or_else(|| load(url));
     for (node, sheet) in sheets {
@@ -182,7 +195,7 @@ pub fn collect_author_css(
             continue;
         }
         let media = doc.stylesheet_media(node);
-        if doc.stylesheet_disabled_for_set(node, preferred)
+        if doc.stylesheet_disabled_for_set(node, active)
             || !matches_screen_media(&Tokenizer::tokenize(media), viewport.width, viewport.height)
         {
             if let AuthorSheet::Linked { url } = sheet {
@@ -321,6 +334,44 @@ mod tests {
         assert!(css.find(".preferred").unwrap() < css.find(".matching").unwrap());
         assert!(!css.contains(".alternate"));
         assert!(!css.contains(".lowercase"));
+    }
+
+    #[test]
+    fn user_stylesheet_set_respects_disabled_sheets_and_media() {
+        let mut doc = donnatella_html::parse("\
+            <style>.persistent { color: black }</style>
+            <style title='Preferred'>.preferred { color: green }</style>
+            <style title='Header'>.header { color: navy }</style>
+            <link rel='alternate stylesheet' title='Other' href='alternate.css'>
+            <link rel='alternate stylesheet' title='Missing' href='missing.css'>
+            <link rel='alternate stylesheet' title='Other' href='disabled.css' disabled>
+            <style title='Other'>.inline { color: purple }</style>
+            <style id='off' title='Other'>.disabled { color: red }</style>
+            <style title='Other' media='print'>.printing { color: red }</style>");
+        doc.initialize_preferred_stylesheet_set(Some("Header".into()));
+        let load = |url: &str| match url {
+            "alternate.css" => Some(".alternate { color: orange }".into()),
+            "disabled.css" => panic!("disabled sheet fetched"),
+            _ => None,
+        };
+        assert_eq!(
+            stylesheet_set_titles(&doc, &|url| load(url).is_some()),
+            ["Preferred", "Header", "Other"],
+        );
+        doc.set_style_element_disabled(doc.get_element_by_id("off").unwrap(), true);
+        assert!(doc.set_selected_stylesheet_set(Some("Other".into())));
+        assert!(!doc.set_selected_stylesheet_set(Some("Other".into())));
+        let css = collect_author_css(&doc, VIEWPORT, &load);
+        assert!(css.contains(".persistent"));
+        assert!(css.find(".alternate").unwrap() < css.find(".inline").unwrap());
+        for rule in [".preferred", ".header", ".disabled", ".printing"] {
+            assert!(!css.contains(rule), "{rule} applied despite the current selection");
+        }
+        assert_eq!(doc.preferred_stylesheet_set(), Some("Header"));
+        assert!(doc.set_selected_stylesheet_set(None));
+        let css = collect_author_css(&doc, VIEWPORT, &load);
+        assert!(css.contains(".header"));
+        assert!(!css.contains(".alternate"));
     }
 
     #[test]
