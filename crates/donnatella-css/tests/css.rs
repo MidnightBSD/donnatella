@@ -851,7 +851,25 @@ fn custom_properties_inherit_and_reference_each_other() {
         "#a { --one: 10px; --two: calc(var(--one) * 2) } #b { width: var(--two) }",
     );
     assert_eq!(norm(styles[&b].get("width").unwrap()), "calc(10px * 2)");
-    assert_eq!(styles[&b].props.get("--one").map(|s| s.as_str()), Some("10px"));
+    assert_eq!(styles[&b].get("--one"), Some("10px"));
+}
+
+#[test]
+fn elements_share_custom_properties_until_they_change_one() {
+    let d = doc(r#"<div id="a"><p id="b"></p><p id="c"></p><p id="d"></p></div>"#);
+    let styles = compute_styles(
+        &d,
+        "* { --all: 0 } #a { --one: 1; --Case: x; -webkit-x: y } #c { --one: 2 } #d { --one: var(--missing) }
+         #a::before { content: var(--one); --one: 3 }",
+    );
+    let style = |id: &str| &styles[&d.get_element_by_id(id).unwrap()];
+    assert!(std::sync::Arc::ptr_eq(&style("a").custom, &style("b").custom));
+    assert_eq!(style("c").get("--one"), Some("2"));
+    assert_eq!((style("c").get("--Case"), style("c").get("--case")), (Some("x"), None));
+    // invalid rather than inherited
+    assert_eq!((style("d").get("--one"), style("d").get("--all")), (None, Some("0")));
+    assert_eq!(style("a").props.get("-webkit-x").map(String::as_str), Some("y"));
+    assert!(style("a").props.keys().all(|name| !name.starts_with("--")));
 }
 
 #[test]

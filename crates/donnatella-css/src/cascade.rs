@@ -18,6 +18,7 @@ use donnatella_dom::{Document, Namespace, NodeId};
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 use std::ops::Bound;
 
 const RUBY_ALIGN_KEYWORDS: &[&str] = &["start", "center", "space-between", "space-around"];
@@ -94,7 +95,12 @@ fn resolve_ruby_display(style: &mut ComputedStyle, parent: Option<&str>, inlinif
 /// A resolved style for one element: property name -> CSS text value.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ComputedStyle {
+    /// Every property except custom ones.
     pub props: BTreeMap<String, String>,
+    /// The custom properties (`--*`), inherited ones included. Sites define
+    /// hundreds of them on the root, so elements that do not change any share
+    /// their parent's map.
+    pub custom: Arc<BTreeMap<String, String>>,
     /// A local author declaration supplies the element's font size.
     pub author_font_size: bool,
     /// The original pixel dimensions for the image, before author CSS.
@@ -103,6 +109,9 @@ pub struct ComputedStyle {
 
 impl ComputedStyle {
     pub fn get(&self, name: &str) -> Option<&str> {
+        if name.starts_with("--") {
+            return self.custom.get(name).map(String::as_str);
+        }
         let name: Cow<'_, str> = if name.bytes().any(|b| b.is_ascii_uppercase()) {
             name.to_ascii_lowercase().into()
         } else {
@@ -413,9 +422,7 @@ impl StyleEngine {
             return;
         }
         for (name, value) in &mut style.props {
-            // Custom property tokens are inherited as authored and resolved
-            // in the declaration that uses them.
-            if name.starts_with("--") || !value.as_bytes().windows(2).any(|pair| {
+            if !value.as_bytes().windows(2).any(|pair| {
                 pair[0].eq_ignore_ascii_case(&b'v') && matches!(pair[1].to_ascii_lowercase(), b'w' | b'h' | b'm')
             }) {
                 continue;
@@ -575,6 +582,7 @@ impl StyleEngine {
             }
             let mut cs = ComputedStyle {
                 props: resolve_winners(&matched),
+                custom: Arc::default(),
                 image_attr_size,
                 author_font_size: matched.iter()
                     .filter(|declaration| declaration.decl.name == "font-size")
@@ -598,14 +606,7 @@ impl StyleEngine {
             });
             // custom properties inherit by default; the parent's values are
             // already resolved (elements are processed in tree order)
-            if let Some(parent_cs) = parent_style {
-                for (k, v) in custom_properties(&parent_cs.props) {
-                    if !cs.props.contains_key(k) {
-                        cs.props.insert(k.clone(), v.clone());
-                    }
-                }
-            }
-            resolve_variables(&mut cs.props, parent_style);
+            resolve_variables(&mut cs, parent_style);
             resolve_inherited_keywords(&mut cs, parent_style);
             let box_parent = std::iter::successors(parent, |&parent| {
                 if shadow_dom { doc.flat_parent(parent).or_else(|| doc.parent(parent)) }
@@ -653,14 +654,8 @@ impl StyleEngine {
                 // Markers inherit the item's resolved font and color in
                 // box construction, where relative lengths are already known.
                 if pe == PseudoElement::Marker {
-                    if let Some(el_cs) = out.get(&el) {
-                        for (k, v) in &el_cs.props {
-                            if k.starts_with("--") {
-                                pcs.props.entry(k.clone()).or_insert_with(|| v.clone());
-                            }
-                        }
-                        resolve_variables(&mut pcs.props, Some(el_cs));
-                    }
+                    resolve_variables(&mut pcs, out.get(&el));
+                    pcs.custom = Arc::default();
                     resolve_inherited_keywords(&mut pcs, out.get(&el));
                     pcs.props.retain(|name, value| {
                         matches!(
@@ -675,7 +670,7 @@ impl StyleEngine {
                 }
                 if pe == PseudoElement::Backdrop {
                     // The backdrop has no originating-element inheritance.
-                    resolve_variables(&mut pcs.props, None);
+                    resolve_variables(&mut pcs, None);
                     resolve_inherited_keywords(&mut pcs, None);
                     apply_logical_box_properties(&mut pcs, &ms, None);
                     self.resolve_viewport_lengths(&mut pcs);
@@ -689,14 +684,7 @@ impl StyleEngine {
                         pseudo_out.get(&(el, PseudoElement::DetailsContent)).or_else(|| out.get(&el)),
                     _ => out.get(&el),
                 };
-                if let Some(el_cs) = element_style {
-                    for (k, v) in &el_cs.props {
-                        if k.starts_with("--") {
-                            pcs.props.entry(k.clone()).or_insert_with(|| v.clone());
-                        }
-                    }
-                }
-                resolve_variables(&mut pcs.props, element_style);
+                resolve_variables(&mut pcs, element_style);
                 resolve_inherited_keywords(&mut pcs, element_style);
                 let parent_display = element_style.and_then(|style| style.get("display"));
                 resolve_ruby_display(
@@ -817,11 +805,13 @@ fn is_custom_name_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') || b >= 0x80
 }
 
-/// Resolve one custom property, following references to other custom
-/// properties. `visiting` detects dependency cycles.
+/// Resolve one of an element's own custom properties, following references
+/// to others and to the parent's, which are resolved already. `visiting`
+/// detects dependency cycles.
 fn resolve_custom(
     name: &str,
-    raw: &BTreeMap<String, String>,
+    own: &BTreeMap<String, String>,
+    inherited: &BTreeMap<String, String>,
     resolved: &mut BTreeMap<String, String>,
     visiting: &mut Vec<String>,
 ) -> Option<String> {
@@ -831,10 +821,12 @@ fn resolve_custom(
     if visiting.iter().any(|n| n == name) {
         return None; // cyclic dependency: all involved properties are invalid
     }
-    let raw_value = raw.get(name)?.clone();
+    let Some(raw_value) = own.get(name) else {
+        return inherited.get(name).cloned();
+    };
     visiting.push(name.to_string());
-    let mut lookup = |n: &str| resolve_custom(n, raw, resolved, visiting);
-    let result = substitute_vars(&raw_value, &mut lookup);
+    let mut lookup = |n: &str| resolve_custom(n, own, inherited, resolved, visiting);
+    let result = substitute_vars(raw_value, &mut lookup);
     visiting.pop();
     if let Some(v) = &result {
         resolved.insert(name.to_string(), v.clone());
@@ -842,9 +834,44 @@ fn resolve_custom(
     result
 }
 
-/// The `--*` entries, which are adjacent in the sorted map.
-fn custom_properties(props: &BTreeMap<String, String>) -> impl Iterator<Item = (&String, &String)> {
-    props.range::<str, _>((Bound::Included("--"), Bound::Unbounded)).take_while(|(name, _)| name.starts_with("--"))
+/// Move the `--*` entries, which are adjacent in the sorted map, out of it.
+fn take_custom_properties(props: &mut BTreeMap<String, String>) -> BTreeMap<String, String> {
+    if props.range::<str, _>((Bound::Included("--"), Bound::Unbounded)).next()
+        .is_none_or(|(name, _)| !name.starts_with("--"))
+    {
+        return BTreeMap::new();
+    }
+    let mut custom = props.split_off("--");
+    // '.' follows '-', so this is the first name that is not a custom one.
+    props.append(&mut custom.split_off("-."));
+    custom
+}
+
+/// The custom properties of an element that declares `own`.
+fn inherit_custom_properties(
+    own: BTreeMap<String, String>,
+    inherited: Arc<BTreeMap<String, String>>,
+) -> Arc<BTreeMap<String, String>> {
+    let resolved = if own.values().any(|value| find_var_function(value).is_some()) {
+        let mut resolved = BTreeMap::new();
+        for name in own.keys() {
+            resolve_custom(name, &own, &inherited, &mut resolved, &mut Vec::new());
+        }
+        Cow::Owned(resolved)
+    } else {
+        Cow::Borrowed(&own)
+    };
+    // Rules for `*` often declare the same values on every element.
+    if own.keys().all(|name| inherited.get(name) == resolved.get(name)) {
+        return inherited;
+    }
+    let mut custom = (*inherited).clone();
+    // An unresolvable property is invalid; it does not inherit instead.
+    for name in own.keys().filter(|name| !resolved.contains_key(*name)) {
+        custom.remove(name);
+    }
+    custom.extend(resolved.into_owned());
+    Arc::new(custom)
 }
 
 /// Resolve CSS custom properties (`--*`) and `var()` references in an
@@ -852,29 +879,17 @@ fn custom_properties(props: &BTreeMap<String, String>) -> impl Iterator<Item = (
 /// resolved first (they may reference each other); a declaration whose
 /// `var()` cannot be resolved becomes invalid at computed-value time, so it
 /// falls back to the inherited value or is dropped (CSS Variables 1 §3).
-fn resolve_variables(props: &mut BTreeMap<String, String>, parent: Option<&ComputedStyle>) {
-    // Inherited custom properties arrive resolved, so on most elements there
-    // is nothing to do for them however many the page defines.
-    if custom_properties(props).any(|(_, v)| find_var_function(v).is_some()) {
-        let raw: BTreeMap<String, String> = custom_properties(props)
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let mut resolved: BTreeMap<String, String> = BTreeMap::new();
-        let mut visiting = Vec::new();
-        for name in raw.keys() {
-            resolve_custom(name, &raw, &mut resolved, &mut visiting);
-        }
-        props.retain(|k, _| !k.starts_with("--"));
-        props.extend(resolved);
-    }
+fn resolve_variables(style: &mut ComputedStyle, parent: Option<&ComputedStyle>) {
+    let own = take_custom_properties(&mut style.props);
+    style.custom = inherit_custom_properties(own, parent.map(|parent| parent.custom.clone()).unwrap_or_default());
+    let props = &mut style.props;
     let keys: Vec<String> = props.iter()
-        .filter(|(k, v)| !k.starts_with("--") && find_var_function(v).is_some())
+        .filter(|(_, v)| find_var_function(v).is_some())
         .map(|(k, _)| k.clone())
         .collect();
     for key in keys {
         let value = props.get(&key).cloned().unwrap_or_default();
-        let mut lookup = |n: &str| props.get(n).filter(|_| n.starts_with("--")).cloned();
-        match substitute_vars(&value, &mut lookup) {
+        match substitute_vars(&value, &mut |name| style.custom.get(name).cloned()) {
             Some(v) => {
                 props.insert(key, v);
             }
@@ -949,7 +964,7 @@ fn apply_logical_box_properties(
     if !matched.iter().any(|m| logical::is_box_property(&m.decl.name) || is_margin_shorthand(&m.decl.name)) {
         return;
     }
-    let mut lookup = |name: &str| style.props.get(name).cloned();
+    let mut lookup = |name: &str| style.custom.get(name).cloned();
     // A variable can provide both halves of a logical margin shorthand.
     // Expand it after substitution, then retain the original declaration rank.
     let mut expanded = None;
