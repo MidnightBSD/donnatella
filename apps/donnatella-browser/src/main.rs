@@ -2098,6 +2098,7 @@ enum PageCmd {
     SeekMediaControl(media::ControlSeek),
     FragmentUrl { previous_url: String, url: String, traversal: bool },
     ChildFragmentUrl(NodeId, Arc<()>, child_history::Commit),
+    ChildReloaded(Box<ChildReload>),
     NestedPostLoaded {
         node: NodeId,
         ticket: u64,
@@ -2241,6 +2242,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let mut children = child_runtime::ChildDocuments::with_image_client(image_client.clone());
         children.set_object_wake(object_wake.clone());
         let mut object_cache = embedded::ObjectResourceCache::default();
+        let mut restored_object_loads = HashMap::<NodeId, Arc<()>>::new();
         let fallback = frames::fallback(&doc, is_xml);
         let use_frameset = vh > 0.0 && frames::frameset(&doc).is_some()
             && (fallback.is_none()
@@ -2482,6 +2484,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                             dirty = commit_child_fragment(tab_id, navigation, &mut engine, &frame_state, &mut children,
                                 focus(node), token, change);
                         }
+                        Ok(PageCmd::ChildReloaded(reload)) => {
+                            dirty = finish_child_reload(&engine.host.doc.borrow(), &frame_state, *reload);
+                        }
                         Ok(PageCmd::NestedPostLoaded { node, ticket, token, source, result }) => {
                             report_nested_post(tab_id, navigation, focus(node), ticket, token, source, result,
                                 &mut engine, &frame_state, &mut children);
@@ -2656,6 +2661,10 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         repaint |= commit_child_fragment(tab_id, navigation, &mut engine, &iframe_state,
                             &mut children, frames::Focus::Inline(node), token, change);
                         repaint |= engine.host.dirty.get();
+                        continue;
+                    }
+                    Ok(PageCmd::ChildReloaded(reload)) => {
+                        repaint |= finish_child_reload(&engine.host.doc.borrow(), &iframe_state, *reload);
                         continue;
                     }
                     Ok(PageCmd::NestedPostLoaded { node, ticket, token, source, result }) => {
@@ -3099,6 +3108,33 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     kind: completion.kind, bubbles: false, cancelable: false,
                 });
                 // A handler can replace sources or change rendering eligibility.
+                if engine.host.dirty.get() && load_repaints < 50 {
+                    if let Some(retry) = retry.as_ref() {
+                        load_repaints += 1;
+                        pending = Some(retry.clone());
+                        continue 'page;
+                    }
+                }
+            }
+        }
+        restored_object_loads.retain(|&node, _| children.restored_document_matches(node, &doc));
+        for frame in &child_content {
+            let node = frame.slot.node;
+            if loading_objects.contains(&node)
+                || restored_object_loads.get(&node).is_some_and(|token| Arc::ptr_eq(token, &frame.document_token))
+            {
+                continue;
+            }
+            let Some(kind) = embedded::EmbeddedKind::of(&doc, node) else { continue };
+            let current = {
+                let live = engine.host.doc.borrow();
+                children.restored_document_matches(node, &live)
+                    && kind.revision(&live, node) == kind.revision(&doc, node)
+            };
+            if current {
+                restored_object_loads.insert(node, frame.document_token.clone());
+                let _ = engine.dispatch_ui_event(node, UiEvent::notification("load"));
+                let _ = engine.pump_jobs();
                 if engine.host.dirty.get() && load_repaints < 50 {
                     if let Some(retry) = retry.as_ref() {
                         load_repaints += 1;
@@ -4978,8 +5014,118 @@ fn navigate_scripted_child(
         donnatella_js::NavigationRequest::Traverse(delta) => {
             traverse_child(page, target.source, &target.token, delta)
         }
-        donnatella_js::NavigationRequest::Reload => ChildGet::Rejected,
+        donnatella_js::NavigationRequest::Reload => reload_child(page, target, referrer),
     }
+}
+
+struct ChildReload {
+    target: child_events::Target,
+    resource_revision: Option<u64>,
+    ticket: Arc<()>,
+    position: usize,
+    previous: child_history::Entry,
+    response: Option<child_history::Entry>,
+}
+
+fn reload_child(
+    page: &Rc<RefCell<PageState>>,
+    target: &child_events::Target,
+    referrer: Option<refresh_referrer::RefreshReferrer>,
+) -> ChildGet {
+    let node = target.source.node();
+    let Some(parent) = with_document(page, |doc| doc.clone()) else { return ChildGet::Rejected };
+    let parent_security = parent.url.clone().unwrap_or_default();
+    let (worker, child_security, mut reload) = {
+        let page = page.borrow();
+        let Some(live) = page.live.as_ref().filter(|live| live.navigation == page.navigation_seq) else {
+            return ChildGet::Rejected;
+        };
+        let mut state = page.child_frames(target.source).lock().unwrap();
+        if !state.has_child_document(node, &target.token) {
+            return ChildGet::Rejected;
+        }
+        let Some((position, previous, _)) = state.history.traversal(node, 0) else {
+            return ChildGet::Rejected;
+        };
+        if !previous.response.network_get || !embedded::is_http_url(&previous.url) {
+            return ChildGet::Rejected;
+        }
+        let child_security = state.child(node).unwrap().security_url.clone();
+        let reload = ChildReload {
+            target: target.clone(),
+            resource_revision: embedded::EmbeddedKind::of(&parent, node).map(|kind| kind.revision(&parent, node)),
+            ticket: state.start_reload(node),
+            position,
+            previous,
+            response: None,
+        };
+        (live.sender.clone(), child_security, reload)
+    };
+    spawn_worker(move || {
+        let client = referrer.map_or_else(page_client, |referrer| referrer.client(&page_client()));
+        reload.response = if reload.resource_revision.is_some() {
+            child_runtime::reload_entry(
+                &parent, &parent_security, &child_security, reload.previous.clone(), Some(&client), &|_| None,
+            )
+        } else {
+            child_runtime::reload_response(&parent_security, &child_security, &reload.previous, Some(&client), &|_| None)
+                .map(|response| parse_frame_reload(&parent, node, response))
+        };
+        let _ = worker.send(PageCmd::ChildReloaded(Box::new(reload)));
+    });
+    ChildGet::Document
+}
+
+fn parse_frame_reload(parent: &Document, node: NodeId, response: embedded::EmbeddedResponse) -> child_history::Entry {
+    let scripts = child_runtime::ScriptSettings::for_frame(parent.scripting_enabled, parent.get_attribute(node, "sandbox"));
+    let inherited_encoding = parent.url.as_deref().filter(|_| !scripts.opaque_origin).map(|url| (url, parent.character_encoding));
+    let decoded = response.decode_markup(&response.content_type, inherited_encoding, scripts.enabled);
+    let margins = (parent.get_attribute(node, "marginwidth"), parent.get_attribute(node, "marginheight"));
+    let mut document = embedded::parse_embedded_document(
+        &decoded.text, &response.url, &response.url, &response.content_type, scripts.enabled, margins,
+    );
+    document.character_encoding = decoded.encoding;
+    document.initialize_preferred_stylesheet_set(response.default_style);
+    document.set_referrer_metadata(response.referrer_policy.map(|policy| policy.as_str().to_owned()), None);
+    child_history::Entry {
+        response: Arc::new(child_history::Response {
+            document,
+            markup: decoded.text.into(),
+            refresh_header: response.refresh_header,
+            inherited_origin: false,
+            blank_initiator: None,
+            network_get: true,
+            navigation_image: None,
+        }),
+        url: response.url,
+        state: None,
+        viewport_offset: None,
+    }
+}
+
+fn finish_child_reload(
+    parent: &Document,
+    state: &Mutex<frames::FrameState>,
+    reload: ChildReload,
+) -> bool {
+    let node = reload.target.source.node();
+    let mut state = state.lock().unwrap();
+    if !state.finish_reload(node, &reload.ticket)
+        || reload.target.host.resolve(parent) != Some(node)
+        || embedded::EmbeddedKind::of(parent, node).map(|kind| kind.revision(parent, node)) != reload.resource_revision
+        || !state.has_child_document(node, &reload.target.token)
+    {
+        return false;
+    }
+    let Some(entry) = reload.response else { return false };
+    let Some((position, current, _)) = state.history.traversal(node, 0) else { return false };
+    if position != reload.position || current.url != reload.previous.url
+        || !Arc::ptr_eq(&current.response, &reload.previous.response)
+    {
+        return false;
+    }
+    state.commit_reload(node, entry);
+    true
 }
 
 fn scripted_child_is_current(page: &Rc<RefCell<PageState>>, target: &child_events::Target) -> bool {
@@ -5045,7 +5191,7 @@ fn navigate_child_request(
                         .map(|live| live.sender.clone()) else { return };
                     Some((frame.document_token.clone(), source, frame.security_url.clone(), worker))
                 } else { None };
-                let Some((ticket, is_object)) = state.inline_posts.start(node) else {
+                let Some((ticket, is_object)) = state.start_post(node) else {
                     status.set_label("Embedded form target is no longer available");
                     return;
                 };
@@ -7130,6 +7276,65 @@ fn show_source(window: &ApplicationWindow, tabs: &Rc<RefCell<Vec<Tab>>>, noteboo
     vbox.append(&sw);
     win.set_child(Some(&vbox));
     win.present();
+}
+
+#[cfg(test)]
+mod child_reload_tests {
+    use super::*;
+
+    #[test]
+    fn reload_completion_needs_the_latest_ticket_and_current_owner() {
+        let mut parent = donnatella_html::parse("<object data='/old'></object>");
+        let node = parent.get_elements_by_tag_name("object")[0];
+        let host = frames::InlineTarget::from_document(&parent, node).unwrap();
+        let slot = frames::FrameSlot { node, name: None, src: None, bounds: [0., 0., 160., 100.] };
+        let url = "https://example.test/old";
+        let mut frame = embedded::render_embedded_document("<p>old", url, "text/html", 160, 100, &|_| None)
+            .unwrap().into_frame(slot);
+        let previous = child_history::Entry {
+            response: Arc::new(child_history::Response {
+                document: frame.document.clone(),
+                markup: "<p>old".into(),
+                refresh_header: None,
+                inherited_origin: false,
+                blank_initiator: None,
+                network_get: true,
+                navigation_image: None,
+            }),
+            url: url.into(),
+            state: None,
+            viewport_offset: None,
+        };
+        let target = child_events::Target { source: frames::Focus::Inline(node), host: host.clone(),
+            token: frame.document_token.clone() };
+        frame.history_entry = Some(previous.clone());
+        let mut state = frames::FrameState::default();
+        state.content.push(frame);
+        state.history.publish_entry(node, host, &previous);
+        let mut request = || ChildReload {
+            target: target.clone(),
+            resource_revision: Some(parent.object_resource_revision(node)),
+            ticket: state.start_reload(node),
+            position: 0,
+            previous: previous.clone(),
+            response: Some(previous.clone()),
+        };
+        let older = request();
+        let mut latest = request();
+        let state = Mutex::new(state);
+        assert!(!finish_child_reload(&parent, &state, older));
+
+        parent.set_attribute(node, "data", "/other");
+        parent.set_attribute(node, "data", "/old");
+        assert!(!finish_child_reload(&parent, &state, ChildReload { target: latest.target.clone(),
+            ticket: latest.ticket.clone(), previous: latest.previous.clone(), response: latest.response.clone(), ..latest }));
+        assert!(state.lock().unwrap().history.pending_response(node).is_none());
+
+        latest.ticket = state.lock().unwrap().start_reload(node);
+        latest.resource_revision = Some(parent.object_resource_revision(node));
+        assert!(finish_child_reload(&parent, &state, latest));
+        assert!(state.lock().unwrap().history.pending_response(node).is_some());
+    }
 }
 
 #[cfg(test)]

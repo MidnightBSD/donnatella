@@ -2,6 +2,7 @@
 //! Inline object documents can share the parent context on that worker.
 
 mod nested_navigation;
+pub(crate) use nested_navigation::{reload_entry, reload_response};
 mod nested_targets;
 mod nested_input;
 
@@ -551,9 +552,13 @@ impl Child {
                 Some(nested_navigation::ParentPayload::Post(post)) => { parent_post = Some(post); None },
                 None => None,
             };
+            let navigation = engine.take_navigation_request();
+            if matches!(navigation, Some(NavigationRequest::Reload)) {
+                refresh_referrer = Some(RefreshReferrer::capture(&engine.host.doc.borrow(), self.scripts.opaque_origin));
+            }
             (
                 engine.take_history_edits(),
-                engine.take_navigation_request().or_else(|| engine.take_due_refresh()
+                navigation.or_else(|| engine.take_due_refresh()
                     .map(|url| {
                         refresh_referrer = Some(RefreshReferrer::capture(&engine.host.doc.borrow(), self.scripts.opaque_origin));
                         NavigationRequest::Load {
@@ -776,6 +781,11 @@ impl ChildDocuments {
             }
         }
     }
+    pub(crate) fn restored_document_matches(&self, node: NodeId, document: &Document) -> bool {
+        self.history.get(&node).is_some_and(|history| history.restored.is_some()
+            && history.host.resolve(document) == Some(node))
+    }
+
     pub(crate) fn set_history(
         &mut self,
         history: HashMap<NodeId, child_history::RenderHistory>,

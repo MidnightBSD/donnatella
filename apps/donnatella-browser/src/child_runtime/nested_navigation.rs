@@ -452,12 +452,18 @@ impl NestedNavigation {
                         continue;
                     };
                     let child = &children.slots[&node];
+                    let reload_client = children.image_client.as_ref().map(|client| {
+                        navigation.output.refresh_referrer.as_ref().map_or_else(
+                            || donnatella_net::Client { referer: Some(current.url.clone()), ..client.clone() },
+                            |referrer| referrer.client(client),
+                        )
+                    });
                     if let Some(entry) = reload_entry(
                         document,
                         security_url,
                         &child.security_url,
                         current,
-                        children.image_client.as_ref(),
+                        reload_client.as_ref(),
                         fetch,
                     ) {
                         self.begin_document(node, Update::Reload, entry);
@@ -651,7 +657,7 @@ impl NestedNavigation {
     }
 }
 
-fn reload_entry(
+pub(crate) fn reload_entry(
     parent: &Document,
     parent_security: &str,
     child_security: &str,
@@ -659,6 +665,27 @@ fn reload_entry(
     client: Option<&donnatella_net::Client>,
     fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
 ) -> Option<Entry> {
+    let response = reload_response(parent_security, child_security, &current, client, fetch)?;
+    embedded::load_nested_navigation(
+        parent,
+        parent_security,
+        response.url.clone(),
+        None,
+        &|_| Some(response.clone()),
+    )
+    .map(|mut entry| {
+        entry.viewport_offset = current.viewport_offset;
+        entry
+    })
+}
+
+pub(crate) fn reload_response(
+    parent_security: &str,
+    child_security: &str,
+    current: &Entry,
+    client: Option<&donnatella_net::Client>,
+    fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
+) -> Option<EmbeddedResponse> {
     let allowed = |url: &str| {
         embedded::is_http_url(url)
             && embedded::allowed_from(parent_security, url)
@@ -670,42 +697,26 @@ fn reload_entry(
 
     let mut requested = donnatella_net::Url::parse(&current.url).ok()?;
     let fragment = requested.fragment.take();
-    let fetch_reload = |url: &str| {
-        let mut response = if let Some(client) = client {
-            let client = donnatella_net::Client {
-                revalidate: true,
-                referer: Some(current.url.clone()),
-                ..client.clone()
-            };
-            let response = donnatella_net::fetch_http_with(&client, url).ok()?;
-            if !(200..300).contains(&response.status) || matches!(response.status, 204 | 205) {
-                return None;
-            }
-            EmbeddedResponse::from_fetch(response, "text/html")
-        } else {
-            fetch(url)?
-        };
-        if !allowed(&response.url) {
+    let url = requested.to_string();
+    let mut response = if let Some(client) = client {
+        let client = donnatella_net::Client { revalidate: true, ..client.clone() };
+        let response = donnatella_net::fetch_http_with(&client, &url).ok()?;
+        if !(200..300).contains(&response.status) || matches!(response.status, 204 | 205) {
             return None;
         }
-        let mut final_url = donnatella_net::Url::parse(&response.url).ok()?;
-        if final_url.fragment.is_none() {
-            final_url.fragment.clone_from(&fragment);
-        }
-        response.url = final_url.to_string();
-        Some(response)
+        EmbeddedResponse::from_fetch(response, "text/html")
+    } else {
+        fetch(&url)?
     };
-    embedded::load_nested_navigation(
-        parent,
-        parent_security,
-        requested.to_string(),
-        None,
-        &fetch_reload,
-    )
-    .map(|mut entry| {
-        entry.viewport_offset = current.viewport_offset;
-        entry
-    })
+    if !allowed(&response.url) {
+        return None;
+    }
+    let mut final_url = donnatella_net::Url::parse(&response.url).ok()?;
+    if final_url.fragment.is_none() {
+        final_url.fragment = fragment;
+    }
+    response.url = final_url.to_string();
+    Some(response)
 }
 
 #[cfg(test)]

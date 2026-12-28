@@ -191,11 +191,12 @@ Gaps:
 
 - Children support `location` assignment, `assign`, `replace`, `hash`, `hashchange`, `popstate`, per-context session history (including POST receipts without resubmission), `pushState`/`replaceState` with structured state.
 - Cross-origin parents can navigate a child and read `closed`; other access throws `SecurityError`.
+- Scripted reload revalidates HTTP(S) GET documents in direct iframe, frame, object, and embed browsing contexts and in nested live object and embed documents. The current history entry retains its state.
 
 Gaps:
 
 - History traversal across documents does not restore script or form state. Viewport restoration is limited to live nested object and embed documents.
-- Scripted reload is limited to live nested object and embed HTTP(S) GET documents.
+- Non-network and POST responses have no scripted reload path.
 - No indexed window access, messages between windows, or cross-origin `focus`/`blur`/`close`.
 - A cross-origin child cannot write an ancestor's location.
 - Window proxies keep reflected properties configurable and reject non-configurable definitions.

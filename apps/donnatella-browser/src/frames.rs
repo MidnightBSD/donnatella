@@ -816,6 +816,7 @@ pub(crate) struct FrameState {
     pub child_epochs: HashMap<NodeId, u64>,
     focused_element: Option<ChildElementFocus>,
     pending_fragments: HashMap<NodeId, PendingFragment>,
+    pending_reloads: HashMap<NodeId, Arc<()>>,
     pub history: crate::child_history::Histories,
     rendered_history: HashMap<NodeId, (Arc<()>, crate::child_history::Commit)>,
 }
@@ -938,6 +939,7 @@ impl FrameState {
         }
         let token = frame.document_token.clone();
         self.inline_posts.cancel_pending(node);
+        self.pending_reloads.remove(&node);
         self.pending_fragments.insert(node, PendingFragment { token, url: url.to_owned(), update });
         true
     }
@@ -1035,10 +1037,40 @@ impl FrameState {
         self.urls.remove(&node);
     }
 
+    pub(crate) fn start_reload(&mut self, node: NodeId) -> Arc<()> {
+        self.inline_posts.cancel_pending(node);
+        self.pending_fragments.remove(&node);
+        let ticket = Arc::new(());
+        self.pending_reloads.insert(node, ticket.clone());
+        ticket
+    }
+
+    pub(crate) fn finish_reload(&mut self, node: NodeId, ticket: &Arc<()>) -> bool {
+        if self.pending_reloads.get(&node).is_none_or(|pending| !Arc::ptr_eq(pending, ticket)) {
+            return false;
+        }
+        self.pending_reloads.remove(&node);
+        true
+    }
+
+    pub(crate) fn commit_reload(&mut self, node: NodeId, entry: crate::child_history::Entry) {
+        self.inline_posts.clear_frame(node);
+        self.history.begin_document(node, crate::child_history::Update::Reload, Some(entry), None);
+        self.reset_scroll(node);
+        self.urls.remove(&node);
+    }
+
+    pub(crate) fn start_post(&mut self, node: NodeId) -> Option<(u64, bool)> {
+        let receipt = self.inline_posts.start(node)?;
+        self.pending_reloads.remove(&node);
+        Some(receipt)
+    }
+
     pub(crate) fn reset_scroll(&mut self, node: NodeId) {
         *self.child_epochs.entry(node).or_default() += 1;
         self.reset_on_render.insert(node);
         self.pending_fragments.remove(&node);
+        self.pending_reloads.remove(&node);
         if self.focused_element.as_ref().is_some_and(|focus| focus.frame == node) {
             self.clear_element_focus();
         }
