@@ -313,15 +313,16 @@ fn prepare(
             ctx,
         )?)
     } else {
-        if transfer.length(ctx)? != 0 {
-            return Err(message_error(
-                error_realm,
-                "DataCloneError",
-                "Cross-window transfers are unsupported",
-                ctx,
-            ));
+        let mut entries = Vec::new();
+        for index in 0..transfer.length(ctx)? {
+            entries.push(transfer.get(index as u32, ctx)?);
         }
-        Payload::Serialized(HistoryState::serialize_for(&args[0], error_realm, ctx)?)
+        Payload::Serialized(HistoryState::serialize_transferring(
+            &args[0],
+            &entries,
+            error_realm,
+            ctx,
+        )?)
     };
     Ok(PostedMessage {
         target: target.clone(),

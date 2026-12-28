@@ -615,6 +615,63 @@ mod tests {
     }
 
     #[test]
+    fn window_messages_transfer_array_buffers_after_serializing_the_payload() {
+        let mut engine = JsEngine::new(page(
+            "<iframe id='receiver'></iframe>",
+            "https://example.test/",
+        )).unwrap();
+        let node = engine.host.doc.borrow().get_element_by_id("receiver").unwrap();
+        let initial = engine.take_initial_frame(node, 0).unwrap().unwrap();
+        let mut receiver = engine.create_window_document_realm(
+            page("<p>child</p>", "https://other.test/"), None, false, None,
+            initial.document.window_proxy().cloned(),
+        ).unwrap();
+        engine.set_frame_document(node, Some(&receiver));
+        drop(initial);
+
+        engine.with_document(&mut receiver, |child| {
+            child.eval(r#"
+                let received = 0, valid = false;
+                onmessage = ({data, ports}) => {
+                    received++;
+                    const {buffer, alias} = data;
+                    valid = buffer instanceof ArrayBuffer && buffer === alias &&
+                        buffer.resizable && buffer.maxByteLength === 8 &&
+                        buffer.byteLength === 6 && new Uint8Array(buffer)[5] === 42 &&
+                        ports.length === 0;
+                };
+            "#).unwrap();
+        });
+        assert_eq!(engine.eval(r#"
+            const target = frames[0];
+            const buffer = new ArrayBuffer(4, {maxByteLength: 8});
+            const unused = new ArrayBuffer(0);
+            const discarded = new ArrayBuffer(1);
+            function cloneError(value, transfer) {
+                try { target.postMessage(value, '*', transfer); }
+                catch (error) { return error instanceof DOMException && error.name === 'DataCloneError'; }
+                return false;
+            }
+            const rejected = cloneError(() => {}, [buffer]) &&
+                cloneError(null, [buffer, buffer]) &&
+                cloneError(null, [buffer, new Uint8Array(buffer)]) && !buffer.detached;
+            const payload = {buffer, alias: buffer, get update() {
+                buffer.resize(6);
+                new Uint8Array(buffer)[5] = 42;
+                return true;
+            }};
+            target.postMessage(payload, {targetOrigin: '*', transfer: [buffer, unused]});
+            target.postMessage('discarded by origin check', 'https://example.test', [discarded]);
+            rejected && buffer.detached && unused.detached && discarded.detached &&
+                cloneError(null, [buffer]);
+        "#).unwrap().as_boolean(), Some(true));
+        engine.with_document(&mut receiver, |child| {
+            child.pump_timers().unwrap();
+            assert_eq!(child.eval("received === 1 && valid").unwrap().as_boolean(), Some(true));
+        });
+    }
+
+    #[test]
     fn window_messages_drop_delivery_to_replaced_documents() {
         let mut engine = JsEngine::new(page(
             "<iframe id='receiver'></iframe>",

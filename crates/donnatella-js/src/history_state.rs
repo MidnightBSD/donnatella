@@ -112,13 +112,42 @@ pub(crate) fn named_error(name: &'static str, message: &'static str, ctx: &mut C
     JsError::from_opaque(error.into())
 }
 
+fn clone_error(realm: &Realm, message: &str, ctx: &mut Context) -> JsError {
+    let previous = ctx.enter_realm(realm.clone());
+    let error = crate::dom_exception::new_error("DataCloneError", message, ctx);
+    ctx.enter_realm(previous);
+    error
+}
+
+fn buffer_maximum_length(object: &JsObject, ctx: &mut Context) -> JsResult<Option<u64>> {
+    let getters = ctx
+        .realm()
+        .host_defined()
+        .get::<BufferGetters>()
+        .cloned()
+        .expect("installed ArrayBuffer clone intrinsics");
+    let receiver = JsValue::from(object.clone());
+    if getters.resizable.call(&receiver, &[], ctx)?.to_boolean() {
+        Ok(Some(
+            getters
+                .maximum_length
+                .call(&receiver, &[], ctx)?
+                .as_number()
+                .expect("buffer maximum length") as u64,
+        ))
+    } else {
+        Ok(None)
+    }
+}
+
 impl HistoryState {
     pub(crate) fn serialize(value: &JsValue, ctx: &mut Context) -> JsResult<Self> {
-        Self::serialize_for(value, &ctx.realm().clone(), ctx)
+        Self::serialize_transferring(value, &[], &ctx.realm().clone(), ctx)
     }
 
-    pub(crate) fn serialize_for(
+    pub(crate) fn serialize_transferring(
         value: &JsValue,
+        transfer_list: &[JsValue],
         error_realm: &Realm,
         ctx: &mut Context,
     ) -> JsResult<Self> {
@@ -160,21 +189,42 @@ impl HistoryState {
                 });
                 return Ok(Value::Object(index));
             }
-            let previous = ctx.enter_realm(error_realm.clone());
-            let error = crate::dom_exception::new_error(
-                "DataCloneError",
+            Err(clone_error(
+                error_realm,
                 "The value cannot be serialized",
                 ctx,
-            );
-            ctx.enter_realm(previous);
-            Err(error)
+            ))
         }
 
         let mut queued = Vec::new();
         let mut seen = HashMap::new();
+        let mut transfers = Vec::with_capacity(transfer_list.len());
+        for entry in transfer_list {
+            let Some(object) = entry
+                .as_object()
+                .filter(|object| object.is::<ArrayBuffer>())
+            else {
+                return Err(clone_error(
+                    error_realm,
+                    "Only ArrayBuffers can be transferred between windows",
+                    ctx,
+                ));
+            };
+            if seen.insert(object.clone(), queued.len()).is_some() {
+                return Err(clone_error(
+                    error_realm,
+                    "The transfer list contains the same ArrayBuffer twice",
+                    ctx,
+                ));
+            }
+            transfers.push(JsArrayBuffer::from_object(object.clone())?);
+            queued.push(object);
+        }
         let root = scalar(value, &mut queued, &mut seen, error_realm, ctx)?;
         let mut objects = Vec::new();
-        while let Some(object) = queued.get(objects.len()).cloned() {
+        // Reserve the first graph entries for transfers. Payload getters may
+        // still change their bytes or resize the buffers during serialization.
+        while let Some(object) = queued.get(transfers.len() + objects.len()).cloned() {
             if object.is::<Date>() {
                 let date = JsDate::from_object(object)?;
                 let time = date.get_time(ctx)?.as_number().expect("Date time value");
@@ -184,33 +234,13 @@ impl HistoryState {
             if object.is::<ArrayBuffer>() {
                 let buffer = JsArrayBuffer::from_object(object.clone())?;
                 let Some(bytes) = buffer.to_vec() else {
-                    let previous = ctx.enter_realm(error_realm.clone());
-                    let error = crate::dom_exception::new_error(
-                        "DataCloneError",
+                    return Err(clone_error(
+                        error_realm,
                         "A detached ArrayBuffer cannot be serialized",
                         ctx,
-                    );
-                    ctx.enter_realm(previous);
-                    return Err(error);
+                    ));
                 };
-                let getters = ctx
-                    .realm()
-                    .host_defined()
-                    .get::<BufferGetters>()
-                    .cloned()
-                    .expect("installed ArrayBuffer clone intrinsics");
-                let receiver = JsValue::from(object);
-                let maximum_length = if getters.resizable.call(&receiver, &[], ctx)?.to_boolean() {
-                    Some(
-                        getters
-                            .maximum_length
-                            .call(&receiver, &[], ctx)?
-                            .as_number()
-                            .expect("buffer maximum length") as u64,
-                    )
-                } else {
-                    None
-                };
+                let maximum_length = buffer_maximum_length(&object, ctx)?;
                 objects.push(ObjectData::Buffer {
                     bytes,
                     maximum_length,
@@ -250,7 +280,25 @@ impl HistoryState {
                 properties,
             });
         }
-        Ok(Self(Arc::new(Graph { root, objects })))
+        if transfers.is_empty() {
+            return Ok(Self(Arc::new(Graph { root, objects })));
+        }
+        let mut completed = Vec::with_capacity(queued.len());
+        for (buffer, object) in transfers.into_iter().zip(&queued) {
+            let maximum_length = buffer_maximum_length(object, ctx)?;
+            let bytes = buffer.detach(&JsValue::undefined()).map_err(|_| {
+                clone_error(error_realm, "The ArrayBuffer cannot be transferred", ctx)
+            })?;
+            completed.push(ObjectData::Buffer {
+                bytes: bytes.to_vec(),
+                maximum_length,
+            });
+        }
+        completed.extend(objects);
+        Ok(Self(Arc::new(Graph {
+            root,
+            objects: completed,
+        })))
     }
 
     pub(crate) fn deserialize(&self, ctx: &mut Context) -> JsResult<JsValue> {
