@@ -254,3 +254,27 @@ fn collapsed_cell_and_non_table_box_retain_their_geometry() {
     assert_eq!(geometry(html, css, "cell"), (40.0, 20.0));
     assert_eq!(geometry(html, css, "block"), (40.0, 20.0));
 }
+
+#[test]
+fn auto_table_assigns_definite_cell_width_before_auto_column() {
+    let css = "table { width: 400px; border-collapse: collapse } td, th { padding: 0 }";
+    for tag in ["td", "th"] {
+        for width in ["width=100", "style='width:100px'"] {
+            let html = format!("<!doctype html><table><tr><{tag} id=a {width}>a</{tag}><{tag} id=b>a</{tag}></tr></table>");
+            assert_eq!(geometry(&html, css, "a").0, 100.0, "{tag} {width}");
+            assert_eq!(geometry(&html, css, "b").0, 300.0, "{tag} {width}");
+        }
+        let html = format!("<!doctype html><table><tr><{tag} id=a width=0>a</{tag}><{tag} id=b>a</{tag}></tr></table>");
+        assert_eq!(geometry(&html, css, "a").0, 200.0, "{tag} zero hint");
+        assert_eq!(geometry(&html, css, "b").0, 200.0, "{tag} zero hint");
+    }
+}
+
+#[test]
+fn auto_table_cell_hints_account_for_edges_and_column_precedence() {
+    let html = "<!doctype html><table><col style='width:80px'><col><col><tr><td id=a style='width:120px'>a</td><td id=b style='width:100px'>b</td><td id=c>c</td></tr></table>";
+    let css = "table { width:400px; border-spacing:0 } td { padding: 0 10px; border: 5px solid }";
+    assert_eq!(geometry(html, css, "a").0, 80.0);
+    assert_eq!(geometry(html, css, "b").0, 130.0);
+    assert_eq!(geometry(html, css, "c").0, 190.0);
+}

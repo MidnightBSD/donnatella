@@ -4523,6 +4523,33 @@ fn layout_table_f(
                 *track = Some(used);
             }
         }
+        // In a definite-width auto table, single-column length hints are
+        // constraints before the remaining space is given to auto columns.
+        // Preserve the existing intrinsic fallback when they cannot fit.
+        if specified.is_some() {
+            let mut cell_hints = vec![None::<f64>; ncols];
+            for (row, placement) in rows.iter().zip(&placements) {
+                for (cell, &(col, span, _)) in row.children.iter().zip(placement) {
+                    if span != 1 || col_w[col].is_some() { continue; }
+                    let Some(width) = cell.props.width.filter(|width| *width != Length::Auto && !width.has_percent()) else { continue };
+                    let mut used = l.resolve_len(&width, &cell.props, Some(col_space)).max(0.0);
+                    if cell.props.box_sizing != BoxSizing::BorderBox {
+                        used += horizontal_edges(cell, Some(col_space), l);
+                    }
+                    used = used.max(minw[col]);
+                    cell_hints[col] = Some(cell_hints[col].unwrap_or(0.0).max(used));
+                }
+            }
+            let has_auto = (0..ncols).any(|col| col_w[col].is_none() && cell_hints[col].is_none());
+            let required: f64 = (0..ncols).map(|col| {
+                col_w[col].or(cell_hints[col]).unwrap_or(minw[col])
+            }).sum();
+            if has_auto && required <= col_space {
+                for (track, hint) in col_w.iter_mut().zip(cell_hints) {
+                    if track.is_none() { *track = hint; }
+                }
+            }
+        }
         let mut cols = vec![0.0f64; ncols];
         let free: Vec<usize> = (0..ncols).filter(|&c| col_w[c].is_none()).collect();
         let fixed_sum: f64 = (0..ncols).filter(|&c| col_w[c].is_some()).map(|c| col_w[c].unwrap()).sum();
