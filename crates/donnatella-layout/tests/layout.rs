@@ -4174,3 +4174,31 @@ fn closed_popover_has_no_box_and_open_popover_is_positioned_in_the_viewport() {
     assert_eq!(popup_box.props.background, Some(donnatella_css::Color { r: 255, g: 0, b: 0, a: 1.0 }));
     assert!(find(popup_box, &|node| node.text == "Popup").is_some());
 }
+
+#[test]
+fn html4_character_alignment_reserves_combined_intrinsic_width() {
+    let doc = donnatella_html::parse_with_mode(
+        "<table align=char><tr><td>12345.1</td></tr><tr><td>1.12345</td></tr><tr><td style='text-align:right'>1234567</td></tr></table>",
+        donnatella_html::ParserMode::Html4);
+    for width in ["max-content", "min-content"] {
+        let css = format!("body {{margin:0}} table {{width:{width};border-spacing:0}} td {{padding:0}}");
+        let tree = build_and_layout(&doc, &css, 300.0, &MockMetrics);
+        let table = find(&tree.root, &|b| b.kind == BoxKind::Table).unwrap();
+        let a = find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == "12345.1").unwrap();
+        let b = find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == "1.12345").unwrap();
+        assert!((table.width - 88.0).abs() < 0.01, "{width}: {}", table.width);
+        assert!((a.x + 40.0 - b.x - 8.0).abs() < 0.01);
+        assert!(b.x + b.width <= table.x + table.width + 0.01, "aligned suffix fits");
+    }
+}
+
+#[test]
+fn html4_character_fixed_offset_contributes_to_intrinsic_width() {
+    let doc = donnatella_html::parse_with_mode("<table align=char charoff=64><tr><td>1.12345</td></tr></table>", donnatella_html::ParserMode::Html4);
+    let tree = build_and_layout(&doc, "body {margin:0} table {width:max-content;border-spacing:0} td {padding:0}", 300.0, &MockMetrics);
+    let table = find(&tree.root, &|b| b.kind == BoxKind::Table).unwrap();
+    let run = find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == "1.12345").unwrap();
+    assert!((table.width - 112.0).abs() < 0.01, "width {}", table.width);
+    assert!((run.x + 8.0 - table.x - 64.0).abs() < 0.01);
+    assert!(run.x + run.width <= table.x + table.width + 0.01);
+}

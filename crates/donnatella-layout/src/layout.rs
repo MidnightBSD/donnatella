@@ -3400,6 +3400,14 @@ fn align_table_descendants(children: &mut [BoxNode], alignment: TextAlign, text:
     }
 }
 
+// Avoid recursively probing nested tables: their own character-aligned
+// cells are sized by their layout, and duplicating both layouts at every
+// nesting level would make an author-controlled table tree exponential.
+fn character_probe_has_nested_table(node: &BoxNode) -> bool {
+    node.children.iter().any(|child| child.kind == BoxKind::Table
+        || child.props.display == Display::InlineTable || character_probe_has_nested_table(child))
+}
+
 /// Visit text lines participating in a cell's legacy character alignment.
 /// Nested tables and descendants with their own alignment form boundaries.
 fn character_lines(node: &BoxNode, visit: &mut impl FnMut(&BoxNode)) {
@@ -4145,6 +4153,60 @@ fn layout_table_f(
                     minimum
                 });
             }
+        }
+        // Character-aligned cells share an axis: the widest prefix and the
+        // widest suffix may belong to different cells. Measure complete lines
+        // at max-content width using the same shaping as final layout.
+        let mut char_before = vec![0.0_f64; ncols];
+        let mut char_after = vec![0.0_f64; ncols];
+        let mut char_edges = vec![0.0_f64; ncols];
+        let mut char_offset_width = vec![0.0_f64; ncols];
+        let mut char_unbreakable = vec![true; ncols];
+        for (row, placement) in rows.iter().zip(&placements) {
+            if row.props.visibility == Visibility::Collapse || row.table_row_group_style.as_ref()
+                .is_some_and(|style| style.props.visibility == Visibility::Collapse) { continue; }
+            for (cell, &(col, span, _)) in row.children.iter().zip(placement) {
+                let Some(alignment) = cell.props.table_char_alignment else { continue };
+                if span != 1 || alignment.offset.is_some_and(|offset| offset.has_percent())
+                    || character_probe_has_nested_table(cell) { continue; }
+                let max = max_content_width(cell, l).max(1.0);
+                char_unbreakable[col] &= min_content_width(cell, l) + 0.01 >= max;
+                char_edges[col] = char_edges[col].max(horizontal_edges(cell, None, l));
+                let mut probe = cell.clone();
+                let mut context = l.with_containing_height(None);
+                context.inside_table_cell = true;
+                layout_cell_content(&mut probe, 0.0, 0.0, max, &context, cb);
+                let rtl = cell.props.direction_rtl;
+                for child in &probe.children {
+                    character_lines(child, &mut |line| {
+                        let Some(marker) = character_line_marker(line, alignment.character, rtl, l) else { return };
+                        let mut left = f64::INFINITY;
+                        let mut right = f64::NEG_INFINITY;
+                        for run in &line.children {
+                            if run.kind == BoxKind::TextRun && !run.text.is_empty() {
+                                left = left.min(run.x);
+                                right = right.max(run.x + run.width);
+                            }
+                        }
+                        if left.is_finite() && right.is_finite() {
+                            let (before, after) = if rtl { (right - marker, marker - left) }
+                                else { (marker - left, right - marker) };
+                            if let Some(offset) = alignment.offset {
+                                let offset = l.resolve_len(&offset, &cell.props, None).max(0.0);
+                                char_offset_width[col] = char_offset_width[col].max(offset + after.max(0.0) + horizontal_edges(cell, None, l));
+                            } else {
+                                char_before[col] = char_before[col].max(before.max(0.0));
+                                char_after[col] = char_after[col].max(after.max(0.0));
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        for col in 0..ncols {
+            let required = (char_before[col] + char_after[col] + char_edges[col]).max(char_offset_width[col]);
+            pref[col] = pref[col].max(required);
+            if char_unbreakable[col] { minw[col] = minw[col].max(required); }
         }
         // A spanned width includes its internal gutters. Contribute any
         // remaining explicit width to the tracks before sizing cell content.
