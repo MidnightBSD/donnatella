@@ -34,6 +34,45 @@ fn center(surface: &mut ImageSurface, node: &BoxNode) -> [u8; 3] {
 }
 
 #[test]
+fn separate_table_borders_shade_outset_edges_and_inset_cells() {
+    let markup = "<table id='table' border='8' cellpadding='0' cellspacing='4'><tr><td id='cell'></td></tr></table>";
+    let html = donnatella_html::parse_with_mode(markup, donnatella_html::ParserMode::Html4);
+    let xhtml = donnatella_xml::parse(&format!(
+        "<html xmlns='http://www.w3.org/1999/xhtml'><body>{markup}</body></html>"
+    )).unwrap();
+    for doc in [html, xhtml] {
+        let tree = donnatella_layout::build_and_layout(
+            &doc, "body { margin: 0 } td { width: 50px; height: 25px }", 280.0, &MockMetrics,
+        );
+        let table = cell(&doc, &tree, "table");
+        let td = cell(&doc, &tree, "cell");
+        let mut surface = image(&tree);
+        let (light, dark) = ([178; 3], [76; 3]);
+        assert_eq!(pixel(&mut surface, table.x + table.width / 2.0, table.y + 1.0), light);
+        assert_eq!(pixel(&mut surface, table.x + table.width - 2.0, table.y + table.height / 2.0), dark);
+        assert_eq!(pixel(&mut surface, td.x + td.width / 2.0, td.y), dark);
+        assert_eq!(pixel(&mut surface, td.x + td.width - 1.0, td.y + td.height / 2.0), light);
+    }
+}
+
+#[test]
+fn rectangular_ridge_borders_reverse_shading_across_each_side() {
+    let doc = donnatella_html::parse("<div id='ridge'></div>");
+    let tree = donnatella_layout::build_and_layout(
+        &doc, "body { margin: 0 } div { width: 20px; height: 20px; border: 8px ridge #80a0c0 }",
+        280.0, &MockMetrics,
+    );
+    let node = cell(&doc, &tree, "ridge");
+    let mut surface = image(&tree);
+    let x = node.x + node.width / 2.0;
+    let (light, dark) = ([128, 160, 192], [85, 106, 128]);
+    assert_eq!(pixel(&mut surface, x, node.y + 1.0), light);
+    assert_eq!(pixel(&mut surface, x, node.y + 6.0), dark);
+    assert_eq!(pixel(&mut surface, x, node.y + node.height - 6.0), light);
+    assert_eq!(pixel(&mut surface, x, node.y + node.height - 1.0), dark);
+}
+
+#[test]
 fn table_color_layers_stack_through_transparent_cells_and_leave_gaps() {
     let doc = donnatella_html::parse(
         "<table><colgroup class=group><col class=column><col></colgroup><colgroup><col></colgroup>

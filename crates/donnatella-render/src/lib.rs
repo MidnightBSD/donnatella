@@ -1041,10 +1041,33 @@ fn paint_box_decoration(cr: &Context, b: &BoxNode, images: &ImageResources<'_>) 
             (x, y + height - border[2], width, border[2]),
             (x, y, border[3], height),
         ];
+        let mitred = b.props.border_style.iter().any(|style| {
+            matches!(style, BorderStyle::Inset | BorderStyle::Outset | BorderStyle::Ridge)
+        });
+        let outer = [[x, y], [x + width, y], [x + width, y + height], [x, y + height]];
+        let inner = [
+            [x + border[3], y + border[0]],
+            [x + width - border[1], y + border[0]],
+            [x + width - border[1], y + height - border[2]],
+            [x + border[3], y + height - border[2]],
+        ];
         for i in 0..4 {
             let (x, y, w, h) = rects[i];
             if w <= 0.0 || h <= 0.0 {
                 continue;
+            }
+            if mitred {
+                cr.save().unwrap();
+                let antialias = cr.antialias();
+                cr.set_antialias(cairo::Antialias::None);
+                let next = (i + 1) % 4;
+                cr.move_to(outer[i][0], outer[i][1]);
+                for [x, y] in [outer[next], inner[next], inner[i]] {
+                    cr.line_to(x, y);
+                }
+                cr.close_path();
+                cr.clip();
+                cr.set_antialias(antialias);
             }
             set_color(cr, b.props.border_color[i]);
             let style = b.props.border_style[i];
@@ -1059,7 +1082,9 @@ fn paint_box_decoration(cr: &Context, b: &BoxNode, images: &ImageResources<'_>) 
                 }
                 _ => {}
             }
-            if style == BorderStyle::Groove {
+            if matches!(style, BorderStyle::Inset | BorderStyle::Outset | BorderStyle::Ridge) {
+                paint_relief_side(cr, style, i, (x, y, w, h), b.props.border_color[i]);
+            } else if style == BorderStyle::Groove {
                 paint_groove_side(cr, i, (x, y, w, h), b.props.border_color[i]);
             } else if style == BorderStyle::Double && (w >= 3.0 || h >= 3.0) {
                 // two lines: outer and inner third of the border band
@@ -1081,11 +1106,55 @@ fn paint_box_decoration(cr: &Context, b: &BoxNode, images: &ImageResources<'_>) 
                 cr.fill().unwrap();
             }
             cr.set_dash(&[], 0.0);
+            if mitred {
+                cr.restore().unwrap();
+            }
         }
     }
     if cutout.is_some() {
         cr.restore().unwrap();
     }
+}
+
+fn paint_relief_side(
+    cr: &Context,
+    style: BorderStyle,
+    side: usize,
+    (x, y, width, height): (f64, f64, f64, f64),
+    color: Color,
+) {
+    // A pure black relief border needs two visible tones. For other colors,
+    // the lit side uses the requested color and the shadow darkens it.
+    let (light, dark) = if (color.r, color.g, color.b) == (0, 0, 0) {
+        (
+            Color { r: 178, g: 178, b: 178, ..color },
+            Color { r: 76, g: 76, b: 76, ..color },
+        )
+    } else {
+        (color, table_border::shade(color, 0))
+    };
+    let top_or_left = matches!(side, 0 | 3);
+    let lit = (style != BorderStyle::Inset) == top_or_left;
+    let (outer, inner) = if lit { (light, dark) } else { (dark, light) };
+    if style != BorderStyle::Ridge {
+        set_color(cr, outer);
+        cr.rectangle(x, y, width, height);
+        cr.fill().unwrap();
+        return;
+    }
+    let (half_width, half_height) = if matches!(side, 0 | 2) {
+        (width, height / 2.0)
+    } else {
+        (width / 2.0, height)
+    };
+    let (dx, dy) = (width - half_width, height - half_height);
+    let (first, second) = if top_or_left { (outer, inner) } else { (inner, outer) };
+    set_color(cr, first);
+    cr.rectangle(x, y, half_width, half_height);
+    cr.fill().unwrap();
+    set_color(cr, second);
+    cr.rectangle(x + dx, y + dy, half_width, half_height);
+    cr.fill().unwrap();
 }
 
 fn paint_groove_side(cr: &Context, side: usize, (x, y, w, h): (f64, f64, f64, f64), color: Color) {

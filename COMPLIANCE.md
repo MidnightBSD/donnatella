@@ -387,7 +387,7 @@ Supported: background color; one image layer (`url()`, linear and radial gradien
 - Logical border shorthands and longhands map to physical sides using the element's writing mode and direction. Logical and physical declarations share the cascade.
 - No multiple background layers, conic gradients, `box-shadow`, `text-shadow`, `filter` or CSS `outline`.
 - Explicit radial centers and radii and gradient interpolation hints are incomplete.
-- Outside collapsed tables, `ridge`/`outset`/`groove`/`inset` paint as solid; `dashed`, `dotted` and `double` are drawn.
+- Rectangular `inset`, `outset`, `ridge`, and `groove` borders use relief shading, including the outset table edge and inset cell edges from the HTML `border` attribute. At WPT revision `078ddfbdf`, `ridge-default.html` differs from its solid-border mismatch reference as expected. `dashed`, `dotted` and `double` are drawn.
 - Rounded borders are stroked as a curve only for uniform widths and equal radii.
 - `clip-path: inset()` ignores `round`.
 - `text-decoration` lines span the whole run.
