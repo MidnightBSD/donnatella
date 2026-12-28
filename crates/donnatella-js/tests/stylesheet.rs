@@ -87,6 +87,13 @@ fn linked_stylesheet_rules_require_verified_origin() {
             try { remote.sheet[property]; throw Error('remote rules exposed'); }
             catch (error) { if (error.name !== 'SecurityError') throw error; }
         }
+        for (const action of [() => remote.sheet.insertRule('p {}'),
+                              () => remote.sheet.deleteRule(0),
+                              () => remote.sheet.addRule('p', 'color:red'),
+                              () => remote.sheet.removeRule(0)]) {
+            try { action(); throw Error('remote mutation allowed'); }
+            catch (error) { if (error.name !== 'SecurityError') throw error; }
+        }
         const sheet = local.sheet;
         local.disabled = true;
         if (local.sheet !== sheet || !sheet.disabled || document.styleSheets.item(0) !== sheet)
@@ -97,4 +104,37 @@ fn linked_stylesheet_rules_require_verified_origin() {
     "#,
         )
         .unwrap();
+}
+
+#[test]
+fn cssom_rule_edits_preserve_identity_and_change_rendering() {
+    let doc = donnatella_html::parse("<style id=s>p { color: red; } div { color: blue; }</style><p id=p>text</p>");
+    let mut engine = JsEngine::new(doc).unwrap();
+    engine.eval(r#"
+        const owner = document.getElementById('s'), sheet = owner.sheet, list = sheet.cssRules;
+        const first = list[0], second = list[1], original = owner.textContent;
+        if (sheet.insertRule('p { color: green; }', 1) !== 1 || list !== sheet.cssRules ||
+            list.length !== 3 || list[0] !== first || list[2] !== second ||
+            owner.textContent !== original || getComputedStyle(document.getElementById('p')).color !== 'rgb(0, 128, 0)')
+            throw Error('insert must preserve identity and update cascade');
+        const removed = list[1];
+        sheet.deleteRule(1);
+        if (removed.parentStyleSheet !== null || list[0] !== first || list[1] !== second ||
+            getComputedStyle(document.getElementById('p')).color !== 'rgb(255, 0, 0)')
+            throw Error('delete must update cascade and detach rule');
+        for (const fn of [() => sheet.insertRule('x {}', 5), () => sheet.deleteRule(5)]) {
+            try { fn(); throw Error('missing index error'); } catch (e) { if (e.name !== 'IndexSizeError') throw e; }
+        }
+        try { sheet.insertRule('not a rule'); throw Error('missing syntax error'); }
+        catch(e) { if (e.name !== 'SyntaxError') throw e; }
+        for (const css of ['p {} q {}', 'p {} trailing']) {
+            try { sheet.insertRule(css); throw Error('invalid rule accepted'); }
+            catch (e) { if (e.name !== 'SyntaxError') throw e; }
+        }
+        try { sheet.insertRule('@import url(x);', 1); throw Error('invalid import order'); }
+        catch (e) { if (e.name !== 'HierarchyRequestError') throw e; }
+        owner.textContent = 'p { color: blue; }';
+        if (getComputedStyle(document.getElementById('p')).color !== 'rgb(0, 0, 255)')
+            throw Error('owner replacement must clear CSSOM override');
+    "#).unwrap();
 }

@@ -994,18 +994,21 @@ HTML and XHTML style elements and loaded stylesheet links expose `sheet`.
 `document.styleSheets` is a live, indexed `StyleSheetList` in document order.
 The same sheet object is returned by both APIs during its association. Detached
 or replaced sheets lose their owner and retain their rule snapshot. Inline
-sheets and verified same-origin HTTP responses expose a read-only
-`CSSRuleList`. Unverified linked responses throw `SecurityError` when scripts
-read `cssRules` or its legacy alias. The origin check accounts for every HTTP
-redirect hop. CSS rule mutation, imported sheet objects, full `MediaList`
-support, shadow-root sheet lists, CORS stylesheet requests, and constructed
-sheets remain open.
+sheets and verified same-origin HTTP responses expose a live `CSSRuleList`.
+`insertRule`, `deleteRule`, `addRule`, and `removeRule` update that list and
+the rendered cascade without changing the owner element's text. Unverified
+linked responses throw `SecurityError` for rule access and mutations. The
+origin check accounts for every HTTP redirect hop. CSS rule parsing uses the
+engine's current CSS parser, with incomplete selector and at-rule validation.
+Imported sheet objects, full `MediaList` support, shadow-root sheet lists,
+CORS stylesheet requests, and constructed sheets remain open.
 [CSSOM stylesheet interfaces](https://drafts.csswg.org/cssom/#the-cssstylesheet-interface).
 
 Pinned `StyleSheetList.html` and both link title cases passed with a local
 assertion shim. The title cases used empty local CSS resources for the fixture
-URLs. The association and read-only identity cases from `CSSStyleSheet.html`
-also passed. The mutation cases remain open. A two-origin loopback check
+URLs. All 17 cases from `CSSStyleSheet.html` passed with a local assertion
+shim, including rule mutations and retained object identities. A headless
+pixel check confirmed that an inserted rule changes painting. A two-origin loopback check
 verified readable same-origin rules, opaque cross-origin rules, and denial
 after a redirect that crossed origins and returned to the first origin.
 

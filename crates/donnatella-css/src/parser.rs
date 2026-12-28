@@ -43,6 +43,18 @@ impl Parser {
         }
     }
 
+    /// Parse exactly one rule without accepting trailing input.
+    pub fn parse_single_rule(&mut self) -> Option<Rule> {
+        self.skip_ws();
+        let rule = match self.peek().clone() {
+            Token::Eof | Token::Cdo | Token::Cdc => None,
+            Token::AtKeyword(name) => self.parse_at_rule(&name),
+            _ => self.parse_qualified_rule(),
+        }?;
+        self.skip_ws();
+        matches!(self.peek(), Token::Eof).then_some(rule)
+    }
+
     // ---- stylesheet ---------------------------------------------------------
 
     pub fn parse_stylesheet(&mut self) -> Stylesheet {

@@ -162,7 +162,15 @@ pub fn collect_author_css(
             }
             continue;
         }
-        css.push_str(&sheet.load(load).0);
+        if let Some(override_css) = doc.stylesheet_rule_override(node) {
+            let base = match &sheet {
+                AuthorSheet::Inline { base, .. } => base,
+                AuthorSheet::Linked { url } => url,
+            };
+            css.push_str(&AuthorSheet::Inline { base: base.clone(), text: override_css.to_owned() }.load(load).0);
+        } else {
+            css.push_str(&sheet.load(load).0);
+        }
         css.push('\n');
     }
     css

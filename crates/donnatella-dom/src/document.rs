@@ -65,6 +65,7 @@ pub struct Document {
     activated_object_declarations: BTreeSet<NodeId>,
     embedded_resource_revisions: BTreeMap<NodeId, u64>,
     stylesheet_revisions: BTreeMap<NodeId, u64>,
+    stylesheet_rule_overrides: BTreeMap<NodeId, String>,
     frame_connections: BTreeMap<NodeId, FrameConnection>,
     commandfor_revisions: BTreeMap<NodeId, u64>,
     pub(crate) text_track_nodes: BTreeSet<NodeId>,
@@ -148,6 +149,7 @@ impl Document {
             activated_object_declarations: BTreeSet::new(),
             embedded_resource_revisions: BTreeMap::new(),
             stylesheet_revisions: BTreeMap::new(),
+            stylesheet_rule_overrides: BTreeMap::new(),
             frame_connections: BTreeMap::new(),
             commandfor_revisions: BTreeMap::new(),
             text_track_nodes: BTreeSet::new(),
@@ -296,7 +298,16 @@ impl Document {
         self.stylesheet_revisions.get(&node).copied().unwrap_or_default()
     }
 
+    pub fn stylesheet_rule_override(&self, node: NodeId) -> Option<&str> {
+        self.stylesheet_rule_overrides.get(&node).map(String::as_str)
+    }
+
+    pub fn set_stylesheet_rule_override(&mut self, node: NodeId, css: String) {
+        self.stylesheet_rule_overrides.insert(node, css);
+    }
+
     fn bump_stylesheet_revision(&mut self, node: NodeId) {
+        self.stylesheet_rule_overrides.remove(&node);
         if let Some(revision) = self.stylesheet_revisions.get_mut(&node) {
             *revision = revision.wrapping_add(1);
             self.disabled_style_elements.remove(&node);
@@ -1099,6 +1110,7 @@ impl Document {
             if let Some(revision) = source.embedded_resource_revisions.remove(&id) {
                 self.embedded_resource_revisions.insert(mapped, revision);
             }
+            source.stylesheet_rule_overrides.remove(&id);
             if let Some(revision) = source.stylesheet_revisions.remove(&id) {
                 self.stylesheet_revisions.insert(mapped, revision);
             }

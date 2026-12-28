@@ -48,7 +48,7 @@ struct Sheet {
 
 #[derive(Trace, Finalize, JsData)]
 struct RuleData {
-    sheet: JsObject,
+    sheet: GcRefCell<Option<JsObject>>,
     css: String,
     kind: u32,
     selector: Option<String>,
@@ -60,7 +60,7 @@ enum List {
         document: JsObject,
         entries: GcRefCell<Vec<JsObject>>,
     },
-    Rules(usize),
+    Rules(GcRefCell<Vec<JsObject>>),
 }
 
 fn getter(
@@ -163,6 +163,43 @@ pub(super) fn install(ctx: &mut Context) -> JsResult2<()> {
     for name in ["cssRules", "rules"] {
         getter(&sheet, name, sheet_rules, ctx)?;
     }
+    for (name, length, func) in [
+        (
+            "insertRule",
+            1,
+            insert_rule as boa_engine::native_function::NativeFunctionPointer,
+        ),
+        (
+            "deleteRule",
+            1,
+            delete_rule as boa_engine::native_function::NativeFunctionPointer,
+        ),
+        (
+            "addRule",
+            2,
+            add_rule as boa_engine::native_function::NativeFunctionPointer,
+        ),
+        (
+            "removeRule",
+            0,
+            remove_rule as boa_engine::native_function::NativeFunctionPointer,
+        ),
+    ] {
+        let method = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(func))
+            .name(js_string!(name))
+            .length(length)
+            .build();
+        sheet.define_property_or_throw(
+            js_string!(name),
+            PropertyDescriptor::builder()
+                .value(method)
+                .writable(true)
+                .enumerable(true)
+                .configurable(true)
+                .build(),
+            ctx,
+        )?;
+    }
     getter(
         &rule,
         "cssText",
@@ -187,7 +224,15 @@ pub(super) fn install(ctx: &mut Context) -> JsResult2<()> {
     getter(
         &rule,
         "parentStyleSheet",
-        |this, _, _| Ok(rule_object(this)?.borrow().data().sheet.clone().into()),
+        |this, _, _| {
+            Ok(rule_object(this)?
+                .borrow()
+                .data()
+                .sheet
+                .borrow()
+                .clone()
+                .map_or_else(JsValue::null, Into::into))
+        },
         ctx,
     )?;
     getter(
@@ -467,7 +512,7 @@ fn refresh_list(target: &JsObject, ctx: &mut Context) -> JsResult2<usize> {
             .ok_or_else(|| JsNativeError::typ().with_message("Invalid stylesheet list receiver"))?;
         match &*data {
             List::Sheets { document, entries } => (document.clone(), entries.borrow().clone()),
-            List::Rules(length) => return Ok(*length),
+            List::Rules(entries) => return Ok(entries.borrow().len()),
         }
     };
     let host = document_host(&document);
@@ -588,48 +633,247 @@ fn sheet_rules(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult2<Js
         let values: Vec<_> = parse_stylesheet(&sheet.css)
             .rules
             .iter()
-            .map(|item| {
-                let (prototype, kind, selector) = match item {
-                    Rule::Qualified(qualified) => (
-                        &style_rule,
-                        1,
-                        Some(tokens_to_string(&qualified.prelude).trim().to_owned()),
-                    ),
-                    Rule::At(at) if at.name == "media" => (&media_rule, 4, None),
-                    Rule::At(at) if at.name == "import" => (&rule, 3, None),
-                    Rule::At(at) if at.name == "font-face" => (&rule, 5, None),
-                    Rule::At(at) if at.name == "keyframes" => (&rule, 7, None),
-                    Rule::At(at) if at.name == "namespace" => (&rule, 10, None),
-                    Rule::At(at) if at.name == "supports" => (&rule, 12, None),
-                    Rule::At(_) => (&rule, 0, None),
-                };
-                let css = if let (Rule::Qualified(qualified), Some(selector)) = (item, &selector) {
-                    let mut css = format!("{selector} {{ ");
-                    for declaration in &qualified.block {
-                        values::serialize_declaration(declaration, &mut css);
-                    }
-                    css.push('}');
-                    css
-                } else {
-                    let mut css = String::new();
-                    values::serialize_rule(item, &mut css);
-                    css.trim().to_owned()
-                };
-                JsObject::from_proto_and_data(
-                    prototype.clone(),
-                    RuleData {
-                        sheet: parent.clone(),
-                        css,
-                        kind,
-                        selector,
-                    },
-                )
-            })
+            .map(|item| make_rule(item, &parent, &rule, &style_rule, &media_rule))
             .collect();
-        let target = JsObject::from_proto_and_data(rules, List::Rules(values.len()));
+        let target =
+            JsObject::from_proto_and_data(rules, List::Rules(GcRefCell::new(values.clone())));
         indexed_list::set_indices(&target, &values, 0, ctx)?;
         let list = indexed_list::wrap(&target, ctx)?;
         *sheet.rules.borrow_mut() = Some(list.clone());
         Ok(list.into())
+    })
+}
+
+fn make_rule(
+    item: &Rule,
+    parent: &JsObject,
+    rule: &JsObject,
+    style_rule: &JsObject,
+    media_rule: &JsObject,
+) -> JsObject {
+    let (prototype, kind, selector) = match item {
+        Rule::Qualified(qualified) => (
+            style_rule,
+            1,
+            Some(tokens_to_string(&qualified.prelude).trim().to_owned()),
+        ),
+        Rule::At(at) if at.name == "media" => (media_rule, 4, None),
+        Rule::At(at) if at.name == "import" => (rule, 3, None),
+        Rule::At(at) if at.name == "font-face" => (rule, 5, None),
+        Rule::At(at) if at.name == "keyframes" => (rule, 7, None),
+        Rule::At(at) if at.name == "namespace" => (rule, 10, None),
+        Rule::At(at) if at.name == "supports" => (rule, 12, None),
+        Rule::At(_) => (rule, 0, None),
+    };
+    let css = if let (Rule::Qualified(qualified), Some(selector)) = (item, &selector) {
+        let mut css = format!("{selector} {{ ");
+        for declaration in &qualified.block {
+            values::serialize_declaration(declaration, &mut css);
+        }
+        css.push('}');
+        css
+    } else {
+        let mut css = String::new();
+        values::serialize_rule(item, &mut css);
+        css.trim().to_owned()
+    };
+    JsObject::from_proto_and_data(
+        prototype.clone(),
+        RuleData {
+            sheet: GcRefCell::new(Some(parent.clone())),
+            css,
+            kind,
+            selector,
+        },
+    )
+}
+
+fn insert_rule(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    let rule = args
+        .first()
+        .ok_or_else(|| JsNativeError::typ().with_message("Missing rule"))?
+        .to_string(ctx)?
+        .to_std_string_escaped();
+    let index = args
+        .get(1)
+        .map(|arg| arg.to_u32(ctx))
+        .transpose()?
+        .unwrap_or(0);
+    insert_at(this, &rule, index, ctx)?;
+    Ok(index.into())
+}
+
+fn add_rule(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    let selector = args
+        .first()
+        .cloned()
+        .unwrap_or_default()
+        .to_string(ctx)?
+        .to_std_string_escaped();
+    let declarations = args
+        .get(1)
+        .cloned()
+        .unwrap_or_default()
+        .to_string(ctx)?
+        .to_std_string_escaped();
+    let list = sheet_rules(this, &[], ctx)?;
+    let target = indexed_list::target(&list, ctx)?.expect("rule list");
+    let length = refresh_list(&target, ctx)?;
+    let index = args
+        .get(2)
+        .map(|arg| arg.to_u32(ctx))
+        .transpose()?
+        .unwrap_or(length as u32);
+    insert_at(
+        this,
+        &format!("{selector} {{ {declarations} }}"),
+        index,
+        ctx,
+    )?;
+    Ok((-1).into())
+}
+
+fn delete_rule(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    let index = args
+        .first()
+        .ok_or_else(|| JsNativeError::typ().with_message("Missing index"))?
+        .to_u32(ctx)?;
+    delete_at(this, index, ctx)?;
+    Ok(JsValue::undefined())
+}
+
+fn remove_rule(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    let index = args
+        .first()
+        .map(|arg| arg.to_u32(ctx))
+        .transpose()?
+        .unwrap_or(0);
+    delete_at(this, index, ctx)?;
+    Ok(JsValue::undefined())
+}
+
+fn mutate_rules(
+    this: &JsValue,
+    ctx: &mut Context,
+    edit: impl FnOnce(&mut Vec<JsObject>, &JsObject, &mut Context) -> JsResult2<()>,
+) -> JsResult2<()> {
+    let list = sheet_rules(this, &[], ctx)?;
+    let target = indexed_list::target(&list, ctx)?.expect("rule list");
+    let mut entries = {
+        let data = target.downcast_ref::<List>().expect("rule list");
+        match &*data {
+            List::Rules(entries) => entries.borrow().clone(),
+            _ => unreachable!(),
+        }
+    };
+    let old_len = entries.len();
+    edit(&mut entries, &this.as_object().expect("sheet"), ctx)?;
+    indexed_list::set_indices(&target, &entries, old_len, ctx)?;
+    let css = entries
+        .iter()
+        .map(|rule| rule.downcast_ref::<RuleData>().expect("rule").css.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    {
+        let data = target.downcast_ref::<List>().expect("rule list");
+        if let List::Rules(items) = &*data {
+            *items.borrow_mut() = entries;
+        }
+    }
+    let sheet = sheet_object(this)?;
+    let borrowed = sheet.borrow();
+    let data = borrowed.data();
+    let host = document_host(&data.document);
+    if data.current(&host) {
+        host.doc
+            .borrow_mut()
+            .set_stylesheet_rule_override(data.node, css);
+        host.mark_dirty();
+    }
+    Ok(())
+}
+
+fn insert_at(this: &JsValue, text: &str, index: u32, ctx: &mut Context) -> JsResult2<()> {
+    mutate_rules(this, ctx, |entries, parent, ctx| {
+        let index = index as usize;
+        if index > entries.len() {
+            return Err(crate::dom_exception::new_error(
+                "IndexSizeError",
+                "Rule index exceeds list",
+                ctx,
+            ));
+        }
+        let item = donnatella_css::Parser::new(text)
+            .parse_single_rule()
+            .ok_or_else(|| {
+                crate::dom_exception::new_error("SyntaxError", "Expected one CSS rule", ctx)
+            })?;
+        let item = &item;
+        let kind = match item {
+            Rule::At(at) if at.name == "import" => 3,
+            Rule::At(at) if at.name == "namespace" => 10,
+            _ => 1,
+        };
+        let kinds: Vec<_> = entries
+            .iter()
+            .map(|r| r.downcast_ref::<RuleData>().expect("rule").kind)
+            .collect();
+        if (kind == 3 && kinds[..index].iter().any(|kind| *kind != 3))
+            || (kind == 10 && kinds[..index].iter().any(|kind| *kind != 3 && *kind != 10))
+            || (kind != 3 && kinds[index..].contains(&3))
+            || (kind != 3 && kind != 10 && kinds[index..].contains(&10))
+        {
+            return Err(crate::dom_exception::new_error(
+                "HierarchyRequestError",
+                "Invalid rule order",
+                ctx,
+            ));
+        }
+        let realm = ctx.realm().host_defined();
+        let prototypes = realm.get::<Interfaces>().expect("stylesheet interfaces");
+        let rule = make_rule(
+            item,
+            parent,
+            &prototypes.rule,
+            &prototypes.style_rule,
+            &prototypes.media_rule,
+        );
+        entries.insert(index, rule);
+        Ok(())
+    })
+}
+
+fn delete_at(this: &JsValue, index: u32, ctx: &mut Context) -> JsResult2<()> {
+    mutate_rules(this, ctx, |entries, _, ctx| {
+        let index = index as usize;
+        if index >= entries.len() {
+            return Err(crate::dom_exception::new_error(
+                "IndexSizeError",
+                "Rule index exceeds list",
+                ctx,
+            ));
+        }
+        let kind = entries[index]
+            .downcast_ref::<RuleData>()
+            .expect("rule")
+            .kind;
+        if kind == 10
+            && entries
+                .iter()
+                .any(|rule| !matches!(rule.downcast_ref::<RuleData>().expect("rule").kind, 3 | 10))
+        {
+            return Err(crate::dom_exception::new_error(
+                "InvalidStateError",
+                "Namespace rule is in use",
+                ctx,
+            ));
+        }
+        let removed = entries.remove(index);
+        *removed
+            .downcast_ref::<RuleData>()
+            .expect("rule")
+            .sheet
+            .borrow_mut() = None;
+        Ok(())
     })
 }
