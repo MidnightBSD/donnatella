@@ -49,6 +49,16 @@ impl NestedNavigation {
         !completed.is_empty()
     }
 
+    /// Restart an activated declaration while retaining its fetched resource.
+    pub(super) fn restart_declaration(&mut self, node: NodeId, revision: u64) -> u64 {
+        self.history.forget_document(node);
+        self.posts.remove(&node);
+        self.revisions.insert(node, revision);
+        let epoch = self.epochs.entry(node).or_default();
+        *epoch = epoch.wrapping_add(1);
+        *epoch
+    }
+
     pub(super) fn has_documents(&self) -> bool {
         !self.revisions.is_empty()
     }
@@ -268,11 +278,9 @@ impl NestedNavigation {
                     };
                     let current = &child.committed_url;
                     if url.contains('#') && crate::fragment::same_document(current, &url) {
-                        if url == *current {
-                            continue;
-                        }
+                        let same_url = url == *current;
                         self.history.commit_fragment(node, url.clone(), update);
-                        self.commit_same_document(
+                        let activated = self.commit_same_document(
                             children,
                             node,
                             &navigation.token,
@@ -280,7 +288,7 @@ impl NestedNavigation {
                             false,
                             agent.as_deref_mut(),
                         );
-                        changed = true;
+                        changed |= !same_url || activated;
                     } else if let Some(entry) = embedded::load_nested_navigation(
                         document,
                         security_url,
@@ -377,16 +385,14 @@ impl NestedNavigation {
         url: String,
         traversal: bool,
         agent: Option<&mut JsEngine>,
-    ) {
+    ) -> bool {
         let Some(child) = children.slots.get_mut(&node) else {
-            return;
+            return false;
         };
+        let same_url = child.committed_url == url;
         let update_fragment_target =
             !traversal || super::fragment(&child.committed_url) != super::fragment(&url);
-        if update_fragment_target {
-            child.nested_scroll_offset = None;
-        }
-        children.commit_fragment(
+        let changed = children.commit_fragment(
             node,
             token,
             Commit {
@@ -398,6 +404,12 @@ impl NestedNavigation {
             },
             agent,
         );
+        if update_fragment_target && (!same_url || changed) {
+            if let Some(child) = children.slots.get_mut(&node) {
+                child.nested_scroll_offset = None;
+            }
+        }
+        changed
     }
 }
 
