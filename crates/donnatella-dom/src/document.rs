@@ -64,6 +64,7 @@ pub struct Document {
     legacy_xhtml_transitional: bool,
     activated_object_declarations: BTreeSet<NodeId>,
     embedded_resource_revisions: BTreeMap<NodeId, u64>,
+    stylesheet_revisions: BTreeMap<NodeId, u64>,
     frame_connections: BTreeMap<NodeId, FrameConnection>,
     commandfor_revisions: BTreeMap<NodeId, u64>,
     pub(crate) text_track_nodes: BTreeSet<NodeId>,
@@ -146,6 +147,7 @@ impl Document {
             legacy_xhtml_transitional: false,
             activated_object_declarations: BTreeSet::new(),
             embedded_resource_revisions: BTreeMap::new(),
+            stylesheet_revisions: BTreeMap::new(),
             frame_connections: BTreeMap::new(),
             commandfor_revisions: BTreeMap::new(),
             text_track_nodes: BTreeSet::new(),
@@ -286,6 +288,26 @@ impl Document {
         if self.is_html_element(node, "button") {
             let revision = self.commandfor_revisions.entry(node).or_default();
             *revision = revision.wrapping_add(1);
+        }
+    }
+
+    /// Generation of a stylesheet association and its source in this document.
+    pub fn stylesheet_revision(&self, node: NodeId) -> u64 {
+        self.stylesheet_revisions.get(&node).copied().unwrap_or_default()
+    }
+
+    fn bump_stylesheet_revision(&mut self, node: NodeId) {
+        if let Some(revision) = self.stylesheet_revisions.get_mut(&node) {
+            *revision = revision.wrapping_add(1);
+            self.disabled_style_elements.remove(&node);
+        }
+    }
+
+    fn stylesheet_text_changed(&mut self, parent: NodeId, child: NodeId) {
+        if self.is_css_style_element(parent)
+            && matches!(self.kind(child), NodeKind::Text { .. } | NodeKind::Cdata { .. })
+        {
+            self.bump_stylesheet_revision(parent);
         }
     }
 
@@ -432,6 +454,9 @@ impl Document {
         if self.is_html_element(id, "object") || self.is_html_element(id, "embed") {
             self.embedded_resource_revisions.insert(id, 0);
         }
+        if self.is_css_style_element(id) || self.is_html_element(id, "link") {
+            self.stylesheet_revisions.insert(id, 0);
+        }
         if self.is_frame_element(id) {
             self.frame_connections.insert(id, FrameConnection::default());
         }
@@ -552,6 +577,14 @@ impl Document {
                     connection.initialization = FrameInitializationState::Unrecorded;
                 }
             }
+            if !self.stylesheet_revisions.is_empty() && self.is_connected(child) {
+                let sheets: Vec<_> = self.stylesheet_revisions.keys().copied()
+                    .filter(|&node| self.is_shadow_including_descendant(node, child)).collect();
+                for node in sheets {
+                    self.bump_stylesheet_revision(node);
+                }
+            }
+            self.stylesheet_text_changed(p, child);
             self.record_text_track_change(p, child, false);
             let slots = self.snapshot_slot_tree_change(child, [p]);
             self.reset_split_parser_form_owners(child);
@@ -699,6 +732,7 @@ impl Document {
     fn insert_child_with_slots(&mut self, parent: NodeId, child: NodeId, reference: Option<NodeId>) {
         let slots = self.snapshot_slot_tree_change(child, [parent]);
         self.link_child_before(parent, child, reference);
+        self.stylesheet_text_changed(parent, child);
         self.record_text_track_change(parent, child, true);
         self.finish_slot_tree_change(slots, [parent]);
     }
@@ -1065,6 +1099,9 @@ impl Document {
             if let Some(revision) = source.embedded_resource_revisions.remove(&id) {
                 self.embedded_resource_revisions.insert(mapped, revision);
             }
+            if let Some(revision) = source.stylesheet_revisions.remove(&id) {
+                self.stylesheet_revisions.insert(mapped, revision);
+            }
             if source.frame_connections.remove(&id).is_some() {
                 self.frame_connections.insert(mapped, FrameConnection::default());
             }
@@ -1300,6 +1337,9 @@ impl Document {
         {
             self.refresh_numeric_range_value(id);
         }
+        if matches!(name_lc, "type" | "href" | "rel" | "crossorigin") {
+            self.bump_stylesheet_revision(id);
+        }
         if name_lc == "type" && !self.is_css_style_element(id) {
             self.disabled_style_elements.remove(&id);
         }
@@ -1333,6 +1373,18 @@ impl Document {
         }
     }
 
+    pub fn set_associated_sheet_disabled(&mut self, node: NodeId, disabled: bool) {
+        if self.is_html_element(node, "link") {
+            if disabled {
+                self.disabled_style_elements.insert(node);
+            } else {
+                self.disabled_style_elements.remove(&node);
+            }
+        } else {
+            self.set_style_element_disabled(node, disabled);
+        }
+    }
+
     pub fn remove_attribute(&mut self, id: NodeId, name: &str) -> bool {
         let name_lc = name.to_ascii_lowercase();
         let slots = self.snapshot_slot_attribute_change(id, &name_lc);
@@ -1344,6 +1396,9 @@ impl Document {
                     self.embedded_resource_attribute_changed(id, &removed.name);
                     if removed.name == "disabled" && self.is_html_element(id, "link") {
                         self.explicitly_enabled_stylesheet_links.insert(id);
+                    }
+                    if matches!(removed.name.as_str(), "type" | "href" | "rel" | "crossorigin") {
+                        self.bump_stylesheet_revision(id);
                     }
                 }
                 if removed.name == "declare" && removed.namespace.is_none() {
@@ -1466,6 +1521,9 @@ impl Document {
         match &mut self.arena[id as usize].kind {
             NodeKind::Text { data } | NodeKind::Cdata { data } | NodeKind::Comment { data } | NodeKind::ProcessingInstruction { data, .. } => {
                 *data = text.to_owned();
+                if let Some(parent) = self.parent(id) {
+                    self.stylesheet_text_changed(parent, id);
+                }
                 return;
             }
             NodeKind::Element { .. } => {}

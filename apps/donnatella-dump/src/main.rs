@@ -217,8 +217,8 @@ fn main() -> ExitCode {
             }
         };
         engine.set_viewport(width, viewport_height.map(f64::from));
-        engine.set_stylesheet_loader(Rc::new(move |url| {
-            fetch_for_page(&stylesheet_page_url, url).and_then(donnatella_render::stylesheet_response_body)
+        engine.set_stylesheet_resource_loader(Rc::new(move |url| {
+            fetch_for_page(&stylesheet_page_url, url).and_then(|response| donnatella_render::stylesheet_resource(&stylesheet_page_url, response))
         }));
         if let Err(e) = engine.run_document_scripts() {
             eprintln!("[script error: {}]", e);

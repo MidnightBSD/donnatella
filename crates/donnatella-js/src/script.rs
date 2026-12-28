@@ -317,6 +317,7 @@ pub(crate) fn run_document_scripts(host: &Rc<DomHost>, ctx: &mut Context) -> JsR
         };
         match script.timing {
             Timing::Immediate => {
+                host.load_preceding_stylesheets(Some(node));
                 execute(host, script, ctx)?;
                 ctx.run_jobs()?;
             }
@@ -325,6 +326,9 @@ pub(crate) fn run_document_scripts(host: &Rc<DomHost>, ctx: &mut Context) -> JsR
         }
     }
     set_ready_state(host, ReadyState::Interactive, ctx)?;
+    if !deferred.is_empty() {
+        host.load_preceding_stylesheets(None);
+    }
     for script in deferred {
         execute(host, script, ctx)?;
         ctx.run_jobs()?;

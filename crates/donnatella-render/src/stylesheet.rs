@@ -53,9 +53,14 @@ fn sheet_base(doc: &Document) -> String {
 }
 
 pub fn author_sheets(doc: &Document) -> Vec<(NodeId, AuthorSheet)> {
+    author_sheets_before(doc, None)
+}
+
+pub fn author_sheets_before(doc: &Document, before: Option<NodeId>) -> Vec<(NodeId, AuthorSheet)> {
     let base = sheet_base(doc);
     doc.get_elements_by_tag_name("*")
         .into_iter()
+        .take_while(|&node| Some(node) != before)
         .filter_map(|node| author_sheet_with_base(doc, node, &base).map(|sheet| (node, sheet)))
         .collect()
 }
@@ -68,6 +73,32 @@ pub fn author_sheet(doc: &Document, node: NodeId) -> Option<AuthorSheet> {
 }
 
 fn author_sheet_with_base(doc: &Document, node: NodeId, base: &str) -> Option<AuthorSheet> {
+    let sheet = stylesheet_candidate_with_base(doc, node, base)?;
+    if matches!(sheet, AuthorSheet::Linked { .. })
+        && doc.content_attribute(node, "disabled").is_some()
+    {
+        return None;
+    }
+    Some(sheet)
+}
+
+/// Candidate stylesheet owners in document tree order.
+pub fn stylesheet_candidates(doc: &Document) -> Vec<(NodeId, AuthorSheet)> {
+    let base = sheet_base(doc);
+    doc.get_elements_by_tag_name("*").into_iter()
+        .filter_map(|node| stylesheet_candidate_with_base(doc, node, &base).map(|sheet| (node, sheet)))
+        .collect()
+}
+
+/// Resolve an eligible owner's stylesheet source independently of cascade selection.
+pub fn stylesheet_candidate(doc: &Document, node: NodeId) -> Option<AuthorSheet> {
+    if !doc.is_live_node(node) || doc.tree_root(node) != donnatella_dom::DOCUMENT_NODE {
+        return None;
+    }
+    stylesheet_candidate_with_base(doc, node, &sheet_base(doc))
+}
+
+fn stylesheet_candidate_with_base(doc: &Document, node: NodeId, base: &str) -> Option<AuthorSheet> {
     if doc.is_css_style_element(node) {
         return Some(AuthorSheet::Inline {
             base: base.to_owned(),
@@ -76,19 +107,12 @@ fn author_sheet_with_base(doc: &Document, node: NodeId, base: &str) -> Option<Au
     }
     if !doc.is_html_element(node, "link")
         || !doc.accepts_css_type(node)
-        || doc.content_attribute(node, "disabled").is_some()
+        || !link_has_relation(doc, node, "stylesheet")
     {
         return None;
     }
-    if !link_has_relation(doc, node, "stylesheet") {
-        return None;
-    }
-    let href = doc
-        .get_attribute(node, "href")
-        .filter(|href| !href.trim().is_empty())?;
-    Some(AuthorSheet::Linked {
-        url: join(base, href),
-    })
+    let href = doc.content_attribute(node, "href").filter(|href| !href.trim().is_empty())?;
+    Some(AuthorSheet::Linked { url: join(base, href) })
 }
 
 fn link_has_relation(doc: &Document, node: NodeId, relation: &str) -> bool {
@@ -158,6 +182,21 @@ pub fn stylesheet_response_body(response: FetchResponse) -> Option<Vec<u8>> {
         .last();
     mime.is_none_or(|mime| mime.eq_ignore_ascii_case("text/css"))
         .then_some(response.body)
+}
+
+/// Validated stylesheet response plus the provenance needed by CSSOM.
+#[derive(Clone)]
+pub struct StylesheetResource {
+    pub origin_clean: bool,
+    pub text: String,
+}
+
+pub fn stylesheet_resource(page_url: &str, response: FetchResponse) -> Option<StylesheetResource> {
+    let origin_clean = !response.crossed_origin
+        && (response.final_url.scheme() == "data"
+            || Url::parse(page_url).is_ok_and(|page| page.same_http_origin(&response.final_url)));
+    let body = stylesheet_response_body(response)?;
+    Some(StylesheetResource { origin_clean, text: String::from_utf8_lossy(&body).into_owned() })
 }
 
 fn mime_essences(value: &str) -> impl Iterator<Item = &str> {

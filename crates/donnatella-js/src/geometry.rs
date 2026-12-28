@@ -5,10 +5,12 @@
 use crate::host::{DomHost, Loader};
 use donnatella_dom::{Document, NodeId};
 use donnatella_layout::box_tree::{BoxKind, BoxNode, BoxTree, Display, Position};
-use donnatella_render::ImageViewport;
+use donnatella_render::{ImageViewport, StylesheetResource};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
+
+type StylesheetLoader = Rc<dyn Fn(&str) -> Option<StylesheetResource>>;
 use std::time::{Duration, Instant};
 
 /// Once a page has spent this long on script-driven layouts, scripts keep
@@ -57,9 +59,9 @@ pub(crate) struct Geometry {
     pub width: f64,
     pub height: f64,
     metrics: Option<donnatella_render::PangoMetrics>,
-    stylesheet_loader: Option<Loader>,
+    stylesheet_loader: Option<StylesheetLoader>,
     /// Original stylesheet responses, reused when viewport or sheet state changes.
-    sheets: RefCell<HashMap<String, Option<String>>>,
+    sheets: RefCell<HashMap<String, Option<StylesheetResource>>>,
     cache: Option<Boxes>,
     embed_sizes: HashMap<NodeId, (u64, (u32, u32))>,
     styles: BTreeMap<NodeId, donnatella_css::ComputedStyle>,
@@ -124,9 +126,24 @@ impl crate::JsEngine {
     }
 
     pub fn set_stylesheet_loader(&self, loader: Loader) {
+        self.set_stylesheet_resource_loader(Rc::new(move |url| {
+            let bytes = loader(url)?;
+            Some(StylesheetResource {
+                origin_clean: false,
+                text: String::from_utf8_lossy(&bytes).into_owned(),
+            })
+        }));
+    }
+
+    pub fn set_stylesheet_resource_loader(&self, loader: StylesheetLoader) {
         let allow_files = self.host.allow_local_files.get();
         let mut geometry = self.host.geometry.borrow_mut();
-        geometry.stylesheet_loader = Some(crate::confine_to_origin_kind(allow_files, loader));
+        geometry.stylesheet_loader = Some(Rc::new(move |url| {
+            if !allow_files && crate::is_file_url(url) {
+                return None;
+            }
+            loader(url)
+        }));
         geometry.sheets.get_mut().clear();
         geometry.cache = None;
     }
@@ -367,12 +384,29 @@ impl DomHost {
         donnatella_render::collect_author_css(doc, viewport, &|url| self.load_stylesheet(geometry, url))
     }
 
+    pub(crate) fn load_preceding_stylesheets(&self, before: Option<NodeId>) {
+        let sheets = donnatella_render::author_sheets_before(&self.doc.borrow(), before);
+        let geometry = self.geometry.borrow();
+        for (_, sheet) in sheets {
+            sheet.load(&|url| self.load_stylesheet(&geometry, url));
+        }
+    }
+
+    pub(crate) fn cached_stylesheet_resource(&self, url: &str) -> Option<StylesheetResource> {
+        self.geometry.borrow().sheets.borrow().get(url)?.clone()
+    }
+
     fn load_stylesheet(&self, geometry: &Geometry, url: &str) -> Option<String> {
-        let loader = geometry.stylesheet_loader.as_ref().or(self.loader.as_ref());
         geometry.sheets.borrow_mut().entry(url.to_owned()).or_insert_with(|| {
-            let bytes = loader?(url)?;
-            Some(String::from_utf8_lossy(&bytes).into_owned())
-        }).clone()
+            if let Some(load) = &geometry.stylesheet_loader {
+                return load(url);
+            }
+            let bytes = self.loader.as_ref()?(url)?;
+            Some(StylesheetResource {
+                origin_clean: false,
+                text: String::from_utf8_lossy(&bytes).into_owned(),
+            })
+        }).as_ref().map(|sheet| sheet.text.clone())
     }
 
 }

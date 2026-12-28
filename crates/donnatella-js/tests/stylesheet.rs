@@ -1,0 +1,100 @@
+use std::rc::Rc;
+
+use donnatella_js::JsEngine;
+use donnatella_render::StylesheetResource;
+
+#[test]
+fn associated_stylesheets_follow_owner_lifetime_and_preserve_list_identity() {
+    let doc = donnatella_html::parse(
+        "<style id=first title=normal>p { color: red; }</style><style id=second></style>
+         <style type=text/plain id=ignored>p { color: green; }</style><p id=text>content</p>",
+    );
+    let mut engine = JsEngine::new(doc).unwrap();
+    engine.eval(r#"
+        const sheets = document.styleSheets;
+        const first = document.getElementById('first');
+        const sheet = first.sheet;
+        const rule = sheet.cssRules[0];
+        if (!(sheets instanceof StyleSheetList) || sheets !== document.styleSheets ||
+            sheets.length !== 2 || sheets.item(0) !== sheet || sheets[0] !== sheet ||
+            sheets[2] !== undefined || sheets.item(2) !== null || !(1 in sheets) ||
+            Reflect.ownKeys(sheets).join(',') !== '0,1')
+            throw Error('live sheet list');
+        if (!(sheet instanceof CSSStyleSheet) || !(sheet instanceof StyleSheet) ||
+            sheet.ownerNode !== first || sheet.href !== null || sheet.title !== 'normal' ||
+            sheet.type !== 'text/css' || sheet.rules !== sheet.cssRules ||
+            !(sheet.cssRules instanceof CSSRuleList) || !(rule instanceof CSSStyleRule) ||
+            rule.cssText !== 'p { color: red; }' || rule.parentStyleSheet !== sheet ||
+            document.getElementById('ignored').sheet !== null)
+            throw Error('associated inline sheet or rule identity');
+        const second = sheets[1];
+        first.title = 'revised';
+        if (sheet.title !== 'revised') throw Error('live title');
+        sheet.disabled = true;
+        if (!first.disabled || !sheet.disabled || sheets[0] !== sheet ||
+            getComputedStyle(document.getElementById('text')).color === 'rgb(255, 0, 0)')
+            throw Error('CSSOM disabling');
+        first.disabled = false;
+        if (sheet.disabled || getComputedStyle(document.getElementById('text')).color !== 'rgb(255, 0, 0)')
+            throw Error('reactivated stylesheet');
+        first.remove();
+        document.head.appendChild(first);
+        if (sheet.ownerNode !== null || first.sheet === sheet || sheets[0] !== second ||
+            sheets[1] !== first.sheet || sheet.cssRules[0] !== rule)
+            throw Error('reassociated style');
+        const old = first.sheet;
+        first.textContent = '';
+        if (old.ownerNode !== null || first.sheet === old || first.sheet.cssRules.length !== 0)
+            throw Error('replaced stylesheet text');
+    "#).unwrap();
+}
+
+#[test]
+fn linked_stylesheet_rules_require_verified_origin() {
+    let mut doc = donnatella_html::parse(
+        "<link id=local rel=stylesheet href=/local.css>
+         <link id=remote rel=stylesheet href=https://other.test/remote.css>
+         <link id=missing rel=stylesheet href=/missing.css>
+         <script>window.beforeLoadEvents = document.getElementById('local').sheet;</script>",
+    );
+    doc.set_url(Some("https://example.test/document".into()));
+    let mut engine = JsEngine::new(doc).unwrap();
+    engine.set_stylesheet_resource_loader(Rc::new(|url| {
+        let (origin_clean, text) = match url {
+            "https://example.test/local.css" => (true, "p { color: blue; }"),
+            "https://other.test/remote.css" => (false, "p { color: green; }"),
+            _ => return None,
+        };
+        Some(StylesheetResource {
+            origin_clean,
+            text: text.into(),
+        })
+    }));
+    engine.run_document_scripts().unwrap();
+    engine
+        .eval(
+            r#"
+        const local = document.getElementById('local');
+        const remote = document.getElementById('remote');
+        const missing = document.getElementById('missing');
+        if (local.sheet !== window.beforeLoadEvents || !local.sheet ||
+            local.sheet.href !== 'https://example.test/local.css' ||
+            local.sheet.cssRules.item(0).cssText !== 'p { color: blue; }' ||
+            local.sheet.ownerNode !== local || document.styleSheets.length !== 2 ||
+            document.styleSheets.item(1) !== remote.sheet || missing.sheet !== null)
+            throw Error('loaded stylesheet association');
+        for (const property of ['cssRules', 'rules']) {
+            try { remote.sheet[property]; throw Error('remote rules exposed'); }
+            catch (error) { if (error.name !== 'SecurityError') throw error; }
+        }
+        const sheet = local.sheet;
+        local.disabled = true;
+        if (local.sheet !== sheet || !sheet.disabled || document.styleSheets.item(0) !== sheet)
+            throw Error('disabled linked sheet disappeared');
+        local.href = '/missing.css';
+        if (sheet.ownerNode !== null || local.sheet !== null || document.styleSheets.length !== 1)
+            throw Error('linked source changed');
+    "#,
+        )
+        .unwrap();
+}

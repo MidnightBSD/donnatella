@@ -2,7 +2,7 @@
 
 use boa_engine::gc::{Finalize, Trace};
 use boa_engine::object::{
-    builtins::{JsProxy, JsWeakMap},
+    builtins::{JsProxy, JsProxyBuilder, JsWeakMap},
     JsObject,
 };
 use boa_engine::property::{PropertyDescriptor, PropertyKey};
@@ -12,7 +12,15 @@ use boa_engine::{Context, JsData, JsResult, JsValue};
 struct Targets(JsWeakMap);
 
 pub(super) fn wrap(target: &JsObject, ctx: &mut Context) -> JsResult<JsObject> {
-    let proxy: JsObject = JsProxy::builder(target.clone())
+    wrap_with(target, |builder| builder, ctx)
+}
+
+pub(super) fn wrap_with(
+    target: &JsObject,
+    configure: impl FnOnce(JsProxyBuilder) -> JsProxyBuilder,
+    ctx: &mut Context,
+) -> JsResult<JsObject> {
+    let proxy: JsObject = configure(JsProxy::builder(target.clone()))
         .set(set)
         .define_property(define)
         .delete_property(delete)

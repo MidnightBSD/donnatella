@@ -986,9 +986,28 @@ result. Media changes preserve the fetched sheet without repeating the
 event. Failed responses, unsupported response MIME types, and failed CSS
 imports signal `error`. The stylesheet cache is shared by event processing,
 script measurements, and painting in the tab, scripted embedded documents,
-and the headless CLI. CSSOM sheet objects, full parser-time
-and render-blocking behavior, and MIME validation in static embedded previews
-remain open.
+and the headless CLI. Parser scripts can see preceding linked sheets once
+their responses have loaded. Full parser and render-blocking behavior and
+MIME validation in static embedded previews remain open.
+
+HTML and XHTML style elements and loaded stylesheet links expose `sheet`.
+`document.styleSheets` is a live, indexed `StyleSheetList` in document order.
+The same sheet object is returned by both APIs during its association. Detached
+or replaced sheets lose their owner and retain their rule snapshot. Inline
+sheets and verified same-origin HTTP responses expose a read-only
+`CSSRuleList`. Unverified linked responses throw `SecurityError` when scripts
+read `cssRules` or its legacy alias. The origin check accounts for every HTTP
+redirect hop. CSS rule mutation, imported sheet objects, full `MediaList`
+support, shadow-root sheet lists, CORS stylesheet requests, and constructed
+sheets remain open.
+[CSSOM stylesheet interfaces](https://drafts.csswg.org/cssom/#the-cssstylesheet-interface).
+
+Pinned `StyleSheetList.html` and both link title cases passed with a local
+assertion shim. The title cases used empty local CSS resources for the fixture
+URLs. The association and read-only identity cases from `CSSStyleSheet.html`
+also passed. The mutation cases remain open. A two-origin loopback check
+verified readable same-origin rules, opaque cross-origin rules, and denial
+after a redirect that crossed origins and returned to the first origin.
 
 At WPT `078ddfbdf`, the five assertions in the selected style disabled,
 media, and link relList fixtures passed under a headless assertion harness.

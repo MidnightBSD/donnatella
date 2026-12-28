@@ -2126,9 +2126,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         };
         eprintln!("[donnatella] render tab={} phase=js", tab_id);
         let stylesheet_page_url = url.clone();
-        engine.set_stylesheet_loader(Rc::new(move |url| {
+        engine.set_stylesheet_resource_loader(Rc::new(move |url| {
             let body = fetch_for_page(&stylesheet_page_url, url)
-                .and_then(donnatella_render::stylesheet_response_body);
+                .and_then(|response| donnatella_render::stylesheet_resource(&stylesheet_page_url, response));
             if body.is_none() {
                 eprintln!("[donnatella] css fetch {url} failed");
             }

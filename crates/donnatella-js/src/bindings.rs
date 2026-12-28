@@ -14,6 +14,7 @@ mod geometry;
 mod validation;
 pub(crate) mod file_list;
 mod indexed_list;
+mod stylesheet;
 mod data_transfer;
 mod textarea;
 mod script_element;
@@ -276,6 +277,7 @@ struct DocumentData {
     cap: Cap,
     realm: boa_engine::realm::Realm,
     global: Option<JsObject>,
+    sheets: boa_engine::gc::GcRefCell<stylesheet::DocumentSheets>,
 }
 
 pub(crate) fn document_realm(host: &DomHost) -> Option<boa_engine::realm::Realm> {
@@ -2715,6 +2717,7 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
         cap: cap.clone(),
         realm: ctx.realm().clone(),
         global: host.has_browsing_context.get().then(|| ctx.global_object()),
+        sheets: Default::default(),
     });
     install_parent_node_methods(&document, ctx)?;
     install_is_connected(&document, ctx)?;
@@ -3336,6 +3339,7 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
     crate::url::install(ctx)?;
     shadow::install(&cap, &document, ctx)?;
     table::install_collection_interface(ctx)?;
+    stylesheet::install(ctx)?;
     table::install_query_list_prototype(ctx)?;
     crate::canvas::install_gradient(ctx)?;
     ctx.register_global_class::<crate::canvas::raster::ImageData>()?;

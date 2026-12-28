@@ -360,8 +360,8 @@ impl Child {
                 }
                 events.script_actions.attach(engine, scripts.forms_allowed, scripts.link_policy);
                 let stylesheet_page = security_url.clone();
-                engine.set_stylesheet_loader(Rc::new(move |url| {
-                    crate::fetch_for_page(&stylesheet_page, url).and_then(donnatella_render::stylesheet_response_body)
+                engine.set_stylesheet_resource_loader(Rc::new(move |url| {
+                    crate::fetch_for_page(&stylesheet_page, url).and_then(|response| donnatella_render::stylesheet_resource(&stylesheet_page, response))
                 }));
                 let same_origin = if let Some(parent_origin) = &parent_origin {
                     parent_origin.same_origin(engine.origin())
