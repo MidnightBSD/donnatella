@@ -448,10 +448,31 @@ pub(crate) const MAX_NESTED_EMBED_PIXELS: usize = 16 * 1024 * 1024;
 const MAX_NESTED_RESPONSE_CACHE_ENTRIES: usize = 128;
 pub(crate) const MAX_NESTED_RESPONSE_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
+type PreviewObject = (u64, NodeId);
+
+struct PreviewRequest {
+    url: String,
+    state: PreviewResponse,
+}
+
+enum PreviewResponse {
+    Pending(Receiver<Option<EmbeddedResponse>>),
+    Failed,
+    Uncached,
+}
+
+enum PreviewFetch {
+    Pending,
+    Ready(Option<Arc<EmbeddedResponse>>),
+    FetchSynchronously,
+}
+
 #[derive(Default)]
 pub(crate) struct NestedResponseCache {
     entries: HashMap<String, Arc<EmbeddedResponse>>,
     bytes: usize,
+    preview_requests: HashMap<PreviewObject, PreviewRequest>,
+    seen_previews: HashSet<PreviewObject>,
 }
 
 impl NestedResponseCache {
@@ -471,6 +492,42 @@ impl NestedResponseCache {
         self.entries.insert(url, response);
     }
 
+    fn fetch_preview(
+        &mut self, key: PreviewObject, url: &str,
+        start: impl FnOnce() -> Receiver<Option<EmbeddedResponse>>,
+    ) -> PreviewFetch {
+        if let Some(response) = self.get(url) {
+            return PreviewFetch::Ready(Some(response));
+        }
+        self.seen_previews.insert(key);
+        let request = self.preview_requests.entry(key).or_insert_with(|| PreviewRequest {
+            url: String::new(),
+            state: PreviewResponse::Uncached,
+        });
+        if request.url != url {
+            request.url = url.to_owned();
+            request.state = PreviewResponse::Pending(start());
+        }
+        let response = match &request.state {
+            PreviewResponse::Pending(receiver) => match receiver.try_recv() {
+                Ok(response) => response,
+                Err(TryRecvError::Disconnected) => None,
+                Err(TryRecvError::Empty) => return PreviewFetch::Pending,
+            },
+            PreviewResponse::Failed => return PreviewFetch::Ready(None),
+            PreviewResponse::Uncached => return PreviewFetch::FetchSynchronously,
+        };
+        let Some(response) = response.map(Arc::new) else {
+            request.state = PreviewResponse::Failed;
+            return PreviewFetch::Ready(None);
+        };
+        // Oversized responses can serve this paint, but keep the existing
+        // cache limits when the preview is painted again.
+        request.state = PreviewResponse::Uncached;
+        self.insert(url.to_owned(), response.clone());
+        PreviewFetch::Ready(Some(response))
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize { self.entries.len() }
 
@@ -488,6 +545,7 @@ struct NestedPaint<'a> {
     responses: &'a mut NestedResponseCache,
     iframes: &'a mut crate::nested_iframes::NestedIframes,
     load_stylesheet: &'a dyn Fn(&str, &str) -> Option<String>,
+    preview_wake: Option<&'a ObjectWake>,
 }
 
 pub(crate) fn fetch_stylesheet_text(security_url: &str, url: &str) -> Option<String> {
@@ -558,7 +616,7 @@ fn render_embedded_document_with_base(
     paint_embedded_document(
         doc, Arc::from(source), [width.clamp(1, 4096), height.clamp(1, 4096)],
         security_url, document_url, None, None, Default::default(), fetch, load,
-        &load_stylesheet, &mut nested_responses, &mut Default::default(), false, None,
+        &load_stylesheet, &mut nested_responses, &mut Default::default(), false, None, None,
     )
 }
 
@@ -628,12 +686,15 @@ pub(crate) fn paint_embedded_document(
     nested_iframes: &mut crate::nested_iframes::NestedIframes,
     allow_lazy: bool,
     objects: Option<EmbeddedObjectPaint<'_>>,
+    preview_wake: Option<&ObjectWake>,
 ) -> Option<EmbeddedDocument> {
+    nested_responses.seen_previews.clear();
     let mut nested = NestedPaint {
         budget: NestedBudget { remaining: MAX_NESTED_EMBED_DOCUMENTS, pixels: MAX_NESTED_EMBED_PIXELS },
         responses: nested_responses,
         iframes: nested_iframes,
         load_stylesheet,
+        preview_wake,
     };
     let result = paint_embedded_document_bounded(
         doc, source, [width.clamp(1, 4096), height.clamp(1, 4096)], security_url,
@@ -641,6 +702,7 @@ pub(crate) fn paint_embedded_document(
         &mut nested, None, allow_lazy, objects,
     );
     nested.iframes.finish_paint();
+    nested_responses.preview_requests.retain(|key, _| nested_responses.seen_previews.contains(key));
     result
 }
 
@@ -655,6 +717,34 @@ pub(crate) struct EmbeddedImageRequests {
 pub(crate) struct EmbeddedScroll {
     pub(crate) elements: HashMap<NodeId, [f64; 2]>,
     pub(crate) viewport: Option<[f64; 2]>,
+}
+
+fn admit_preview_response(
+    response: &EmbeddedResponse, security_url: &str, raster_pixels: &std::cell::Cell<usize>,
+) -> Option<()> {
+    if !allowed_from(security_url, &response.url) { return None; }
+    // Refuse oversized raster resources before the decoder allocates.
+    // SVG and other document resources are bounded when laid out.
+    let mime = object_mime(&response.content_type);
+    let raster_type = mime.starts_with("image/") && mime != "image/svg+xml";
+    let dimensions = donnatella_render::image::image_dimensions(&response.body).or_else(|| {
+        // Match the renderer's lenient GIF fallback, whose header may
+        // be readable even when the general image parser rejects it.
+        let bytes = &response.body;
+        if bytes.len() < 13 || !(bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+            return None;
+        }
+        Some((u16::from_le_bytes([bytes[6], bytes[7]]) as u32,
+              u16::from_le_bytes([bytes[8], bytes[9]]) as u32))
+    });
+    if let Some((width, height)) = dimensions {
+        let pixels = (width as usize).checked_mul(height as usize)?;
+        if pixels > raster_pixels.get() { return None; }
+        raster_pixels.set(raster_pixels.get() - pixels);
+    } else if raster_type {
+        return None;
+    }
+    Some(())
 }
 
 fn paint_embedded_document_bounded(
@@ -725,39 +815,43 @@ fn paint_embedded_document_bounded(
         cache.set_nested_request_limit(nested_paint.budget.remaining);
         let responses = std::cell::RefCell::new(&mut *nested_paint.responses);
         let raster_pixels = std::cell::Cell::new(nested_paint.budget.pixels);
-        let safe_fetch = |_: EmbeddedKind, url: &str| {
-            if !allowed_from(security_url, url) { return None; }
-            let cached = responses.borrow().get(url);
-            let response = if let Some(response) = &cached { (**response).clone() } else { fetch(url)? };
-            if !allowed_from(security_url, &response.url) { return None; }
-            // Refuse oversized raster resources before the decoder allocates.
-            // SVG and other document resources are bounded when laid out.
-            let mime = object_mime(&response.content_type);
-            let raster_type = mime.starts_with("image/") && mime != "image/svg+xml";
-            let dimensions = donnatella_render::image::image_dimensions(&response.body).or_else(|| {
-                // Match the renderer's lenient GIF fallback, whose header may
-                // be readable even when the general image parser rejects it.
-                let bytes = &response.body;
-                if bytes.len() < 13 || !(bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
-                    return None;
+        let background = owner.zip(nested_paint.preview_wake);
+        let load_response = |node, kind, url: &str| {
+            if !allowed_from(security_url, url) {
+                return ObjectFetch::Complete(None);
+            }
+            if let Some((owner, wake)) = background {
+                if is_http_url(url) && doc.legacy_object_standby(node).is_some() {
+                    match responses.borrow_mut().fetch_preview((owner, node), url, || {
+                        let client = donnatella_net::Client {
+                            max_response_bytes: Some(MAX_NESTED_RESPONSE_CACHE_BYTES),
+                            ..crate::page_client()
+                        };
+                        fetch_object_in_background(
+                            &client, kind, url, doc.url.as_deref(), security_url, wake.clone(),
+                        )
+                    }) {
+                        PreviewFetch::Pending => return ObjectFetch::PendingPreview,
+                        PreviewFetch::Ready(response) => return ObjectFetch::Complete(
+                            response.filter(|response| admit_preview_response(response, security_url, &raster_pixels).is_some())
+                                .map(|response| (*response).clone()),
+                        ),
+                        PreviewFetch::FetchSynchronously => {}
+                    }
                 }
-                Some((u16::from_le_bytes([bytes[6], bytes[7]]) as u32,
-                      u16::from_le_bytes([bytes[8], bytes[9]]) as u32))
-            });
-            if let Some((width, height)) = dimensions {
-                let pixels = (width as usize).checked_mul(height as usize)?;
-                if pixels > raster_pixels.get() { return None; }
-                raster_pixels.set(raster_pixels.get() - pixels);
-            } else if raster_type {
-                return None;
             }
+            let cached = responses.borrow().get(url);
+            let response = cached.as_deref().cloned().or_else(|| fetch(url));
+            let response = response.filter(|response| admit_preview_response(response, security_url, &raster_pixels).is_some());
             if cached.is_none() {
-                responses.borrow_mut().insert(url.to_owned(), Arc::new(response.clone()));
+                if let Some(response) = &response {
+                    responses.borrow_mut().insert(url.to_owned(), Arc::new(response.clone()));
+                }
             }
-            Some(response)
+            ObjectFetch::Complete(response)
         };
-        let resources = load_object_resources(
-            &doc, Some(&styles), &safe_fetch, &HashMap::new(), &HashMap::new(),
+        let resources = load_object_resources_with_fetch(
+            &doc, Some(&styles), &load_response, &HashMap::new(), &HashMap::new(),
             &HashMap::new(), &HashMap::new(), &mut cache,
         );
         nested_paint.budget.remaining = nested_paint.budget.remaining.saturating_sub(cache.entries.len());
@@ -766,11 +860,10 @@ fn paint_embedded_document_bounded(
     } else {
         None
     };
-    let standby_document = objects.as_ref().and_then(|objects| {
-        ObjectStandbyPaint::new(&doc, &objects.resources.standby)
-    });
-    let layout_document = standby_document.as_ref().map_or(&doc, |standby| &standby.document);
     let resources = objects.as_mut().map(|objects| &mut objects.resources).or(static_objects.as_mut());
+    let object_fetch_pending = resources.as_ref().is_some_and(|resources| resources.fetch_pending);
+    let standby_document = resources.as_ref().and_then(|resources| ObjectStandbyPaint::new(&doc, &resources.standby));
+    let layout_document = standby_document.as_ref().map_or(&doc, |standby| &standby.document);
     let (mut loaded_objects, object_images) = if let Some(resources) = resources {
         let object_images: HashSet<_> = resources.images.keys().copied().collect();
         let loaded = object_images.iter().copied().chain(resources.documents.keys().copied()).collect();
@@ -817,7 +910,7 @@ fn paint_embedded_document_bounded(
                 natural.remove(&node);
             }
             (tree, markers) = donnatella_render::layout_with_embedded_objects(
-                &doc, &css, viewport.width, viewport.height, &metrics, &natural,
+                layout_document, &css, viewport.width, viewport.height, &metrics, &natural,
                 &unavailable, &loaded_objects, &object_images, &|url| safe_load(url),
             );
         }
@@ -895,6 +988,7 @@ fn paint_embedded_document_bounded(
         paint.lazy_iframes.deferred = crate::lazy_images::laid_out_loads(&tree.root, &mut deferred);
     }
     let image = paint.render(&tree, offset, &metrics)?;
+    let load_pending = object_fetch_pending || nested.values().any(|child| child.load_pending);
     Some(EmbeddedDocument {
         url: document_url,
         base_url: effective_base,
@@ -910,7 +1004,7 @@ fn paint_embedded_document_bounded(
         offset,
         source,
         document_token: Arc::default(),
-        load_pending: false,
+        load_pending,
         runtime: None,
         history_entry: None,
         initiator: None,
@@ -949,56 +1043,63 @@ fn load_nested_iframes(
             deferred.insert(node, request);
         }
         let Some(request) = selection.render else { continue };
-        nested_paint.iframes.complete(owner, node, request.id);
-        let source_identity = request.source;
-        let (mut child, child_source, child_security_url) = if let Some(markup) = source_identity.srcdoc.as_deref() {
-            (parse_embedded_document(markup, parent.url.as_deref().unwrap_or("about:blank"), &source_identity.base_url, "text/html", false, (None, None)), Arc::<str>::from(markup), security_url.to_owned())
-        } else {
-            let Some(src) = source_identity.src.as_deref() else { continue };
-            let resolved = donnatella_net::Url::parse(&source_identity.base_url).and_then(|base| base.join(src)).map(|url| url.to_string()).unwrap_or_else(|_| src.to_owned());
-            if !allowed_from(security_url, &resolved) { continue; }
-            let (response, fetched) = if let Some(cached) = nested_paint.responses.get(&resolved) {
-                (cached.clone(), false)
+        let child = (|| {
+            let source_identity = request.source;
+            let (mut child, child_source, child_security_url) = if let Some(markup) = source_identity.srcdoc.as_deref() {
+                (parse_embedded_document(markup, parent.url.as_deref().unwrap_or("about:blank"), &source_identity.base_url, "text/html", false, (None, None)), Arc::<str>::from(markup), security_url.to_owned())
             } else {
-                let Some(response) = fetch(&resolved) else { continue };
-                (Arc::new(response), true)
+                let Some(src) = source_identity.src.as_deref() else { return None };
+                let resolved = donnatella_net::Url::parse(&source_identity.base_url).and_then(|base| base.join(src)).map(|url| url.to_string()).unwrap_or_else(|_| src.to_owned());
+                if !allowed_from(security_url, &resolved) { return None; }
+                let (response, fetched) = if let Some(cached) = nested_paint.responses.get(&resolved) {
+                    (cached.clone(), false)
+                } else {
+                    let Some(response) = fetch(&resolved) else { return None };
+                    (Arc::new(response), true)
+                };
+                if !allowed_from(security_url, &response.url) { return None; }
+                if fetched {
+                    nested_paint.responses.insert(resolved, response.clone());
+                }
+                let decoded = response.decode_markup(&response.content_type, None, false);
+                let mut document = parse_embedded_document(
+                    &decoded.text, &response.url, &response.url, &response.content_type, false, (None, None),
+                );
+                document.character_encoding = decoded.encoding;
+                document.initialize_preferred_stylesheet_set(response.default_style.clone());
+                (document, Arc::<str>::from(decoded.text), response.url.clone())
             };
-            if !allowed_from(security_url, &response.url) { continue; }
-            if fetched {
-                nested_paint.responses.insert(resolved, response.clone());
-            }
-            let decoded = response.decode_markup(&response.content_type, None, false);
-            let mut document = parse_embedded_document(
-                &decoded.text, &response.url, &response.url, &response.content_type, false, (None, None),
-            );
-            document.character_encoding = decoded.encoding;
-            document.initialize_preferred_stylesheet_set(response.default_style.clone());
-            (document, Arc::<str>::from(decoded.text), response.url.clone())
-        };
 
-        if let Some(fragments) = nested_paint.iframes.fragments(owner, node, request.id) {
-            let original_url = child.url.clone().unwrap_or_default();
-            for url in &fragments.declarations {
-                if crate::fragment::same_document(&original_url, url) {
-                    crate::fragment::activate_declared_object(&mut child, url);
+            if let Some(fragments) = nested_paint.iframes.fragments(owner, node, request.id) {
+                let original_url = child.url.clone().unwrap_or_default();
+                for url in &fragments.declarations {
+                    if crate::fragment::same_document(&original_url, url) {
+                        crate::fragment::activate_declared_object(&mut child, url);
+                    }
+                }
+                if crate::fragment::same_document(&original_url, &fragments.latest) {
+                    child.set_url(Some(fragments.latest.clone()));
                 }
             }
-            if crate::fragment::same_document(&original_url, &fragments.latest) {
-                child.set_url(Some(fragments.latest.clone()));
-            }
-        }
 
-        nested_paint.budget.remaining -= 1;
-        nested_paint.budget.pixels -= pixels;
-        let child_scroll_url = child.url.clone().unwrap_or_default();
-        let Some(child) = paint_embedded_document_bounded(
-            child, child_source, viewport, &child_security_url, &child_scroll_url,
-            None, None, Default::default(), fetch, load, depth - 1, nested_paint,
-            Some(request.id), allow_lazy && source_identity.allows_scripts(), None,
-        ) else { continue };
-        let mut child = child;
-        child.embedding_source = Some(source_identity);
-        child.static_iframe_id = Some(request.id);
+            nested_paint.budget.remaining -= 1;
+            nested_paint.budget.pixels -= pixels;
+            let child_scroll_url = child.url.clone().unwrap_or_default();
+            let sandbox = crate::child_runtime::ScriptSettings::for_frame(false, source_identity.sandbox.as_deref());
+            let child_security_url = if sandbox.opaque_origin { "about:blank" } else { &child_security_url };
+            let mut child = paint_embedded_document_bounded(
+                child, child_source, viewport, child_security_url, &child_scroll_url,
+                None, None, Default::default(), fetch, load, depth - 1, nested_paint,
+                Some(request.id), allow_lazy && source_identity.allows_scripts(), None,
+            )?;
+            child.embedding_source = Some(source_identity);
+            child.static_iframe_id = Some(request.id);
+            Some(child)
+        })();
+        if child.as_ref().is_none_or(|child| !child.load_pending) {
+            nested_paint.iframes.complete(owner, node, request.id);
+        }
+        let Some(child) = child else { continue };
         images.insert(node, child.image.clone());
         nested.insert(node, child);
     }
@@ -1310,6 +1411,7 @@ struct ObjectRequest {
 pub(crate) enum ObjectFetch {
     Complete(Option<EmbeddedResponse>),
     Pending(Receiver<Option<EmbeddedResponse>>),
+    PendingPreview,
 }
 
 pub(crate) type ObjectWake = Arc<dyn Fn() + Send + Sync>;
@@ -1320,7 +1422,7 @@ pub(crate) type ObjectWake = Arc<dyn Fn() + Send + Sync>;
 pub(crate) fn fetch_object_in_background(
     client: &donnatella_net::Client, kind: EmbeddedKind, url: &str,
     referer: Option<&str>, security_url: &str, wake: ObjectWake,
-) -> ObjectFetch {
+) -> Receiver<Option<EmbeddedResponse>> {
     let (sender, receiver) = std::sync::mpsc::channel();
     let (client, url, security_url) = (client.clone(), url.to_owned(), security_url.to_owned());
     let referer = referer.filter(|url| is_http_url(url)).map(str::to_owned);
@@ -1332,7 +1434,7 @@ pub(crate) fn fetch_object_in_background(
             wake();
         }
     });
-    ObjectFetch::Pending(receiver)
+    receiver
 }
 
 pub(crate) struct ObjectStandbyPaint {
@@ -1367,7 +1469,7 @@ impl ObjectStandbyPaint {
 }
 
 enum CachedObject {
-    Pending(Receiver<Option<EmbeddedResponse>>),
+    Pending(Option<Receiver<Option<EmbeddedResponse>>>),
     Document(Arc<ObjectSource>),
     Image { image: Image, response_url: String },
     Error,
@@ -1494,6 +1596,7 @@ impl ObjectDocument {
 
 /// Load active object and embed resources. Objects without a usable resource
 /// keep their fallback children in the parent layout.
+#[cfg(test)]
 pub(crate) fn load_object_resources(
     parent: &Document,
     styles: Option<&donnatella_layout::PageStyles>,
@@ -1595,11 +1698,11 @@ pub(crate) fn load_object_resources_with_fetch(
         }
         let attempt = cache.entries.get_mut(&node).expect("current object attempt");
         if let CachedObject::Pending(receiver) = &attempt.response {
-            let response = match receiver.try_recv() {
+            let response = receiver.as_ref().and_then(|receiver| match receiver.try_recv() {
                 Ok(response) => Some(response),
                 Err(TryRecvError::Disconnected) => Some(None),
                 Err(TryRecvError::Empty) => None,
-            };
+            });
             let Some(response) = response else {
                 resources.fetch_pending = true;
                 if parent.legacy_object_standby(node).is_some() {
@@ -1684,7 +1787,8 @@ fn fetch_object(
         fetched = match fetch(request.kind, url) {
             ObjectFetch::Complete(Some(response)) => response,
             ObjectFetch::Complete(None) => return CachedObject::Error,
-            ObjectFetch::Pending(receiver) => return CachedObject::Pending(receiver),
+            ObjectFetch::Pending(receiver) => return CachedObject::Pending(Some(receiver)),
+            ObjectFetch::PendingPreview => return CachedObject::Pending(None),
         };
         &fetched
     };
@@ -2246,7 +2350,7 @@ mod tests {
         let frame = paint_embedded_document(
             doc, Arc::from(source), [100, 100], url, url, None, None, Default::default(),
             &fetch, &|url| panic!("stylesheet loaded as paint resource: {url}"),
-            &load_stylesheet, &mut Default::default(), &mut Default::default(), false, None,
+            &load_stylesheet, &mut Default::default(), &mut Default::default(), false, None, None,
         ).unwrap();
         let pixels = &frame.nested[&iframe].image.rgba;
         for expected in [[17, 225, 50, 255], [17, 34, 238, 255]] {
@@ -2283,7 +2387,7 @@ mod tests {
             let frame = paint_embedded_document(
                 doc.clone(), Arc::from(""), [80,80], "https://example.test/outer", "https://example.test/outer",
                 None, None, Default::default(), &fetch, &|_| None, &|_, _| None,
-                &mut responses, &mut iframes, false, None,
+                &mut responses, &mut iframes, false, None, None,
             ).expect("static preview renders");
             let inner = &frame.nested[&doc.get_elements_by_tag_name("iframe")[0]];
             assert!(!inner.document.scripting_enabled);
@@ -2314,6 +2418,44 @@ mod tests {
     }
 
     #[test]
+    fn sandboxed_local_preview_uses_fallback_for_local_objects() {
+        let url = "file:///preview/parent.html";
+        let frame = render_embedded_document_with_base(
+            r#"<iframe sandbox srcdoc="<!doctype html public '-//W3C//DTD HTML 4.01 Transitional//EN'><object data='private.html' standby='Loading'><p>Fallback</p></object>"></iframe>"#,
+            url, url, url, "text/html", [320, 160], false, (None, None),
+            &|url| panic!("sandboxed preview fetched {url}"), &|_| None,
+        ).expect("parent renders");
+        let preview = frame.nested.values().next().expect("sandboxed preview renders");
+        assert!(!preview.document.scripting_enabled);
+        let object = preview.document.get_elements_by_tag_name("object")[0];
+        assert_eq!(preview.document.legacy_object_standby(object), Some("Loading"));
+        assert_eq!(preview.document.text_content(object), "Fallback");
+        assert!(preview.nested.is_empty());
+    }
+
+    #[test]
+    fn standby_preview_replacement_drops_the_old_pending_response() {
+        let mut cache = NestedResponseCache::default();
+        let (send, receive) = std::sync::mpsc::channel();
+        let old = (1, 2);
+        let new = (2, 2);
+        let url = "https://example.test/slow";
+        assert!(matches!(cache.fetch_preview(old, url, || receive), PreviewFetch::Pending));
+        assert!(matches!(cache.fetch_preview(old, url, || panic!("duplicate request")), PreviewFetch::Pending));
+
+        cache.seen_previews.clear();
+        let (current, response) = std::sync::mpsc::channel();
+        assert!(matches!(cache.fetch_preview(new, url, || response), PreviewFetch::Pending));
+        cache.preview_requests.retain(|key, _| cache.seen_previews.contains(key));
+        assert!(send.send(None).is_err(), "retired preview received a response");
+        assert!(cache.get(url).is_none());
+
+        current.send(None).unwrap();
+        assert!(matches!(cache.fetch_preview(new, url, || panic!("duplicate request")), PreviewFetch::Ready(None)));
+        assert!(matches!(cache.fetch_preview(new, url, || panic!("restarted failed preview")), PreviewFetch::Ready(None)));
+    }
+
+    #[test]
     fn static_preview_budget_rejection_keeps_object_fallback_visible() {
         let doc = parse_embedded_document(
             "<object id=o data='/child' type='text/html' width=40 height=40><p id=fallback>fallback</p></object>",
@@ -2332,6 +2474,7 @@ mod tests {
             responses: &mut responses,
             iframes: &mut iframes,
             load_stylesheet: &|_, _| None,
+            preview_wake: None,
         };
         let preview = paint_embedded_document_bounded(
             doc, Arc::from(""), [80,80], "https://example.test/outer", "https://example.test/outer",
@@ -2363,6 +2506,7 @@ mod tests {
             responses: &mut responses,
             iframes: &mut iframes,
             load_stylesheet: &|_, _| None,
+            preview_wake: None,
         };
         let preview = paint_embedded_document_bounded(
             doc, Arc::from(""), [80,80], "https://example.test/outer", "https://example.test/outer",

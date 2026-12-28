@@ -2886,10 +2886,10 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 if iframe_loads.window_loaded && !iframe_urls.contains_key(&node)
                     && embedded::is_http_url(url) && doc.legacy_object_standby(node).is_some()
                 {
-                    return embedded::fetch_object_in_background(
+                    return embedded::ObjectFetch::Pending(embedded::fetch_object_in_background(
                         &image_client, kind, url, doc.url.as_deref(),
                         doc.url.as_deref().unwrap_or("about:blank"), object_wake.clone(),
-                    );
+                    ));
                 }
                 let standby = icon_navigation.and_then(|_| {
                     early_paint::Snapshot::object_standby(&doc, &page_styles, viewport, node)

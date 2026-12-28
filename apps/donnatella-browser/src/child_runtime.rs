@@ -429,7 +429,11 @@ impl Child {
                 let _ = engine.pump_jobs();
                 pump_images(engine, image_viewport, images, &security_url, &mut image_cache);
                 let _ = engine.pump_stylesheet_tasks();
-                pending_window_load = !adopt_initial && has_nested_objects(&engine.host.doc.borrow());
+                pending_window_load = !adopt_initial && {
+                    let doc = engine.host.doc.borrow();
+                    has_nested_objects(&doc)
+                        || doc.get_elements_by_tag_name("iframe").into_iter().any(|node| doc.is_html_element(node, "iframe"))
+                };
                 if !pending_window_load {
                     finish_window_load(engine, !adopt_initial, image_viewport, images, &security_url, &mut image_cache);
                 }
@@ -1262,9 +1266,9 @@ impl ChildDocuments {
                         if embedded::is_http_url(url) && embedded::allowed_from(security_url, url)
                             && document.legacy_object_standby(node).is_some()
                         {
-                            return embedded::fetch_object_in_background(
+                            return embedded::ObjectFetch::Pending(embedded::fetch_object_in_background(
                                 client, kind, url, document.url.as_deref(), security_url, wake.clone(),
-                            );
+                            ));
                         }
                     }
                     embedded::ObjectFetch::Complete(load_object(kind, url))
@@ -1281,10 +1285,10 @@ impl ChildDocuments {
                 .then(|| (node, (document.embed_resource_revision(node), size))))
             .collect();
         child.document.with_engine(agent.as_deref_mut(), |engine| engine.set_embed_intrinsic_sizes(embed_sizes));
-        let object_fetch_pending = objects.fetch_pending;
         let object_completions = std::mem::take(&mut objects.completions);
         let parent_url = document.url.as_deref().unwrap_or("about:blank").to_owned();
         let scripts = child.scripts;
+        let preview_wake = child.embedded_objects.object_wake.clone();
         let embedded_objects = &mut child.embedded_objects;
         embedded_objects.dpr = Some(dpr);
         let parent_runtime = &mut child.document;
@@ -1319,6 +1323,7 @@ impl ChildDocuments {
             &mut child.nested_iframes,
             child.scripts.enabled && images.is_some(),
             Some(embedded::EmbeddedObjectPaint { resources: objects, render: &mut render_object }),
+            preview_wake.as_ref(),
         )?;
         if child.key.nested_context {
             child.nested_scroll_offset = Some(snapshot.viewport_offset());
@@ -1326,7 +1331,7 @@ impl ChildDocuments {
         let completed_frames = child.nested_iframes.take_completed();
         child.embedded_objects.retain(|node| snapshot.nested.contains_key(&node));
         let pending_window_load = std::mem::take(&mut child.pending_window_load);
-        let waiting_for_objects = object_fetch_pending || snapshot.nested.values().any(|child| child.load_pending);
+        let waiting_for_objects = snapshot.load_pending;
         let dirty = child.document.with_engine(agent, |engine| {
             for tag in ["embed", "object"] {
                 for node in snapshot.document.get_elements_by_tag_name(tag) {
@@ -1414,7 +1419,7 @@ impl ChildDocuments {
             )
         });
         snapshot.document_token = child.token.clone();
-        snapshot.load_pending = child.pending_window_load;
+        snapshot.load_pending |= child.pending_window_load;
         if matches!(child.document, ChildDocument::Scripted(_)) {
             snapshot.runtime = Some(child_events::Snapshot {
                 forms: child.events.forms.clone(),
