@@ -4273,31 +4273,37 @@ fn doc_create_text_node(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Con
 }
 
 fn doc_write(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let html = arg_string(args, 0, ctx)?;
-    write_html(&cap.host, &html, ctx)?;
-    Ok(JsValue::undefined())
+    write_html(&cap.host, args, false, ctx)
 }
 
 fn doc_writeln(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let mut html = arg_string(args, 0, ctx)?;
-    html.push('\n');
-    write_html(&cap.host, &html, ctx)?;
-    Ok(JsValue::undefined())
+    write_html(&cap.host, args, true, ctx)
 }
 
-fn write_html(host: &Rc<DomHost>, html: &str, ctx: &mut Context) -> JsResult2<()> {
+fn write_html(host: &Rc<DomHost>, args: &[JsValue], newline: bool, ctx: &mut Context) -> JsResult2<JsValue> {
+    // Convert before borrowing the document: a value's toString can run script.
+    // Join UTF-16 code units before decoding, since a pair can span arguments.
+    let mut markup = Vec::new();
+    for arg in args {
+        markup.extend(arg.to_string(ctx)?.as_str().iter());
+    }
+    if newline {
+        markup.push(u16::from(b'\n'));
+    }
     let mut doc = host.doc.borrow_mut();
     if doc.is_xml {
         return Err(crate::dom_exception::new_error("InvalidStateError", "Cannot write to an XML document", ctx));
     }
     if !host.has_browsing_context.get() {
-        return Ok(());
+        return Ok(JsValue::undefined());
     }
-    if let Some(body) = doc.body().filter(|&node| doc.is_html_element(node, "body")) {
-        donnatella_html::parse_fragment_into(&mut doc, body, "body", html);
+    if !markup.is_empty() {
+        if let Some(body) = doc.body().filter(|&node| doc.is_html_element(node, "body")) {
+            donnatella_html::parse_fragment_into(&mut doc, body, "body", &String::from_utf16_lossy(&markup));
+            host.mark_dirty();
+        }
     }
-    host.mark_dirty();
-    Ok(())
+    Ok(JsValue::undefined())
 }
 
 fn doc_add_event_listener(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {

@@ -835,6 +835,31 @@ fn document_write_and_title() {
 }
 
 #[test]
+fn document_write_converts_all_arguments_before_parsing() {
+    let mut e = engine_with("<!doctype html><body></body>");
+    assert_eq!(e.eval(r#"
+        const order = [];
+        const arg = (n, text) => ({toString() {
+            order.push(n);
+            return text;
+        }});
+        document.write(arg(1, '<'), arg(2, 'p>'), '\uD83D', '\uDE00', '</p>');
+        document.writeln(arg(3, '<b>'), null, undefined, '</b>');
+        document.write();
+        document.writeln();
+        const thrown = {};
+        try {
+            document.write('<i>stray</i>', {toString() { throw thrown; }});
+            order.push('missing exception');
+        } catch (error) {
+            if (error !== thrown) order.push('wrong exception');
+        }
+        order.join(',') === '1,2,3' &&
+            document.body.innerHTML === '<p>😀</p><b>nullundefined</b>\n\n'
+    "#).unwrap().as_boolean(), Some(true));
+}
+
+#[test]
 fn query_selector_all() {
     let mut e = engine_with(
         "<html><body><div class='a'><span class='b'>1</span></div><span class='b'>2</span></body></html>",

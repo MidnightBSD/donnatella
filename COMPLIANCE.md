@@ -293,7 +293,7 @@ Gaps:
 Supported: classic scripts (including HTML4 `language` and `for`/`event` rules, `nomodule` skipping), deferred and async scripts, ES modules with `import.meta.url` and dynamic `import()`, dynamically inserted scripts, `document.currentScript`, `load`/`error` and `readystatechange` events, and inert scripts in fragments and `DOMParser` documents. `HTMLScriptElement.supports()` recognizes `classic` and `module`. Uncaught errors are reported per script and callback, with stack traces, without stopping the page.
 
 - The parser builds the whole tree before any script runs: no streaming execution and no CSS blocking of parser scripts.
-- `document.write()`/`writeln()` append to the end of `<body>`, not at the script's position.
+- `document.write()` and `writeln()` convert all arguments in order and parse them as one string. `writeln()` adds a newline. The resulting fragment is appended to `<body>`. Parser insertion points and implicit `document.open()` are still unsupported.
 - In the browser, async scripts run between `DOMContentLoaded` and `load`, after the first full paint, not as each one arrives. External loading is synchronous.
 - Markup and stylesheets are painted before scripts run, even with a script pending in `<head>`, so content may show before a script changes it.
 - Script fetch-policy attributes, full module-graph scheduling, import maps, bare specifiers, JSON/CSS module attributes and top-level await across the load boundary are not supported.
