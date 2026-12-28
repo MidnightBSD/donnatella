@@ -643,6 +643,7 @@ pub(crate) enum InlineSource {
     Object {
         data: Option<String>,
         media_type: Option<String>,
+        codebase: Option<String>,
     },
 }
 
@@ -658,7 +659,11 @@ impl InlineSource {
         } else if doc.is_html_element(node, "frame") {
             Some(Self::FrameUrl(attr("src"), doc.frame_connection_epoch(node)))
         } else if doc.is_html_element(node, "object") {
-            Some(Self::Object { data: attr("data"), media_type: attr("type") })
+            Some(Self::Object {
+                data: attr("data"),
+                media_type: attr("type"),
+                codebase: doc.legacy_object_codebase(node).map(str::to_owned),
+            })
         } else if doc.is_html_element(node, "embed") {
             Some(Self::Embed(doc.embed_resource_revision(node)))
         } else {
@@ -685,8 +690,9 @@ impl InlineSource {
                 && Some(srcdoc.as_str()) == attr("srcdoc"),
             Self::Embed(revision) => doc.is_html_element(node, "embed")
                 && *revision == doc.embed_resource_revision(node),
-            Self::Object { data, media_type } => doc.is_html_element(node, "object")
-                && data.as_deref() == attr("data") && media_type.as_deref() == attr("type"),
+            Self::Object { data, media_type, codebase } => doc.is_html_element(node, "object")
+                && data.as_deref() == attr("data") && media_type.as_deref() == attr("type")
+                && codebase.as_deref() == doc.legacy_object_codebase(node),
         }
     }
 }
@@ -699,6 +705,7 @@ pub(crate) struct InlineTarget {
     kind: &'static str,
     connection_revision: u64,
     attributes: [Option<String>; 7],
+    codebase: Option<String>,
 }
 
 impl InlineTarget {
@@ -716,6 +723,7 @@ impl InlineTarget {
                 doc.frame_connection_epoch(node)
             },
             attributes,
+            codebase: doc.legacy_object_codebase(node).map(str::to_owned),
         })
     }
 

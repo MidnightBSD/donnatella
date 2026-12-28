@@ -210,13 +210,21 @@ impl Document {
         self.legacy_xhtml_transitional = true;
     }
 
-    fn supports_object_declarations(&self) -> bool {
+    fn supports_legacy_objects(&self) -> bool {
         self.legacy_html_compatibility || self.content_type == Some("application/xhtml+xml")
+    }
+
+    /// Base reference for resources of an HTML4 or XHTML object.
+    pub fn legacy_object_codebase(&self, node: NodeId) -> Option<&str> {
+        if self.supports_legacy_objects() && self.is_html_element(node, "object") {
+            return self.content_attribute(node, "codebase");
+        }
+        None
     }
 
     /// Whether an element declares a legacy object in this document.
     pub fn is_legacy_object_declaration(&self, node: NodeId) -> bool {
-        self.supports_object_declarations()
+        self.supports_legacy_objects()
             && self.is_live_node(node)
             && self.is_html_element(node, "object")
             && self.content_attribute(node, "declare").is_some()
@@ -230,7 +238,7 @@ impl Document {
     /// Check the node and its containing ancestors for a declaration
     /// whose representation and fallback are both dormant.
     pub fn in_dormant_object_declaration(&self, node: NodeId) -> bool {
-        self.supports_object_declarations()
+        self.supports_legacy_objects()
             && self.is_live_node(node)
             && std::iter::successors(Some(node), |&node| {
                 self.flat_parent(node)
@@ -412,6 +420,7 @@ impl Document {
     fn embedded_resource_attribute_changed(&mut self, node: NodeId, name: &str) {
         if name == "type" || name == "data" && self.is_html_element(node, "object")
             || name == "src" && self.is_html_element(node, "embed")
+            || name == "codebase" && self.supports_legacy_objects() && self.is_html_element(node, "object")
         {
             self.bump_embedded_resource_revision(node);
         }

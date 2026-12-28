@@ -1450,7 +1450,8 @@ pub(crate) fn load_object_resources(
             if is_about_blank(src) {
                 return Some(src.to_owned());
             }
-            donnatella_net::Url::parse(&effective_base).and_then(|base| base.join(src)).ok().map(|url| url.to_string())
+            let base = donnatella_net::Url::parse(&effective_base).ok()?;
+            object_data_base(parent, node, base).join(src).ok().map(|url| url.to_string())
         });
         let request = ObjectRequest {
             kind: resource, url, declared_type, epoch, revision: resource.revision(parent, node),
@@ -1716,6 +1717,12 @@ pub(crate) fn fetch_object_response(
 
 pub(crate) fn is_http_url(url: &str) -> bool {
     donnatella_net::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+}
+
+pub(crate) fn object_data_base(doc: &Document, node: NodeId, base: donnatella_net::Url) -> donnatella_net::Url {
+    doc.legacy_object_codebase(node)
+        .and_then(|codebase| base.join(codebase.trim()).ok())
+        .unwrap_or(base)
 }
 
 pub(crate) fn allowed_from(base_url: &str, target_url: &str) -> bool {
@@ -2700,6 +2707,58 @@ mod object_tests {
               restored.baseURI === first.baseURI && first.defaultView === null &&
               first.body.textContent === 'old content';
         "#).unwrap().to_boolean());
+    }
+
+    #[test]
+    fn legacy_object_codebase_resolves_data_and_invalidates_live_targets() {
+        let parent_url = "https://example.test/root/index.html";
+        let cases = [
+            ("text/html", r#"<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN">"#, true),
+            ("application/xhtml+xml", "", true),
+            ("text/html", "<!doctype html>", false),
+        ];
+        for (mime, doctype, legacy) in cases {
+            let html = format!(r#"{doctype}<html xmlns="http://www.w3.org/1999/xhtml">
+                <head><base href="/assets/" /></head><body>
+                <object id="leaf" type="text/html" codebase="initial/" data="child.html"></object>
+                </body></html>"#);
+            let mut doc = parse_embedded_document(&html, parent_url, parent_url, mime, true, (None, None));
+            let node = doc.get_element_by_id("leaf").unwrap();
+            let revision = doc.object_resource_revision(node);
+            let target = crate::frames::InlineTarget::from_document(&doc, node).unwrap();
+            let requests = std::cell::RefCell::new(Vec::new());
+            let fetch = |url: &str| {
+                requests.borrow_mut().push(url.to_owned());
+                Some(EmbeddedResponse {
+                    url: url.to_owned(),
+                    content_type: "text/html".into(),
+                    body: b"<!doctype html><p>Resource</p>".to_vec(),
+                    refresh_header: None,
+                    default_style: None,
+                })
+            };
+            let mut cache = ObjectResourceCache::default();
+            let mut load = |doc: &Document| {
+                load_object_resources(doc, None, &|_, url| fetch(url),
+                    &HashMap::new(), &HashMap::new(), &HashMap::new(), &HashMap::new(), &mut cache)
+            };
+            assert!(load(&doc).documents.contains_key(&node));
+            doc.set_attribute(node, "codebase", "updated/");
+            assert_eq!(doc.object_resource_revision(node) != revision, legacy);
+            assert_eq!(target.resolve(&doc).is_none(), legacy);
+            assert!(load(&doc).documents.contains_key(&node));
+            if legacy {
+                assert_eq!(*requests.borrow(), [
+                    "https://example.test/assets/initial/child.html",
+                    "https://example.test/assets/updated/child.html",
+                ]);
+                doc.set_attribute(node, "codebase", "file:///private/");
+                assert!(!load(&doc).documents.contains_key(&node));
+                assert_eq!(requests.borrow().len(), 2);
+            } else {
+                assert_eq!(*requests.borrow(), ["https://example.test/assets/child.html"]);
+            }
+        }
     }
 
     #[test]

@@ -128,6 +128,7 @@ fn resolve_request(doc: &Document, node: NodeId) -> Option<Request> {
     };
     let origin = Url::parse(doc.url.as_deref()?).ok()?;
     let base = donnatella_render::resolve_document_base(doc, Some(&origin)).unwrap_or_else(|| origin.clone());
+    let base = crate::embedded::object_data_base(doc, node, base);
     let source = |value: &str| {
         let value = value.trim();
         if value.is_empty() {
