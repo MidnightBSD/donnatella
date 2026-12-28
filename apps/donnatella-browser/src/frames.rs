@@ -1906,18 +1906,68 @@ mod navigation_tests {
         assert!(state.queue_fragment(node, "about:srcdoc", Update::Traverse(0)));
         assert!(repaint_fragments(&mut state, |_, _, change| assert!(change.traversal)).is_some());
         assert_eq!(state.child(node).unwrap().offset, [24., 500.]);
-        assert_eq!(state.history.viewport_offset_at(node, 1), Some([33., 700.]));
+        assert_eq!(state.history.entry_at(node, 1).unwrap().viewport_offset, Some([33., 700.]));
 
         let unpresented = render(&mut children, 1).into_frame(slot.clone());
         state.content[0] = unpresented;
         state.save_presented_viewport(node);
-        assert_eq!(state.history.viewport_offset_at(node, 0), Some([24., 500.]));
+        assert_eq!(state.history.entry_at(node, 0).unwrap().viewport_offset, Some([24., 500.]));
 
         let (_, restored, _) = state.history.traversal(node, 0).unwrap();
         state.restore_history(node, restored, 0);
         children.set_history(state.history.render_snapshot(), &parent);
         let restored = render(&mut children, state.child_epochs[&node] + 1);
         assert_eq!(restored.viewport_offset(), [24., 500.]);
+    }
+
+    #[test]
+    fn child_manual_scroll_mode_does_not_restore_a_saved_viewport() {
+        use crate::child_history::Update;
+        use crate::frame_scroll::{Motion, repaint, repaint_fragments};
+        use donnatella_js::HistoryScrollRestoration::{Auto, Manual};
+
+        let parent = donnatella_html::parse("<iframe id=child></iframe>");
+        let node = parent.get_element_by_id("child").unwrap();
+        let host = InlineTarget::from_document(&parent, node).unwrap();
+        let slot = FrameSlot { node, name: None, src: None, bounds: [0., 0., 180., 120.] };
+        let source = "<style>body{margin:0}</style><div style='width:700px;height:900px'></div>";
+        let parent_url = "https://example.test/container";
+        let mut children = crate::child_runtime::ChildDocuments::default();
+        let render = |children: &mut crate::child_runtime::ChildDocuments, epoch| children.render(
+            node, epoch, crate::child_runtime::Source::Inline { markup: source, inherited_base: parent_url },
+            parent_url, None, crate::child_runtime::ScriptSettings::for_frame(true, None),
+            [180, 120], (None, None), &|_| None, &|_| None,
+        ).unwrap();
+        let initial = render(&mut children, 0);
+        let first = initial.history_entry.as_ref().unwrap().clone();
+        let mut state = FrameState {
+            content: vec![initial.into_frame(slot)],
+            scene: Some(crate::frame_scroll::Scene { width: 180, height: 120, page: None, dividers: Vec::new() }),
+            ..Default::default()
+        };
+        state.history.publish_entry(node, host, &first);
+        state.present(0);
+        assert_eq!(state.history.position(node).scroll_restoration, Auto);
+        state.history.update_scroll_restoration(node, 0, Manual);
+        assert!(repaint(&mut state, node, Motion::To([20., 200.])).is_some());
+        assert!(state.queue_fragment(node, "about:srcdoc#new", Update::Push));
+        assert!(repaint_fragments(&mut state, |_, _, _| {}).is_some());
+        assert_eq!(state.history.position(node).scroll_restoration, Manual);
+
+        state.history.update_scroll_restoration(node, 1, Auto);
+        assert!(repaint(&mut state, node, Motion::To([30., 450.])).is_some());
+        assert!(state.queue_fragment(node, "about:srcdoc", Update::Traverse(0)));
+        assert!(repaint_fragments(&mut state, |_, _, change| {
+            assert_eq!(change.position.scroll_restoration, Manual);
+        }).is_some());
+        assert_eq!(state.child(node).unwrap().offset, [30., 450.]);
+        assert_eq!(state.history.entry_at(node, 0).unwrap().viewport_offset, Some([20., 200.]));
+
+        let (_, entry, _) = state.history.traversal(node, 0).unwrap();
+        state.commit_reload(node, entry);
+        children.set_history(state.history.render_snapshot(), &parent);
+        let reloaded = render(&mut children, state.child_epochs[&node]);
+        assert_eq!(reloaded.viewport_offset(), [0., 0.]);
     }
 
     #[test]

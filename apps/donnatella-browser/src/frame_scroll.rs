@@ -478,7 +478,13 @@ pub(crate) fn repaint_fragments(
         }
         let traversal = matches!(update, crate::child_history::Update::Traverse(_));
         let restored_offset = match update {
-            crate::child_history::Update::Traverse(index) => state.history.viewport_offset_at(node, index),
+            crate::child_history::Update::Traverse(index) => state.history.entry_at(node, index).and_then(|entry| {
+                if entry.scroll_restoration == donnatella_js::HistoryScrollRestoration::Manual {
+                    state.child(node).map(|frame| frame.offset)
+                } else {
+                    entry.restored_viewport()
+                }
+            }),
             _ => None,
         };
         let Some((document, paint, update_fragment_target)) = state.child(node).and_then(|frame| {

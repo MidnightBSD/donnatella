@@ -194,13 +194,13 @@ Gaps:
 ### Child navigation, history and window access
 
 - Children support `location` assignment, `assign`, `replace`, `hash`, `hashchange`, `popstate`, per-context session history (including POST receipts without resubmission), `pushState`/`replaceState` with structured state.
-- Child history traversal automatically restores viewport positions for live direct iframe, frame, object, and embed documents and for live nested object and embed documents.
+- Live child history restores viewport positions on traversal and reload for direct iframe, frame, object, and embed documents and nested object and embed documents. Each entry's `history.scrollRestoration` mode selects automatic or manual viewport restoration.
 - Cross-origin parents can navigate a child and read `closed`; other access throws `SecurityError`.
 - Scripted reload revalidates HTTP(S) GET documents in direct iframe, frame, object, and embed browsing contexts and in nested live object and embed documents. Scripted reload also recreates live iframe `srcdoc` documents from their retained source. The current history entry retains its state.
 
 Gaps:
 
-- History traversal across documents does not restore script or form state. Child browsing contexts do not yet support `history.scrollRestoration` modes.
+- History traversal across documents does not restore script or form state. Child history does not restore individual in-page CSS scroll regions.
 - Scripted reload of other non-network documents and POST responses is unsupported.
 - No indexed window access, messages between windows, or cross-origin `focus`/`blur`/`close`.
 - A cross-origin child cannot write an ancestor's location.
@@ -222,7 +222,7 @@ Gaps:
 
 - No plugins (other than the audio/video path below).
 - Standalone previews rendered without a live browser worker lack standby text. `param` attributes reflect in the DOM. Runtime object references require an implementation that consumes them.
-- Nested content: no `history.scrollRestoration` control or POST resubmission on reload. Some navigation targets and resource types, including PDF, audio and video documents, are unsupported.
+- Nested content: no POST resubmission on reload. Some navigation targets and resource types, including PDF, audio and video documents, are unsupported.
 - Blob URLs are not supported.
 
 ### Applets

@@ -1150,6 +1150,7 @@ impl JsEngine {
         self.host.child_history_length.set(Some(position.length));
         self.host.child_history_index.set(position.index);
         self.host.opaque_child_history.set(opaque_origin);
+        self.host.history_scroll_restoration.set(Some(position.scroll_restoration));
         *self.host.child_history_state.borrow_mut() = match &position.state {
             Some(state) => state.deserialize(&mut self.ctx)?,
             None => JsValue::null(),
@@ -1165,6 +1166,7 @@ impl JsEngine {
     /// A child can request navigation without changing its DOM or layout.
     pub fn has_pending_child_navigation(&self) -> bool {
         self.host.navigated_to.borrow().is_some() || !self.host.history_edits.borrow().is_empty()
+            || !self.host.history_scroll_updates.borrow().is_empty()
     }
 
     pub fn take_history_edits(&self) -> Vec<HistoryEdit> {
@@ -1173,6 +1175,10 @@ impl JsEngine {
 
     pub fn set_tab_history_scroll_restoration(&self, mode: HistoryScrollRestoration) {
         self.host.history_scroll_restoration.set(Some(mode));
+    }
+
+    pub fn history_scroll_restoration(&self) -> Option<HistoryScrollRestoration> {
+        self.host.history_scroll_restoration.get()
     }
 
     pub fn take_history_scroll_updates(&self) -> Vec<(usize, HistoryScrollRestoration)> {

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use donnatella_dom::{DOCUMENT_NODE, Document, NodeId};
-use donnatella_js::{DeclarativeRefresh, DocumentRealm, HistoryEdit, HistoryPosition, InitialFrame, JsEngine, Loader, NavigationInitiator, NavigationRequest, UiEvent, WindowProxy};
+use donnatella_js::{DeclarativeRefresh, DocumentRealm, HistoryEdit, HistoryPosition, HistoryScrollRestoration, InitialFrame, JsEngine, Loader, NavigationInitiator, NavigationRequest, UiEvent, WindowProxy};
 use donnatella_render::{DecodedImageResource, ImageViewport};
 
 use crate::embedded::{self, EmbeddedDocument, EmbeddedKind, EmbeddedResponse, ObjectSource};
@@ -184,6 +184,7 @@ pub(crate) struct ParentPost {
 
 pub(crate) struct HistoryOutput {
     pub(crate) edits: Vec<HistoryEdit>,
+    pub(crate) scroll_updates: Vec<(usize, HistoryScrollRestoration)>,
     pub(crate) request: Option<NavigationRequest>,
     pub(crate) refresh_referrer: Option<RefreshReferrer>,
     pub(crate) action: Option<crate::ControlAction>,
@@ -199,7 +200,7 @@ impl Child {
         margins: (Option<&str>, Option<&str>),
         viewport: [u32; 2],
         fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
-        history: HistoryPosition,
+        mut history: HistoryPosition,
         images: Option<&donnatella_net::Client>,
         dpr: f64,
         mut agent: Option<&mut JsEngine>,
@@ -435,6 +436,9 @@ impl Child {
                         .is_some_and(|(parent, child)| parent.same_http_origin(&child))
                 };
                 engine.set_picker_same_origin(!scripts.opaque_origin && same_origin);
+                if adopt_initial {
+                    history.scroll_restoration = engine.history_scroll_restoration().unwrap_or_default();
+                }
                 let _ = engine.set_child_history_position(&history, scripts.opaque_origin);
                 engine.set_viewport(f64::from(viewport[0]), Some(f64::from(viewport[1])));
                 engine.enable_declarative_refresh_with_meta(refresh_header.as_deref(), scripts.meta_refresh_allowed);
@@ -458,6 +462,7 @@ impl Child {
                 if !pending_window_load {
                     finish_window_load(engine, !adopt_initial, image_viewport, images, &security_url, &mut image_cache);
                 }
+                history.scroll_restoration = engine.history_scroll_restoration().unwrap_or_default();
             });
             ChildDocument::Scripted(runtime)
         } else {
@@ -471,7 +476,7 @@ impl Child {
             ChildDocument::Static(document)
         };
         let viewport_offset = match source {
-            Source::History(entry) => entry.viewport_offset,
+            Source::History(entry) if history.scroll_restoration == HistoryScrollRestoration::Auto => entry.viewport_offset,
             _ => None,
         };
         Some(Self {
@@ -540,7 +545,7 @@ impl Child {
         let mut parent_post = None;
         let mut validation_snapshot = None;
         let mut refresh_referrer = None;
-        let (edits, request, picker) = self.document.with_engine(agent, |engine| {
+        let (edits, scroll_updates, request, picker) = self.document.with_engine(agent, |engine| {
             let validation = engine.take_validation_feedback().map(|node| {
                 validation_snapshot = Some((self.events.revision, engine.host.doc.borrow().clone(), engine.host.validation_stamp()));
                 crate::ControlAction::Validation { node }
@@ -559,6 +564,7 @@ impl Child {
             }
             (
                 engine.take_history_edits(),
+                engine.take_history_scroll_updates(),
                 navigation.or_else(|| engine.take_due_refresh()
                     .map(|url| {
                         refresh_referrer = Some(RefreshReferrer::capture(&engine.host.doc.borrow(), self.scripts.opaque_origin));
@@ -572,6 +578,7 @@ impl Child {
                 })),
             )
         }).unwrap_or_else(|| (
+            Vec::new(),
             Vec::new(),
             self.static_refresh.take_due().map(|url| {
                 if let ChildDocument::Static(document) = &self.document {
@@ -588,7 +595,7 @@ impl Child {
             NavigationRequest::Load { url, .. } => embedded::allowed_from(&self.security_url, url),
             NavigationRequest::Traverse(_) | NavigationRequest::Reload => true,
         });
-        HistoryOutput { edits, request, refresh_referrer, action: self.events.script_actions.take().or(picker), validation_snapshot, parent_post }
+        HistoryOutput { edits, scroll_updates, request, refresh_referrer, action: self.events.script_actions.take().or(picker), validation_snapshot, parent_post }
     }
 
     fn snapshot(
@@ -905,7 +912,8 @@ impl ChildDocuments {
                     return None;
                 }
                 let output = child.take_history_output(agent.as_deref_mut());
-                (output.request.is_some() || output.action.is_some() || output.parent_post.is_some() || !output.edits.is_empty()).then(|| Navigation {
+                (output.request.is_some() || output.action.is_some() || output.parent_post.is_some()
+                    || !output.edits.is_empty() || !output.scroll_updates.is_empty()).then(|| Navigation {
                     node,
                     token: child.token.clone(),
                     output,
@@ -1487,6 +1495,7 @@ impl ChildDocuments {
             url: child.committed_url.clone(),
             state: None,
             viewport_offset: child.viewport_offset,
+            scroll_restoration: HistoryScrollRestoration::Auto,
         });
         Some((snapshot, dirty))
     }
@@ -1577,7 +1586,7 @@ mod tests {
             let token = initial.document_token.clone();
             let change = || child_history::Commit {
                 url: "https://example.test/child#target".into(),
-                position: HistoryPosition { length: 2, index: 1, state: None },
+                position: HistoryPosition { length: 2, index: 1, state: None, ..Default::default() },
                 traversal: false, new_document: false, update_fragment_target: true,
             };
             assert!(children.commit_fragment(1, &token, change(), None));
@@ -1616,7 +1625,7 @@ mod tests {
         children.slots.get_mut(&1).unwrap().document.engine_mut().unwrap()
             .eval("window.onhashchange = () => document.getElementById('target').remove()").unwrap();
         let change = child_history::Commit { url: "https://example.test/child#target".into(),
-            position: HistoryPosition { length: 2, index: 1, state: None }, traversal: false,
+            position: HistoryPosition { length: 2, index: 1, state: None, ..Default::default() }, traversal: false,
             new_document: false, update_fragment_target: true };
         assert!(children.commit_fragment(1, &token, change, None));
         let after = render(&mut children);
@@ -2423,6 +2432,7 @@ mod tests {
                 length: 2,
                 index: 1,
                 state: None,
+                ..Default::default()
             },
             new_document: false,
             traversal: false,

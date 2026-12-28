@@ -441,6 +441,9 @@ impl NestedNavigation {
                 self.history.edit(node, edit);
                 changed = true;
             }
+            for (index, mode) in navigation.output.scroll_updates {
+                self.history.update_scroll_restoration(node, index, mode);
+            }
             let Some(request) = navigation.output.request else {
                 continue;
             };
@@ -523,6 +526,11 @@ impl NestedNavigation {
                         continue;
                     };
                     if same_response {
+                        let viewport = if entry.scroll_restoration == donnatella_js::HistoryScrollRestoration::Manual {
+                            children.slots[&node].viewport_offset
+                        } else {
+                            entry.restored_viewport()
+                        };
                         self.history.commit_fragment(
                             node,
                             entry.url.clone(),
@@ -537,7 +545,7 @@ impl NestedNavigation {
                             agent.as_deref_mut(),
                         );
                         if let Some(child) = children.slots.get_mut(&node) {
-                            child.viewport_offset = entry.viewport_offset;
+                            child.viewport_offset = viewport;
                         }
                     } else {
                         self.begin_document(node, Update::Traverse(index), entry);

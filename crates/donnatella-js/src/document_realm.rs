@@ -499,6 +499,7 @@ pub(crate) fn ensure_initial_frame(
         .host
         .ready_state
         .set(crate::script::ReadyState::Complete);
+    document.host.history_scroll_restoration.set(Some(crate::HistoryScrollRestoration::Auto));
     document
         .host
         .forms_allowed

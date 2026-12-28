@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use donnatella_dom::{Document, NodeId};
-use donnatella_js::{HistoryEdit, HistoryPosition, HistoryState, NavigationInitiator};
+use donnatella_js::{HistoryEdit, HistoryPosition, HistoryScrollRestoration, HistoryState, NavigationInitiator};
 
 use crate::frames::{FrameContent, InlinePosts, InlineTarget};
 
@@ -35,6 +35,14 @@ pub(crate) struct Entry {
     pub url: String,
     pub state: Option<HistoryState>,
     pub viewport_offset: Option<[f64; 2]>,
+    pub scroll_restoration: HistoryScrollRestoration,
+}
+
+impl Entry {
+    pub fn restored_viewport(&self) -> Option<[f64; 2]> {
+        (self.scroll_restoration == HistoryScrollRestoration::Auto)
+            .then_some(self.viewport_offset).flatten()
+    }
 }
 
 #[derive(Clone)]
@@ -70,6 +78,7 @@ impl Timeline {
             length: self.entries.len(),
             index: self.current,
             state: self.entries[self.current].state.clone(),
+            scroll_restoration: self.entries[self.current].scroll_restoration,
         }
     }
 
@@ -94,8 +103,10 @@ impl Timeline {
                         }
                     }
                 }
-                let state = self.entries[self.current].state.clone();
-                self.entries[self.current] = Entry { state, ..entry };
+                let current = &self.entries[self.current];
+                self.entries[self.current] = Entry {
+                    state: current.state.clone(), scroll_restoration: current.scroll_restoration, ..entry
+                };
             }
         }
     }
@@ -216,6 +227,7 @@ impl Histories {
             url,
             state: None,
             viewport_offset: None,
+            scroll_restoration: current.scroll_restoration,
         };
         timeline.update(entry, update);
     }
@@ -226,8 +238,14 @@ impl Histories {
         }
     }
 
-    pub fn viewport_offset_at(&self, node: NodeId, index: usize) -> Option<[f64; 2]> {
-        self.slots.get(&node)?.entries.get(index)?.viewport_offset
+    pub fn entry_at(&self, node: NodeId, index: usize) -> Option<&Entry> {
+        self.slots.get(&node)?.entries.get(index)
+    }
+
+    pub fn update_scroll_restoration(&mut self, node: NodeId, index: usize, mode: HistoryScrollRestoration) {
+        if let Some(entry) = self.slots.get_mut(&node).and_then(|timeline| timeline.entries.get_mut(index)) {
+            entry.scroll_restoration = mode;
+        }
     }
 
     pub fn traversal(&self, node: NodeId, delta: i32) -> Option<(usize, Entry, bool)> {
@@ -262,6 +280,7 @@ impl Histories {
             url: edit.url,
             state: Some(edit.state),
             viewport_offset: Some(edit.viewport_offset),
+            scroll_restoration: edit.scroll_restoration.unwrap_or(current.scroll_restoration),
         };
         timeline.update(
             entry,
@@ -282,15 +301,18 @@ impl Histories {
                         length: timeline.current + 2,
                         index: timeline.current + 1,
                         state: None,
+                        scroll_restoration: HistoryScrollRestoration::Auto,
                     },
                     Some(Update::Replace) => HistoryPosition {
                         state: None,
+                        scroll_restoration: HistoryScrollRestoration::Auto,
                         ..timeline.position()
                     },
                     Some(Update::Traverse(index)) => HistoryPosition {
                         index,
                         length: timeline.entries.len(),
                         state: timeline.entries[index].state.clone(),
+                        scroll_restoration: timeline.entries[index].scroll_restoration,
                     },
                     Some(Update::Reload) | None => timeline.position(),
                 };

@@ -59,6 +59,7 @@ pub struct HistoryPosition {
     pub length: usize,
     pub index: usize,
     pub state: Option<HistoryState>,
+    pub scroll_restoration: HistoryScrollRestoration,
 }
 
 pub(crate) fn named_error(name: &'static str, message: &'static str, ctx: &mut Context) -> JsError {

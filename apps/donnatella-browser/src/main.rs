@@ -1087,7 +1087,7 @@ fn build_ui(app: &Application) {
                             tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
                         }).cloned();
                         if let Some(tab) = tab {
-                            apply_scripted_child_edits(&tab.page, &target, output.edits);
+                            apply_scripted_child_history(&tab.page, &target, output.edits, output.scroll_updates);
                             let moved = output.request.is_some_and(|request| {
                                 !matches!(navigate_scripted_child(&tab.page, &target, request, output.refresh_referrer), ChildGet::Rejected)
                             });
@@ -5151,15 +5151,25 @@ fn navigate_child_get(
     ChildGet::Document
 }
 
-fn apply_scripted_child_edits(page: &Rc<RefCell<PageState>>, target: &child_events::Target, edits: Vec<donnatella_js::HistoryEdit>) {
+fn apply_scripted_child_history(
+    page: &Rc<RefCell<PageState>>,
+    target: &child_events::Target,
+    edits: Vec<donnatella_js::HistoryEdit>,
+    scroll_updates: Vec<(usize, donnatella_js::HistoryScrollRestoration)>,
+) {
     let node = target.source.node();
-    if edits.is_empty() || !with_document(page, |doc| target.host.resolve(doc) == Some(node)).unwrap_or(false) {
+    if (edits.is_empty() && scroll_updates.is_empty())
+        || !with_document(page, |doc| target.host.resolve(doc) == Some(node)).unwrap_or(false)
+    {
         return;
     }
     let page = page.borrow();
     let mut state = page.child_frames(target.source).lock().unwrap();
     if state.has_child_document(node, &target.token) {
         state.apply_history_edits(node, edits);
+        for (index, mode) in scroll_updates {
+            state.history.update_scroll_restoration(node, index, mode);
+        }
     }
 }
 
@@ -5281,6 +5291,7 @@ fn parse_frame_reload(parent: &Document, node: NodeId, response: embedded::Embed
         url: response.url,
         state: None,
         viewport_offset: None,
+        scroll_restoration: Default::default(),
     }
 }
 
@@ -6539,7 +6550,7 @@ fn finish_child_interaction(
     let validation_stale = matches!(&output.action, Some(ControlAction::Validation { .. }))
         && output.validation_snapshot.as_ref().is_none_or(|(_, _, stamp)| !stamp.is_current());
     let edited_history = !output.edits.is_empty();
-    apply_scripted_child_edits(&tab.page, &target, output.edits);
+    apply_scripted_child_history(&tab.page, &target, output.edits, output.scroll_updates);
     let link = {
         let page = tab.page.borrow();
         let mut state = page.child_frames(source).lock().unwrap();
@@ -7486,6 +7497,7 @@ mod child_reload_tests {
             url: url.into(),
             state: None,
             viewport_offset: None,
+            scroll_restoration: Default::default(),
         };
         let target = child_events::Target { source: frames::Focus::Inline(node), host: host.clone(),
             token: frame.document_token.clone() };

@@ -33,6 +33,7 @@ impl TabHistory {
                 .entries
                 .get(self.index)
                 .and_then(|entry| entry.state.clone()),
+            scroll_restoration: self.scroll_restoration(),
         }
     }
 

@@ -3132,11 +3132,18 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
     history.define_property_or_throw(js_string!("state"),
         PropertyDescriptor::builder().get(nf(state, ctx)).enumerable(true).configurable(true).build(), ctx)?;
     let restoration = NativeFunction::from_copy_closure_with_captures(
-        |_, _, cap: &Cap, _| Ok(match cap.host.history_scroll_restoration.get() {
-            Some(crate::HistoryScrollRestoration::Auto) => js_string!("auto").into(),
-            Some(crate::HistoryScrollRestoration::Manual) => js_string!("manual").into(),
-            None => JsValue::undefined(),
-        }), cap.clone(),
+        |_, _, cap: &Cap, ctx| {
+            let Some(mode) = cap.host.history_scroll_restoration.get() else {
+                return Ok(JsValue::undefined());
+            };
+            if document_global(&cap.host).is_none() {
+                return Err(crate::window_proxy::security_error(ctx));
+            }
+            Ok(match mode {
+                crate::HistoryScrollRestoration::Auto => js_string!("auto").into(),
+                crate::HistoryScrollRestoration::Manual => js_string!("manual").into(),
+            })
+        }, cap.clone(),
     );
     let set_restoration = NativeFunction::from_copy_closure_with_captures(history_set_scroll_restoration, cap.clone());
     history.define_property_or_throw(js_string!("scrollRestoration"), PropertyDescriptor::builder()

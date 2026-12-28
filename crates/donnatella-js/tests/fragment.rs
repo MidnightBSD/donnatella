@@ -165,8 +165,31 @@ fn child_history_state_is_cloned_without_json_and_rejects_foreign_urls() {
     let edits = engine.take_history_edits();
     assert_eq!(edits.len(), 1);
     engine.eval("copy.a.x = 88; let seen; onpopstate = event => seen = event").unwrap();
-    engine.set_child_history_position(&HistoryPosition { length: 2, index: 1, state: Some(edits[0].state.clone()) }, false).unwrap();
+    engine.set_child_history_position(&HistoryPosition { length: 2, index: 1, state: Some(edits[0].state.clone()), ..Default::default() }, false).unwrap();
     engine.dispatch_popstate().unwrap();
     assert!(engine.eval("seen instanceof PopStateEvent && seen.isTrusted && seen.target === window &&
         seen.state === history.state && seen.state.a.x === 1").unwrap().to_boolean());
+}
+
+#[test]
+fn child_scroll_restoration_is_configurable_only_while_its_document_is_active() {
+    let mut document = donnatella_html::parse("<body></body>");
+    document.set_url(Some("https://example.test/parent".into()));
+    let mut engine = JsEngine::new(document).unwrap();
+    assert!(engine.eval(r#"
+        const frame = document.createElement('iframe');
+        document.body.append(frame);
+        const held = frame.contentWindow.history;
+        const defaultsToAuto = held.scrollRestoration === 'auto';
+        held.scrollRestoration = 'manual';
+        let invalid;
+        try { held.scrollRestoration = 'unexpected'; } catch (error) { invalid = error.name; }
+        const isManual = held.scrollRestoration === 'manual';
+        frame.remove();
+        let readError, writeError;
+        try { void held.scrollRestoration; } catch (error) { readError = error.name; }
+        try { held.scrollRestoration = 'auto'; } catch (error) { writeError = error.name; }
+        defaultsToAuto && isManual && invalid === 'TypeError' &&
+            readError === 'SecurityError' && writeError === 'SecurityError'
+    "#).unwrap().to_boolean());
 }
