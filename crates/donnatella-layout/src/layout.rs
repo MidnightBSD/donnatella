@@ -4924,7 +4924,7 @@ fn layout_vertical_fixed_grid(
     cb: Cb,
 ) -> Option<f64> {
     use crate::box_tree::WritingMode;
-    let p = &table.props;
+    let p = table.props.clone();
     let auto = |v: Option<Length>| v.is_none_or(|v| v == Length::Auto);
     let plain_track = |p: &ResolvedProps| {
         p.visibility == Visibility::Visible && p.position == Position::Static
@@ -4937,7 +4937,10 @@ fn layout_vertical_fixed_grid(
             && p.background_image.is_none() && p.background_gradient.is_none()
     };
     if !matches!(p.writing_mode, WritingMode::VerticalRl | WritingMode::VerticalLr)
-        || p.border_collapse || p.table_layout != TableLayout::Auto
+        || p.table_layout != TableLayout::Auto
+        // Conflict tie-breaking in an RTL vertical inline axis needs a
+        // direction-aware physical row ordering before it can use this path.
+        || (p.border_collapse && p.direction_rtl)
         || !auto(p.width) || !auto(p.height) || p.intrinsic_table_width.is_some()
         || p.min_width.is_some() || p.max_width.is_some() || p.min_height.is_some() || p.max_height.is_some()
         || p.clear != ClearSide::None || !table.table_columns.is_empty() || !table.col_widths.is_empty()
@@ -4945,7 +4948,7 @@ fn layout_vertical_fixed_grid(
         || ((p.margin[1] == Length::Auto) != (p.margin[3] == Length::Auto))
         || p.border_spacing.iter().chain(&p.padding).any(|v| v.has_percent())
     { return None; }
-    let TableRows { mut rows, groups: _, captions } = collect_table_rows(table.children.clone());
+    let TableRows { mut rows, groups, captions } = collect_table_rows(table.children.clone());
     if !captions.is_empty() || rows.is_empty() { return None; }
     let ncols = rows.iter().map(|row| row.children.len()).max().unwrap_or(0);
     if ncols == 0 || rows.iter().any(|row| {
@@ -4963,11 +4966,47 @@ fn layout_vertical_fixed_grid(
                     || cell.props.padding.iter().any(|v| v.has_percent())
             })
     }) { return None; }
-    let hs = l.resolve_len(&p.border_spacing[0], p, Some(containing_width)).max(0.0);
-    let vs = l.resolve_len(&p.border_spacing[1], p, Some(containing_width)).max(0.0);
-    let border: [f64; 4] = std::array::from_fn(|side| l.resolve_len(&p.border_width[side], p, None));
-    let padding: [f64; 4] = std::array::from_fn(|side| l.resolve_len(&p.padding[side], p, Some(containing_width)));
-    let margin: [f64; 4] = std::array::from_fn(|side| l.resolve_len(&p.margin[side], p, Some(containing_width)));
+    let reverse_block = p.writing_mode == WritingMode::VerticalRl;
+    let nrows = rows.len();
+    let physical_columns = |start: usize, end: usize| {
+        if reverse_block { nrows - end..nrows - start } else { start..end }
+    };
+    // Rows of the physical border grid are logical columns, and its columns
+    // are logical rows. Offer physical sides without rotating their styles.
+    for cell in rows.iter_mut().flat_map(|row| &mut row.children) {
+        CollapsedGrid::restore(cell);
+    }
+    let collapsed = if p.border_collapse {
+        let mut grid = CollapsedGrid::new(ncols, nrows, reverse_block);
+        let resolve = |width: &Length, style: &ResolvedProps| l.resolve_len(width, style, None);
+        grid.offer(0..ncols, 0..nrows, BorderOrigin::Table, &p, resolve);
+        for group in &groups {
+            if let Some(style) = &rows[group.start].table_row_group_style {
+                grid.offer(0..ncols, physical_columns(group.start, group.end), BorderOrigin::RowGroup, &style.props, resolve);
+            }
+        }
+        for (row_index, row) in rows.iter().enumerate() {
+            let columns = physical_columns(row_index, row_index + 1);
+            grid.offer(0..ncols, columns.clone(), BorderOrigin::Row, &row.props, resolve);
+            for (column, cell) in row.children.iter().enumerate() {
+                grid.offer(column..column + 1, columns.clone(), BorderOrigin::Cell, &cell.props, resolve);
+            }
+        }
+        grid.apply_table(table);
+        for (row_index, row) in rows.iter_mut().enumerate() {
+            for (column, cell) in row.children.iter_mut().enumerate() {
+                grid.apply_cell(cell, column..column + 1, physical_columns(row_index, row_index + 1));
+            }
+        }
+        Some(grid)
+    } else { None };
+    let hs = if p.border_collapse { 0.0 } else { l.resolve_len(&p.border_spacing[0], &p, Some(containing_width)).max(0.0) };
+    let vs = if p.border_collapse { 0.0 } else { l.resolve_len(&p.border_spacing[1], &p, Some(containing_width)).max(0.0) };
+    let border: [f64; 4] = std::array::from_fn(|side| l.resolve_len(&table.props.border_width[side], &table.props, None));
+    let padding: [f64; 4] = if p.border_collapse { [0.0; 4] } else {
+        std::array::from_fn(|side| l.resolve_len(&p.padding[side], &p, Some(containing_width)))
+    };
+    let margin: [f64; 4] = std::array::from_fn(|side| l.resolve_len(&p.margin[side], &p, Some(containing_width)));
     let mut row_widths = Vec::with_capacity(rows.len());
     for row in &rows {
         let width = row.children.iter().map(|cell| {
@@ -4983,11 +5022,10 @@ fn layout_vertical_fixed_grid(
     context.inside_table_cell = true;
     for (row_index, row) in rows.iter_mut().enumerate() {
         for (column, cell) in row.children.iter_mut().enumerate() {
-            CollapsedGrid::restore(cell);
-            cell.suppress_border_paint = false;
+            if !p.border_collapse { cell.suppress_border_paint = false; }
             cell.table_cell_fully_collapsed = false;
             cell.table_cell_clip = false;
-            cell.suppress_empty_cell_paint = cell.table_cell_empty;
+            cell.suppress_empty_cell_paint = !p.border_collapse && cell.table_cell_empty;
             layout_cell_content(cell, 0.0, 0.0, row_widths[row_index], &context, cb);
             let edges = cell_vertical_edges(cell, l);
             let height = l.resolve_len(&cell.props.height.unwrap(), &cell.props, None).max(0.0);
@@ -5001,7 +5039,7 @@ fn layout_vertical_fixed_grid(
     let height = inline_size + 2.0 * vs + padding[0] + padding[2] + border[0] + border[2];
     table.width = width;
     table.height = height;
-    table.suppress_border_paint = false;
+    if !p.border_collapse { table.suppress_border_paint = false; }
     table.x = if p.margin[1] == Length::Auto && p.margin[3] == Length::Auto {
         x + ((containing_width - width) / 2.0).max(0.0)
     } else { x + margin[3] };
@@ -5025,6 +5063,13 @@ fn layout_vertical_fixed_grid(
             inline += col_heights[column] + vs;
         }
         block += row_widths[row_index] + hs;
+    }
+    if let Some(grid) = collapsed {
+        let mut physical_widths = row_widths.clone();
+        if reverse_block { physical_widths.reverse(); }
+        table.collapsed_borders = grid.paint_segments(
+            &physical_widths, &col_heights, origin[0] - table.x, origin[1] - table.y,
+        );
     }
     table.children = rows;
     Some(margin[0] + height + margin[2])

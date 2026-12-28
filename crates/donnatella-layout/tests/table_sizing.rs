@@ -364,3 +364,43 @@ fn vertical_styled_row_uses_existing_background_layer_handling() {
     let table = element_box(&tree.root, &doc, "table");
     assert!(!table.table_cell_backgrounds.is_empty(), "row background must reach the table background layers");
 }
+
+#[test]
+fn vertical_collapsed_rows_use_physical_block_boundaries() {
+    for mode in ["vertical-rl", "vertical-lr"] {
+        let html = "<table id=table><tr><td id=a></td><td id=b></td></tr><tr><td id=c></td><td id=d></td></tr></table>";
+        let css = format!("table {{ writing-mode:{mode}; border-collapse:collapse; border-style:hidden }} tr {{ border-left:2px solid; border-right:2px solid }} td {{ width:20px; height:30px; padding:0 }}");
+        let doc = donnatella_html::parse(html);
+        let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+        let table = element_box(&tree.root, &doc, "table");
+        let (a, b, c, d) = (element_box(&tree.root, &doc, "a"), element_box(&tree.root, &doc, "b"), element_box(&tree.root, &doc, "c"), element_box(&tree.root, &doc, "d"));
+        assert_eq!(a.x, b.x, "{mode}: row shares x");
+        assert_eq!(c.x, d.x, "{mode}: row shares x");
+        assert_eq!(a.y, c.y, "{mode}: column shares y");
+        assert!(a.y < b.y, "{mode}: inline progression");
+        assert_eq!(a.x > c.x, mode == "vertical-rl", "{mode}: block progression");
+        assert_eq!((table.width, table.height), (42.0, 60.0), "{mode}: winning half-borders participate in sizing");
+        let lines: Vec<_> = table.collapsed_borders.iter().collect();
+        assert_eq!(lines.len(), 1, "{mode}: only the inner boundary paints");
+        assert!(!lines[0].horizontal, "{mode}: row boundary is vertical");
+        assert_eq!(lines[0].width, 2.0);
+        assert_eq!(lines[0].center, 21.0);
+    }
+}
+
+#[test]
+fn vertical_collapsed_cell_border_competes_with_row_border() {
+    for (mode, side) in [("vertical-rl", "left"), ("vertical-lr", "right")] {
+        let html = "<table id=table><tr><td id=a></td><td></td></tr><tr><td></td><td></td></tr></table>";
+        let css = format!("table {{ writing-mode:{mode}; border-collapse:collapse; border-style:hidden }} tr {{ border-left:2px solid red; border-right:2px solid red }} td {{ width:20px; height:30px; padding:0 }} #a {{ border-{side}:3px solid blue }}");
+        let doc = donnatella_html::parse(html);
+        let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+        let table = element_box(&tree.root, &doc, "table");
+        let mut lines: Vec<_> = table.collapsed_borders.iter().filter(|line| !line.horizontal).collect();
+        lines.sort_by(|a, b| a.start.total_cmp(&b.start));
+        assert_eq!(lines.len(), 2, "{mode}: per-cell border conflict");
+        assert_eq!((lines[0].width, lines[1].width), (3.0, 2.0), "{mode}: cell wins only its segment");
+        assert_eq!(lines[0].color, donnatella_css::Color { r: 0, g: 0, b: 255, a: 1.0 });
+        assert_eq!(lines[1].color, donnatella_css::Color { r: 255, g: 0, b: 0, a: 1.0 });
+    }
+}
