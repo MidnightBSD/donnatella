@@ -335,7 +335,6 @@ fn implicit_submission(doc: &Document, field: NodeId) -> Option<(NodeId, Option<
 pub(crate) struct LiveForms {
     applied: FormState,
     values: HashMap<NodePath, String>,
-    checked: HashMap<NodePath, bool>,
     toggles: HashSet<u64>,
 }
 
@@ -426,11 +425,6 @@ impl LiveForms {
                     }
                 }
             }
-            for path in self.applied.checked.keys().filter(|path| !forms.checked.contains_key(*path)) {
-                if let (Some(node), Some(checked)) = (path_to_node(&doc, path), self.checked.remove(path)) {
-                    set_flag(&mut doc, node, "checked", checked);
-                }
-            }
             for &node in self.applied.files.keys().filter(|node| !forms.files.contains_key(*node)) {
                 doc.clear_selected_files(node);
             }
@@ -447,7 +441,10 @@ impl LiveForms {
                     self.applied.values.get(path) != Some(value)
                 }
             });
-            delta.checked.retain(|path, checked| self.applied.checked.get(path) != Some(checked));
+            delta.checked.retain(|path, checked| {
+                self.applied.checked.get(path) != Some(checked)
+                    || self.applied.live_value_edits.get(path) != delta.live_value_edits.get(path)
+            });
             delta.selections.retain(|path, chosen| self.applied.selections.get(path) != Some(chosen));
             delta.files.retain(|node, files| !self.applied.files.get(node).is_some_and(|old| Arc::ptr_eq(old, files)));
             delta.closed_dialogs.clear();
@@ -479,12 +476,17 @@ impl LiveForms {
                     }
                 }
             }
-            for (path, _) in &delta.checked {
+            for (path, &checked) in &delta.checked {
                 if let Some(node) = path_to_node(&doc, path) {
-                    let before = doc.has_attribute(node, "checked");
-                    self.checked.entry(path.clone()).or_insert(before);
-                    events.push((node, UiEvent::notification("input")));
-                    events.push((node, UiEvent::notification("change")));
+                    let notify = if doc.is_input_type(node, "checkbox") {
+                        checked != doc.input_checked(node) || doc.input_indeterminate(node)
+                    } else {
+                        checked && doc.is_input_type(node, "radio") && !doc.input_checked(node)
+                    };
+                    if notify {
+                        events.push((node, UiEvent::notification("input")));
+                        events.push((node, UiEvent::notification("change")));
+                    }
                 }
             }
             for path in delta.selections.keys() {
@@ -550,14 +552,6 @@ impl LiveForms {
             self.applied.values.insert(path.clone(), now.clone());
         }
         changed
-    }
-}
-
-fn set_flag(doc: &mut Document, node: NodeId, name: &str, on: bool) {
-    if on {
-        doc.set_attribute(node, name, "");
-    } else {
-        doc.remove_attribute(node, name);
     }
 }
 
@@ -912,6 +906,40 @@ mod tests {
         forms.reset(&page.host.doc.borrow(), form);
         live.apply(&mut page, &forms);
         assert_eq!(text(&mut page, "input.value"), "latest");
+    }
+
+    #[test]
+    fn native_checkbox_edits_preserve_scripted_state_and_reset_to_the_default() {
+        let mut page = engine(
+            "<form id=f><input type=checkbox id=c></form>",
+            "var c = document.getElementById('c'), seen = [];
+             c.onchange = () => seen.push(c.checked);",
+        );
+        let (form, checkbox) = {
+            let doc = page.host.doc.borrow();
+            (doc.get_element_by_id("f").unwrap(), doc.get_element_by_id("c").unwrap())
+        };
+        let mut forms = FormState::default();
+        let mut live = LiveForms::default();
+
+        forms.toggle(&mut page.host.doc.borrow().clone(), checkbox);
+        live.apply(&mut page, &forms);
+        assert_eq!(text(&mut page, "seen.join()"), "true");
+        page.eval("c.checked = false;").unwrap();
+        live.apply(&mut page, &forms);
+        let mut snapshot = page.host.doc.borrow().clone();
+        forms.apply_to_snapshot(&mut snapshot, true);
+        assert!(!snapshot.input_checked(checkbox));
+
+        forms.toggle(&mut snapshot, checkbox);
+        assert!(snapshot.input_checked(checkbox));
+        live.apply(&mut page, &forms);
+        assert_eq!(text(&mut page, "seen.join()"), "true,true");
+        assert_eq!(text(&mut page, "c.defaultChecked"), "false");
+
+        forms.reset(&page.host.doc.borrow(), form);
+        live.apply(&mut page, &forms);
+        assert_eq!(text(&mut page, "c.checked"), "false");
     }
 
     #[test]

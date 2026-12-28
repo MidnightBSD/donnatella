@@ -1046,7 +1046,9 @@ fn match_pseudo(doc: &Document, el: NodeId, pc: &PseudoClass, state: &PseudoStat
                 && doc.has_attribute(el, "href")
         }
         PseudoClass::Visited => state.visited,
-        PseudoClass::Indeterminate => doc.progress(el).is_some_and(|progress| progress.value.is_none()),
+        PseudoClass::Indeterminate => doc.progress(el).is_some_and(|progress| progress.value.is_none())
+            || doc.is_input_type(el, "checkbox") && doc.input_indeterminate(el)
+            || doc.is_input_type(el, "radio") && !doc.input_checked(el) && doc.checked_radio_peer(el).is_none(),
         PseudoClass::Valid => doc.element_constraint_validity(el) == Some(true),
         PseudoClass::Invalid => doc.element_constraint_validity(el) == Some(false),
         PseudoClass::InRange | PseudoClass::OutOfRange => doc.will_validate(el)
@@ -1059,7 +1061,7 @@ fn match_pseudo(doc: &Document, el: NodeId, pc: &PseudoClass, state: &PseudoStat
                     .get_attribute(el, "type")
                     .map(|t| t.eq_ignore_ascii_case("checkbox") || t.eq_ignore_ascii_case("radio"))
                     .unwrap_or(false)
-                && doc.has_attribute(el, "checked"))
+                && doc.input_checked(el))
                 || doc.is_html_element(el, "option") && doc.option_selected(el)
         }
         PseudoClass::Disabled => doc.form_control_disabled(el),

@@ -32,6 +32,7 @@ mod form_data;
 pub mod form_entries;
 mod scroll;
 pub use scroll::ViewportScroll;
+mod checkable_activation;
 mod events;
 mod focus;
 mod image_loading;
@@ -1287,12 +1288,24 @@ pub fn dispatch_event_object(
         command.trusted.set(false);
     }
     let target = if window { hashchange::WINDOW_TARGET } else { node };
-    events::dispatch_object(ctx, host, target, event)
+    let mouse = event.downcast_ref::<bindings::RelatedEvent>().is_some_and(|data| data.mouse);
+    if !window && mouse && event.get(js_string!("type"), ctx)?.as_string()
+        .is_some_and(|kind| kind == js_string!("click"))
+    {
+        let cap = bindings::ElCap::new(host.clone(), target);
+        checkable_activation::dispatch(&cap, ctx, |ctx| events::dispatch_object(ctx, host, target, event))
+    } else {
+        events::dispatch_object(ctx, host, target, event)
+    }
 }
 
 /// Dispatch a cancelable click, returning whether its default was prevented.
 pub(crate) fn dispatch_click(ctx: &mut Context, host: &Rc<DomHost>, node: NodeId) -> JsResult<bool> {
-    dispatch_cancelable_event(ctx, host, node, "click")
+    let cap = bindings::ElCap::new(host.clone(), node);
+    let allowed = checkable_activation::dispatch(&cap, ctx, |ctx| {
+        Ok(!dispatch_cancelable_event(ctx, host, node, "click")?)
+    })?;
+    Ok(!allowed)
 }
 
 /// Dispatch a bubbling, cancelable event and report whether it was canceled.

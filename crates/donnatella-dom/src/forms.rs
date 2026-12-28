@@ -22,6 +22,13 @@ pub(crate) struct TextareaValue {
     dirty: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct InputCheckState {
+    checked: bool,
+    dirty: bool,
+    indeterminate: bool,
+}
+
 impl Document {
     /// The default value is the character data of direct text children.
     pub fn textarea_default_value(&self, node: NodeId) -> String {
@@ -229,20 +236,89 @@ impl Document {
         })
     }
 
-    /// Set an input's checked state and clear other radios in its group.
+    /// Current checkedness, independent of the default in the content attribute.
+    pub fn input_checked(&self, input: NodeId) -> bool {
+        self.input_check_states.get(&input).map_or_else(
+            || self.content_attribute(input, "checked").is_some(), |state| state.checked,
+        )
+    }
+
+    fn check_state(&self, input: NodeId) -> InputCheckState {
+        self.input_check_states.get(&input).copied().unwrap_or_else(|| InputCheckState {
+            checked: self.content_attribute(input, "checked").is_some(),
+            ..InputCheckState::default()
+        })
+    }
+
+    /// Set current checkedness and preserve the default for the next form reset.
     pub fn set_input_checked(&mut self, input: NodeId, checked: bool) {
-        if !checked {
-            self.remove_attribute(input, "checked");
+        let mut state = self.check_state(input);
+        state.checked = checked;
+        state.dirty = true;
+        self.input_check_states.insert(input, state);
+        self.enforce_radio_group(input);
+    }
+
+    pub fn input_indeterminate(&self, input: NodeId) -> bool {
+        self.input_check_states.get(&input).is_some_and(|state| state.indeterminate)
+    }
+
+    pub fn set_input_indeterminate(&mut self, input: NodeId, indeterminate: bool) {
+        let mut state = self.check_state(input);
+        state.indeterminate = indeterminate;
+        self.input_check_states.insert(input, state);
+    }
+
+    pub fn checked_radio_peer(&self, input: NodeId) -> Option<NodeId> {
+        self.radio_group(input).find(|&node| node != input && self.input_checked(node))
+    }
+
+    pub fn is_radio_peer(&self, input: NodeId, peer: NodeId) -> bool {
+        self.radio_group(input).any(|node| node == peer)
+    }
+
+    pub(crate) fn enforce_radio_group(&mut self, input: NodeId) {
+        if !self.is_input_type(input, "radio") || !self.input_checked(input) {
             return;
         }
-        if self.is_input_type(input, "radio") {
-            let checked_siblings: Vec<_> = self.radio_group(input)
-                .filter(|&node| node != input && self.has_attribute(node, "checked")).collect();
-            for node in checked_siblings {
-                self.remove_attribute(node, "checked");
+        let peers: Vec<_> = self.radio_group(input)
+            .filter(|&node| node != input && self.input_checked(node)).collect();
+        for peer in peers {
+            let mut state = self.check_state(peer);
+            state.checked = false;
+            self.input_check_states.insert(peer, state);
+        }
+    }
+
+    pub(crate) fn input_check_attribute_changed(&mut self, input: NodeId, name: &str) {
+        if name == "checked" {
+            let default_checked = self.content_attribute(input, "checked").is_some();
+            if let Some(state) = self.input_check_states.get_mut(&input) {
+                if state.dirty {
+                    return;
+                }
+                state.checked = default_checked;
             }
         }
-        self.set_attribute(input, "checked", "checked");
+        if matches!(name, "checked" | "name" | "type" | "form") {
+            self.enforce_radio_group(input);
+        }
+    }
+
+    pub fn reset_input_checked(&mut self, input: NodeId) {
+        if let Some(state) = self.input_check_states.remove(&input) {
+            if state.indeterminate {
+                self.set_input_indeterminate(input, true);
+            }
+        }
+        self.enforce_radio_group(input);
+    }
+
+    pub fn reset_form_checked(&mut self, form: NodeId) {
+        let inputs: Vec<_> = self.form_controls(form).filter(|&node| self.is_html_element(node, "input")).collect();
+        for input in inputs {
+            self.reset_input_checked(input);
+        }
     }
 
     fn form_by_id(&self, root: NodeId, id: &str) -> Option<NodeId> {
@@ -281,6 +357,7 @@ impl Document {
             && self.tree_root(control) == self.tree_root(form)
         {
             self.parser_form_owners.insert(control, form);
+            self.enforce_radio_group(control);
         }
     }
 

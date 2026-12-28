@@ -140,13 +140,11 @@ pub fn collect_entries<'a>(
         return vec![entry];
     }
     let controls: Vec<_> = form_controls(doc, form).collect();
-    // Attribute-backed control state has no separate checkedness store. The
-    // final checked radio in a named group supplies its initial value.
     let mut checked_radios = HashMap::new();
     for &node in &controls {
         if html_name(doc, node) == Some("input")
             && field_type(doc, node) == "radio"
-            && doc.has_attribute(node, "checked")
+            && doc.input_checked(node)
         {
             if let Some(name) = doc.get_attribute(node, "name") {
                 checked_radios.insert(name, node);
@@ -189,7 +187,7 @@ pub fn collect_entries<'a>(
                 match kind.as_str() {
                     "button" | "reset" => {}
                     "submit" if activated.is_none() => {}
-                    "checkbox" if !doc.has_attribute(node, "checked") => {}
+                    "checkbox" if !doc.input_checked(node) => {}
                     "radio" if checked_radios.get(name) != Some(&node) => {}
                     "radio" | "checkbox" => {
                         entries.push(FormEntry::text(name, value.unwrap_or("on")))

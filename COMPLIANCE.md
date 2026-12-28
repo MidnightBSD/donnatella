@@ -122,6 +122,7 @@ or test-run logs; git history and commit messages hold those.
 Supported:
 
 - Text-like inputs, password (masked, real value submitted), textarea (separate live and default values, `rows`/`cols`, `textLength`, `wrap=hard`, `dirname`), checkbox, radio groups, reset, disabled (including fieldset descendants), readonly, labels, Tab/Shift+Tab.
+- Checkbox and radio checkedness is independent of the `checked` attribute and resets to the current default. Scripted clicks and dispatched mouse clicks expose pre-activation state during the listener, restore it if canceled, and fire `input` then `change` on successful activation. Checkbox indeterminate state is exposed in the DOM, selectors and painting. Native pointer and keyboard pre-activation and some radio-group changes caused by a form ID change or disconnection remain incomplete.
 - Text selection: `selectionStart/End/Direction`, `select()`, `setSelectionRange()`, `setRangeText()` (UTF-16 offsets); caret and highlight painting, click placement, Shift+arrows/Home/End, Ctrl+A, in top-level and live child documents.
 - Numeric, range and temporal inputs: step validation, `valueAsNumber`, `valueAsDate`, `stepUp()`/`stepDown()`. Range follows writing mode and direction, with click, drag and keys. Native pickers for date, month, week, time, datetime-local and color (including Display P3 and `alpha`; the preview is sRGB).
 - Select: native chooser (single and multiple), live `options`/`selectedOptions`, `add`/`remove`/indexed writes, rich option markup and `selectedcontent` parsing and mirroring.
@@ -282,7 +283,6 @@ The browser keeps each page's script engine and live document until navigation. 
 
 - Of pointer input, only `click` is raised: no `mousedown`, `mouseup`, mouse movement, `dblclick` or `contextmenu`.
 - `keydown`/`keyup` reach scripts only from a focused control, for keys that edit text or have a default action. There is no `keypress` or `code`, and `altKey`/`metaKey` are always false.
-- A user click toggles a checkbox only after its `click` handlers have run; `element.click()` does not toggle checkboxes or radios.
 - Enter in a `<textarea>` with `enterkeyhint="search"` or `type="search"` submits its form (deviation from HTML); Shift+Enter adds a line.
 - `alert()` writes to the console, `confirm()` always returns `true`, and `prompt()` returns an empty string; no dialog is shown.
 - Listener options `capture` and `once` work; `passive` and `signal` are ignored.

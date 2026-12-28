@@ -307,7 +307,9 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
         )).name(js_string!(format!("set {attribute}"))).length(1).build();
         super::define_accessor(&html_element_proto, attribute, getter.into(), Some(setter.into()), ctx)?;
     }
-    for (property, event) in [("onclick", "click"), ("onformdata", "formdata")] {
+    for (property, event) in [
+        ("onclick", "click"), ("oninput", "input"), ("onchange", "change"), ("onformdata", "formdata"),
+    ] {
         let get = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_copy_closure(
             move |this, _, ctx| {
                 let cap = super::element_cap(this, ctx)

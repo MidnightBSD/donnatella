@@ -690,7 +690,7 @@ fn radio_list_value(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResul
     let cap = data.cap.resolved();
     let doc = cap.host.doc.borrow();
     let value = data.kind.members(&doc, cap.node).into_iter()
-        .find(|&node| doc.is_input_type(node, "radio") && doc.has_attribute(node, "checked"))
+        .find(|&node| doc.is_input_type(node, "radio") && doc.input_checked(node))
         .map(|node| doc.get_attribute(node, "value").unwrap_or("on"))
         .unwrap_or("");
     Ok(JsString::from(value).into())

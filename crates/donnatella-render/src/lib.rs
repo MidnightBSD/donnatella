@@ -735,7 +735,8 @@ fn paint_form_control(
     }
 
     match appearance.kind {
-        ControlKind::Checkbox { checked } | ControlKind::Radio { checked } => {
+        ControlKind::Checkbox { checked, .. } | ControlKind::Radio { checked } => {
+            let indeterminate = matches!(appearance.kind, ControlKind::Checkbox { indeterminate: true, .. });
             let radio = matches!(appearance.kind, ControlKind::Radio { .. });
             let size = w.min(h);
             let left = x + (w - size) / 2.0;
@@ -748,13 +749,13 @@ fn paint_form_control(
             } else {
                 cr.rectangle(left + 0.5, top + 0.5, (size - 1.0).max(0.0), (size - 1.0).max(0.0));
             }
-            if checked && !radio {
+            if (checked || indeterminate) && !radio {
                 cr.set_source_rgb(accent.0, accent.1, accent.2);
             } else {
                 cr.set_source_rgb(surface, surface, surface);
             }
             cr.fill_preserve().unwrap();
-            if focused || checked {
+            if focused || checked || indeterminate {
                 cr.set_source_rgb(accent.0, accent.1, accent.2);
             } else {
                 cr.set_source_rgb(0.46, 0.46, 0.46);
@@ -764,6 +765,12 @@ fn paint_form_control(
             if checked && radio {
                 cr.arc(center_x, center_y, radius * 0.46, 0.0, std::f64::consts::TAU);
                 cr.fill().unwrap();
+            } else if indeterminate {
+                cr.set_source_rgb(1.0, 1.0, 1.0);
+                cr.set_line_width((size * 0.14).max(1.0));
+                cr.move_to(left + size * 0.23, center_y);
+                cr.line_to(left + size * 0.77, center_y);
+                cr.stroke().unwrap();
             } else if checked {
                 cr.set_source_rgb(1.0, 1.0, 1.0);
                 cr.set_line_width((size * 0.14).max(1.0));

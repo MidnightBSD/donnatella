@@ -16,6 +16,7 @@ use super::{
 pub(crate) struct RelatedEvent {
     pub(crate) related: GcRefCell<JsValue>,
     modifiers: u16,
+    pub(crate) mouse: bool,
 }
 
 #[derive(Trace, Finalize, JsData)]
@@ -27,7 +28,7 @@ pub(crate) fn fire_focus_event(
     let proto = ctx.realm().host_defined().get::<FocusPrototype>().expect("FocusEvent prototype").0.clone();
     let related = related.filter(|&node| host.doc.borrow().is_live_node(node))
         .map(|node| events::target_object(ctx, host, node)).transpose()?.unwrap_or_else(JsValue::null);
-    let event = JsObject::from_proto_and_data(proto, RelatedEvent { related: GcRefCell::new(related), modifiers: 0 });
+    let event = JsObject::from_proto_and_data(proto, RelatedEvent { related: GcRefCell::new(related), modifiers: 0, mouse: false });
     let bubbles = matches!(kind, "focusin" | "focusout");
     initialize_event(&event, ctx, host, kind, (bubbles, false, true), true)?;
     event.define_property_or_throw(js_string!("detail"),
@@ -183,7 +184,7 @@ fn construct(
         }
     }
     let proto = constructor.get(js_string!("prototype"), ctx)?.as_object().unwrap_or_else(|| default_proto.clone());
-    let event = JsObject::from_proto_and_data(proto, RelatedEvent { related: GcRefCell::new(related), modifiers });
+    let event = JsObject::from_proto_and_data(proto, RelatedEvent { related: GcRefCell::new(related), modifiers, mouse: matches!(interface, Interface::Mouse | Interface::Wheel) });
     initialize_event(&event, ctx, &cap.host, &ty, base, false)?;
     for (key, value) in fields.into_iter().chain([("detail", detail.into()), ("view", view)]) {
         event.define_property_or_throw(js_string!(key),

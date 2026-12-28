@@ -243,7 +243,7 @@ impl Document {
         if self.is_input_type(control, "radio") {
             let mut required = false;
             for radio in self.radio_group(control) {
-                if self.has_attribute(radio, "checked") {
+                if self.input_checked(radio) {
                     return false;
                 }
                 required |= self.has_attribute(radio, "required");
@@ -263,7 +263,7 @@ impl Document {
             }
             Some("textarea") => !self.has_attribute(control, "readonly") && !self.form_control_disabled(control)
                 && self.textarea_value(control).is_empty(),
-            Some("input") if self.is_input_type(control, "checkbox") => !self.has_attribute(control, "checked"),
+            Some("input") if self.is_input_type(control, "checkbox") => !self.input_checked(control),
             Some("input") if self.is_input_type(control, "file") => self.selected_files(control).is_empty(),
             Some("input") => {
                 let kind = self.get_attribute(control, "type").unwrap_or_default().to_ascii_lowercase();

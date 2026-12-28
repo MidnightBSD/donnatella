@@ -1246,7 +1246,7 @@ pub enum ControlKind {
     ImageButtonFallback,
     /// A single-line text field, `size` characters wide.
     Field { size: u32 },
-    Checkbox { checked: bool },
+    Checkbox { checked: bool, indeterminate: bool },
     Radio { checked: bool },
     Range,
     ColorWell,
@@ -3378,9 +3378,9 @@ fn apply_control_appearance(doc: &Document, node: NodeId, name: &str, b: &mut Bo
             let text = doc.text_control_value(node);
             let value = numeric.as_deref().or(text.as_deref())
                 .or_else(|| doc.get_attribute(node, "value")).unwrap_or("");
-            let checked = doc.has_attribute(node, "checked");
+            let checked = doc.input_checked(node);
             match doc.get_attribute(node, "type").unwrap_or("").to_ascii_lowercase().as_str() {
-                "checkbox" => (ControlKind::Checkbox { checked }, String::new()),
+                "checkbox" => (ControlKind::Checkbox { checked, indeterminate: doc.input_indeterminate(node) }, String::new()),
                 "radio" => (ControlKind::Radio { checked }, String::new()),
                 "range" => (ControlKind::Range, String::new()),
                 "color" => (ControlKind::ColorWell, String::new()),

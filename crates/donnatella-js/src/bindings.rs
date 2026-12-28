@@ -924,7 +924,11 @@ fn build_element_object(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsObject> {
         if is_input || is_textarea {
             accessor("readOnly", el_get_read_only, Some(el_set_read_only))?;
         }
-        accessor("checked", el_get_checked, Some(el_set_checked))?;
+        if is_input {
+            accessor("checked", el_get_checked, Some(el_set_checked))?;
+            accessor("defaultChecked", el_get_default_checked, Some(el_set_default_checked))?;
+            accessor("indeterminate", el_get_indeterminate, Some(el_set_indeterminate))?;
+        }
         accessor("oncommand", command_event::get_handler, Some(command_event::set_handler))?;
         if is_dialog {
             accessor("onclose", el_get_dialog_close, Some(el_set_dialog_close))?;
@@ -2020,12 +2024,37 @@ fn el_set_value(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) 
 
 fn el_get_checked(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
     let doc = cap.host.doc.borrow();
-    Ok(JsValue::from(doc.has_attribute(cap.node, "checked")))
+    Ok(doc.input_checked(cap.node).into())
 }
 
 fn el_set_checked(_t: &JsValue, args: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
     let v = args.get(0).map(|x| x.to_boolean()).unwrap_or(false);
     cap.host.doc.borrow_mut().set_input_checked(cap.node, v);
+    cap.host.mark_dirty();
+    Ok(JsValue::undefined())
+}
+
+fn el_get_default_checked(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
+    Ok(cap.host.doc.borrow().content_attribute(cap.node, "checked").is_some().into())
+}
+
+fn el_set_default_checked(_t: &JsValue, args: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
+    let mut doc = cap.host.doc.borrow_mut();
+    if args.first().is_some_and(JsValue::to_boolean) {
+        doc.set_attribute(cap.node, "checked", "");
+    } else {
+        doc.remove_attribute(cap.node, "checked");
+    }
+    cap.host.mark_dirty();
+    Ok(JsValue::undefined())
+}
+
+fn el_get_indeterminate(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
+    Ok(cap.host.doc.borrow().input_indeterminate(cap.node).into())
+}
+
+fn el_set_indeterminate(_t: &JsValue, args: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
+    cap.host.doc.borrow_mut().set_input_indeterminate(cap.node, args.first().is_some_and(JsValue::to_boolean));
     cap.host.mark_dirty();
     Ok(JsValue::undefined())
 }

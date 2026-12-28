@@ -95,6 +95,7 @@ pub struct Document {
     pub(crate) open_popovers: Vec<crate::popover::OpenPopover>,
     pub(crate) textarea_values: BTreeMap<NodeId, crate::forms::TextareaValue>,
     pub(crate) text_selections: BTreeMap<NodeId, crate::text_selection::TextSelection>,
+    pub(crate) input_check_states: BTreeMap<NodeId, crate::forms::InputCheckState>,
     pub(crate) live_input_values: BTreeMap<NodeId, String>,
     pub(crate) user_edited_text_controls: BTreeSet<NodeId>,
     pub(crate) option_states: BTreeMap<NodeId, crate::selection::OptionState>,
@@ -221,6 +222,7 @@ impl Document {
             open_popovers: Vec::new(),
             textarea_values: BTreeMap::new(),
             text_selections: BTreeMap::new(),
+            input_check_states: BTreeMap::new(),
             live_input_values: BTreeMap::new(),
             user_edited_text_controls: BTreeSet::new(),
             option_states: BTreeMap::new(),
@@ -1059,6 +1061,9 @@ impl Document {
         if let Some(value) = self.clone_textarea_value(id, deep) {
             self.textarea_values.insert(nid, value);
         }
+        if let Some(state) = self.input_check_states.get(&id).copied() {
+            self.input_check_states.insert(nid, state);
+        }
         if let Some(value) = self.live_input_values.get(&id).cloned() {
             self.live_input_values.insert(nid, value);
         }
@@ -1106,6 +1111,9 @@ impl Document {
         }
         if let Some(value) = source.clone_textarea_value(id, deep) {
             self.textarea_values.insert(copy, value);
+        }
+        if let Some(state) = source.input_check_states.get(&id).copied() {
+            self.input_check_states.insert(copy, state);
         }
         if let Some(value) = source.live_input_values.get(&id).cloned() {
             self.live_input_values.insert(copy, value);
@@ -1295,6 +1303,7 @@ impl Document {
             }
             if let Some(value) = source.textarea_values.remove(&id) { self.textarea_values.insert(mapped, value); }
             if let Some(selection) = source.text_selections.remove(&id) { self.text_selections.insert(mapped, selection); }
+            if let Some(state) = source.input_check_states.remove(&id) { self.input_check_states.insert(mapped, state); }
             if let Some(value) = source.live_input_values.remove(&id) { self.live_input_values.insert(mapped, value); }
             if source.user_edited_text_controls.remove(&id) { self.user_edited_text_controls.insert(mapped); }
             if let Some(state) = source.option_states.remove(&id) { self.option_states.insert(mapped, state); }
@@ -1540,6 +1549,9 @@ impl Document {
             self.enforce_details_group(id, false);
         }
         if self.is_html_element(id, "input") {
+            if name_lc != "checked" || !replaced {
+                self.input_check_attribute_changed(id, name_lc);
+            }
             match name_lc {
                 "type" => self.input_type_selection_changed(id),
                 "value" => self.clamp_text_selection(id),
@@ -1646,6 +1658,9 @@ impl Document {
                     self.prune_past_form_names();
                 }
                 if self.is_html_element(id, "input") {
+                    if removed.namespace.is_none() {
+                        self.input_check_attribute_changed(id, &removed.name);
+                    }
                     match name_lc.as_str() {
                         "type" => self.input_type_selection_changed(id),
                         "value" => self.clamp_text_selection(id),
