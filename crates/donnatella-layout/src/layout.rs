@@ -102,8 +102,11 @@ pub trait FontMetrics {
             total - width
         } else { width }
     }
+    /// Whether text contains a right-to-left letter, mark, or Arabic number.
+    fn text_has_rtl(&self, _text: &str) -> bool { false }
+
     /// Resolve logical UTF-8 byte ranges to Unicode bidi embedding levels.
-    /// Backends without a bidi resolver return None.
+    /// Ranges must be in logical byte order. Backends without a resolver return None.
     fn bidi_levels(&self, _text: &str, _base: crate::box_tree::Direction) -> Option<Vec<(usize, usize, u8)>> { None }
     /// Measure a resolved directional run using the same shaping as painting.
     fn text_width_bidi_level(&self, text: &str, font: &FontSpec, letter: f64, word: f64, _level: u8) -> f64 {
@@ -6371,7 +6374,7 @@ fn reorder_overrides(items: &mut [(InlineItem, f64)], depth: usize, parent: crat
     }
 }
 
-/// Resolve a paragraph containing isolation or explicit bidi controls with the
+/// Resolve right-to-left text, isolation and explicit bidi controls with the
 /// shaping backend's Unicode bidi engine.
 /// Directional controls are temporary: the resulting fragments retain their
 /// logical text and originating element for shaping and hit testing.
@@ -6381,26 +6384,23 @@ fn resolve_bidi_paragraph(
     base: crate::box_tree::Direction,
     force: bool,
 ) -> bool {
-    use crate::box_tree::{BidiScope, BidiScopeKind};
-    if !force && !original.iter().any(|item| {
+    use crate::box_tree::{BidiScope, BidiScopeKind, Direction};
+    if !force && base != Direction::Rtl && !original.iter().any(|item| {
         item.bidi_scopes
             .iter()
             .any(|scope| scope.kind == BidiScopeKind::Isolate)
             || item.text.as_ref().is_some_and(|text| {
-                text.chars()
-                    .any(|ch| matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+                !text.is_ascii() && (l.metrics.text_has_rtl(text) || text.chars()
+                    .any(|ch| matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')))
             })
     }) {
         return false;
     }
-    let mut items: Vec<(InlineItem, f64)> = std::mem::take(original)
-        .into_iter()
-        .map(|item| (item, 0.0))
-        .collect();
+    let items = std::mem::take(original);
     let mut input = String::new();
     let mut ranges = Vec::with_capacity(items.len());
     let mut open: Vec<BidiScope> = Vec::new();
-    for (item, _) in items.iter() {
+    for item in &items {
         let common = open
             .iter()
             .zip(&item.bidi_scopes)
@@ -6442,53 +6442,59 @@ fn resolve_bidi_paragraph(
         });
     }
     let Some(levels) = l.metrics.bidi_levels(&input, base) else {
-        *original = items.into_iter().map(|(item, _)| item).collect();
+        *original = items;
         return false;
     };
+    // The resolver supplies logical ranges in order. Start each search at
+    // the first overlapping range so many styled runs don't cause a full
+    // paragraph scan per item.
+    let overlapping = |start, end| levels[levels.partition_point(|&(_, b, _)| b <= start)..]
+        .iter()
+        .take_while(move |&&(a, _, _)| a < end);
+    let level_at = |position| overlapping(position, position + 1)
+        .next()
+        .map_or(0, |entry| entry.2);
     // Validate backend byte ranges before splitting any original text.
     for &(start, end) in &ranges {
         let mut cursor = start;
-        for &(a, b, _) in &levels {
+        for &(a, b, _) in overlapping(start, end) {
             let a = a.max(start);
             let b = b.min(end);
             if a >= b {
                 continue;
             }
             if a != cursor || !input.is_char_boundary(a) || !input.is_char_boundary(b) {
-                *original = items.into_iter().map(|(item, _)| item).collect();
+                *original = items;
                 return false;
             }
             cursor = b;
         }
         if cursor != end {
-            *original = items.into_iter().map(|(item, _)| item).collect();
+            *original = items;
             return false;
         }
     }
-    let mut resolved: Vec<(InlineItem, f64, u8, bool)> = Vec::new();
-    let ghost_template = items.first().map(|entry| entry.0.text_piece(String::new()));
+    let mut resolved = Vec::new();
+    let ghost_template = items.first().map(|item| item.text_piece(String::new()));
     let mut cursor = 0;
-    for ((item, original_width), (start, end)) in std::mem::take(&mut items).into_iter().zip(ranges)
+    for (item, (start, end)) in items.into_iter().zip(ranges)
     {
         // Isolate initiators and PDI participate in L2 even though they paint
         // no glyph. Retain zero-width entries until after visual reordering.
         for (offset, ch) in input[cursor..start].char_indices() {
             if matches!(ch, '\u{2066}' | '\u{2067}' | '\u{2069}') {
                 let pos = cursor + offset;
-                let level = levels
-                    .iter()
-                    .find(|&&(a, b, _)| a <= pos && pos < b)
-                    .map_or(0, |entry| entry.2);
+                let level = level_at(pos);
                 let mut ghost = item.text_piece(String::new());
                 ghost.bidi_ghost = true;
                 ghost.resolved_bidi_level = Some(level);
-                resolved.push((ghost, 0.0, level, true));
+                resolved.push(ghost);
             }
         }
         cursor = end;
         if let Some(text) = item.text.as_ref() {
             let mut chunks: Vec<(usize, usize, u8)> = Vec::new();
-            for &(a, b, level) in &levels {
+            for &(a, b, level) in overlapping(start, end) {
                 let a = a.max(start);
                 let b = b.min(end);
                 if a >= b {
@@ -6504,7 +6510,7 @@ fn resolve_bidi_paragraph(
                 }
             }
             if chunks.is_empty() {
-                resolved.push((item, original_width, 0, false));
+                resolved.push(item);
                 continue;
             }
             for (a, b, level) in chunks {
@@ -6521,8 +6527,7 @@ fn resolve_bidi_paragraph(
                         // normal resolved directional runs.
                         piece.bidi_overrides.clear();
                         piece.resolved_bidi_level = Some(level);
-                        let width = piece.width(l);
-                        resolved.push((piece, width, level, false));
+                        resolved.push(piece);
                     }
                     // X9 removes embedding/override controls. Isolate
                     // controls participate in L1/L2 but paint no glyph.
@@ -6530,7 +6535,7 @@ fn resolve_bidi_paragraph(
                         let mut ghost = item.text_piece(String::new());
                         ghost.bidi_ghost = true;
                         ghost.resolved_bidi_level = Some(level);
-                        resolved.push((ghost, 0.0, level, true));
+                        resolved.push(ghost);
                     }
                     segment_start = offset + ch.len_utf8();
                 }
@@ -6538,38 +6543,31 @@ fn resolve_bidi_paragraph(
                     let mut piece = item.text_piece(fragment[segment_start..].to_owned());
                     piece.bidi_overrides.clear();
                     piece.resolved_bidi_level = Some(level);
-                    let width = piece.width(l);
-                    resolved.push((piece, width, level, false));
+                    resolved.push(piece);
                 }
             }
         } else {
-            let level = levels
-                .iter()
-                .find(|&&(a, b, _)| a <= start && start < b)
-                .map_or(0, |entry| entry.2);
+            let level = level_at(start);
             let mut item = item;
             item.resolved_bidi_level = Some(level);
-            resolved.push((item, original_width, level, false));
+            resolved.push(item);
         }
     }
     if let Some(template) = ghost_template {
         for (offset, ch) in input[cursor..].char_indices() {
             if matches!(ch, '\u{2066}' | '\u{2067}' | '\u{2069}') {
                 let pos = cursor + offset;
-                let level = levels
-                    .iter()
-                    .find(|&&(a, b, _)| a <= pos && pos < b)
-                    .map_or(0, |entry| entry.2);
+                let level = level_at(pos);
                 let mut ghost = template.text_piece(String::new());
                 ghost.bidi_ghost = true;
                 ghost.resolved_bidi_level = Some(level);
-                resolved.push((ghost, 0.0, level, true));
+                resolved.push(ghost);
             }
         }
     }
     // Keep the resolved levels in logical order. Line breaking uses these
     // same levels, and each line performs L1/L2 after it is broken.
-    *original = resolved.into_iter().map(|(item, _, _, _)| item).collect();
+    *original = resolved;
     true
 }
 

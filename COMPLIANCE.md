@@ -391,7 +391,7 @@ Supported: `text-indent` (first line), `letter-spacing`, `word-spacing`, `text-t
 
 - The bidi algorithm is not run over every paragraph (see below).
 - HTML `dir` (`ltr`, `rtl`, `auto`), implicit auto direction on `bdi`, first-strong detection, `:dir()` and the `dir` IDL attribute.
-- Paragraphs with `bdi` or Unicode embedding/override/isolate controls are reordered by Pango's bidi itemizer. Isolation is partial: line-end reset covers only ASCII whitespace and isolate controls, and other paragraphs use an older path.
+- Pango resolves paragraph bidi order for right-to-left text, RTL paragraph bases, `bdi`, and Unicode directional controls. This positions generated `q` marks correctly across styled runs in the Arabic, Farsi, and Hebrew WPT references. Line-end reset still covers only ASCII whitespace and isolate controls.
 - Shadow-tree directionality is not implemented.
 
 #### Ruby

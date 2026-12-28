@@ -861,6 +861,34 @@ fn bdi_isolation_resolves_styled_rtl_fragments_without_losing_elements() {
 }
 
 #[test]
+fn quotation_marks_and_nested_text_follow_paragraph_bidi_order() {
+    use donnatella_layout::{BoxKind, BoxNode, build_and_layout};
+
+    fn collect<'a>(node: &'a BoxNode, runs: &mut Vec<&'a BoxNode>) {
+        if node.kind == BoxKind::TextRun && !node.text.trim().is_empty() {
+            runs.push(node);
+        }
+        for child in &node.children {
+            collect(child, runs);
+        }
+    }
+
+    for (markup, expected) in [
+        ("<p dir=rtl lang=ar><q>أ <b>ب</b> ج</q></p>", vec!["“", "ج", "ب", "أ", "”"]),
+        ("<p lang=en>Left <q>א <b>ב</b></q> right</p>", vec!["Left", "“", "ב", "א", "”", "right"]),
+    ] {
+        let doc = donnatella_html::parse(markup);
+        let tree = build_and_layout(&doc, "", 600.0, &PangoMetrics::new());
+        let mut runs = Vec::new();
+        collect(&tree.root, &mut runs);
+        runs.sort_by(|a, b| a.x.total_cmp(&b.x));
+        assert_eq!(runs.iter().map(|run| run.text.as_str()).collect::<Vec<_>>(), expected);
+        let bold_text = doc.children(doc.get_elements_by_tag_name("b")[0])[0];
+        assert!(runs.iter().any(|run| run.element == Some(bold_text)));
+    }
+}
+
+#[test]
 fn nested_bdi_visual_order_matches_pango_paragraph() {
     use donnatella_layout::{build_and_layout, BoxKind, BoxNode};
     fn collect<'a>(node: &'a BoxNode, out: &mut Vec<&'a BoxNode>) {
@@ -943,10 +971,10 @@ fn block_bdi_uses_its_direction_for_styled_child_runs() {
 #[test]
 fn simple_bdi_isolation_paints_the_expected_visual_order() {
     let (_, isolated) = render("bdi-isolated", "<p>left <bdi dir=rtl>א <span>ב</span></bdi> right</p>", "", 600.0);
-    let (_, expected) = render("bdi-reference", "<p>left ב א right</p>", "", 600.0);
+    let (_, expected) = render("bdi-reference", "<p>left <bdo dir=ltr>ב א</bdo> right</p>", "", 600.0);
     let mut actual = load(&isolated);
     let mut reference = load(&expected);
-    assert_eq!(actual.data().unwrap().as_ref(), reference.data().unwrap().as_ref());
+    assert!(actual.data().unwrap().as_ref() == reference.data().unwrap().as_ref());
 }
 
 #[test]

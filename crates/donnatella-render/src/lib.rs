@@ -183,6 +183,13 @@ pub fn font_description(font: &FontSpec) -> FontDescription {
 }
 
 impl FontMetrics for PangoMetrics {
+    #[allow(deprecated)]
+    fn text_has_rtl(&self, text: &str) -> bool {
+        use pango::BidiType;
+        text.chars().any(|ch| !ch.is_ascii()
+            && matches!(BidiType::for_unichar(ch), BidiType::R | BidiType::Al | BidiType::An))
+    }
+
     fn bidi_levels(&self, text: &str, base: donnatella_layout::box_tree::Direction) -> Option<Vec<(usize, usize, u8)>> {
         if text.is_empty() || text.len() > i32::MAX as usize { return None; }
         let direction = match base {
