@@ -3920,6 +3920,53 @@ fn access_keys_use_trusted_activation_for_labels_forms_and_links() {
 }
 
 #[test]
+fn document_anchors_and_embeds_are_live_html_collections() {
+    let mut engine = engine_with(r#"
+        <a id=empty name=""></a><a id=pending></a>
+        <svg><a name=foreign></a></svg>
+        <template><a name=template></a><embed></template>
+        <object></object><embed name=viewer>
+        <div id=shadow></div>
+    "#);
+    engine.eval(r#"
+        const check = (condition, message) => { if (!condition) throw Error(message); };
+        const byId = id => document.getElementById(id);
+        const anchors = document.anchors, embeds = document.plugins;
+        check(anchors instanceof HTMLCollection && embeds instanceof HTMLCollection, "interfaces");
+        check(anchors === document.anchors && embeds === document.embeds && embeds === document.plugins,
+              "same objects");
+        const shadow = byId("shadow").attachShadow({mode: "open"});
+        shadow.innerHTML = "<a name=shadow></a><embed>";
+        const foreign = document.createElementNS("urn:example", "embed");
+        document.body.appendChild(foreign);
+        check(anchors.length === 1 && anchors[0] === byId("empty") && anchors.namedItem("") === null,
+              "empty names are members, with only HTML document descendants included");
+        check(embeds.length === 1 && embeds.namedItem("viewer") === embeds[0], "embed members");
+
+        const pending = byId("pending");
+        pending.setAttributeNS("urn:example", "x:name", "foreign");
+        check(anchors.length === 1, "qualified name does not count");
+        pending.setAttribute("name", "updated");
+        document.body.insertBefore(pending, byId("empty"));
+        check(anchors.length === 2 && anchors[0] === pending && anchors.namedItem("updated") === pending,
+              "attribute and tree order update");
+        check(anchors.namedItem("foreign") === null && Reflect.ownKeys(anchors).includes("updated") &&
+              !Reflect.ownKeys(anchors).includes("foreign"), "named properties use unqualified attributes");
+        pending.removeAttribute("name");
+        check(anchors.length === 1 && anchors.namedItem("updated") === null, "attribute removal");
+
+        const detached = document.implementation.createHTMLDocument();
+        const detachedEmbeds = detached.plugins;
+        const viewer = embeds[0];
+        detached.body.appendChild(detached.adoptNode(viewer));
+        check(embeds.length === 0 && detachedEmbeds === detached.embeds && detachedEmbeds !== embeds
+              && detachedEmbeds.length === 1 && detachedEmbeds[0] === viewer, "adoption between documents");
+        viewer.remove();
+        check(detachedEmbeds.length === 0, "removal updates the aliased collection");
+    "#).unwrap();
+}
+
+#[test]
 fn document_applets_is_an_empty_html_collection_per_document() {
     let mut engine = engine_with("<applet id=old></applet><object type=application/x-java-applet></object>");
     engine.eval(r#"

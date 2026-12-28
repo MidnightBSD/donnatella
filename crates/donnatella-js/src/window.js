@@ -491,10 +491,6 @@
   getter(document, 'children', elements);
   getter(document, 'firstElementChild', () => elements()[0] || null);
   getter(document, 'lastElementChild', () => elements().pop() || null);
-  const all = (selector) => Array.from(document.querySelectorAll(selector));
-  getter(document, 'anchors', () => all('a[name]'));
-  getter(document, 'embeds', () => all('embed'));
-  getter(document, 'plugins', () => all('embed'));
 
   const reflect = (property, element, attribute) => getter(document, property,
     () => (element() && element().getAttribute(attribute)) || '',

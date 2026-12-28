@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use crate::DomHost;
 use super::metadata::{self, Interface};
-use super::{arg_string, element_obj, node_to_js, ElCap, ElementCapture, ElementData, ElementGetter, JsResult2};
+use super::{arg_string, element_obj, node_to_js, DocumentData, ElCap, ElementCapture, ElementData, ElementGetter, JsResult2};
 use boa_engine::gc::{Finalize, Trace};
 use boa_engine::object::{builtins::{JsArray, JsProxy, JsWeakMap}, FunctionObjectBuilder, JsObject};
 use boa_engine::property::{PropertyDescriptor, PropertyKey};
@@ -215,7 +215,7 @@ pub(super) fn install_select_collections(object: &JsObject, cap: &ElCap, ctx: &m
 
 #[derive(Clone)]
 enum Collection {
-    Empty,
+    Document(DocumentCollection),
     TableRows,
     SectionRows,
     Cells,
@@ -246,6 +246,13 @@ enum CollectionProperty {
     RadioList(Collection),
 }
 
+#[derive(Clone, Copy)]
+enum DocumentCollection {
+    Anchors,
+    Applets,
+    Embeds,
+}
+
 pub(super) fn descendant_elements(doc: &Document, root: NodeId) -> Vec<NodeId> {
     let mut result = Vec::new();
     let mut pending: Vec<_> = doc.children(root).iter().rev().copied().collect();
@@ -266,7 +273,8 @@ impl Collection {
     /// Whether the members depend on nothing but the tree and its attributes,
     /// so they can be kept until the document's tree version moves.
     fn cacheable(&self) -> bool {
-        matches!(self, Self::ChildNodes | Self::Children | Self::TagName(_) | Self::Classes(_) | Self::QualifiedTag { .. })
+        matches!(self, Self::ChildNodes | Self::Children | Self::TagName(_) | Self::Classes(_)
+            | Self::QualifiedTag { .. } | Self::Document(_))
     }
 
     fn writable_indices(&self) -> bool {
@@ -274,8 +282,16 @@ impl Collection {
     }
 
     fn members(&self, doc: &Document, root: NodeId) -> Vec<NodeId> {
-        if matches!(self, Self::Empty) {
-            return Vec::new();
+        if let Self::Document(collection) = self {
+            let tag = match collection {
+                DocumentCollection::Anchors => "a",
+                DocumentCollection::Embeds => "embed",
+                DocumentCollection::Applets => return Vec::new(),
+            };
+            return descendant_elements(doc, root).into_iter().filter(|&node| {
+                doc.is_html_element(node, tag) && (!matches!(collection, DocumentCollection::Anchors)
+                    || doc.content_attribute(node, "name").is_some())
+            }).collect();
         }
         if matches!(self, Self::ChildNodes) {
             return doc.children(root).to_vec();
@@ -398,9 +414,18 @@ pub(super) fn window_named_collection(
     })
 }
 
+fn collection_names(doc: &Document, node: NodeId) -> [Option<&str>; 2] {
+    let id = doc.content_attribute(node, "id");
+    let name = if doc.element_namespace(node) == Some(&Namespace::Html) {
+        doc.content_attribute(node, "name")
+    } else {
+        None
+    };
+    [id, name]
+}
+
 fn collection_name_matches(doc: &Document, node: NodeId, name: &str) -> bool {
-    doc.get_attribute(node, "id") == Some(name)
-        || (doc.element_namespace(node) == Some(&Namespace::Html) && doc.get_attribute(node, "name") == Some(name))
+    collection_names(doc, node).contains(&Some(name))
 }
 
 #[derive(Clone, Trace, Finalize, JsData)]
@@ -810,9 +835,25 @@ pub(super) fn document_forms(host: &std::rc::Rc<crate::DomHost>, ctx: &mut Conte
     associated_collection(&document, &cap, "forms", Collection::Forms, ctx)
 }
 
-pub(super) fn document_applets(document: &JsObject, host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsValue> {
-    let cap = ElCap::new(host.clone(), DOCUMENT_NODE);
-    associated_collection(document, &cap, "applets", Collection::Empty, ctx)
+pub(super) fn install_document_collections(prototype: &JsObject, ctx: &mut Context) -> JsResult2<()> {
+    for (name, cache_key, collection) in [
+        ("anchors", "anchors", DocumentCollection::Anchors),
+        ("applets", "applets", DocumentCollection::Applets),
+        ("embeds", "embeds", DocumentCollection::Embeds),
+        ("plugins", "embeds", DocumentCollection::Embeds),
+    ] {
+        let get = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_copy_closure(
+            move |this, _, ctx| {
+                let invalid = || JsNativeError::typ().with_message("Invalid Document receiver");
+                let document = this.as_object().ok_or_else(invalid)?;
+                let data = document.downcast_ref::<DocumentData>().ok_or_else(invalid)?;
+                let cap = ElCap::new(data.cap.host.clone(), DOCUMENT_NODE);
+                associated_collection(&document, &cap, cache_key, Collection::Document(collection), ctx)
+            },
+        )).name(js_string!(format!("get {name}"))).build();
+        super::define_accessor(prototype, name, get.into(), None, ctx)?;
+    }
+    Ok(())
 }
 
 pub(super) fn form_elements(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
@@ -1021,16 +1062,14 @@ fn collection_own_keys(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRe
     let names = if matches!(data.kind, Collection::FormElement) {
         let past = doc.past_form_names(cap.node);
         doc.associated_form_elements(cap.node).filter(|&node| !doc.is_input_type(node, "image"))
-            .flat_map(|node| [doc.get_attribute(node, "id"), doc.get_attribute(node, "name")].into_iter().flatten()
+            .flat_map(|node| collection_names(&doc, node).into_iter().flatten()
                 .chain(past.iter().filter(move |(_, element)| *element == node).map(|(name, _)| name.as_str())))
             .map(str::to_owned).collect::<Vec<_>>()
     } else if data.kind.is_node_list() || matches!(data.kind, Collection::SelectElement) {
         Vec::new()
     } else {
-        members.iter().flat_map(|&node| [
-            doc.get_attribute(node, "id"),
-            (doc.element_namespace(node) == Some(&Namespace::Html)).then(|| doc.get_attribute(node, "name")).flatten(),
-        ].into_iter().flatten()).map(str::to_owned).collect()
+        members.iter().flat_map(|&node| collection_names(&doc, node).into_iter().flatten())
+            .map(str::to_owned).collect()
     };
     drop(doc);
     let mut seen = std::collections::HashSet::new();

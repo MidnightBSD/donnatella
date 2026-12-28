@@ -4,7 +4,7 @@ use boa_engine::builtins::object::OrdinaryObject;
 use donnatella_dom::{Document, Namespace, DOCUMENT_NODE};
 
 use super::{
-    Attribute, Cap, Context, DocumentData, Finalize, FunctionObjectBuilder, JsData, JsNativeError, JsObject,
+    Attribute, Cap, Context, Finalize, FunctionObjectBuilder, JsData, JsNativeError, JsObject,
     JsResult2, JsValue, NativeFunction, PropertyDescriptor, Trace, document_object,
     install_event_constructor, js_string,
 };
@@ -47,15 +47,7 @@ pub(super) fn install(cap: &Cap, document: &JsObject, ctx: &mut Context) -> JsRe
         },
     )).name(js_string!("Document")).constructor(true).build();
     install_event_constructor("Document", &prototype, &constructor, ctx)?;
-    let applets = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(
-        |this, _, ctx| {
-            let invalid = || JsNativeError::typ().with_message("Invalid Document receiver");
-            let document = this.as_object().ok_or_else(invalid)?;
-            let data = document.downcast_ref::<DocumentData>().ok_or_else(invalid)?;
-            super::table::document_applets(&document, &data.cap.host, ctx)
-        },
-    )).name(js_string!("get applets")).build();
-    super::define_accessor(&prototype, "applets", applets.into(), None, ctx)?;
+    super::table::install_document_collections(&prototype, ctx)?;
     ctx.register_global_property(js_string!("HTMLDocument"), constructor.clone(),
         Attribute::WRITABLE | Attribute::CONFIGURABLE)?;
     let xml_proto = JsObject::from_proto_and_data(prototype.clone(), OrdinaryObject);
