@@ -20,7 +20,10 @@ import subprocess
 import sys
 import threading
 
-REPORT = b"""add_completion_callback(function (tests, status) {
+# a test that never finishes is given up after 40% of testharness's own limit,
+# so that the subtests that did run are still reported
+REPORT = b"""setup({timeout_multiplier: 0.4});
+add_completion_callback(function (tests, status) {
   var pass = 0, fail = [];
   for (var t of tests) {
     if (t.status === 0) pass++;
@@ -31,8 +34,8 @@ REPORT = b"""add_completion_callback(function (tests, status) {
 });"""
 
 WRAPPED = (".any.js", ".window.js")
-TIMEOUT = 20
-LONG_TIMEOUT = 120  # tests that declare <meta name=timeout content=long>
+TIMEOUT = 8
+LONG_TIMEOUT = 90  # tests that declare <meta name=timeout content=long>
 
 
 def wrapper(script):
@@ -107,9 +110,7 @@ def run(dump, root, port, test):
     url = "http://127.0.0.1:%d/%s" % (port, test)
     limit = LONG_TIMEOUT if long else TIMEOUT
     try:
-        # long enough for testharness's own 10 s limit, so that a test that
-        # never finishes still reports the subtests that did
-        done = subprocess.run([dump, "--run-scripts", "--wait", "12000", "--fetch", url],
+        done = subprocess.run([dump, "--run-scripts", "--wait", str(int(limit * 1000)), "--fetch", url],
                               capture_output=True, timeout=limit + 12)
     except subprocess.TimeoutExpired:
         return test, None, "timeout", ""
@@ -136,13 +137,16 @@ def main():
     server.handle_error = lambda *args: None
     threading.Thread(target=server.serve_forever, daemon=True).start()
     found = [test for directory in sys.argv[4:] for test in tests(root, directory)]
-    with concurrent.futures.ThreadPoolExecutor(8) as pool:
-        results = list(pool.map(functools.partial(run, str(pathlib.Path(dump).resolve()), root,
-                                                  server.server_port), found))
-    with open(out, "w") as report:
-        for test, score, status, failures in results:
+    results = []
+    # written as they arrive, so an interrupted run still says something
+    with concurrent.futures.ThreadPoolExecutor(8) as pool, open(out, "w") as report:
+        one = functools.partial(run, str(pathlib.Path(dump).resolve()), root, server.server_port)
+        for future in concurrent.futures.as_completed([pool.submit(one, test) for test in found]):
+            test, score, status, failures = future.result()
+            results.append((test, score, status, failures))
             shown = "-" if score is None else "%d/%d" % score
             report.write("%s\t%s\t%s\t%s\n" % (test, shown, status, failures))
+            report.flush()
     totals = {}
     for test, score, status, _ in results:
         parts = test.split("/")
