@@ -1480,6 +1480,9 @@ pub struct BoxNode {
     pub(crate) table_columns: Vec<TableColumnStyle>,
     /// Solid-color backgrounds beneath the cells of a laid-out table.
     pub table_cell_backgrounds: Vec<TableCellBackground>,
+    /// Painted table grid [x, y, width, height] relative to the wrapper box.
+    /// Captions are siblings of this grid inside the wrapper.
+    pub table_grid_rect: Option<[f64; 4]>,
     /// The table has already located this row's color under its origin cells.
     pub table_paints_row_color: bool,
     /// `<col>`/`<colgroup>` widths collected on a table box
@@ -1625,6 +1628,7 @@ impl BoxNode {
             table_block_align: None,
             table_columns: Vec::new(),
             table_cell_backgrounds: Vec::new(),
+            table_grid_rect: None,
             table_paints_row_color: false,
             col_widths: Vec::new(),
             css_border: false,

@@ -3538,6 +3538,7 @@ fn layout_table_f(
     cb: Cb,
 ) -> f64 {
     b.table_cell_backgrounds.clear();
+    b.table_grid_rect = None;
     b.collapsed_borders.clear();
     CollapsedGrid::restore(b);
     let props = b.props.clone();
@@ -3615,18 +3616,29 @@ fn layout_table_f(
             Some(width) if props.box_sizing == crate::box_tree::BoxSizing::BorderBox => width.max(edge_width),
             _ => specified.unwrap_or(0.0) + edge_width,
         };
-        let mut cursor_y = b.y + border[0] + padding[0];
-        let mut out: Vec<BoxNode> = Vec::new();
-        for cap in captions {
-            let mut cap = cap;
-            let h = layout_block_f(&mut cap, b.x, cursor_y, b.width, l, floats, cb);
-            cursor_y += h;
-            out.push(cap);
+        let has_captions = !captions.is_empty();
+        let mut cursor_y = b.y;
+        let mut top = Vec::new();
+        let mut bottom = Vec::new();
+        for mut cap in captions {
+            if cap.props.caption_side == CaptionSide::Bottom {
+                bottom.push(cap);
+            } else {
+                cursor_y += layout_block_f(&mut cap, b.x, cursor_y, b.width, l, floats, cb);
+                top.push(cap);
+            }
         }
-        b.children = out;
+        let grid_y = cursor_y;
         let edge_height = border[0] + border[2] + padding[0] + padding[2];
-        b.height = (cursor_y - b.y) + padding[2] + border[2]
-            + (table_min_height - edge_height).max(0.0);
+        let grid_height = edge_height + (table_min_height - edge_height).max(0.0);
+        cursor_y += grid_height;
+        for cap in &mut bottom {
+            cursor_y += layout_block_f(cap, b.x, cursor_y, b.width, l, floats, cb);
+        }
+        b.children = top;
+        b.children.extend(bottom);
+        b.height = cursor_y - b.y;
+        if has_captions { b.table_grid_rect = Some([0.0, grid_y - b.y, b.width, grid_height]); }
         return (b.y - y) + b.height + margin[2];
     }
 
@@ -4180,9 +4192,10 @@ fn layout_table_f(
     }
     let content_x = b.x + border[3] + padding[3] + column_tracks.leading_spacing();
     // captions are laid out at the final table width, top ones above the grid
+    let has_captions = !captions.is_empty();
     let mut cap_top: Vec<BoxNode> = Vec::new();
     let mut cap_bottom: Vec<BoxNode> = Vec::new();
-    let mut cursor_y = b.y + border[0] + padding[0];
+    let mut cursor_y = b.y;
     for cap in captions {
         let mut cap = cap;
         if cap.props.caption_side == CaptionSide::Bottom {
@@ -4193,7 +4206,8 @@ fn layout_table_f(
             cap_top.push(cap);
         }
     }
-    let content_y = cursor_y + row_tracks.leading_spacing();
+    let grid_y = cursor_y;
+    let content_y = grid_y + border[0] + padding[0] + row_tracks.leading_spacing();
     for r in 0..nrows {
         let row_y = content_y + row_tracks.offsets[r];
         for (i, cell) in rows[r].children.iter_mut().enumerate() {
@@ -4262,7 +4276,8 @@ fn layout_table_f(
         );
     }
     // bottom captions below the grid
-    let mut cap_end = content_y + row_tracks.end;
+    let grid_bottom = content_y + row_tracks.end + padding[2] + border[2];
+    let mut cap_end = grid_bottom;
     for cap in &mut cap_bottom {
         let h = layout_block_f(cap, b.x, cap_end, b.width, l, floats, cb);
         cap_end += h;
@@ -4273,7 +4288,8 @@ fn layout_table_f(
     b.children = cap_top;
     b.children.extend(rows);
     b.children.extend(cap_bottom);
-    b.height = (cap_end - b.y) + padding[2] + border[2];
+    b.height = cap_end - b.y;
+    if has_captions { b.table_grid_rect = Some([0.0, grid_y - b.y, b.width, grid_bottom - grid_y]); }
     (b.y - y) + b.height + margin[2]
 }
 

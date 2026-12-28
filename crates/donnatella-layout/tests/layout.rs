@@ -1351,6 +1351,37 @@ fn table_caption_top_and_bottom() {
 }
 
 #[test]
+fn table_caption_boxes_stay_outside_grid_decoration() {
+    for (markup, css) in [
+        ("<table id=t><caption id=c></caption><tr><td></td></tr></table>", "caption { margin-bottom:5px }"),
+        ("<table id=t><caption id=c></caption><tr><td></td></tr></table>", "caption { caption-side:bottom; margin-top:5px }"),
+        ("<table id=t><caption id=c></caption></table>", "caption { caption-side:bottom; margin-top:5px }"),
+        ("<table id=t><caption id=c></caption><tr><td></td></tr></table>", "table { display:inline-table } caption { margin-bottom:5px }"),
+        ("<table id=t><caption id=c></caption><tr><td></td></tr></table>", "table { border-collapse:collapse } caption { margin-bottom:5px }"),
+        ("<table id=t><caption id=c></caption><tr><td></td></tr></table>", "table { border-collapse:collapse } caption { caption-side:bottom; margin-top:5px }"),
+    ] {
+        let doc = donnatella_html::parse(markup);
+        let css = format!("body,table {{ margin:0 }} table {{ width:100px; height:30px; border:4px solid red; border-spacing:0; padding:2px }} caption {{ height:20px; padding:0 }} td {{ padding:0; height:30px }} {css}");
+        let tree = build_and_layout(&doc, &css, 300.0, &MockMetrics);
+        let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+        let caption = find(&tree.root, &|b| b.element == doc.get_element_by_id("c")).unwrap();
+        let [x, y, width, height] = table.table_grid_rect.expect("caption has distinct table grid");
+        assert_eq!((x, width), (0.0, table.width));
+        if css.contains("caption-side:bottom") {
+            assert!(caption.y >= table.y + y + height, "bottom caption outside grid");
+        } else {
+            assert!(caption.y + caption.height <= table.y + y, "top caption outside grid");
+        }
+        assert!(table.height >= y + height);
+        if css.contains("border-collapse:collapse") {
+            assert!(!table.collapsed_borders.is_empty());
+            assert!(table.collapsed_borders.iter().filter(|edge| edge.horizontal)
+                .all(|edge| edge.center >= y - edge.width));
+        }
+    }
+}
+
+#[test]
 fn table_cellpadding_attr_and_css_wins() {
     let doc = donnatella_html::parse(
         "<body><table cellpadding=\"10\"><tr><td>a</td><td style=\"padding: 4px\">b</td></tr></table></body>",

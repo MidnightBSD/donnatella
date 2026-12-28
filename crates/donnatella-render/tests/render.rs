@@ -603,6 +603,48 @@ fn fieldset_border_has_a_static_cutout_without_erasing_background() {
 }
 
 #[test]
+fn table_grid_border_and_background_do_not_enclose_caption() {
+    for side in ["top", "bottom"] {
+        let doc = donnatella_html::parse("<table><caption></caption><tr><td></td></tr></table>");
+        let css = format!("body, table {{ margin:0 }} table {{ width:80px; border:4px solid red; border-spacing:0; background:lime }} caption {{ caption-side:{side}; height:20px; padding:0; background:blue }} td {{ height:30px; padding:0 }}");
+        let tree = donnatella_layout::build_and_layout(&doc, &css, 120.0, &donnatella_layout::MockMetrics);
+        let mut surface = donnatella_render::render_to_surface(120, 90, &tree).unwrap();
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        let rgb = |x: usize, y: usize| {
+            let i = y * stride + x * 4;
+            u32::from_ne_bytes(data[i..i + 4].try_into().unwrap()) & 0x00ff_ffff
+        };
+        if side == "top" {
+            assert_eq!(rgb(1, 5), 0x0000ff, "caption reaches wrapper edge");
+            assert_eq!(rgb(1, 21), 0xff0000, "grid starts after the caption");
+            assert_eq!(rgb(6, 25), 0x00ff00);
+        } else {
+            assert_eq!(rgb(1, 1), 0xff0000, "grid border starts at wrapper top");
+            assert_eq!(rgb(6, 5), 0x00ff00);
+            assert_eq!(rgb(1, 40), 0x0000ff, "caption follows the grid border");
+        }
+    }
+}
+
+#[test]
+fn transparent_caption_does_not_show_the_table_background() {
+    let doc = donnatella_html::parse("<table><caption></caption><tr><td></td></tr></table>");
+    let tree = donnatella_layout::build_and_layout(&doc,
+        "body,table { margin:0 } table { width:80px; border:4px solid red; border-spacing:0; background:lime } caption { height:20px; padding:0 } td { height:30px; padding:0 }",
+        120.0, &donnatella_layout::MockMetrics);
+    let mut surface = donnatella_render::render_to_surface(120, 90, &tree).unwrap();
+    let stride = surface.stride() as usize;
+    let data = surface.data().unwrap();
+    let rgb = |x: usize, y: usize| {
+        let i = y * stride + x * 4;
+        u32::from_ne_bytes(data[i..i + 4].try_into().unwrap()) & 0x00ff_ffff
+    };
+    assert_eq!(rgb(6, 5), 0xffffff, "transparent caption leaves the canvas visible");
+    assert_eq!(rgb(6, 25), 0x00ff00, "table background begins at the grid");
+}
+
+#[test]
 fn legacy_bottom_legend_cuts_the_bottom_border() {
     let doc = donnatella_html::parse_with_mode("<fieldset><legend align=bottom></legend><div></div></fieldset>", donnatella_html::ParserMode::Html4);
     let tree = donnatella_layout::build_and_layout(&doc,

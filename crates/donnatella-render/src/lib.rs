@@ -919,8 +919,11 @@ fn paint_box_decoration(cr: &Context, b: &BoxNode, images: &ImageResources<'_>) 
     let width = if left_offset != 0.0 || right_offset != 0.0 {
         (b.width - left_offset - right_offset).max(0.0)
     } else { b.width };
-    let (x, y, width, height) = (b.x + left_offset, b.y + offset,
-        width, (b.height - offset - bottom_offset).max(0.0));
+    let (x, y, width, height) = if let Some([gx, gy, gw, gh]) = b.table_grid_rect {
+        (b.x + gx, b.y + gy, gw, gh)
+    } else {
+        (b.x + left_offset, b.y + offset, width, (b.height - offset - bottom_offset).max(0.0))
+    };
     let radius = radius_px(&b.props);
     let any_radius = radius.iter().any(|&r| r > 0.0);
     // background color, then background image on top (all box kinds except
