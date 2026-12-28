@@ -3377,15 +3377,8 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
         let origin = if opaque_origin {
             "null".to_owned()
         } else {
-            let doc = host.doc.borrow();
-            doc.url
-                .as_deref()
-                .and_then(|u| donnatella_net::Url::parse(u).ok())
-                .map(|u| {
-                    let port = u.port_or_default().map(|p| p.to_string()).unwrap_or_default();
-                    format!("{}://{}:{}", u.scheme(), u.host_str(), port)
-                })
-                .unwrap_or_default()
+            ctx.realm().host_defined().get::<crate::Origin>()
+                .map_or_else(|| "null".into(), crate::Origin::serialize)
         };
         ctx.register_global_property(
             js_string!("origin"),

@@ -644,6 +644,11 @@ impl DomHost {
     /// Stop delivering browser work for a replaced embedded document.
     pub(crate) fn retire(&self) {
         self.retired.set(true);
+        if let Some((agent, _)) = self.realm_agent.borrow().as_ref() {
+            if let Some(agent) = agent.upgrade() {
+                agent.blob_urls.remove_document(self);
+            }
+        }
         self.requests.take();
         self.has_browsing_context.set(false);
         self.timers.borrow_mut().clear();

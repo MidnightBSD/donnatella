@@ -29,6 +29,10 @@ impl Blob {
         }
     }
 
+    pub(crate) fn resource(&self) -> (Arc<[u8]>, String) {
+        (Arc::clone(&self.bytes), self.mime.clone())
+    }
+
     pub(crate) fn file_data(&self, name: String) -> donnatella_dom::FormFile {
         donnatella_dom::FormFile {
             name,
@@ -317,7 +321,7 @@ pub(crate) fn append_part(
     Ok(())
 }
 
-fn with_blob<T>(value: &JsValue, read: impl FnOnce(&Blob) -> T) -> JsResult<T> {
+pub(crate) fn with_blob<T>(value: &JsValue, read: impl FnOnce(&Blob) -> T) -> JsResult<T> {
     if let Some(object) = value.as_object() {
         if let Some(blob) = object.downcast_ref::<Blob>() {
             return Ok(read(&blob));

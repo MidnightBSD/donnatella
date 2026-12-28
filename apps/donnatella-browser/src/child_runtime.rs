@@ -264,13 +264,21 @@ impl Child {
             (source.document.clone(), source.markup.clone(), source.refresh_header.clone(), source.image_preloads.clone())
         } else {
             let parent = key.parent_url.as_str();
+            let fetch_document = |url: &str| {
+                if embedded::is_blob_url(url) {
+                    let loader = agent.as_ref()?.blob_url_loader();
+                    EmbeddedResponse::from_blob_url(&loader, url)
+                } else {
+                    fetch(url)
+                }
+            };
             let fetched;
             let response = match source {
                 Source::Url(url) => {
                     if !embedded::allowed_from(parent, url) {
                         return None;
                     }
-                    fetched = fetch(url)?;
+                    fetched = fetch_document(url)?;
                     Some(&fetched)
                 }
                 Source::Refresh(url, referrer) => {
@@ -278,7 +286,7 @@ impl Child {
                     fetched = if images.is_some() && embedded::is_http_url(url) {
                         referrer.fetch(url, &crate::page_client())
                     } else {
-                        fetch(url)
+                        fetch_document(url)
                     }?;
                     Some(&fetched)
                 }
@@ -1465,9 +1473,12 @@ impl ChildDocuments {
         let mut objects = if budget.available() && has_objects {
             child.object_cache.set_nested_request_limit(budget.documents);
             let styles = donnatella_layout::style_page(&document, &css, Some(image_viewport.width), image_viewport.height);
+            let blob_urls = child.document.with_engine(agent.as_deref_mut(), |engine| engine.blob_url_loader());
             let load_object = |kind, url: &str| {
                 if !embedded::allowed_from(security_url, url) { return None; }
-                let response = if let Some(client) = images {
+                let response = if embedded::is_blob_url(url) {
+                    EmbeddedResponse::from_blob_url(blob_urls.as_ref()?, url)?
+                } else if let Some(client) = images {
                     embedded::fetch_object_response(client, kind, url)?
                 } else {
                     fetch(url)?

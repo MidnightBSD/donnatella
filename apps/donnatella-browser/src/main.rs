@@ -3177,6 +3177,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             let node = target.resolve(&doc)?;
             (!restarted_objects.contains_key(&node)).then_some((node, response.as_ref()))
         }).collect();
+        let blob_urls = engine.blob_url_loader();
         let embedded::ObjectResources {
             images: object_images,
             documents: mut object_documents,
@@ -3187,6 +3188,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             &doc,
             Some(&page_styles),
             &|node, kind, url| {
+                if embedded::is_blob_url(url) {
+                    return embedded::ObjectFetch::Complete(embedded::EmbeddedResponse::from_blob_url(&blob_urls, url));
+                }
                 // Keep the normal worker responsive to DOM changes and input while a
                 // live object's replacement resource is in flight.
                 if iframe_loads.window_loaded && !iframe_urls.contains_key(&node)

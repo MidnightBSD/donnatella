@@ -17,6 +17,7 @@ use crate::{
 
 /// Realm creation services shared by the live documents in a JS context.
 pub(crate) struct RealmAgent {
+    pub(crate) blob_urls: Rc<crate::blob_url::BlobUrlStore>,
     pub(crate) window_hooks: Rc<crate::window_proxy::WindowHooks>,
     pub(crate) reflection: crate::window_proxy::Reflection,
 }
@@ -118,8 +119,12 @@ impl JsEngine {
         existing_window: Option<WindowProxy>,
     ) -> JsResult<DocumentRealm> {
         let window = self.child_window(existing_window)?;
-        let inheritance =
-            inherited_origin.map(|origin| (origin, self.host.allow_local_files.get()));
+        let blob_origin = doc.url.as_deref().is_some_and(|url| {
+            self.agent.blob_urls.is_available(url, &self.origin)
+        }).then_some((&self.origin, false));
+        let inheritance = blob_origin.or_else(|| {
+            inherited_origin.map(|origin| (origin, self.host.allow_local_files.get()))
+        });
         self.agent.create_realm(
             doc,
             loader,

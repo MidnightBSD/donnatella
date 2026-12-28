@@ -120,8 +120,10 @@ impl Url {
         let encode = encoding.and_then(query_encoding_override);
         let encode = encode.as_ref().map(|encode| encode as &dyn Fn(&str) -> Cow<'_, [u8]>);
         match url::Url::options().base_url(base.as_ref()).encoding_override(encode).parse(input) {
-            Ok(standard) if web(standard.scheme()) => Self::parse_written(standard.as_str(), None),
-            Err(_) if written.as_ref().is_ok_and(|url| web(&url.scheme)) => {
+            Ok(standard) if web(standard.scheme()) || standard.scheme() == "blob" => {
+                Self::parse_written(standard.as_str(), None)
+            }
+            Err(_) if written.as_ref().is_ok_and(|url| web(&url.scheme) || url.scheme == "blob") => {
                 Err(ParseError::InvalidHost)
             }
             _ => written,
@@ -172,7 +174,7 @@ impl Url {
                 };
             }
         };
-        if !is_special(&scheme) && !matches!(scheme.as_str(), "file" | "data" | "about") {
+        if !is_special(&scheme) && !matches!(scheme.as_str(), "file" | "data" | "about" | "blob") {
             return Err(ParseError::InvalidScheme);
         }
 
@@ -217,7 +219,7 @@ impl Url {
             if url.host.as_deref().map_or(false, |h| h != "localhost" && !h.is_empty()) {
                 // keep remote-looking file hosts; client layer rejects them
             }
-        } else if matches!(url.scheme.as_str(), "data" | "about") {
+        } else if matches!(url.scheme.as_str(), "data" | "about" | "blob") {
             // opaque path, no host
         } else if url.host.is_none() {
             return Err(ParseError::MissingHost);

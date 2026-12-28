@@ -241,6 +241,7 @@ Gaps:
 - Live nested objects and embeds accept pointer and keyboard input, Tab traversal of links and form controls, native pickers, GET/POST submission and their own history. `location.reload()` and `history.go(0)` revalidate HTTP(S) GET documents while preserving the current history entry, its state and the WindowProxy.
 - Same-context scripted links and GET forms also work when triggered by timers. Nested links and forms can target the embedding context by its own non-reserved creation-time name, including POST. Unsandboxed nested links and GET/POST forms can navigate their immediate parent through `_parent` or the parent context’s creation-time name, including from timers. Unsandboxed links and GET/POST forms can target an existing live object or embed sibling by its creation-time name in the same containing document. Back and forward traversal restore the viewport offset of each live nested document history entry.
 - Navigation inside live nested objects and embeds can display supported raster images and plain text. Raster history entries retain the decoded response for traversal. The generated raster document places its image as a block at the viewport origin.
+- `URL.createObjectURL` and `revokeObjectURL` register and revoke local Blob or File data. Live `iframe`, `object`, and `embed` sources consume these URLs with the blob’s MIME type and the creator’s origin. Revocation and document unload prevent subsequent loads. At WPT revision `078ddfbdf`, all ten assertions in the frame, object, and embed `getSVGDocument()-content-type` fixtures pass in GTK.
 - Static iframe previews paint objects and embeds without scripts. The legacy `embed[hidden]` defaults to a zero-sized box, with dimensions overridable by author CSS.
 - `object` and `embed` apply legacy `align`, `hspace` and `vspace` as overridable presentation hints. `object` also applies `border`.
 - HTML 4 / XHTML `<object declare>` stays dormant until a fragment reference activates it. Same-document links in static iframe previews can activate declarations, including previews reached through a live nested object or embed.
@@ -252,7 +253,7 @@ Gaps:
 - No plugins (other than the audio/video path below).
 - Standalone previews rendered without a live browser worker lack standby text. `param` attributes reflect in the DOM. Runtime object references require an implementation that consumes them.
 - Nested content: no POST resubmission on reload. Some navigation targets and resource types, including PDF, audio and video documents, are unsupported.
-- Blob URLs are not supported.
+- Blob URLs are limited to live frame, object, and embed resources within the creating page’s same-origin contexts. Top-level blob navigation and general resource fetching remain open.
 
 ### Applets
 

@@ -608,6 +608,7 @@ dependencies = [
  "donnatella-storage",
  "donnatella-xml",
  "encoding_rs",
+ "getrandom 0.4.4",
  "image",
  "pango",
  "pangocairo",

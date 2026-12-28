@@ -17,6 +17,8 @@
 mod array_buffer;
 pub mod bindings;
 mod blob;
+mod blob_url;
+pub use blob_url::BlobUrlLoader;
 mod canvas;
 mod declarative_refresh;
 pub use declarative_refresh::DeclarativeRefresh;
@@ -268,6 +270,7 @@ impl JsEngine {
         ctx.runtime_limits_mut().set_stack_size_limit(MAX_CALL_DEPTH * 100);
         let agent = Rc::new(document_realm::RealmAgent {
             window_hooks,
+            blob_urls: Default::default(),
             reflection: window_proxy::Reflection::new(&mut ctx)?,
         });
         let origin = Origin::for_url(doc.url.as_deref(), opaque_origin);
@@ -320,6 +323,7 @@ impl JsEngine {
         ctx.realm().host_defined_mut().insert(origin.clone());
         ctx.realm().host_defined_mut().insert(NavigationHost(Rc::downgrade(&host)));
         bindings::install(&host, opaque_origin, ctx)?;
+        blob_url::install(ctx)?;
         xhr::install(&host, ctx)?;
         observers::install(&host, ctx)?;
         matrix::install(ctx)?;

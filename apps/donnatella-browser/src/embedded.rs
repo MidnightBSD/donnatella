@@ -467,6 +467,10 @@ impl EmbeddedResponse {
         }
     }
 
+    pub(crate) fn from_blob_url(loader: &donnatella_js::BlobUrlLoader, url: &str) -> Option<Self> {
+        loader.fetch(url).map(|response| Self::from_fetch(response, ""))
+    }
+
     pub(crate) fn decode_markup(
         &self, media_type: &str, parent: Option<(&str, &str)>, scripting: bool,
     ) -> donnatella_html::DecodedMarkup {
@@ -2323,6 +2327,10 @@ pub(crate) fn fetch_object_response(
     Some(EmbeddedResponse::from_fetch(response, ""))
 }
 
+pub(crate) fn is_blob_url(url: &str) -> bool {
+    donnatella_net::Url::parse(url).is_ok_and(|url| url.scheme() == "blob")
+}
+
 pub(crate) fn is_http_url(url: &str) -> bool {
     donnatella_net::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
 }
@@ -2337,7 +2345,7 @@ pub(crate) fn allowed_from(base_url: &str, target_url: &str) -> bool {
     if target_url == "about:blank" { return true; }
     let Ok(target) = donnatella_net::Url::parse(target_url) else { return false };
     if target.scheme() != "file" {
-        return matches!(target.scheme(), "http" | "https" | "data" | "about");
+        return matches!(target.scheme(), "http" | "https" | "data" | "about" | "blob");
     }
     donnatella_net::Url::parse(base_url).is_ok_and(|base| base.scheme() == "file")
 }
