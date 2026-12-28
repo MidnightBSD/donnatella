@@ -396,6 +396,12 @@ impl JsEngine {
         script::run_document_scripts(&self.host, &mut self.ctx)
     }
 
+    /// Parse an HTML source alongside its scripts. The engine's document
+    /// must be the initially empty document returned with this parser.
+    pub fn run_html_parser(&mut self, parser: donnatella_html::ScriptedParser) -> JsResult<()> {
+        script::run_html_parser(&self.host, parser, &mut self.ctx)
+    }
+
     /// Run queued toggle and canvas export tasks and due timers.
     /// Repeating timers (setInterval) are rescheduled.
     /// Update the cue timeline from the native media player. Returns whether

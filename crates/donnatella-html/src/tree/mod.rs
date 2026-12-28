@@ -10,7 +10,10 @@
 
 pub mod body;
 mod formatting;
+mod scripted;
 pub mod table;
+
+pub use scripted::{ParseProgress, ScriptedParser};
 
 use crate::tokenizer::{Token, Tokenizer};
 use donnatella_dom::{Document, Namespace, NodeId, NodeKind, QuirksMode, ShadowMode, ShadowOptions, DOCUMENT_NODE};
@@ -389,20 +392,24 @@ impl TreeBuilder {
             self.tok.foreign_content = self.current_foreign();
             let tok = self.tok.next_token();
             if matches!(tok, Token::Eof) {
-                if self.mode == InsertionMode::InTableText {
-                    self.in_table_text(Token::Eof);
-                }
-                while self.stack.iter().skip(1 + usize::from(self.fragment)).any(|&node| self.doc.is_html_element(node, "template")) {
-                    self.end_template();
-                }
-                if matches!(self.mode, InsertionMode::Initial | InsertionMode::BeforeHtml
-                    | InsertionMode::BeforeHead | InsertionMode::InHead | InsertionMode::AfterHead)
-                {
-                    self.process(Token::Eof);
-                }
+                self.finish();
                 break;
             }
             self.process(tok);
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.mode == InsertionMode::InTableText {
+            self.in_table_text(Token::Eof);
+        }
+        while self.stack.iter().skip(1 + usize::from(self.fragment)).any(|&node| self.doc.is_html_element(node, "template")) {
+            self.end_template();
+        }
+        if matches!(self.mode, InsertionMode::Initial | InsertionMode::BeforeHtml
+            | InsertionMode::BeforeHead | InsertionMode::InHead | InsertionMode::AfterHead)
+        {
+            self.process(Token::Eof);
         }
     }
 

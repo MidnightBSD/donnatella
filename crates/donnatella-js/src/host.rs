@@ -198,6 +198,8 @@ pub struct DomHost {
     #[unsafe_ignore_trace]
     pub(crate) parser_scripts: RefCell<std::collections::VecDeque<NodeId>>,
     #[unsafe_ignore_trace]
+    pub(crate) script_parser: RefCell<Option<crate::script::LiveParser>>,
+    #[unsafe_ignore_trace]
     pub(crate) async_parser_scripts: RefCell<Vec<crate::script::PreparedScript>>,
     #[unsafe_ignore_trace]
     pub(crate) dynamic_script_tasks: RefCell<Vec<crate::script::PreparedScript>>,
@@ -445,6 +447,7 @@ impl DomHost {
             loader,
             ready_state: Cell::default(),
             parser_scripts: RefCell::default(),
+            script_parser: RefCell::default(),
             async_parser_scripts: RefCell::default(),
             dynamic_script_tasks: RefCell::default(),
             image_requests: RefCell::new(HashMap::new()),

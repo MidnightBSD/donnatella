@@ -21,6 +21,7 @@
 //!   --run-scripts              execute <script> elements (boa) before output
 
 use donnatella_dom::{debug_tree, serialize_document, Document};
+use donnatella_html::{ParserMode, ScriptedParser};
 use std::time::{Duration, Instant};
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -78,9 +79,18 @@ const REQUEST_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// A frame element, its connection, and its `src`, `srcdoc` and `sandbox`.
 type FrameSource = (donnatella_dom::NodeId, u64, Option<String>, Option<String>, Option<String>);
 
+fn html_document(input: &str, mode: ParserMode, scripting: bool, run_scripts: bool) -> (Document, Option<ScriptedParser>) {
+    if scripting && run_scripts {
+        let (parser, document) = ScriptedParser::new(input, mode);
+        (document, Some(parser))
+    } else {
+        (donnatella_html::parse_with_scripting(input, mode, scripting), None)
+    }
+}
+
 /// Parse a response that is a document: HTML or XML, by its declared type.
 /// Other types, and downloads, make no document, so nothing in them can run.
-fn frame_document(response: &donnatella_net::FetchResponse, scripting: bool) -> Option<Document> {
+fn frame_document(response: &donnatella_net::FetchResponse, scripting: bool) -> Option<(Document, Option<ScriptedParser>)> {
     if response.header("content-disposition").is_some_and(|value| value.trim_start().to_ascii_lowercase().starts_with("attachment")) {
         return None;
     }
@@ -91,15 +101,15 @@ fn frame_document(response: &donnatella_net::FetchResponse, scripting: bool) -> 
         return None;
     }
     let decoded = donnatella_html::decode_markup_with_scripting(&response.body, content_type, xml, None, scripting);
-    let mut doc = if xml {
+    let (mut doc, parser) = if xml {
         let mut doc = donnatella_xml::parse(&decoded.text).ok()?;
         doc.scripting_enabled = scripting;
-        doc
+        (doc, None)
     } else {
-        donnatella_html::parse_with_scripting(&decoded.text, donnatella_html::ParserMode::Html5, scripting)
+        html_document(&decoded.text, ParserMode::Html5, scripting, true)
     };
     doc.character_encoding = decoded.encoding;
-    Some(doc)
+    Some((doc, parser))
 }
 
 /// What a document needs to load its images.
@@ -186,10 +196,10 @@ impl Frames {
                 donnatella_net::Url::parse(page_url).and_then(|base| base.join(src)).ok()
             });
             let document = if let Some(markup) = srcdoc {
-                let mut doc = donnatella_html::parse_with_scripting(markup, donnatella_html::ParserMode::Html5, scripting);
+                let (mut doc, parser) = html_document(markup, ParserMode::Html5, scripting, true);
                 doc.url = Some("about:srcdoc".into());
                 doc.inherited_base_url = Some(page_url.to_string());
-                Some(doc)
+                Some((doc, parser))
             } else {
                 target.map(|url| url.to_string()).and_then(|url| {
                     // only the page's own origin, as scripts may reach into it
@@ -202,12 +212,12 @@ impl Frames {
                     if response.crossed_origin || !base.same_http_origin(&response.final_url) {
                         return None;
                     }
-                    let mut doc = frame_document(&response, scripting)?;
+                    let (mut doc, parser) = frame_document(&response, scripting)?;
                     doc.url = Some(response.final_url.to_string());
-                    Some(doc)
+                    Some((doc, parser))
                 })
             };
-            if let Some(document) = document {
+            if let Some((document, parser)) = document {
                 let base = document.url.clone().filter(|url| url != "about:srcdoc")
                     .unwrap_or_else(|| page_url.to_string());
                 let loader: donnatella_js::Loader = Rc::new(move |url: &str| {
@@ -228,7 +238,10 @@ impl Frames {
                             }));
                         }
                         if scripting {
-                            let _ = engine.run_document_scripts();
+                            let _ = match parser {
+                                Some(parser) => engine.run_html_parser(parser),
+                                None => engine.run_document_scripts(),
+                            };
                         }
                         let _ = engine.pump_timers_until_quiet(50);
                         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "DOMContentLoaded");
@@ -402,11 +415,11 @@ fn main() -> ExitCode {
     );
     let input = decoded.text;
 
-    let mut doc: Document = match mode {
-        "html5" => donnatella_html::parse_with_scripting(&input, donnatella_html::ParserMode::Html5, scripting),
-        "html4" => donnatella_html::parse_with_scripting(&input, donnatella_html::ParserMode::Html4, scripting),
+    let (mut doc, parser) = match mode {
+        "html5" => html_document(&input, ParserMode::Html5, scripting, run_scripts),
+        "html4" => html_document(&input, ParserMode::Html4, scripting, run_scripts),
         "xhtml" | "xml" => match donnatella_xml::parse(&input) {
-            Ok(d) => d,
+            Ok(d) => (d, None),
             Err(e) => {
                 eprintln!("{}", e);
                 return ExitCode::from(1);
@@ -494,7 +507,11 @@ fn main() -> ExitCode {
             timeout: Some(REQUEST_WAIT),
             ..Default::default()
         }));
-        if let Err(e) = engine.run_document_scripts() {
+        let script_result = match parser {
+            Some(parser) => engine.run_html_parser(parser),
+            None => engine.run_document_scripts(),
+        };
+        if let Err(e) = script_result {
             eprintln!("[script error: {}]", e);
         }
         let _ = engine.pump_timers_until_quiet(50);

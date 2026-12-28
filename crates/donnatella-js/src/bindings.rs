@@ -4292,16 +4292,20 @@ fn write_html(host: &Rc<DomHost>, args: &[JsValue], newline: bool, ctx: &mut Con
     if newline {
         markup.push(u16::from(b'\n'));
     }
-    let mut doc = host.doc.borrow_mut();
-    if doc.is_xml {
+    if host.doc.borrow().is_xml {
         return Err(crate::dom_exception::new_error("InvalidStateError", "Cannot write to an XML document", ctx));
     }
     if !host.has_browsing_context.get() {
         return Ok(JsValue::undefined());
     }
     if !markup.is_empty() {
+        let markup = String::from_utf16_lossy(&markup);
+        if crate::script::write_to_parser(host, &markup, ctx)? {
+            return Ok(JsValue::undefined());
+        }
+        let mut doc = host.doc.borrow_mut();
         if let Some(body) = doc.body().filter(|&node| doc.is_html_element(node, "body")) {
-            donnatella_html::parse_fragment_into(&mut doc, body, "body", &String::from_utf16_lossy(&markup));
+            donnatella_html::parse_fragment_into(&mut doc, body, "body", &markup);
             host.mark_dirty();
         }
     }

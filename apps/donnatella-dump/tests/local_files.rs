@@ -69,3 +69,62 @@ fn local_xhtml_extensions_select_xml_unless_mode_is_explicit() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn scripted_html_parsing_resumes_after_document_write() {
+    let dir = std::env::temp_dir().join(format!("donnatella-scripted-html-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("page.html");
+    std::fs::write(&path, r#"<!doctype html><body><section><script>
+        const observed = [document.getElementById('later') === null];
+        document.write('<b id=written>A &am');
+        document.write('p; ');
+        observed.push(document.getElementById('written').textContent === 'A & ');
+        document.write('<scr');
+        document.write('ipt>document.write("B"); observed.push(true);</scr' + 'ipt>');
+        document.write('</b><');
+    </script>i id=later>C</i></section>
+    <script>
+        document.write('<p>X\r');
+        document.write('\nY\rZ</p>');
+        console.log('PARSE_RESULT', observed.join(','));
+    </script>
+    <iframe id="child" srcdoc="<script>document.write('<b>child</b>')</script><i>after</i>"></iframe>
+    <script>
+        const child = document.getElementById('child');
+        child.onload = () => console.log('CHILD_PARSE_RESULT', child.contentDocument.body.innerHTML);
+    </script>
+    <section id="moving"><script>
+        const other = document.implementation.createHTMLDocument('Destination');
+        other.body.appendChild(other.adoptNode(document.getElementById('moving')));
+    </script></section><p id="continued">Continued</p>
+    <select><button><selectedcontent></selectedcontent></button><option><span>choice</span></option></select>
+    <script>
+        const copy = document.querySelector('selectedcontent span');
+        console.log('SELECTED_CONTENT_RESULT', copy.textContent);
+    </script>
+    <div>Unrelated content</div>
+    <script>console.log('SELECTED_CONTENT_IDENTITY', copy === document.querySelector('selectedcontent span'));</script>
+    <svg><script>
+        document.write('\x3ccircle id="svg-written"/>');
+        console.log('SVG_WRITE_PAUSED', document.getElementById('svg-written') === null);
+    </script></svg>
+    <script>console.log('SVG_WRITE_FINISHED', document.getElementById('svg-written').localName);</script>
+    "#).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_donnatella-dump"))
+        .env("HOME", &dir).env("XDG_DATA_HOME", &dir).env("XDG_CACHE_HOME", &dir)
+        .args(["--run-scripts", "--serialize"]).arg(&path).output().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    let html = String::from_utf8(output.stdout).unwrap();
+    let console = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{console}");
+    assert!(console.contains("PARSE_RESULT true,true,true"), "{console}");
+    assert!(console.contains("CHILD_PARSE_RESULT <b>child</b><i>after</i>"), "{console}");
+    assert!(console.contains("SELECTED_CONTENT_RESULT choice"), "{console}");
+    assert!(console.contains("SELECTED_CONTENT_IDENTITY true"), "{console}");
+    assert!(console.contains("SVG_WRITE_PAUSED true"), "{console}");
+    assert!(console.contains("SVG_WRITE_FINISHED circle"), "{console}");
+    assert!(html.contains("</script>B</b><i id=\"later\">C</i>"), "{html}");
+    assert!(html.contains("<p>X\nY\nZ</p>"), "{html}");
+    assert!(html.contains("<p id=\"continued\">Continued</p>"), "{html}");
+}

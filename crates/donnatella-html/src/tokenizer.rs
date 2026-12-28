@@ -86,6 +86,7 @@ enum State {
 pub struct Tokenizer {
     input: Vec<char>,
     pos: usize,
+    skip_line_feed: bool,
     state: State,
     /// Set by the tree builder while inside SVG/MathML foreign content.
     pub foreign_content: bool,
@@ -133,6 +134,7 @@ impl Tokenizer {
         Tokenizer {
             input: input.chars().collect(),
             pos: 0,
+            skip_line_feed: false,
             state: State::Data,
             foreign_content: false,
             last_start_tag: String::new(),
@@ -169,16 +171,17 @@ impl Tokenizer {
     // ---- input helpers ----------------------------------------------------
 
     fn peek(&self) -> Option<char> {
-        self.input.get(self.pos).copied()
+        self.peek_at(0)
     }
 
     fn peek_at(&self, n: usize) -> Option<char> {
-        self.input.get(self.pos + n).copied()
+        self.input.get(self.pos + n).map(|&c| if c == '\r' { '\n' } else { c })
     }
 
     fn bump(&mut self) -> Option<char> {
         let c = self.peek();
         if c.is_some() {
+            self.skip_line_feed = self.input[self.pos] == '\r';
             self.pos += 1;
         }
         c
@@ -243,7 +246,7 @@ impl Tokenizer {
         }
         let mut tokenizer = Self::new(input);
         let mut result = String::with_capacity(input.len());
-        while let Some(ch) = tokenizer.peek() {
+        while let Some(&ch) = tokenizer.input.get(tokenizer.pos) {
             if ch == '&' {
                 if let Some(decoded) = tokenizer.consume_char_ref(false) {
                     result.push_str(&decoded);
@@ -251,7 +254,7 @@ impl Tokenizer {
                 }
             }
             result.push(ch);
-            tokenizer.bump();
+            tokenizer.pos += 1;
         }
         result
     }
@@ -449,7 +452,70 @@ impl Tokenizer {
         }
     }
 
+    pub(crate) fn position(&self) -> usize {
+        self.pos
+    }
+
+    /// Insert characters before a saved parser insertion point. This can be
+    /// after the cursor if the previous write left a partial token.
+    pub(crate) fn insert(&mut self, position: usize, text: &str) -> usize {
+        let characters: Vec<_> = text.chars().collect();
+        let added = characters.len();
+        self.input.splice(position..position, characters);
+        added
+    }
+
+    /// Read up to an insertion point, without treating that boundary as EOF.
+    /// The unprocessed remainder of a token stays available for the next write.
+    pub(crate) fn next_token_before(&mut self, end: usize) -> Option<Token> {
+        loop {
+            if let Some(token) = self.queue.pop_front() {
+                return Some(token);
+            }
+            if self.pos >= end || self.needs_lookahead(&self.input[self.pos..end]) {
+                self.flush_chars();
+                return self.queue.pop_front();
+            }
+            self.step();
+        }
+    }
+
+    /// The ordinary tokenizer's lookahead must not read past an insertion
+    /// point. Wait when the available prefix could still complete a construct.
+    fn needs_lookahead(&self, available: &[char]) -> bool {
+        let starts_partial = |pattern: &str| {
+            available.len() < pattern.len()
+                && available.iter().copied().zip(pattern.chars()).all(|(a, b)| a.eq_ignore_ascii_case(&b))
+        };
+        let first = available[0];
+        match self.state {
+            State::Rcdata | State::Rawtext | State::ScriptData if first == '<' => {
+                let mut prefix = "</".chars().chain(self.last_start_tag.chars());
+                available.len() <= 2 + self.last_start_tag.len()
+                    && available.iter().all(|a| prefix.next().is_some_and(|b| a.eq_ignore_ascii_case(&b)))
+            }
+            State::Data | State::Rcdata | State::AttributeValueDoubleQuoted
+            | State::AttributeValueSingleQuoted | State::AttributeValueUnquoted if first == '&' => {
+                match &available[1..] {
+                    ['#', 'x' | 'X', digits @ ..] => digits.iter().all(char::is_ascii_hexdigit),
+                    ['#', digits @ ..] => digits.iter().all(char::is_ascii_digit),
+                    rest => rest.iter().all(char::is_ascii_alphanumeric),
+                }
+            }
+            State::MarkupDeclarationOpen => starts_partial("--") || starts_partial("doctype")
+                || (self.foreign_content && starts_partial("[CDATA[")),
+            State::AfterDoctypeName => starts_partial("public") || starts_partial("system"),
+            _ => false,
+        }
+    }
+
     fn step(&mut self) {
+        // Preprocess CR and CRLF while consuming input. A CR at the end of
+        // a write can pair with a LF in the next write or the original source.
+        if std::mem::take(&mut self.skip_line_feed) && self.input.get(self.pos) == Some(&'\n') {
+            self.pos += 1;
+            return;
+        }
         let c = match self.peek() {
             Some(c) => c,
             None => return,

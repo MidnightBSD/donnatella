@@ -25,15 +25,24 @@ impl Document {
     }
 
     pub fn finish_selectedcontent_parsing(&mut self, root: NodeId, first_parsed_node: usize, was_parsing: bool) {
+        self.finish_selectedcontent_parser_segment(root, first_parsed_node, was_parsing, None);
+    }
+
+    /// Finish a parse segment, including any select whose open subtree
+    /// received more markup after an earlier parser pause.
+    pub fn finish_selectedcontent_parser_segment(
+        &mut self, root: NodeId, first_parsed_node: usize, was_parsing: bool, open_select: Option<NodeId>,
+    ) {
         self.parsing_selectedcontent = was_parsing;
         if was_parsing {
             return;
         }
-        let owners: BTreeSet<_> = self.selectedcontent_nodes.iter().copied()
+        let mut owners: BTreeSet<_> = self.selectedcontent_nodes.iter().copied()
             .filter(|&target| target as usize >= first_parsed_node)
             .filter_map(|target| self.selectedcontent_owner(target))
             .filter(|&owner| owner as usize >= first_parsed_node || self.is_connected(owner))
             .collect();
+        owners.extend(open_select);
         if self.is_html_element(root, "select") && !owners.contains(&root) {
             self.selectedcontent_options_inserted(root);
         }

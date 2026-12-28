@@ -6,6 +6,7 @@ use std::rc::Rc;
 use boa_engine::builtins::promise::PromiseState;
 use boa_engine::{Context, JsError, JsResult, Module, Source};
 use donnatella_dom::{DOCUMENT_NODE, Document, Namespace, NodeId};
+use donnatella_html::{ParseProgress, ScriptedParser};
 use donnatella_net::Url;
 
 use crate::events::{self, EventDetail, UiEvent};
@@ -65,6 +66,13 @@ pub(crate) struct PreparedScript {
 enum ScriptSource {
     Inline { text: String, url: String },
     External(Option<String>),
+}
+
+pub(crate) struct LiveParser {
+    parser: ScriptedParser,
+    pending: Option<PreparedScript>,
+    deferred: Vec<PreparedScript>,
+    paused: bool,
 }
 
 pub(crate) fn is_script(doc: &Document, node: NodeId) -> bool {
@@ -344,6 +352,82 @@ pub(crate) fn run_document_scripts(host: &Rc<DomHost>, ctx: &mut Context) -> JsR
             Timing::Async => host.async_parser_scripts.borrow_mut().push(script),
         }
     }
+    finish_parser_scripts(host, deferred, ctx)
+}
+
+pub(crate) fn run_html_parser(host: &Rc<DomHost>, parser: ScriptedParser, ctx: &mut Context) -> JsResult<()> {
+    host.script_parser.replace(Some(LiveParser { parser, pending: None, deferred: Vec::new(), paused: false }));
+    let parsed = drive_parser(host, false, ctx);
+    let live = host.script_parser.take().expect("parser is installed");
+    parsed?;
+    finish_parser_scripts(host, live.deferred, ctx)
+}
+
+/// Parse written input synchronously when the active parser has an insertion point.
+pub(crate) fn write_to_parser(host: &Rc<DomHost>, markup: &str, ctx: &mut Context) -> JsResult<bool> {
+    let (inserted, paused) = host.script_parser.borrow_mut().as_mut()
+        .map_or((false, false), |live| (live.parser.insert(markup), live.paused));
+    if inserted && !paused {
+        drive_parser(host, true, ctx)?;
+    }
+    Ok(inserted)
+}
+
+fn drive_parser(host: &Rc<DomHost>, writing: bool, ctx: &mut Context) -> JsResult<()> {
+    loop {
+        let next = {
+            let mut state = host.script_parser.borrow_mut();
+            let live = state.as_mut().expect("parser is installed");
+            if writing && live.pending.is_some() {
+                return Ok(());
+            }
+            if let Some(script) = live.pending.take() {
+                Some(script)
+            } else {
+                let mut doc = host.doc.borrow_mut();
+                let progress = live.parser.advance(&mut doc);
+                doc.bootstrap_frame_initializations();
+                doc.refresh_fragment_target();
+                drop(doc);
+                host.mark_dirty();
+                match progress {
+                    ParseProgress::Script(node) => prepare(host, node, true),
+                    ParseProgress::InsertionPoint | ParseProgress::Complete => return Ok(()),
+                }
+            }
+        };
+        let Some(script) = next else { continue };
+        match script.timing {
+            Timing::Immediate => {
+                if writing && matches!(script.source, ScriptSource::External(_)) {
+                    host.script_parser.borrow_mut().as_mut().unwrap().pending = Some(script);
+                    return Ok(());
+                }
+                host.load_preceding_stylesheets(Some(script.node));
+                {
+                    let mut state = host.script_parser.borrow_mut();
+                    let live = state.as_mut().unwrap();
+                    live.parser.enter_script();
+                    // Foreign-content rules pause tokenization through SVG script execution.
+                    live.paused = host.doc.borrow().element_namespace(script.node) == Some(&Namespace::Svg);
+                }
+                let executed = execute(host, script, ctx);
+                let result = executed.and_then(|()| if writing { Ok(()) } else { ctx.run_jobs() });
+                {
+                    let mut state = host.script_parser.borrow_mut();
+                    let live = state.as_mut().unwrap();
+                    live.parser.leave_script();
+                    live.paused = false;
+                }
+                result?;
+            }
+            Timing::Deferred => host.script_parser.borrow_mut().as_mut().unwrap().deferred.push(script),
+            Timing::Async => host.async_parser_scripts.borrow_mut().push(script),
+        }
+    }
+}
+
+fn finish_parser_scripts(host: &Rc<DomHost>, deferred: Vec<PreparedScript>, ctx: &mut Context) -> JsResult<()> {
     host.associate_preferred_stylesheets(false);
     set_ready_state(host, ReadyState::Interactive, ctx)?;
     if !deferred.is_empty() {
