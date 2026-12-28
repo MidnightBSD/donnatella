@@ -252,6 +252,7 @@ mod tests {
         let now = Instant::now();
         let second_ago = now.checked_sub(Duration::from_secs(1)).unwrap();
         let mut refresh = DeclarativeRefresh {
+            deny_meta: false,
             accepted: true,
             loaded: None,
             pending: Some(Pending {
