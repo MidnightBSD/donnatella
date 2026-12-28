@@ -6712,17 +6712,52 @@ fn distribute_ruby_line(
 
 /// Reconcile embedded margin boxes with the line's alignment edges.
 fn align_inline_embedded(
-    items: &mut [BoxNode], line_y: f64, height: f64, other_strut: f64, l: &Layout,
+    items: &mut [BoxNode], line_y: f64, height: f64, other_strut: f64,
+    run_heights: &[f64], l: &Layout,
 ) -> f64 {
-    if !items.iter().any(|item| item.props.inline_embedded_alignment
-        && !matches!(item.props.vertical_align, VAlign::Baseline | VAlign::Top))
-    {
+    let is_baseline_image = |item: &BoxNode| {
+        item.props.inline_embedded_alignment
+            && item.kind == BoxKind::Replaced
+            && item.props.is_html_image
+            && item.props.display != Display::Block
+            && item.props.vertical_align == VAlign::Baseline
+    };
+    if !items.iter().any(|item| {
+        item.props.inline_embedded_alignment
+            && match item.props.vertical_align {
+                VAlign::Top => false,
+                VAlign::Baseline => is_baseline_image(item),
+                _ => true,
+            }
+    }) {
         return height;
     }
 
-    let text_baseline = items.iter().filter(|item| item.kind == BoxKind::TextRun)
-        .map(|item| l.metrics.text_baseline(&item.text, &item.props.font))
+    let mut text_baseline = items.iter().zip(run_heights).filter(|(item, _)| {
+        item.kind == BoxKind::TextRun && !item.text.trim().is_empty()
+    })
+        .map(|(item, &line_height)| {
+            let natural = l.metrics.natural_line_height(&item.props.font);
+            l.metrics.text_baseline(&item.text, &item.props.font)
+                + (line_height - natural) / 2.0
+        })
         .reduce(f64::max);
+    if items.iter().any(is_baseline_image) {
+        for item in items.iter().filter(|item| is_baseline_image(item)) {
+            let line_height = l.line_height_px(&item.props).max(other_strut);
+            let leading = (line_height - l.metrics.natural_line_height(&item.props.font)) / 2.0;
+            let strut_baseline = l.metrics.text_baseline("", &item.props.font) + leading;
+            text_baseline = Some(text_baseline.map_or(strut_baseline, |text| text.max(strut_baseline)));
+        }
+        if let Some(target) = text_baseline {
+            for (item, _) in items.iter_mut().zip(run_heights).filter(|(item, _)| {
+                item.kind == BoxKind::TextRun && !item.text.trim().is_empty()
+            }) {
+                let baseline = l.metrics.text_baseline(&item.text, &item.props.font);
+                item.y += target - baseline;
+            }
+        }
+    }
     let margin = |item: &BoxNode, side: usize| {
         l.resolve_len(&item.props.margin[side], &item.props, None)
     };
@@ -6730,7 +6765,9 @@ fn align_inline_embedded(
     let mut bottom = line_y + other_strut;
     let mut edge_height = 0.0f64;
     for item in items.iter_mut() {
-        if !item.props.inline_embedded_alignment {
+        if !item.props.inline_embedded_alignment
+            || (item.props.vertical_align == VAlign::Baseline && !is_baseline_image(item))
+        {
             if matches!(item.kind, BoxKind::Replaced | BoxKind::InlineBlock) {
                 bottom = bottom.max(item.y + item.height);
             }
@@ -6745,8 +6782,19 @@ fn align_inline_embedded(
             continue;
         }
         let font_baseline = l.metrics.text_baseline("", &item.props.font);
-        let baseline = text_baseline.unwrap_or(font_baseline);
+        // A replaced inline's baseline is its bottom margin edge. When a
+        // line has no visible text run to supply a baseline, use the font
+        // strut with its leading distributed above and below the glyph box.
+        // This matters for failed/empty images, which still occupy their
+        // specified replaced-element size in an otherwise empty line.
+        let line_height = l.line_height_px(&item.props).max(other_strut);
+        let leading = (line_height - l.metrics.natural_line_height(&item.props.font)) / 2.0;
+        let baseline = text_baseline.unwrap_or(font_baseline + leading);
+        if is_baseline_image(item) {
+            bottom = bottom.max(line_y + line_height);
+        }
         let y = line_y + mt + match align {
+            VAlign::Baseline if is_baseline_image(item) => baseline - outer_height,
             VAlign::Middle => baseline - item.props.font.size_px / 4.0 - outer_height / 2.0,
             VAlign::BaselineMiddle => baseline - outer_height / 2.0,
             VAlign::TextTop => baseline - font_baseline,
@@ -7132,7 +7180,7 @@ impl<'f> LineBuilder<'f> {
             if let Some(height) = align_inline_tables_with_neighbors(&mut placed, &run_heights, &run_margins, self.line_y, l) {
                 h = h.max(height);
             } else {
-                h = align_inline_embedded(&mut placed, self.line_y, h, other_strut, l);
+                h = align_inline_embedded(&mut placed, self.line_y, h, other_strut, &run_heights, l);
             }
         }
         let mut line = BoxNode::new(BoxKind::Line, None, ResolvedProps::default());

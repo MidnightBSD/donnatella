@@ -22,7 +22,7 @@ fn rects(body: &str) -> Vec<[f64; 4]> {
 fn a_ratio_gives_an_automatic_height() {
     assert_eq!(
         rects("<div style='width:320px'><picture id=a style='display:block;aspect-ratio:16/9;width:100%'>\
-               <img id=b width=3000 height=2000 style='width:100%;height:100%'></picture></div>"),
+               <img id=b width=3000 height=2000 style='display:block;width:100%;height:100%'></picture></div>"),
         [[0.0, 0.0, 320.0, 180.0]; 2],
     );
     // a percentage of an automatic height does not fall back to the attribute

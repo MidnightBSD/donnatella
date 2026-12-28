@@ -751,8 +751,23 @@ fn image_legacy_spacing_and_border_preserve_the_content_dimensions() {
     let text = find(&tree.root, &|b| b.text == "X").unwrap();
     assert_eq!((image.x, image.y, image.width, image.height), (7.0, 3.0, 86.0, 46.0));
     assert_eq!(image.image_content_rect(), Some([10.0, 6.0, 80.0, 40.0]));
-    assert_eq!(line.height, 52.0);
+    assert_eq!(line.height, 55.84);
     assert_eq!(text.x, 100.0);
+}
+
+#[test]
+fn inline_image_and_text_share_the_parent_baseline_in_a_tall_line() {
+    let tree = layout(
+        "<!doctype html><body><div id=p>before<img src='x.png' width=30 height=30>after</div>",
+        "body { margin:0 } #p { line-height:200px }",
+        400.0,
+    );
+    let image = find(&tree.root, &|b| b.kind == BoxKind::Replaced).unwrap();
+    let text = find(&tree.root, &|b| b.text == "before").unwrap();
+    let line = find(&tree.root, &|b| b.kind == BoxKind::Line).unwrap();
+    let text_baseline = MockMetrics.text_baseline(&text.text, &text.props.font);
+    assert_eq!(image.y + image.height, text.y + text_baseline);
+    assert_eq!(line.height, 200.0, "{line:#?}");
 }
 
 #[test]

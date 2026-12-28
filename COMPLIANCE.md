@@ -382,11 +382,11 @@ Supported: background color; one image layer (`url()`, linear and radial gradien
 
 ### Text and inline layout
 
-Supported: `text-indent` (first line), `letter-spacing`, `word-spacing`, `text-transform`, `text-align` and `text-align-last` including justify, `white-space` including `break-spaces`, Unicode line-break opportunities, fallback-font baseline alignment.
+Supported: `text-indent` (first line), `letter-spacing`, `word-spacing`, `text-transform`, `text-align` and `text-align-last` including justify, `white-space` including `break-spaces`, Unicode line-break opportunities, fallback-font baseline alignment, and inline image baseline alignment with the parent font strut, including failed or empty sources.
 
 - `word-spacing` affects layout widths but is not applied to glyph painting.
 - Unicode break opportunities across styled runs, and some whitespace modes, are partial.
-- Lines mixing text with replaced elements or inline blocks have incomplete baseline alignment; parent-strut behavior and inline `vertical-align` are incomplete.
+- Lines mixing text with inline blocks still have incomplete baseline alignment; parent-strut behavior for inline blocks and non-baseline inline `vertical-align` values are incomplete.
 - `text-box-trim` is unsupported.
 - Vertical writing modes are incomplete across block, flex, grid, table and ruby layout.
 
