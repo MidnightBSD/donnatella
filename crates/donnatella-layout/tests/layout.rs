@@ -4727,6 +4727,36 @@ fn definite_column_min_max_constrain_intrinsic_grid_tracks() {
 }
 
 #[test]
+fn cyclic_mixed_column_widths_do_not_force_an_auto_table() {
+    for collapse in ["separate", "collapse"] {
+        for width in ["calc(100px + 1%)", "calc(100px - 1%)"] {
+            let html = format!("<!doctype html><table id=t><col span=4 style='width:{width}'><tr><td>1</td><td>2</td></tr></table>");
+            let doc = donnatella_html::parse(&html);
+            let css = format!("body,table {{margin:0}} table {{border-collapse:{collapse};border-spacing:10px}} td {{padding:0}}");
+            let tree = build_and_layout(&doc, &css, 800.0, &MockMetrics);
+            let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+            let expected = if collapse == "separate" { 46.0 } else { 16.0 };
+            assert_eq!(table.width, expected, "{width} {collapse}");
+        }
+    }
+
+    let doc = donnatella_html::parse("<!doctype html><table id=t><col style='width:calc(40px + 50%)'><col><tr><td id=c>x</td><td><div style='width:100px'></div></td></tr></table>");
+    let tree = build_and_layout(&doc, "body,table {margin:0} table {border-spacing:0} td {padding:0}", 800.0, &MockMetrics);
+    let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+    let cell = find(&tree.root, &|b| b.element == doc.get_element_by_id("c")).unwrap();
+    assert_eq!(table.width, 108.0);
+    assert_eq!(cell.width, 8.0);
+
+    for (constraint, expected) in [("min-width:100px", 450.0), ("min-width:40px;max-width:0", 210.0)] {
+        let html = format!("<!doctype html><table id=t><col span=4 style='width:calc(100px + 1%);{constraint}'><tr><td>1</td><td>2</td></tr></table>");
+        let doc = donnatella_html::parse(&html);
+        let tree = build_and_layout(&doc, "body,table {margin:0} table {border-spacing:10px} td {padding:0}", 800.0, &MockMetrics);
+        let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+        assert_eq!(table.width, expected, "{constraint} remains effective");
+    }
+}
+
+#[test]
 fn fixed_table_definite_trailing_columns_share_the_grid_width() {
     let doc = donnatella_html::parse("<table id=t><col span=4 style='width:100px'><tr><td id=a>1</td><td>2</td></tr></table>");
     let css = "body,table {margin:0} table {width:450px;table-layout:fixed;border-spacing:10px} td {padding:0}";

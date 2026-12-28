@@ -431,7 +431,7 @@ WPT static suite (`tools/wpt/run_css_lists.py`, revision `078ddfbdf50e1444e3de9f
 
 Supported:
 
-- CSS table display types with anonymous boxes, `inline-table`, automatic and `fixed` layout, `<col>`/`<colgroup>` widths, `colspan`, `rowspan` (bounded by row group; `0` spans to its end), header/footer group ordering. Fixed layout divides definite first-row cell widths across spanned columns, with explicit column widths taking precedence. Positive definite trailing column widths extend the grid beyond the cells present in a row; separate borders also add their spacing. Intrinsically sized tables honor definite column minimum and maximum widths while preserving cell min-content widths. Collapsed tables ignore used padding. Collapsed winning outer borders are shared between the table and the cells they touch. Tables with `width: auto` or `max-content` use automatic column sizing. In fixed mode `width: min-content` uses definite first-row and column widths. Table `width: fit-content` clamps available width to intrinsic bounds in automatic layout and uses fixed track hints in fixed layout.
+- CSS table display types with anonymous boxes, `inline-table`, automatic and `fixed` layout, `<col>`/`<colgroup>` widths, `colspan`, `rowspan` (bounded by row group; `0` spans to its end), header/footer group ordering. Fixed layout divides definite first-row cell widths across spanned columns, with explicit column widths taking precedence. Positive definite trailing column widths extend the grid beyond the cells present in a row; separate borders also add their spacing. Intrinsically sized tables honor definite column minimum and maximum widths while preserving cell min-content widths. Cyclic mixed length-percentage column widths do not force tracks, but definite minimums still apply. Collapsed tables ignore used padding. Collapsed winning outer borders are shared between the table and the cells they touch. Tables with `width: auto` or `max-content` use automatic column sizing. In fixed mode `width: min-content` uses definite first-row and column widths. Table `width: fit-content` clamps available width to intrinsic bounds in automatic layout and uses fixed track hints in fixed layout.
 - `border-collapse` with per-segment conflict resolution, joins and relief shading. `border-spacing`, `empty-cells` and RTL column order also work. Top and bottom captions from `caption-side` sit outside the grid border and background. HTML4 and XHTML Transitional/Frameset `caption align=left/right` reserve side space in the table wrapper. Relative horizontal percentage offsets on those side captions use the wrapper width.
 - `vertical-align` including baseline; percentage row, group and cell heights in definite tables. A rowspan distributes extra height proportionally across unconstrained rows with nonzero measured heights. Static baseline-aligned inline tables share the first row baseline with adjacent baseline text, replaced elements and inline blocks; empty inline tables use their bottom edge.
 - Table, group, column, row and cell background layers (colors, images, gradients).
@@ -560,7 +560,7 @@ Most recent recorded score per directory. Rows were measured at different times 
 | `css/css-position` | 35/167 |
 | `css/css-ruby` | 53/141 |
 | `css/css-shadow` (scripts on) | 22/69 |
-| `css/css-tables` | 82/188 |
+| `css/css-tables` | 83/188 |
 | `css/css-text` | 382/1292 |
 | `css/css-ui` | 867/908 |
 | `css/css-values` | 35/106 |

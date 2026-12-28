@@ -4158,6 +4158,15 @@ fn layout_table_f(
         let Some(style) = b.table_columns.get(index).and_then(|column| {
             column.column.as_ref().or(column.group.as_ref())
         }).map(|style| &style.props) else { return width };
+        // A mixed length/percentage column width is cyclic when the table
+        // itself has no definite width. It cannot establish a track hint.
+        let width = if specified.is_none() && matches!(width, Length::Linear(_)) && width.has_percent()
+            && l.resolve_len(&width, style, Some(0.0)) != 0.0
+        {
+            Length::Auto
+        } else {
+            width
+        };
         if specified.is_some() || width.has_percent() || (style.min_width.is_none() && style.max_width.is_none()) {
             return width;
         }
