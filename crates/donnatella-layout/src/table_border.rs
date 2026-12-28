@@ -63,14 +63,20 @@ pub(crate) struct CollapsedGrid {
     horizontal: Vec<Line>,
     vertical: Vec<Line>,
     rtl: bool,
+    reverse_rows: bool,
 }
 
 impl CollapsedGrid {
     pub(crate) fn new(rows: usize, cols: usize, rtl: bool) -> Self {
+        Self::new_with_row_direction(rows, cols, rtl, false)
+    }
+
+    pub(crate) fn new_with_row_direction(rows: usize, cols: usize, rtl: bool, reverse_rows: bool) -> Self {
         Self {
             horizontal: vec![Line::new(); rows + 1],
             vertical: vec![Line::new(); cols + 1],
             rtl,
+            reverse_rows,
         }
     }
 
@@ -87,12 +93,17 @@ impl CollapsedGrid {
         } else {
             cols.start
         };
+        let logical_row = if self.reverse_rows {
+            self.horizontal.len() - 1 - rows.end
+        } else {
+            rows.start
+        };
         let candidate = |side: usize| Candidate {
             width: resolve(&props.border_width[side], props).max(0.0),
             style: props.border_style[side],
             color: props.border_color[side],
             origin,
-            row: rows.start,
+            row: logical_row,
             logical_col,
         };
         Self::offer_side(
@@ -265,6 +276,7 @@ impl CollapsedGrid {
             horizontal: lines(&self.horizontal, removed_rows, removed_columns, true),
             vertical: lines(&self.vertical, removed_columns, removed_rows, false),
             rtl: self.rtl,
+            reverse_rows: self.reverse_rows,
         };
         compacted.paint_segments(&widths, &heights, x, y)
     }

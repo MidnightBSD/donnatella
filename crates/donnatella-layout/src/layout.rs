@@ -4938,9 +4938,6 @@ fn layout_vertical_fixed_grid(
     };
     if !matches!(p.writing_mode, WritingMode::VerticalRl | WritingMode::VerticalLr)
         || p.table_layout != TableLayout::Auto
-        // Conflict tie-breaking in an RTL vertical inline axis needs a
-        // direction-aware physical row ordering before it can use this path.
-        || (p.border_collapse && p.direction_rtl)
         || !auto(p.width) || !auto(p.height) || p.intrinsic_table_width.is_some()
         || p.min_width.is_some() || p.max_width.is_some() || p.min_height.is_some() || p.max_height.is_some()
         || p.clear != ClearSide::None || !table.table_columns.is_empty() || !table.col_widths.is_empty()
@@ -4971,13 +4968,16 @@ fn layout_vertical_fixed_grid(
     let physical_columns = |start: usize, end: usize| {
         if reverse_block { nrows - end..nrows - start } else { start..end }
     };
+    let physical_rows = |column: usize| {
+        if p.direction_rtl { ncols - column - 1..ncols - column } else { column..column + 1 }
+    };
     // Rows of the physical border grid are logical columns, and its columns
     // are logical rows. Offer physical sides without rotating their styles.
     for cell in rows.iter_mut().flat_map(|row| &mut row.children) {
         CollapsedGrid::restore(cell);
     }
     let collapsed = if p.border_collapse {
-        let mut grid = CollapsedGrid::new(ncols, nrows, reverse_block);
+        let mut grid = CollapsedGrid::new_with_row_direction(ncols, nrows, reverse_block, p.direction_rtl);
         let resolve = |width: &Length, style: &ResolvedProps| l.resolve_len(width, style, None);
         grid.offer(0..ncols, 0..nrows, BorderOrigin::Table, &p, resolve);
         for group in &groups {
@@ -4989,13 +4989,13 @@ fn layout_vertical_fixed_grid(
             let columns = physical_columns(row_index, row_index + 1);
             grid.offer(0..ncols, columns.clone(), BorderOrigin::Row, &row.props, resolve);
             for (column, cell) in row.children.iter().enumerate() {
-                grid.offer(column..column + 1, columns.clone(), BorderOrigin::Cell, &cell.props, resolve);
+                grid.offer(physical_rows(column), columns.clone(), BorderOrigin::Cell, &cell.props, resolve);
             }
         }
         grid.apply_table(table);
         for (row_index, row) in rows.iter_mut().enumerate() {
             for (column, cell) in row.children.iter_mut().enumerate() {
-                grid.apply_cell(cell, column..column + 1, physical_columns(row_index, row_index + 1));
+                grid.apply_cell(cell, physical_rows(column), physical_columns(row_index, row_index + 1));
             }
         }
         Some(grid)
@@ -5067,8 +5067,10 @@ fn layout_vertical_fixed_grid(
     if let Some(grid) = collapsed {
         let mut physical_widths = row_widths.clone();
         if reverse_block { physical_widths.reverse(); }
+        let mut physical_heights = col_heights.clone();
+        if p.direction_rtl { physical_heights.reverse(); }
         table.collapsed_borders = grid.paint_segments(
-            &physical_widths, &col_heights, origin[0] - table.x, origin[1] - table.y,
+            &physical_widths, &physical_heights, origin[0] - table.x, origin[1] - table.y,
         );
     }
     table.children = rows;

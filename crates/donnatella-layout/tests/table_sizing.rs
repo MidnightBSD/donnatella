@@ -404,3 +404,40 @@ fn vertical_collapsed_cell_border_competes_with_row_border() {
         assert_eq!(lines[1].color, donnatella_css::Color { r: 255, g: 0, b: 0, a: 1.0 });
     }
 }
+
+#[test]
+fn vertical_collapsed_rtl_tracks_and_conflicts_follow_logical_direction() {
+    for mode in ["vertical-rl", "vertical-lr"] {
+        let html = "<table id=table><tr><td id=a></td><td id=b></td></tr><tr><td id=c></td><td id=d></td></tr></table>";
+        let css = format!("table {{ writing-mode:{mode}; direction:rtl; border-collapse:collapse; border-style:hidden }} td {{ width:20px; height:30px; padding:0 }} #a {{ border-top:4px solid blue }} #b {{ border-bottom:4px solid red }} #b, #d {{ height:50px }}");
+        let doc = donnatella_html::parse(html);
+        let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+        let table = element_box(&tree.root, &doc, "table");
+        let (a, b, c, d) = (element_box(&tree.root, &doc, "a"), element_box(&tree.root, &doc, "b"), element_box(&tree.root, &doc, "c"), element_box(&tree.root, &doc, "d"));
+        assert_eq!(a.x, b.x, "{mode}: row shares x");
+        assert_eq!(c.x, d.x, "{mode}: row shares x");
+        assert_eq!(a.y, c.y, "{mode}: first column shares y");
+        assert!(a.y > b.y, "{mode}: RTL columns advance upward");
+        assert_eq!(a.x > c.x, mode == "vertical-rl", "{mode}: block direction");
+        assert_eq!((table.width, table.height), (40.0, 84.0));
+        assert_eq!((a.height, b.height), (32.0, 52.0));
+        let lines: Vec<_> = table.collapsed_borders.iter().collect();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].horizontal);
+        assert_eq!(lines[0].width, 4.0);
+        assert_eq!(lines[0].center, 52.0, "{mode}: border follows the physical upper track");
+        assert_eq!(lines[0].color, donnatella_css::Color { r: 0, g: 0, b: 255, a: 1.0 }, "{mode}: first logical column wins an equal conflict");
+    }
+}
+
+#[test]
+fn vertical_collapsed_rtl_places_missing_cells_in_the_logical_first_column() {
+    let html = "<table><tr><td id=a>A</td></tr><tr><td id=b>B</td><td id=c>C</td></tr></table>";
+    let css = "table { writing-mode:vertical-rl; direction:rtl; border-collapse:collapse } td { width:20px; height:30px; padding:0 }";
+    let doc = donnatella_html::parse(html);
+    let tree = build_and_layout_vh(&doc, css, 640.0, Some(480.0), &MockMetrics);
+    let (a, b, c) = (element_box(&tree.root, &doc, "a"), element_box(&tree.root, &doc, "b"), element_box(&tree.root, &doc, "c"));
+    assert_eq!(a.y, b.y);
+    assert!(a.y > c.y);
+    assert!(a.x > b.x);
+}
