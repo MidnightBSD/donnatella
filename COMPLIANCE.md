@@ -502,6 +502,7 @@ Related general limits: the `font` shorthand ignores line height; `rem` outside 
 - [CSS1 section 5.5](https://www.w3.org/Style/CSS/Test/CSS1/current/sec55.htm) (borders, float, clear): all 53 pages render without errors; pixels were only spot-checked.
 - Unit tests: `crates/donnatella-layout/tests/` (`layout`, `floats`, `stacking`, `flex_grid_sizing`, `subgrid`, `table_*`, `inline_tables`, `transforms`), `crates/donnatella-css/tests/`, `crates/donnatella-render/tests/`.
 - WPT reftests: `tools/wpt/run_reftests.sh`.
+- WPT script tests: `tools/wpt/run_testharness.py`.
 
 ### Web Platform Tests
 

@@ -138,6 +138,10 @@ instead of reading the environment. The paths below are the defaults.
 - WPT conformance: `tools/wpt/run_reftests.sh WPT_ROOT ./target/debug/donnatella-dump OUT 800 <css dirs...>`
   (sparse WPT clone outside the repo, e.g. `~/git/wpt`; needs ImageMagick
   `compare`/`convert`; results land in `tools/wpt/last-run/` and COMPLIANCE.md).
+- WPT script (testharness.js) tests:
+  `python3 -I tools/wpt/run_testharness.py WPT_ROOT DUMP OUT.tsv <dirs...>`
+  runs 8 at a time with `dump --run-scripts --wait`; use a release build.
+  `OUT.tsv` lines are `test, passed/total, status, failures (JSON)`.
 - Work on `master`; keep `COMPLIANCE.md` updated in the same commit as the
   feature/test that changes rendering behavior.
   It describes the current state only: edit the section that covers your
