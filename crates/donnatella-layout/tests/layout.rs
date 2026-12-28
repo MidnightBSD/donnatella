@@ -2476,7 +2476,9 @@ fn inside_list_marker_participates_in_inline_layout() {
     );
     let mut markers = Vec::new();
     find_all(&tree.root, &|b| b.kind == BoxKind::Marker, &mut markers);
-    let text = |value| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == value).unwrap();
+    let text = |value| {
+        find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == value).unwrap()
+    };
     assert_eq!(markers.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["1. ", "  *  ", "4. "]);
     assert_eq!(markers[0].x + markers[0].width, text("one").x);
     assert_eq!(markers[1].x + markers[1].width, text("prefix").x);
@@ -4354,6 +4356,55 @@ fn details_content_box_styles_only_the_disclosure_content() {
     assert_content(&build_and_layout(&doc, css, 320.0, &MockMetrics), true);
     doc.remove_attribute(details, "open");
     assert_content(&build_and_layout(&doc, css, 320.0, &MockMetrics), false);
+}
+
+#[test]
+fn display_contents_unboxes_details_and_summary() {
+    let doc = donnatella_html::parse(
+        "<!doctype html><p>You should see the word PASS below.</p>\
+         P<details open><summary>A</summary><span>S</span></details>S",
+    );
+    let css = "details, summary { all: initial; border: 10px solid red; display: contents }\
+               details::details-content { display: contents }";
+    let details = doc.get_elements_by_tag_name("details")[0];
+    let summary = doc.get_elements_by_tag_name("summary")[0];
+    let styles = donnatella_layout::style_document(&doc, css);
+    assert_eq!(styles[&details].get("display"), Some("contents"));
+    assert_eq!(styles[&summary].get("display"), Some("contents"));
+
+    let tree = build_and_layout(&doc, css, 800.0, &MockMetrics);
+    assert!(find(&tree.root, &|b| b.element == Some(details)).is_none());
+    assert!(find(&tree.root, &|b| b.element == Some(summary)).is_none());
+    let text = |value| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == value).unwrap();
+    let [p, a, middle_s] = [text("P"), text("A"), text("S")];
+    let trailing_s = find(&tree.root, &|b| {
+        b.kind == BoxKind::TextRun && b.text == "S" && b.x > middle_s.x
+    }).unwrap();
+    assert!(p.y == a.y && a.y == middle_s.y && middle_s.y == trailing_s.y);
+    assert!(p.x + p.width <= a.x);
+    assert!(a.x + a.width <= middle_s.x);
+    assert!(middle_s.x + middle_s.width <= trailing_s.x);
+}
+
+#[test]
+fn author_display_overrides_ua_except_hidden_input_state() {
+    let doc = donnatella_html::parse(
+        "<input id=ordinary><input id=secret type=hidden><div id=hidden hidden></div>",
+    );
+    let css = "input { display: block } input[type=hidden] { display: block } #hidden { display: block }";
+    let ordinary = doc.get_element_by_id("ordinary").unwrap();
+    let secret = doc.get_element_by_id("secret").unwrap();
+    let hidden = doc.get_element_by_id("hidden").unwrap();
+
+    let styles = donnatella_layout::style_document(&doc, css);
+    assert_eq!(styles[&ordinary].get("display"), Some("block"));
+    assert_eq!(styles[&secret].get("display"), Some("none"));
+    assert_eq!(styles[&hidden].get("display"), Some("block"));
+
+    let tree = build_and_layout(&doc, css, 320.0, &MockMetrics);
+    assert!(find(&tree.root, &|b| b.element == Some(ordinary)).is_some());
+    assert!(find(&tree.root, &|b| b.element == Some(secret)).is_none());
+    assert!(find(&tree.root, &|b| b.element == Some(hidden)).is_some());
 }
 
 #[test]

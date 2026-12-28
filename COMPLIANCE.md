@@ -73,6 +73,7 @@ or test-run logs; git history and commit messages hold those.
 
 #### `details` / `summary`
 - Click and keyboard activation, named groups, `open`/`name`, `toggle` events (`ToggleEvent`), `::details-content`.
+- `display: contents` on `details` and `summary` removes their boxes while keeping their inline content in flow.
 - A direct fragment navigation or initial URL fragment opens closed `details` ancestors before scrolling in live documents. Targets within the first `summary` preserve that disclosure’s state.
 - Live fragment navigation also reveals `hidden=until-found` ancestors. It dispatches a trusted, bubbling `beforematch` event before clearing each attribute, in order from the target outward. A handler that removes the element or changes its hidden state stops that reveal. Containers in the `until-found` state keep their own box while their contents are skipped. `HTMLElement.hidden` reflects the `until-found` state.
 - CSSOM exposes the live style of `::details-content` and its generated `::before` and `::after` boxes, including the visibility change when `open` changes.
@@ -143,6 +144,7 @@ Supported:
 - Select: native chooser (single and multiple), live `options`/`selectedOptions`, `add`/`remove`/indexed writes, cross-document adoption of inserted options and optgroups, rich option markup and `selectedcontent` parsing and mirroring. The selected option label honors `text-transform`. A `size="0"` single-select displays and submits its first option on initialization and when changed from a list size; the `size` content attribute still reflects as `0`. Firefox differs on live changes from a list size, leaving the selection empty.
 - Datalist: prefix-matched popup (keyboard and pointer) in top-level and live child documents, including nested objects and embeds. `input.list` and `datalist.options` are exposed.
 - File inputs: native chooser, `FileList`, `File` reads, `C:\fakepath\` value; script-built `DataTransfer` lists. File inputs with a split selector button remain in the Tab order of embedded documents.
+- `input[type=hidden]` stays non-rendered under author display rules; the generic `[hidden]` presentation can be overridden by author CSS.
 - Image submit buttons with click coordinates, image sizing and `alt` fallback. Legacy `align`, `hspace`, `vspace` and `border` apply only while the input is an image button.
 - `showPicker()` for temporal, color, file, datalist and select (needs user activation; origin checks apply).
 
@@ -351,6 +353,7 @@ Layout measurements (`offset*`, `client*`, `getBoundingClientRect`, `getClientRe
 | Lengths | `px`, `em`, `rem`, `ex`, `pt`, `pc`, `in`, `cm`, `mm`, `%`, `vw`/`vh`/`vmin`/`vmax`, `calc()`/`min()`/`max()`/`clamp()` | No `ch` or `lh`. Unitless lengths parse as px in every mode, not only quirks. |
 
 - Logical margins and size constraints cascade against their physical equivalents and follow direction and writing mode.
+- `display` participates in origin ranking, so normal author declarations override normal UA defaults even when the UA selector is more specific. The UA-important `input[type=hidden]` rule preserves that input state; the generic `[hidden]` rule stays author-overridable.
 - `font` shorthand: the line height after `/` is ignored.
 - Percentage and `em` `line-height` compute to a length on the declaring element.
 

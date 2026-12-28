@@ -149,7 +149,7 @@ selectedcontent > option:not(:checked) { display: none }
 progress, meter { display: inline-block; width: 10em; height: 1em; vertical-align: -0.2em }
 audio:not([controls]), source, track { display: none }
 audio { width: 300px; height: 32px }
-input[type=hidden] { display: none }
+input[type=hidden] { display: none !important }
 [hidden]:not([hidden="until-found" i]) { display: none }
 [hidden="until-found" i] { content-visibility: hidden }
 body { margin: 8px }
