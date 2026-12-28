@@ -3871,7 +3871,8 @@ fn history_edit(args: &[JsValue], cap: &Cap, ctx: &mut Context, replace: bool) -
         cap.host.child_history_length.set(Some(index + 1));
     }
     *cap.host.child_history_state.borrow_mut() = cloned;
-    cap.host.history_edits.borrow_mut().push(crate::HistoryEdit { url, state, replace });
+    let viewport_offset = cap.host.scroll_position(DOCUMENT_NODE);
+    cap.host.history_edits.borrow_mut().push(crate::HistoryEdit { url, state, replace, viewport_offset });
     Ok(JsValue::undefined())
 }
 

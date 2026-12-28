@@ -190,7 +190,7 @@ Gaps:
 
 Gaps:
 
-- History traversal across documents does not restore scroll position, script state or form state.
+- History traversal across documents does not restore script or form state. Viewport restoration is limited to live nested object and embed documents.
 - Scripted reload is limited to live nested object and embed HTTP(S) GET documents.
 - No indexed window access, messages between windows, or cross-origin `focus`/`blur`/`close`.
 - A cross-origin child cannot write an ancestor's location.
@@ -200,7 +200,7 @@ Gaps:
 
 - `object` and `embed` load HTML, XHTML, XML, SVG and raster images in the top-level and live child documents, with scripts, `contentDocument`, `getSVGDocument()`, `load`/`error` events and object fallback. Objects also have `contentWindow`; embeds add plain text.
 - Live nested objects and embeds accept pointer and keyboard input, native pickers, GET/POST submission and their own history. `location.reload()` and `history.go(0)` revalidate HTTP(S) GET documents while preserving the current history entry, its state and the WindowProxy.
-- Same-context scripted links and GET forms also work when triggered by timers.
+- Same-context scripted links and GET forms also work when triggered by timers. Back and forward traversal restore the viewport offset of each live nested document history entry.
 - Static iframe previews paint objects and embeds without scripts.
 - HTML 4 / XHTML `<object declare>` stays dormant until a fragment reference activates it. Same-document links in static iframe preview chains can activate declarations.
 
@@ -208,7 +208,7 @@ Gaps:
 
 - No plugins (other than the audio/video path below).
 - `declare`: no `standby` text or `param` references.
-- Nested content: no per-entry scroll restoration or POST resubmission on reload. Some navigation targets and non-document destinations are unsupported.
+- Nested content: no `history.scrollRestoration` control or POST resubmission on reload. Some navigation targets and non-document destinations are unsupported.
 - Blob URLs are not supported.
 
 ### Applets

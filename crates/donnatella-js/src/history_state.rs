@@ -42,6 +42,7 @@ pub struct HistoryEdit {
     pub url: String,
     pub state: HistoryState,
     pub replace: bool,
+    pub viewport_offset: [f64; 2],
 }
 
 #[derive(Clone, Default)]

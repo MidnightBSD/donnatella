@@ -1636,7 +1636,7 @@ pub(crate) fn load_nested_navigation(
         blank_initiator: initiator,
         network_get: source.network_get,
     });
-    Some(child_history::Entry { response, url, state: None })
+    Some(child_history::Entry { response, url, state: None, viewport_offset: None })
 }
 
 /// Parse a completed POST response without reissuing its request.
@@ -1658,7 +1658,7 @@ pub(crate) fn load_nested_post_response(
         refresh_header: source.refresh_header.clone(), inherited_origin: false, blank_initiator: None,
         network_get: false,
     });
-    Some(child_history::Entry { response, url, state: None })
+    Some(child_history::Entry { response, url, state: None, viewport_offset: None })
 }
 
 fn is_object_document(mime: &str) -> bool {
@@ -2720,6 +2720,7 @@ mod object_tests {
             response: Arc::new(child_history::Response { document, markup: Arc::from(markup), refresh_header: None, inherited_origin: false, blank_initiator: None, network_get: false }),
             url: format!("{url}#receipt"),
             state: None,
+            viewport_offset: None,
         };
         let history = HashMap::from([(node, child_history::RenderHistory {
             host: crate::frames::InlineTarget::from_document(&parent, node).unwrap(),

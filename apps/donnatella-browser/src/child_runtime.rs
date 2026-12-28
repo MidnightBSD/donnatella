@@ -421,6 +421,10 @@ impl Child {
             static_refresh.document_loaded();
             ChildDocument::Static(document)
         };
+        let nested_scroll_offset = match source {
+            Source::History(entry) if key.nested_context => entry.viewport_offset,
+            _ => None,
+        };
         Some(Self {
             key,
             scripts,
@@ -442,7 +446,7 @@ impl Child {
                 ChildDocuments::default()
             },
             nested_navigation: nested_navigation::NestedNavigation::default(),
-            nested_scroll_offset: None,
+            nested_scroll_offset,
             nested_responses: embedded::NestedResponseCache::default(),
             nested_iframes: crate::nested_iframes::NestedIframes::default(),
             image_cache,
@@ -1322,6 +1326,7 @@ impl ChildDocuments {
             response: child.history_response.clone(),
             url: child.committed_url.clone(),
             state: None,
+            viewport_offset: child.nested_scroll_offset,
         });
         Some((snapshot, dirty))
     }
@@ -1645,6 +1650,55 @@ mod tests {
         assert_eq!(document.get_attribute(body, "data-history"), Some(expected_history.as_str()));
         assert_eq!(document.get_attribute(body, "data-identity"), Some("true"));
         assert_eq!((first_fetches.get(), second_fetches.get()), (1, 1));
+    }
+
+    #[test]
+    fn nested_history_restores_viewport_for_each_entry() {
+        let parent = "https://example.test/parent";
+        let first = "https://example.test/first";
+        let second = "https://example.test/second";
+        let fetch = |url: &str| {
+            let markup = match url {
+                url if url == parent => "<!doctype html><object id=leaf data=/first width=200 height=120></object>",
+                url if url == first || url == second => "<!doctype html><div style='height:1400px'>Tall document</div>",
+                _ => panic!("unexpected request: {url}"),
+            };
+            Some(EmbeddedResponse {
+                url: url.into(),
+                content_type: "text/html".into(),
+                body: markup.as_bytes().to_vec(),
+                refresh_header: None,
+                default_style: None,
+            })
+        };
+        let mut children = ChildDocuments::default();
+        let render = |children: &mut ChildDocuments| {
+            children.render(
+                1, 0, Source::Url(parent), "https://example.test/", None,
+                ScriptSettings::for_frame(true, None), [240, 180], (None, None), &fetch, &|_| None,
+            ).unwrap()
+        };
+        let parent_snapshot = render(&mut children);
+        let node = parent_snapshot.document.get_element_by_id("leaf").unwrap();
+        for (script, url, scroll_y) in [
+            ("leaf.scrollTo(0, 200)", first, 200.0),
+            ("leaf.history.pushState(null, '', '?entry=2'); leaf.scrollTo(0, 450)", "https://example.test/first?entry=2", 450.0),
+            ("leaf.location.assign('/second')", second, 0.0),
+            ("leaf.scrollTo(0, 280)", second, 280.0),
+            ("leaf.history.back()", "https://example.test/first?entry=2", 450.0),
+            ("leaf.history.back()", first, 200.0),
+            ("leaf.history.forward()", "https://example.test/first?entry=2", 450.0),
+            ("leaf.history.forward()", second, 280.0),
+        ] {
+            let child = children.slots.get_mut(&1).unwrap();
+            child.document.with_engine(None, |engine| {
+                engine.eval(&format!("{{ const leaf = document.getElementById('leaf').contentWindow; {script}; }}")).unwrap();
+            }).unwrap();
+            let snapshot = render(&mut children);
+            let leaf = &snapshot.nested[&node];
+            assert_eq!(leaf.url, url, "{script}");
+            assert_eq!(leaf.viewport_offset(), [0.0, scroll_y], "{script}");
+        }
     }
 
     #[test]

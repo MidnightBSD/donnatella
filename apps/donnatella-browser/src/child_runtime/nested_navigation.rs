@@ -295,6 +295,11 @@ impl NestedNavigation {
                     }
                 }
             }
+            if let Some(edit) = navigation.output.edits.last() {
+                if let Some(child) = children.slots.get_mut(&node) {
+                    child.committed_url.clone_from(&edit.url);
+                }
+            }
             for edit in navigation.output.edits {
                 self.history.edit(node, edit);
                 changed = true;
@@ -302,6 +307,7 @@ impl NestedNavigation {
             let Some(request) = navigation.output.request else {
                 continue;
             };
+            self.history.save_viewport_offset(node, children.slots[&node].nested_scroll_offset);
             match request {
                 NavigationRequest::Reload => {
                     let Some((_, current, _)) = self.history.traversal(node, 0) else {
@@ -376,6 +382,9 @@ impl NestedNavigation {
                             true,
                             agent.as_deref_mut(),
                         );
+                        if let Some(child) = children.slots.get_mut(&node) {
+                            child.nested_scroll_offset = entry.viewport_offset;
+                        }
                     } else {
                         self.begin_document(node, Update::Traverse(index), entry);
                     }
@@ -408,6 +417,7 @@ impl NestedNavigation {
             };
             let token_matches = Arc::ptr_eq(&child.token, &pending.token);
             let child_security = child.security_url.clone();
+            let viewport_offset = child.nested_scroll_offset;
             self.posts.remove(&result.node);
             let Some(response) = result.response else {
                 continue;
@@ -422,6 +432,7 @@ impl NestedNavigation {
             if let Some(entry) =
                 embedded::load_nested_post_response(document, security_url, kind, &response)
             {
+                self.history.save_viewport_offset(result.node, viewport_offset);
                 self.begin_document(result.node, Update::Push, entry);
                 changed = true;
             }
@@ -521,6 +532,10 @@ fn reload_entry(
         None,
         &fetch_reload,
     )
+    .map(|mut entry| {
+        entry.viewport_offset = current.viewport_offset;
+        entry
+    })
 }
 
 #[cfg(test)]

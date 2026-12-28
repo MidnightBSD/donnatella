@@ -32,6 +32,7 @@ pub(crate) struct Entry {
     pub response: Arc<Response>,
     pub url: String,
     pub state: Option<HistoryState>,
+    pub viewport_offset: Option<[f64; 2]>,
 }
 
 #[derive(Clone)]
@@ -196,8 +197,15 @@ impl Histories {
             response: current.response.clone(),
             url,
             state: None,
+            viewport_offset: None,
         };
         timeline.update(entry, update);
+    }
+
+    pub fn save_viewport_offset(&mut self, node: NodeId, offset: Option<[f64; 2]>) {
+        if let Some(timeline) = self.slots.get_mut(&node) {
+            timeline.entries[timeline.current].viewport_offset = offset;
+        }
     }
 
     pub fn traversal(&self, node: NodeId, delta: i32) -> Option<(usize, Entry, bool)> {
@@ -225,10 +233,13 @@ impl Histories {
         let Some(timeline) = self.slots.get_mut(&node) else {
             return;
         };
+        let current = &mut timeline.entries[timeline.current];
+        current.viewport_offset = Some(edit.viewport_offset);
         let entry = Entry {
-            response: timeline.entries[timeline.current].response.clone(),
+            response: current.response.clone(),
             url: edit.url,
             state: Some(edit.state),
+            viewport_offset: Some(edit.viewport_offset),
         };
         timeline.update(
             entry,
