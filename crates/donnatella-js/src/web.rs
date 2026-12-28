@@ -57,6 +57,9 @@ pub(crate) fn install(host: &std::rc::Rc<crate::host::DomHost>, ctx: &mut Contex
         attributes.call(&JsValue::undefined(), &[raw.into(), remove.into()], ctx)?;
     }
     ctx.eval(Source::from_bytes(include_str!("window.js")))?;
+    if let Some(window) = crate::WindowProxy::in_realm(ctx.realm()) {
+        window.install_messaging(host, ctx)?;
+    }
     ctx.eval(Source::from_bytes(include_str!("range.js")))?;
     crate::array_buffer::install(ctx)?;
     ctx.eval(Source::from_bytes(include_str!("streams.js")))?;

@@ -220,13 +220,14 @@ Gaps:
 - `window[index]` and `frames[index]` expose the live child windows in connection order. `window.length` counts child browsing contexts in the document tree, excluding shadow-tree frames and fallback-only objects. Numeric indices participate in property reflection and stay stable across navigation of the same child.
 - Cross-origin parents can navigate a child, read its `closed` and frame count, and reach its indexed child proxies. The child documents and unrelated window properties remain protected by the origin checks.
 - At WPT revision `078ddfbdf`, the headless runner passes 23/23 assertions from `window-indexed-properties.html`, `window-indexed-properties-strict.html`, and `window-indexed-access-vs-named-access.html` (previously 13/23). The two inherited-base tests `base_about_blank.html` and `base_srcdoc.html` also pass in the headless runner and in the GTK browser with a minimal assertion reporter.
+- `postMessage` queues trusted `MessageEvent` delivery to live child and parent windows, including across origins. It snapshots the sender origin and WindowProxy, clones the message before queuing it, and checks the requested origin and document at delivery. The scope covers primitive values, arrays, and ordinary objects, including cycles. At WPT revision `078ddfbdf` the focused same-window and iframe messaging fixtures pass 5/5 assertions in the headless runner (previously 2/5) and in GTK. A GTK loopback smoke test confirms that a frame at another port can reply and that a message aimed at the wrong origin is rejected.
 - Scripted reload revalidates HTTP(S) GET documents in direct iframe, frame, object, and embed browsing contexts and in nested live iframe, object, and embed documents. Scripted reload also recreates live iframe `srcdoc` documents from their retained source. The current history entry retains its state.
 
 Gaps:
 
 - History traversal across documents does not restore script or form state.
 - Scripted reload of other non-network documents and POST responses is unsupported.
-- Messages between windows and cross-origin `focus`/`blur`/`close` remain unsupported.
+- Cross-window messages do not yet clone special objects or carry transferables. Cross-origin `focus`/`blur`/`close` remain unsupported.
 - A cross-origin child cannot write an ancestor's location.
 - Window proxies keep reflected properties configurable and reject non-configurable definitions.
 
@@ -316,7 +317,7 @@ The browser keeps each page's script engine and live document until navigation. 
 | Observers | `IntersectionObserver` and `ResizeObserver` with their entry interfaces, `matchMedia` | `IntersectionObserver` root bounds ignore scrolling; `ResizeObserver` reports the border box for content and padding boxes too |
 | Network | `XMLHttpRequest` (`timeout`, `withCredentials`), `fetch` with `Headers`/`Request`/`Response`; cross-origin requests follow CORS (preflight, exposed headers, credentials modes, no `https` to `http`) | No `mode: 'no-cors'` responses; cookies go only to and from the page's own site, so no `SameSite=None` cookies elsewhere; the network carries text: request and response bodies over it are decoded as UTF-8, though a `Request` or `Response` made by a script keeps bytes, Blobs and streams, and `formData()` reads urlencoded and multipart bodies |
 | URL | `URL`, `URLSearchParams` | No IDNA or IPv4 normalization; one percent-encoding set for path, query and fragment; no `createObjectURL` |
-| Messaging | `MessageChannel`, `MessagePort`, `window.postMessage` to the same window | No messages between windows or frames; no `BroadcastChannel`, `WebSocket`, `EventSource` or `Worker` |
+| Messaging | `MessageChannel`, `MessagePort`, `window.postMessage` to the same window and between live parent and child windows | Cross-window messages support primitive values, arrays, and ordinary objects; special object data and transfers are unsupported. No `BroadcastChannel`, `WebSocket`, `EventSource` or `Worker` |
 | Animation and matrices | `Element.animate`, `DOMMatrix` | Animations finish at once; `DOMMatrix` arithmetic is approximate |
 | Cancellation | `AbortController`, `AbortSignal` (`abort`, `timeout`, `any`) | An aborted `fetch` rejects but its request still completes |
 | `navigator` | Firefox's shape: a `Navigator` interface with identity strings, `languages`, `sendBeacon`, `javaEnabled`, empty `plugins`/`mimeTypes`, `permissions` and `geolocation` (both always refuse) | No `serviceWorker`, `clipboard`, `mediaDevices`, `storage`, `locks`, `credentials`, `mediaSession` or `mediaCapabilities`; `sendBeacon` is same-origin text only |

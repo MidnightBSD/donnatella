@@ -417,18 +417,6 @@
   define(global, 'scrollByLines', (lines) => global.scrollBy(0, 16 * lines));
   define(global, 'scrollByPages', (pages) => global.scrollBy(0, global.innerHeight * pages));
 
-  // messages to this window only
-  define(global, 'postMessage', function postMessage(message, target, transfer) {
-    const origin = global.location.origin;
-    let wanted = target !== null && typeof target === 'object' ? target.targetOrigin : target;
-    if (wanted === undefined) wanted = '/';
-    const data = global.structuredClone(message);
-    if (wanted !== '*' && wanted !== '/' && new global.URL(wanted).origin !== origin) return;
-    setTimeout(() => {
-      global.dispatchEvent(new global.MessageEvent('message', { data, origin, source: global, ports: [] }));
-    }, 0);
-  });
-
   const viewport = new global.EventTarget();
   for (const [name, get] of Object.entries({
     width: () => global.innerWidth, height: () => global.innerHeight, scale: () => 1,

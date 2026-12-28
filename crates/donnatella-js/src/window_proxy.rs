@@ -1,6 +1,7 @@
 //! A browsing-context reference that can follow successive document realms.
 
 mod location;
+mod messaging;
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -25,7 +26,7 @@ use crate::{
 };
 
 const CROSS_ORIGIN_KEYS: &[&str] = &[
-    "window", "self", "frames", "length", "closed", "location", "parent", "top",
+    "window", "self", "frames", "length", "closed", "location", "parent", "top", "postMessage",
 ];
 
 #[derive(Default)]
@@ -284,6 +285,10 @@ impl WindowProxy {
 
     pub(crate) fn object(&self) -> JsObject {
         self.object.clone()
+    }
+
+    pub(crate) fn install_messaging(&self, host: &Rc<DomHost>, ctx: &mut Context) -> JsResult<()> {
+        messaging::install(&self.target, host, ctx)
     }
 
     pub(crate) fn in_realm(realm: &Realm) -> Option<Self> {
@@ -553,7 +558,10 @@ fn fallback_keys() -> [JsValue; 4] {
     ]
 }
 
-fn cross_origin_value(target: &JsObject<WindowTarget>, key: &JsValue) -> Option<JsValue> {
+fn cross_origin_value(target: &JsObject<WindowTarget>, key: &JsValue, ctx: &mut Context) -> Option<JsValue> {
+    if *key == js_string!("postMessage").into() {
+        return Some(messaging::cross_origin_method(target, ctx).into());
+    }
     let target = target.borrow();
     let state = target.data();
     if fallback_keys().contains(key) {
@@ -633,7 +641,7 @@ fn get(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     } else if args[1] == js_string!("name").into() && detached_same_origin(&target, ctx) {
         Ok(js_string!().into())
     } else {
-        cross_origin_value(&target, &args[1]).ok_or_else(|| security_error(ctx))
+        cross_origin_value(&target, &args[1], ctx).ok_or_else(|| security_error(ctx))
     }
 }
 
@@ -690,7 +698,7 @@ fn has(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     if let Some(window) = same_origin_window(&target, ctx) {
         reflect(&target, window, |reflect| &reflect.has, &args[1..], ctx)
     } else {
-        cross_origin_value(&target, &args[1])
+        cross_origin_value(&target, &args[1], ctx)
             .map(|_| true.into())
             .ok_or_else(|| security_error(ctx))
     }
@@ -764,7 +772,7 @@ fn descriptor(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVa
         };
         descriptor.create_data_property_or_throw(js_string!("get"), getter, ctx)?;
     } else {
-        let value = cross_origin_value(&target, &args[1]).ok_or_else(|| security_error(ctx))?;
+        let value = cross_origin_value(&target, &args[1], ctx).ok_or_else(|| security_error(ctx))?;
         descriptor.create_data_property_or_throw(js_string!("value"), value, ctx)?;
     }
     descriptor.create_data_property_or_throw(js_string!("configurable"), true, ctx)?;

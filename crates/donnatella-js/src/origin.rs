@@ -98,6 +98,19 @@ impl Origin {
     pub fn is_opaque(&self) -> bool {
         matches!(&self.0, OriginKind::Opaque(_))
     }
+
+    pub(crate) fn serialize(&self) -> String {
+        match &self.0 {
+            OriginKind::Opaque(_) => "null".into(),
+            OriginKind::Tuple { scheme, host, port } => {
+                if (*port == 80 && scheme == "http") || (*port == 443 && scheme == "https") {
+                    format!("{scheme}://{host}")
+                } else {
+                    format!("{scheme}://{host}:{port}")
+                }
+            }
+        }
+    }
 }
 
 /// Native DOM accessors execute in their defining realm. The active script

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use boa_engine::builtins::object::OrdinaryObject;
 use boa_engine::object::{JsObject, builtins::JsArray};
 use boa_engine::property::PropertyKey;
+use boa_engine::realm::Realm;
 use boa_engine::{
     Context, JsBigInt, JsError, JsNativeError, JsResult, JsString, JsValue, js_string,
 };
@@ -72,10 +73,15 @@ pub(crate) fn named_error(name: &'static str, message: &'static str, ctx: &mut C
 
 impl HistoryState {
     pub(crate) fn serialize(value: &JsValue, ctx: &mut Context) -> JsResult<Self> {
+        Self::serialize_for(value, &ctx.realm().clone(), ctx)
+    }
+
+    pub(crate) fn serialize_for(value: &JsValue, error_realm: &Realm, ctx: &mut Context) -> JsResult<Self> {
         fn scalar(
             value: &JsValue,
             queued: &mut Vec<JsObject>,
             seen: &mut HashMap<JsObject, usize>,
+            error_realm: &Realm,
             ctx: &mut Context,
         ) -> JsResult<Value> {
             if value.is_undefined() {
@@ -107,16 +113,15 @@ impl HistoryState {
                 });
                 return Ok(Value::Object(index));
             }
-            Err(named_error(
-                "DataCloneError",
-                "The history state contains an unsupported value",
-                ctx,
-            ))
+            let previous = ctx.enter_realm(error_realm.clone());
+            let error = crate::dom_exception::new_error("DataCloneError", "The value cannot be serialized", ctx);
+            ctx.enter_realm(previous);
+            Err(error)
         }
 
         let mut queued = Vec::new();
         let mut seen = HashMap::new();
-        let root = scalar(value, &mut queued, &mut seen, ctx)?;
+        let root = scalar(value, &mut queued, &mut seen, error_realm, ctx)?;
         let mut objects = Vec::new();
         while let Some(object) = queued.get(objects.len()).cloned() {
             let array_length = if object.is_array() {
@@ -143,7 +148,7 @@ impl HistoryState {
                     let value = object.get(key.clone(), ctx)?;
                     properties.push((
                         key.iter().collect(),
-                        scalar(&value, &mut queued, &mut seen, ctx)?,
+                        scalar(&value, &mut queued, &mut seen, error_realm, ctx)?,
                     ));
                 }
             }

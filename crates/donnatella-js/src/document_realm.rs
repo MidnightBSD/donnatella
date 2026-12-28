@@ -549,6 +549,93 @@ mod tests {
     }
 
     #[test]
+    fn window_messages_check_origins_and_exchange_cloned_payloads() {
+        let mut engine = JsEngine::new(page(
+            "<iframe id='receiver'></iframe>",
+            "https://example.test/",
+        )).unwrap();
+        let node = engine.host.doc.borrow().get_element_by_id("receiver").unwrap();
+        let initial = engine.take_initial_frame(node, 0).unwrap().unwrap();
+        let mut receiver = engine.create_window_document_realm(
+            page("<p>child</p>", "https://other.test:8443/"), None, false, None,
+            initial.document.window_proxy().cloned(),
+        ).unwrap();
+        engine.set_frame_document(node, Some(&receiver));
+        drop(initial);
+
+        engine.with_document(&mut receiver, |child| {
+            child.eval(r#"
+                var received = 0;
+                onmessage = event => {
+                    received++;
+                    const data = event.data;
+                    const method = parent.postMessage;
+                    parent.postMessage({valid: event.origin === 'https://example.test' &&
+                        event.source === parent && event.isTrusted && event instanceof MessageEvent &&
+                        method === parent.postMessage && Object.getPrototypeOf(method) === Function.prototype &&
+                        Object.isFrozen(event.ports) && data.value === 7 && data.self === data &&
+                        Object.getPrototypeOf(data) === Object.prototype}, 'https://example.test/');
+                };
+            "#).unwrap();
+        });
+        assert_eq!(engine.eval(r#"
+            const recipient = document.getElementById('receiver').contentWindow;
+            let answer = null;
+            onmessage = event => {
+                answer = event.source === recipient && event.origin === 'https://other.test:8443' &&
+                    event.data.valid && event.isTrusted;
+            };
+            let invalidOrigin = false, invalidData = false;
+            try { recipient.postMessage(0, 'not an origin'); }
+            catch (error) { invalidOrigin = error instanceof DOMException && error.name === 'SyntaxError'; }
+            try { recipient.postMessage(() => 0, '*'); }
+            catch (error) { invalidData = error instanceof DOMException && error.name === 'DataCloneError'; }
+            recipient.postMessage('wrong port', 'https://other.test');
+            recipient.postMessage('default origin');
+            const payload = {value: 7};
+            payload.self = payload;
+            recipient.postMessage(payload, {targetOrigin: 'https://other.test:8443/path'});
+            payload.value = 99;
+            invalidOrigin && invalidData && answer === null;
+        "#).unwrap().as_boolean(), Some(true));
+        engine.with_document(&mut receiver, |child| {
+            assert_eq!(child.eval("received").unwrap().as_number(), Some(0.0));
+            child.pump_timers().unwrap();
+            assert_eq!(child.eval("received").unwrap().as_number(), Some(1.0));
+        });
+        engine.pump_timers().unwrap();
+        assert_eq!(engine.eval("answer").unwrap().as_boolean(), Some(true));
+    }
+
+    #[test]
+    fn window_messages_drop_delivery_to_replaced_documents() {
+        let mut engine = JsEngine::new(page(
+            "<iframe id='receiver'></iframe>",
+            "https://example.test/",
+        )).unwrap();
+        let node = engine.host.doc.borrow().get_element_by_id("receiver").unwrap();
+        engine.eval("frames[0].postMessage('queued', '*')").unwrap();
+        let mut initial = engine.take_initial_frame(node, 0).unwrap().unwrap();
+        let mut receiver = engine.create_window_document_realm(
+            page("<p>replacement</p>", "https://example.test/replacement"), None, false, None,
+            initial.document.window_proxy().cloned(),
+        ).unwrap();
+        engine.set_frame_document(node, Some(&receiver));
+        for target in [&mut initial.document, &mut receiver] {
+            engine.with_document(target, |child| {
+                child.eval("var seen = []; onmessage = event => seen.push(event.data)").unwrap();
+                child.pump_timers().unwrap();
+                assert_eq!(child.eval("seen.length").unwrap().as_number(), Some(0.0));
+            });
+        }
+        engine.eval("frames[0].postMessage('active', '/')").unwrap();
+        engine.with_document(&mut receiver, |child| {
+            child.pump_timers().unwrap();
+            assert_eq!(child.eval("seen[0] === 'active'").unwrap().as_boolean(), Some(true));
+        });
+    }
+
+    #[test]
     fn frame_name_updates_the_navigable_and_survives_navigation() {
         let mut engine = JsEngine::new(page(
             "<iframe id='container' name='original'></iframe>",
