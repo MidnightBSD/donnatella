@@ -1002,7 +1002,7 @@ pub struct ResolvedProps {
     pub border_collapse: bool,
     /// Whether separated empty cells suppress their backgrounds and borders.
     pub(crate) empty_cells_hide: bool,
-    /// `border-spacing`: [horizontal, vertical] (table boxes)
+    /// `border-spacing`: [inline-axis, block-axis] (table boxes)
     pub border_spacing: [Length; 2],
     /// `vertical-align` (table cells)
     pub vertical_align: VAlign,
@@ -2382,11 +2382,11 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
         Some(v) => {
             let tokens = Tokenizer::tokenize(v);
             let parts = donnatella_css::split_shorthand(&tokens);
-            let horizontal = parts.first().and_then(|value| parse_length_raw(value))
+            let inline = parts.first().and_then(|value| parse_length_raw(value))
                 .unwrap_or(Length::Px(0.0));
-            let vertical = parts.get(1).and_then(|value| parse_length_raw(value))
-                .unwrap_or(horizontal);
-            [horizontal, vertical]
+            let block = parts.get(1).and_then(|value| parse_length_raw(value))
+                .unwrap_or(inline);
+            [inline, block]
         }
         None => [Length::Px(0.0); 2],
     };

@@ -323,12 +323,12 @@ fn vertical_fixed_grid_sizes_tracks_from_physical_cell_dimensions() {
     let tree = build_and_layout_vh(&doc, css, 640.0, Some(480.0), &MockMetrics);
     let table = element_box(&tree.root, &doc, "table");
     let (a, b, c, d) = (element_box(&tree.root, &doc, "a"), element_box(&tree.root, &doc, "b"), element_box(&tree.root, &doc, "c"), element_box(&tree.root, &doc, "d"));
-    assert_eq!((table.width, table.height), (85.0, 111.0));
+    assert_eq!((table.width, table.height), (91.0, 105.0));
     assert_eq!((a.width, b.width, c.width, d.width), (40.0, 40.0, 30.0, 30.0));
     assert_eq!((a.height, b.height, c.height, d.height), (50.0, 40.0, 50.0, 40.0));
-    assert_eq!(a.x, c.x + c.width + 3.0);
-    assert_eq!(b.y, a.y + a.height + 5.0);
-    assert_eq!((c.x - table.x, a.y - table.y), (6.0, 8.0));
+    assert_eq!(a.x, c.x + c.width + 5.0);
+    assert_eq!(b.y, a.y + a.height + 3.0);
+    assert_eq!((c.x - table.x, a.y - table.y), (8.0, 6.0));
 }
 
 #[test]
@@ -440,4 +440,104 @@ fn vertical_collapsed_rtl_places_missing_cells_in_the_logical_first_column() {
     assert_eq!(a.y, b.y);
     assert!(a.y > c.y);
     assert!(a.x > b.x);
+}
+
+#[test]
+fn vertical_fixed_tracks_place_spans_on_logical_axes() {
+    for mode in ["vertical-rl", "vertical-lr"] {
+        for direction in ["ltr", "rtl"] {
+            for collapse in ["separate", "collapse"] {
+                let css = format!("table {{ writing-mode:{mode}; direction:{direction}; border-collapse:{collapse}; border-spacing:0 }} td {{ width:20px; height:30px; padding:0 }}");
+                let html = "<table id=table><tbody><tr><td id=a rowspan=2>A</td><td id=b>B</td></tr><tr><td id=c>C</td></tr></tbody></table>";
+                let doc = donnatella_html::parse(html);
+                let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+                let (a, b, c) = (element_box(&tree.root, &doc, "a"), element_box(&tree.root, &doc, "b"), element_box(&tree.root, &doc, "c"));
+                assert_eq!((a.width, a.height), (40.0, 30.0), "rowspan {mode} {direction} {collapse}");
+                assert_eq!(b.y, c.y, "occupied column {mode} {direction} {collapse}");
+                assert_eq!((a.y > b.y), direction == "rtl", "inline progression");
+                assert_eq!((b.x > c.x), mode == "vertical-rl", "block progression");
+                let html = "<table id=table><tbody><tr><td id=a colspan=2>A</td></tr><tr><td id=b>B</td><td id=c>C</td></tr></tbody></table>";
+                let doc = donnatella_html::parse(html);
+                let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+                let (a, b, c) = (element_box(&tree.root, &doc, "a"), element_box(&tree.root, &doc, "b"), element_box(&tree.root, &doc, "c"));
+                assert_eq!((a.width, a.height), (20.0, 60.0), "colspan {mode} {direction} {collapse}");
+                assert_eq!(b.x, c.x, "second row shares x");
+                assert_eq!((b.y > c.y), direction == "rtl", "inline progression");
+                assert_eq!((a.x > b.x), mode == "vertical-rl", "block progression");
+            }
+        }
+    }
+}
+
+#[test]
+fn vertical_collapsed_spans_suppress_internal_borders() {
+    for mode in ["vertical-rl", "vertical-lr"] {
+        for direction in ["ltr", "rtl"] {
+            let html = "<table id=table><tr><td id=a rowspan=2></td><td id=b></td></tr><tr><td id=c></td></tr></table>";
+            let css = format!("table {{ writing-mode:{mode}; direction:{direction}; border-collapse:collapse; border-style:hidden }} tr {{ border-left:2px solid; border-right:2px solid }} td {{ width:20px; height:30px; padding:0 }}");
+            let doc = donnatella_html::parse(html);
+            let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+            let table = element_box(&tree.root, &doc, "table");
+            let b = element_box(&tree.root, &doc, "b");
+            let lines: Vec<_> = table.collapsed_borders.iter().filter(|line| !line.horizontal).collect();
+            assert_eq!(lines.len(), 1, "rowspan {mode} {direction}");
+            assert_eq!((lines[0].start, lines[0].end), (b.y - table.y, b.y + b.height - table.y), "rowspan does not paint through the spanning cell");
+
+            let html = "<table id=table><tr><td id=a colspan=2></td></tr><tr><td id=b></td><td id=c></td></tr></table>";
+            let css = format!("table {{ writing-mode:{mode}; direction:{direction}; border-collapse:collapse; border-style:hidden }} td {{ width:20px; height:30px; padding:0; border-top:2px solid; border-bottom:2px solid }}");
+            let doc = donnatella_html::parse(html);
+            let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+            let table = element_box(&tree.root, &doc, "table");
+            let b = element_box(&tree.root, &doc, "b");
+            let lines: Vec<_> = table.collapsed_borders.iter().filter(|line| line.horizontal).collect();
+            assert_eq!(lines.len(), 1, "colspan {mode} {direction}");
+            assert_eq!((lines[0].start, lines[0].end), (b.x - table.x, b.x + b.width - table.x), "colspan does not paint through the spanning cell");
+        }
+    }
+}
+
+#[test]
+fn vertical_rowspan_zero_stops_at_its_row_group() {
+    for mode in ["vertical-rl", "vertical-lr"] {
+        for collapse in ["separate", "collapse"] {
+            let html = "<table><tbody><tr><td id=a rowspan=0>A</td><td id=b>B</td></tr><tr><td id=c>C</td></tr></tbody><tbody><tr><td id=d>D</td><td id=e>E</td></tr></tbody></table>";
+            let css = format!("table {{ writing-mode:{mode}; border-collapse:{collapse}; border-spacing:0 }} td {{ width:20px; height:30px; padding:0 }}");
+            let doc = donnatella_html::parse(html);
+            let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+            let (a, b, c, d, e) = (element_box(&tree.root, &doc, "a"), element_box(&tree.root, &doc, "b"), element_box(&tree.root, &doc, "c"), element_box(&tree.root, &doc, "d"), element_box(&tree.root, &doc, "e"));
+            assert_eq!((a.width, a.height), (40.0, 30.0), "{mode} {collapse}");
+            assert_eq!(a.y, d.y, "the next group starts with an unoccupied first column");
+            assert_eq!(b.y, c.y);
+            assert_eq!(b.y, e.y);
+            if mode == "vertical-rl" { assert!(d.x + d.width <= a.x); }
+            else { assert!(d.x >= a.x + a.width); }
+        }
+    }
+}
+
+#[test]
+fn vertical_span_sizing_fallback_restores_collapsed_table_borders() {
+    for (html, extra) in [
+        ("<table id=table><tr><td id=span rowspan=2></td><td></td></tr><tr><td></td></tr></table>", "#span { width:200px }"),
+        ("<table id=table><tr><td id=span colspan=2></td></tr><tr><td></td><td></td></tr></table>", "#span { height:200px }"),
+    ] {
+        let css = format!("table {{ writing-mode:vertical-rl; border-collapse:collapse; border:4px solid }} td {{ width:20px; height:30px; padding:0 }} {extra}");
+        let doc = donnatella_html::parse(html);
+        let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+        let table = element_box(&tree.root, &doc, "table");
+        assert_eq!(table.props.border_width, [donnatella_css::Length::Px(2.0); 4]);
+        assert!(table.collapsed_borders.iter().all(|line| line.width == 4.0));
+        assert!(!table.collapsed_borders.is_empty());
+    }
+}
+
+#[test]
+fn vertical_separate_spans_include_internal_border_spacing() {
+    let css = "table { writing-mode:vertical-rl; border-collapse:separate; border-spacing:3px 5px } td { width:20px; height:30px; padding:0 }";
+    for (html, expected) in [
+        ("<table><tr><td id=a rowspan=2>A</td><td>B</td></tr><tr><td>C</td></tr></table>", (45.0, 30.0)),
+        ("<table><tr><td id=a colspan=2>A</td></tr><tr><td>B</td><td>C</td></tr></table>", (20.0, 63.0)),
+    ] {
+        assert_eq!(geometry(html, css, "a"), expected);
+    }
 }

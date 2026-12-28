@@ -10,6 +10,7 @@ use donnatella_layout::{BorderStyle, BoxKind, BoxNode, Display, FloatSide, Posit
 pub(crate) fn is_background_child(parent: &BoxNode, b: &BoxNode) -> bool {
     let participates = match parent.kind {
         BoxKind::Table => b.kind == BoxKind::TableRow,
+        BoxKind::InlineBlock if parent.props.display == Display::InlineTable => b.kind == BoxKind::TableRow,
         BoxKind::TableRow => b.kind == BoxKind::TableCell,
         _ => {
             matches!(b.kind, BoxKind::Block | BoxKind::AnonymousBlock)
@@ -258,6 +259,13 @@ mod tests {
             ),
             [0xff0000, 0xff0000, 0xffffff],
         );
+    }
+
+    #[test]
+    fn inline_table_collapsed_borders_paint_over_cell_backgrounds() {
+        let html = "<table><tr><td></td></tr></table>";
+        let css = "table { display:inline-table; vertical-align:top } td { border:2px solid blue; background:red }";
+        assert_eq!(sample_pixels(html, css, &[(0, 0), (1, 1), (4, 4)]), [0x0000ff, 0x0000ff, 0xff0000]);
     }
 
     #[test]

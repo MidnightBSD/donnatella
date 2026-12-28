@@ -3417,6 +3417,26 @@ fn collect_table_rows(children: Vec<BoxNode>) -> TableRows {
     TableRows { rows, groups, captions }
 }
 
+/// Reserve one cell in its row group and return its logical grid span.
+fn table_grid_slot(
+    occupied: &mut [Vec<bool>], row: usize, group_end: usize,
+    cursor: &mut usize, colspan: usize, rowspan: usize,
+) -> (usize, usize, usize) {
+    let cs = colspan.max(1);
+    let remaining = group_end - row;
+    let rs = if rowspan == 0 { remaining } else { rowspan.min(remaining) };
+    while *cursor < occupied[row].len() && occupied[row][*cursor] {
+        *cursor += 1;
+    }
+    let column = *cursor;
+    for slots in &mut occupied[row..row + rs] {
+        if slots.len() < column + cs { slots.resize(column + cs, false); }
+        slots[column..column + cs].fill(true);
+    }
+    *cursor += cs;
+    (column, cs, rs)
+}
+
 fn table_height_value(
     value: Option<Length>,
     props: &ResolvedProps,
@@ -4095,18 +4115,11 @@ fn layout_table_f(
             let row_props = rows[r].props.clone();
             for cell in &mut rows[r].children {
                 cell.props.table_char_alignment = None;
-                let cs = cell.colspan.max(1);
-                let remaining = group.end - r;
-                let rs = if cell.rowspan == 0 {
-                    remaining
-                } else {
-                    cell.rowspan.min(remaining)
-                };
-                while cursor < occupied[r].len() && occupied[r][cursor] {
-                    cursor += 1;
-                }
+                let (column_index, cs, rs) = table_grid_slot(
+                    &mut occupied, r, group.end, &mut cursor, cell.colspan, cell.rowspan,
+                );
                 let column_vertical_align = || {
-                    let column = b.table_columns.get(cursor)?;
+                    let column = b.table_columns.get(column_index)?;
                     column.column.as_ref().and_then(|style| style.props.table_vertical_align)
                         .or_else(|| column.group.as_ref().and_then(|style| style.props.table_vertical_align))
                 };
@@ -4115,7 +4128,7 @@ fn layout_table_f(
                     .or_else(column_vertical_align)
                     .or(props.table_vertical_align)
                     .unwrap_or(cell.props.vertical_align);
-                let column = b.table_columns.get(cursor);
+                let column = b.table_columns.get(column_index);
                 let column_props = column.and_then(|column| column.column.as_ref().map(|style| &style.props));
                 let column_group_props = column.and_then(|column| column.group.as_ref().map(|style| &style.props));
                 let group_props = group_style.as_ref().map(|style| &style.props);
@@ -4146,15 +4159,8 @@ fn layout_table_f(
                     }
                     align_table_descendants(&mut cell.children, alignment, text_override);
                 }
-                for slots in &mut occupied[r..r + rs] {
-                    if slots.len() < cursor + cs {
-                        slots.resize(cursor + cs, false);
-                    }
-                    slots[cursor..cursor + cs].fill(true);
-                }
-                pl.push((cursor, cs, rs));
-                ncols = ncols.max(cursor + cs);
-                cursor += cs;
+                pl.push((column_index, cs, rs));
+                ncols = ncols.max(column_index + cs);
             }
             placements.push(pl);
         }
@@ -4947,11 +4953,10 @@ fn layout_vertical_fixed_grid(
     { return None; }
     let TableRows { mut rows, groups, captions } = collect_table_rows(table.children.clone());
     if !captions.is_empty() || rows.is_empty() { return None; }
-    let ncols = rows.iter().map(|row| row.children.len()).max().unwrap_or(0);
-    if ncols == 0 || rows.iter().any(|row| {
+    if rows.iter().any(|row| {
         !plain_track(&row.props) || row.table_row_group_style.as_ref().is_some_and(|g| !plain_track(&g.props))
             || row.children.iter().any(|cell| {
-                cell.colspan != 1 || cell.rowspan != 1 || cell.props.visibility != Visibility::Visible
+                cell.props.visibility != Visibility::Visible
                     || cell.props.position != Position::Static || cell.props.table_vertical_align.is_some()
                     || cell.props.writing_mode != p.writing_mode
                     || !matches!(cell.props.width, Some(Length::Px(_)))
@@ -4963,19 +4968,34 @@ fn layout_vertical_fixed_grid(
                     || cell.props.padding.iter().any(|v| v.has_percent())
             })
     }) { return None; }
+    let mut occupied = vec![Vec::new(); rows.len()];
+    let mut placements = vec![Vec::new(); rows.len()];
+    let mut ncols = 0;
+    for group in &groups {
+        for row in group.clone() {
+            let mut cursor = 0;
+            for cell in &rows[row].children {
+                let placement = table_grid_slot(&mut occupied, row, group.end, &mut cursor, cell.colspan, cell.rowspan);
+                ncols = ncols.max(placement.0 + placement.1);
+                placements[row].push(placement);
+            }
+        }
+    }
+    if ncols == 0 { return None; }
     let reverse_block = p.writing_mode == WritingMode::VerticalRl;
     let nrows = rows.len();
     let physical_columns = |start: usize, end: usize| {
         if reverse_block { nrows - end..nrows - start } else { start..end }
     };
-    let physical_rows = |column: usize| {
-        if p.direction_rtl { ncols - column - 1..ncols - column } else { column..column + 1 }
+    let physical_rows = |start: usize, end: usize| {
+        if p.direction_rtl { ncols - end..ncols - start } else { start..end }
     };
     // Rows of the physical border grid are logical columns, and its columns
     // are logical rows. Offer physical sides without rotating their styles.
     for cell in rows.iter_mut().flat_map(|row| &mut row.children) {
         CollapsedGrid::restore(cell);
     }
+    let prior_suppress_border = table.suppress_border_paint;
     let collapsed = if p.border_collapse {
         let mut grid = CollapsedGrid::new_with_row_direction(ncols, nrows, reverse_block, p.direction_rtl);
         let resolve = |width: &Length, style: &ResolvedProps| l.resolve_len(width, style, None);
@@ -4988,49 +5008,88 @@ fn layout_vertical_fixed_grid(
         for (row_index, row) in rows.iter().enumerate() {
             let columns = physical_columns(row_index, row_index + 1);
             grid.offer(0..ncols, columns.clone(), BorderOrigin::Row, &row.props, resolve);
-            for (column, cell) in row.children.iter().enumerate() {
-                grid.offer(physical_rows(column), columns.clone(), BorderOrigin::Cell, &cell.props, resolve);
+            for (cell, &(column, cs, rs)) in row.children.iter().zip(&placements[row_index]) {
+                grid.offer(physical_rows(column, column + cs), physical_columns(row_index, row_index + rs), BorderOrigin::Cell, &cell.props, resolve);
+            }
+        }
+        for (row_index, placement) in placements.iter().enumerate() {
+            for &(column, cs, rs) in placement {
+                grid.suppress_interior(physical_rows(column, column + cs), physical_columns(row_index, row_index + rs));
             }
         }
         grid.apply_table(table);
         for (row_index, row) in rows.iter_mut().enumerate() {
-            for (column, cell) in row.children.iter_mut().enumerate() {
-                grid.apply_cell(cell, physical_rows(column), physical_columns(row_index, row_index + 1));
+            for (cell, &(column, cs, rs)) in row.children.iter_mut().zip(&placements[row_index]) {
+                grid.apply_cell(cell, physical_rows(column, column + cs), physical_columns(row_index, row_index + rs));
             }
         }
         Some(grid)
     } else { None };
-    let hs = if p.border_collapse { 0.0 } else { l.resolve_len(&p.border_spacing[0], &p, Some(containing_width)).max(0.0) };
-    let vs = if p.border_collapse { 0.0 } else { l.resolve_len(&p.border_spacing[1], &p, Some(containing_width)).max(0.0) };
+    // The first border-spacing value is inline-axis spacing and the
+    // second is block-axis spacing; in vertical writing these are y and x.
+    let hs = if p.border_collapse { 0.0 } else { l.resolve_len(&p.border_spacing[1], &p, Some(containing_width)).max(0.0) };
+    let vs = if p.border_collapse { 0.0 } else { l.resolve_len(&p.border_spacing[0], &p, Some(containing_width)).max(0.0) };
     let border: [f64; 4] = std::array::from_fn(|side| l.resolve_len(&table.props.border_width[side], &table.props, None));
     let padding: [f64; 4] = if p.border_collapse { [0.0; 4] } else {
         std::array::from_fn(|side| l.resolve_len(&p.padding[side], &p, Some(containing_width)))
     };
     let margin: [f64; 4] = std::array::from_fn(|side| l.resolve_len(&p.margin[side], &p, Some(containing_width)));
-    let mut row_widths = Vec::with_capacity(rows.len());
-    for row in &rows {
-        let width = row.children.iter().map(|cell| {
-            let edges = horizontal_edges(cell, None, l);
-            let width = l.resolve_len(&cell.props.width.unwrap(), &cell.props, None).max(0.0);
-            let specified = if cell.props.box_sizing == BoxSizing::BorderBox { width.max(edges) } else { width + edges };
-            specified.max(min_content_width(cell, l))
-        }).fold(0.0_f64, f64::max);
-        row_widths.push(width);
+    let outer_width = |cell: &BoxNode| {
+        let edges = horizontal_edges(cell, None, l);
+        let width = l.resolve_len(&cell.props.width.unwrap(), &cell.props, None).max(0.0);
+        let specified = if cell.props.box_sizing == BoxSizing::BorderBox { width.max(edges) } else { width + edges };
+        specified.max(min_content_width(cell, l))
+    };
+    let mut row_widths = vec![0.0_f64; nrows];
+    for (r, row) in rows.iter().enumerate() {
+        for (cell, &(_, _, rs)) in row.children.iter().zip(&placements[r]) {
+            if rs == 1 { row_widths[r] = row_widths[r].max(outer_width(cell)); }
+        }
+    }
+    // Only handle a spanning constraint when the unspanned tracks already
+    // satisfy it. Intrinsic distribution of a span deficit remains in the
+    // existing fallback until it is implemented on logical axes.
+    for (r, row) in rows.iter().enumerate() {
+        for (cell, &(_, _, rs)) in row.children.iter().zip(&placements[r]) {
+            if rs > 1 && outer_width(cell) > row_widths[r..r + rs].iter().sum::<f64>() + hs * (rs - 1) as f64 + 0.01 {
+                CollapsedGrid::restore(table);
+                table.suppress_border_paint = prior_suppress_border;
+                return None;
+            }
+        }
     }
     let mut col_heights = vec![0.0_f64; ncols];
+    let mut cell_heights: Vec<Vec<f64>> = Vec::with_capacity(nrows);
     let mut context = l.with_containing_height(None);
     context.inside_table_cell = true;
-    for (row_index, row) in rows.iter_mut().enumerate() {
-        for (column, cell) in row.children.iter_mut().enumerate() {
+    for (r, row) in rows.iter_mut().enumerate() {
+        let mut measured = Vec::with_capacity(row.children.len());
+        for (cell, &(_, cs, rs)) in row.children.iter_mut().zip(&placements[r]) {
             if !p.border_collapse { cell.suppress_border_paint = false; }
             cell.table_cell_fully_collapsed = false;
             cell.table_cell_clip = false;
             cell.suppress_empty_cell_paint = !p.border_collapse && cell.table_cell_empty;
-            layout_cell_content(cell, 0.0, 0.0, row_widths[row_index], &context, cb);
+            let width = row_widths[r..r + rs].iter().sum::<f64>() + hs * (rs - 1) as f64;
+            layout_cell_content(cell, 0.0, 0.0, width, &context, cb);
             let edges = cell_vertical_edges(cell, l);
             let height = l.resolve_len(&cell.props.height.unwrap(), &cell.props, None).max(0.0);
             let specified = if cell.props.box_sizing == BoxSizing::BorderBox { height.max(edges) } else { height + edges };
-            col_heights[column] = col_heights[column].max(specified.max(cell.height));
+            let height = specified.max(cell.height);
+            measured.push(height);
+            if cs == 1 {
+                let column = placements[r][measured.len() - 1].0;
+                col_heights[column] = col_heights[column].max(height);
+            }
+        }
+        cell_heights.push(measured);
+    }
+    for (r, placement) in placements.iter().enumerate() {
+        for (i, &(column, cs, _)) in placement.iter().enumerate() {
+            if cs > 1 && cell_heights[r][i] > col_heights[column..column + cs].iter().sum::<f64>() + vs * (cs - 1) as f64 + 0.01 {
+                CollapsedGrid::restore(table);
+                table.suppress_border_paint = prior_suppress_border;
+                return None;
+            }
         }
     }
     let block_size = row_widths.iter().sum::<f64>() + hs * rows.len().saturating_sub(1) as f64;
@@ -5054,13 +5113,14 @@ fn layout_vertical_fixed_grid(
         row.width = row_w;
         row.height = row_h;
         row.suppress_border_paint = true;
-        let mut inline = 0.0;
-        for (column, cell) in row.children.iter_mut().enumerate() {
-            let [cx, cy, cw, ch] = axes.rect(origin, [inline_size, block_size], [inline, block, col_heights[column], row_widths[row_index]]);
+        for (cell, &(column, cs, rs)) in row.children.iter_mut().zip(&placements[row_index]) {
+            let inline = col_heights[..column].iter().sum::<f64>() + vs * column as f64;
+            let inline_extent = col_heights[column..column + cs].iter().sum::<f64>() + vs * (cs - 1) as f64;
+            let block_extent = row_widths[row_index..row_index + rs].iter().sum::<f64>() + hs * (rs - 1) as f64;
+            let [cx, cy, cw, ch] = axes.rect(origin, [inline_size, block_size], [inline, block, inline_extent, block_extent]);
             translate(cell, cx - cell.x, cy - cell.y);
             cell.width = cw;
             cell.height = ch;
-            inline += col_heights[column] + vs;
         }
         block += row_widths[row_index] + hs;
     }
