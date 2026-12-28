@@ -1279,3 +1279,20 @@ fn fit_content_table_preserves_pango_min_content_in_a_narrow_container() {
     assert!(table.width >= content - 0.1, "table {} must fit shaped word {content}", table.width);
     assert!(table.width > 20.0);
 }
+
+#[test]
+fn rowspan_growth_paints_proportional_row_boundary() {
+    let html = "<table><tr><td class=a><div style='height:45px;width:30px'></div></td><td rowspan=2><div style='height:100px;width:20px'></div></td></tr><tr><td class=b><div style='height:15px;width:30px'></div></td></tr></table>";
+    let doc = donnatella_html::parse(html);
+    let css = "body,table {margin:0} table {border-collapse:collapse} td {padding:0} .a {background:red} .b {background:blue}";
+    let tree = donnatella_layout::build_and_layout(&doc, css, 200.0, &PangoMetrics::new());
+    let mut surface = donnatella_render::render_to_surface(200, 120, &tree).unwrap();
+    let stride = surface.stride() as usize;
+    let data = surface.data().unwrap();
+    let pixel = |y: usize| {
+        let offset = y * stride + 5 * 4;
+        u32::from_ne_bytes(data[offset..offset + 4].try_into().unwrap()) & 0x00ff_ffff
+    };
+    assert_eq!(pixel(74), 0xff0000, "first row remains red up to the 75px boundary");
+    assert_eq!(pixel(75), 0x0000ff, "second row begins at the 75px boundary");
+}

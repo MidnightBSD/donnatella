@@ -4574,11 +4574,29 @@ fn layout_table_f(
             }
         }
         for (start, span, minimum) in spans {
+            // In the interoperable unconstrained case, grow nonempty rows
+            // proportionally to their existing measures. Keep the existing
+            // fallback for empty or constrained rows, whose distribution is
+            // more involved and differs among engines.
+            let constrained = |props: &ResolvedProps| {
+                [props.height, props.min_height, props.max_height].into_iter()
+                    .any(|value| table_height_value(value, props, percentage_base, l).is_some())
+            };
+            let group_constrained = groups.iter().find(|group| group.contains(&start))
+                .and_then(|group| rows[group.start].table_row_group_style.as_ref())
+                .is_some_and(|group| constrained(&group.props));
+            let simple = !group_constrained && (start..start + span).all(|r| {
+                heights[r] > 0.0 && !constrained(&rows[r].props)
+                    && rows[r].children.iter().zip(&placements[r]).all(|(cell, &(_, _, rs))| {
+                        rs > 1 || !constrained(&cell.props)
+                    })
+            });
             let covered = &mut heights[start..start + span];
-            let spanned = covered.iter().sum::<f64>() + vs * (span - 1) as f64;
-            let extra = ((minimum - spanned) / span as f64).max(0.0);
+            let total = covered.iter().sum::<f64>();
+            let spanned = total + vs * (span - 1) as f64;
+            let extra = (minimum - spanned).max(0.0);
             for height in covered {
-                *height += extra;
+                *height += if simple { extra * *height / total } else { extra / span as f64 };
             }
         }
         for group in &groups {

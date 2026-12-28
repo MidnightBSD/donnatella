@@ -4540,3 +4540,35 @@ fn table_fit_content_minimum_includes_definite_descendant_boxes() {
     let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
     assert!((table.width - 100.0).abs() < 0.01, "definite descendant establishes intrinsic minimum, got {}", table.width);
 }
+
+
+#[test]
+fn rowspan_extra_height_is_proportional_for_unconstrained_nonempty_rows() {
+    for (collapse, spacing, expected) in [("collapse", 0, [75.0,25.0]), ("separate", 4, [72.0,24.0])] {
+        let html = "<table id=t><tr id=a><td><div style='height:45px'></div></td><td rowspan=2><div style='height:100px'></div></td></tr><tr id=b><td><div style='height:15px'></div></td></tr></table>";
+        let doc = donnatella_html::parse(html);
+        let css = format!("body,table {{margin:0}} table {{border-collapse:{collapse};border-spacing:{spacing}px}} td {{padding:0}}");
+        let tree = build_and_layout(&doc, &css, 400.0, &MockMetrics);
+        for (id, height) in [("a", expected[0]), ("b", expected[1])] {
+            let row = find(&tree.root, &|b| b.element == doc.get_element_by_id(id)).unwrap();
+            assert!((row.height - height).abs() < 0.01, "{collapse} {id}: got {} expected {height}", row.height);
+        }
+    }
+}
+
+#[test]
+fn rowspan_proportional_growth_preserves_constrained_and_empty_row_fallback() {
+    let cases = [
+        ("<table><tr id=a style='height:45px'><td><div style='height:45px'></div></td><td rowspan=2><div style='height:100px'></div></td></tr><tr id=b><td><div style='height:15px'></div></td></tr></table>", [65.0,35.0]),
+        ("<table><tbody style='height:1px'><tr><td></td></tr><tr id=a><td><div style='height:45px'></div></td><td rowspan=2><div style='height:100px'></div></td></tr><tr id=b><td><div style='height:15px'></div></td></tr></tbody></table>", [65.0,35.0]),
+        ("<table><tr id=a><td><div style='height:45px'></div></td><td rowspan=2><div style='height:100px'></div></td></tr><tr id=b></tr></table>", [72.5,27.5]),
+    ];
+    for (html, expected) in cases {
+        let doc = donnatella_html::parse(html);
+        let tree = build_and_layout(&doc, "body,table {margin:0} table {border-collapse:collapse} td {padding:0}", 400.0, &MockMetrics);
+        for (id, height) in [("a", expected[0]), ("b", expected[1])] {
+            let row = find(&tree.root, &|b| b.element == doc.get_element_by_id(id)).unwrap();
+            assert!((row.height - height).abs() < 0.01, "{id} got {} expected {height}: {html}", row.height);
+        }
+    }
+}
