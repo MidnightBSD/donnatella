@@ -836,7 +836,7 @@ fn load_static_document_images(
             return None;
         }
         let load = || match client.as_deref() {
-            Some(client) => donnatella_render::fetch_paint_resource(client, url),
+            Some(client) => donnatella_render::image::fetch_image_resource(client, url),
             None => load(url),
         };
         match preview {
@@ -3001,10 +3001,13 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = [0; 4096];
             let length = stream.read(&mut request).unwrap();
-            stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            let svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='2' height='2'><rect width='2' height='2' fill='red'/></svg>";
+            write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Type: image/svg+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", svg.len()).unwrap();
+            stream.write_all(svg).unwrap();
             String::from_utf8_lossy(&request[..length]).to_ascii_lowercase()
         });
-        let mut doc = donnatella_html::parse(&format!("<img src='{origin}/x.png'>"));
+        let mut doc = donnatella_html::parse(&format!("<img src='{origin}/x.svg'>"));
+        let image = doc.get_elements_by_tag_name("img")[0];
         // what an <object> in a sandboxed frame looks like: an address of its own
         doc.url = Some(format!("{origin}/private"));
         let client = donnatella_net::Client::default();
@@ -3018,14 +3021,15 @@ mod tests {
             image_client: Some(&client),
             preview_wake: None,
         };
-        paint_embedded_document_bounded(
+        let preview = paint_embedded_document_bounded(
             doc, Arc::from(""), [80,80], 1.0, &origin, &origin,
             None, None, Default::default(), &|_| None, &|_| None, 0, &mut nested, None, false,
             PreviewPolicy { opaque_origin: true, ..Default::default() }, None,
-        );
+        ).expect("sandboxed image preview renders");
         let request = server.join().unwrap();
-        assert!(request.starts_with("get /x.png"), "{request}");
+        assert!(request.starts_with("get /x.svg"), "{request}");
         assert!(!request.contains("referer:"), "{request}");
+        assert_eq!(preview.paint.images[&image].natural_size(), (2, 2));
     }
 
     #[test]

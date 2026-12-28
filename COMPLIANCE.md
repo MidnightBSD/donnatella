@@ -94,6 +94,7 @@ or test-run logs; git history and commit messages hold those.
 
 - `picture`, `srcset`, `sizes` (including `auto`), density, `currentSrc`, `decode()`, legacy `align`/`hspace`/`vspace`/`border`, `loading=lazy` (tabs, live frames and live nested object/embed documents).
 - Empty or unparseable image sources complete with an asynchronous error without making a request. An unconfigured image stays silent, and a detached lazy image with a failed source waits for connection. Images attached directly under `html` participate in layout and viewport-based lazy loading.
+- Image requests decode the body even on an HTTP error status. A supported image still paints, and live image elements dispatch `load`. An invalid image body remains a load failure.
 - Image and picture source selection supports the tentative two-dimensional `contain`/`cover` sizes syntax and paired width and height descriptors. Lazy `sizes=auto` selection uses the CSS content box and computed `object-fit`.
 - HTML images, including `picture` sources, paint `object-fit` and `object-position` inside the content box. Natural-size fitting uses density-adjusted dimensions, and positioning supports lengths, percentages, and physical edge offsets.
 - External SVG images use the fitted rectangle as their viewport, with optional natural dimensions, `viewBox`, and `preserveAspectRatio`. Nonrepeating SVG element backgrounds draw into their resolved background tiles.

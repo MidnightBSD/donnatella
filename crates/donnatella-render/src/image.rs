@@ -137,17 +137,22 @@ pub fn collect_images(
 
 /// Fetch a paint resource while keeping HTTP redirects within HTTP(S).
 pub fn fetch_paint_resource(client: &donnatella_net::Client, url: &str) -> Option<Vec<u8>> {
+    let response = fetch_paint_response(client, url)?;
+    (200..300).contains(&response.status).then_some(response.body)
+}
+
+/// Fetch bytes for an image request that will be decoded before presentation.
+pub fn fetch_image_resource(client: &donnatella_net::Client, url: &str) -> Option<Vec<u8>> {
     fetch_paint_response(client, url).map(|response| response.body)
 }
 
 fn fetch_paint_response(client: &donnatella_net::Client, url: &str) -> Option<donnatella_net::FetchResponse> {
     let parsed = donnatella_net::Url::parse(url).ok()?;
-    let response = match parsed.scheme() {
+    match parsed.scheme() {
         "http" | "https" => donnatella_net::fetch_http_with(client, url),
         "file" | "data" => donnatella_net::fetch_with(client, url),
         _ => return None,
-    }.ok()?;
-    (200..300).contains(&response.status).then_some(response)
+    }.ok()
 }
 
 /// Shared pixels and fetch provenance for painting and canvas imports.
@@ -179,6 +184,7 @@ pub fn fetch_decoded_image(
     if !allow_file && donnatella_net::Url::parse(url).ok()?.scheme() == "file" {
         return None;
     }
+    // An image response can contain decodable pixels even for an HTTP error.
     let response = fetch_paint_response(client, url)?;
     Some(DecodedImageResource {
         image: decode_image(&response.body)?,
