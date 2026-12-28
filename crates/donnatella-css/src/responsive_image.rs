@@ -35,10 +35,11 @@ pub struct ImageSourceSize {
 
 impl ImageSourceSize {
     pub fn from_content_box(width: f64, height: f64, object_fit: Option<&str>) -> Self {
-        let fit = match object_fit {
-            Some(value) if value.eq_ignore_ascii_case("cover") => SourceFit::Cover,
-            Some(value) if value.eq_ignore_ascii_case("contain") || value.eq_ignore_ascii_case("scale-down") => SourceFit::Contain,
-            _ => SourceFit::Fill,
+        use crate::ObjectFit;
+        let fit = match object_fit.and_then(ObjectFit::parse).unwrap_or_default() {
+            ObjectFit::Cover | ObjectFit::CoverScaleDown => SourceFit::Cover,
+            ObjectFit::Contain | ObjectFit::ScaleDown => SourceFit::Contain,
+            ObjectFit::Fill | ObjectFit::None => SourceFit::Fill,
         };
         Self { width, height, fit }
     }

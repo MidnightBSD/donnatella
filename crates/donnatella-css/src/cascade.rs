@@ -1253,7 +1253,7 @@ fn apply_table_alignment_defaults(
 fn has_origin_rank(name: &str) -> bool {
     matches!(name, "color" | "font-family" | "font-size" | "empty-cells" | "visibility" | "min-width"
         | "contain" | "contain-intrinsic-size" | "border-collapse" | "vertical-align" | "text-align" | "white-space"
-        | "content-visibility")
+        | "content-visibility" | "object-fit" | "object-position")
         // any author `* { margin: 0 }` beats a more specific built-in rule
         || name.starts_with("margin")
         || name.starts_with("padding")
@@ -1291,10 +1291,21 @@ fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
             ("padding", Token::Number(0.0)),
             ("border", Token::Ident("initial".into())),
             ("min-width", Token::Ident("auto".into())),
+            ("object-fit", Token::Ident("initial".into())),
+            ("object-position", Token::Ident("initial".into())),
         ] {
             expanded.extend(cascade_declarations(Declaration { name: name.into(), value: vec![value], important }));
         }
         return expanded;
+    }
+    if matches!(declaration.name.as_str(), "object-fit" | "object-position") {
+        let css_wide = matches!(declaration.value.as_slice(), [Token::Ident(value)]
+            if crate::values::css_wide(&value.to_ascii_lowercase()));
+        let valid = css_wide || match declaration.name.as_str() {
+            "object-fit" => crate::ObjectFit::parse(&tokens_to_string(&declaration.value)).is_some(),
+            _ => crate::ObjectPosition::valid_syntax(&declaration.value),
+        };
+        return valid.then_some(declaration).into_iter().collect();
     }
     let keywords: &[_] = match declaration.name.as_str() {
         "empty-cells" => &["hide", "show"],
@@ -1764,6 +1775,8 @@ fn resolve_inherited_keywords(style: &mut ComputedStyle, parent: Option<&Compute
     // initial value when there is no lower-priority declaration to recover.
     for (name, initial) in [
         ("vertical-align", "baseline"),
+        ("object-fit", "fill"),
+        ("object-position", "50% 50%"),
         ("grid-template-rows", "none"),
         ("grid-template-columns", "none"),
         ("grid-template-areas", "none"),

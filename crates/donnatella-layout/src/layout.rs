@@ -5812,6 +5812,8 @@ fn layout_modal_dialog(dialog: &mut BoxNode, width: f64, height: f64, l: &Layout
 struct InlineItem {
     text: Option<String>,
     replaced: Option<(f64, f64)>, // (w, h)
+    natural_size: Option<(f64, f64)>,
+    image_object_style: Option<std::sync::Arc<crate::box_tree::ImageObjectStyle>>,
     /// the picture of a replaced item that is an inline `<svg>`
     inline_svg: Option<std::sync::Arc<(donnatella_dom::Document, NodeId)>>,
     /// `display: inline-block` box (non-replaced): carried whole so its
@@ -5849,6 +5851,8 @@ impl InlineItem {
         Self {
             text: Some(text),
             replaced: None,
+            natural_size: None,
+            image_object_style: None,
             inline_svg: None,
             ibox: None,
             fixed_w: 0.0,
@@ -5940,6 +5944,8 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                     out.push(InlineItem {
                         text: None,
                         replaced: Some((w, h)),
+                        natural_size: Some((w, h)),
+                        image_object_style: None,
                         inline_svg: None,
                         ibox: None,
                         fixed_w: marker_image_gap(l, &b.props),
@@ -5972,6 +5978,8 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                 let mut item = InlineItem {
                     text: None,
                     replaced: None,
+                    natural_size: None,
+                    image_object_style: None,
                     inline_svg: None,
                     ibox: None,
                     fixed_w: 0.0,
@@ -6038,6 +6046,8 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                 out.push(InlineItem {
                     text: None,
                     replaced: Some((w, h)),
+                    natural_size: b.natural_size,
+                    image_object_style: b.image_object_style,
                     inline_svg: b.inline_svg.clone(),
                     ibox: None,
                     fixed_w: margin[3] + margin[1],
@@ -6103,6 +6113,8 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                 out.push(InlineItem {
                     text: None,
                     replaced: None,
+                    natural_size: None,
+                    image_object_style: None,
                     inline_svg: None,
                     ibox: Some(b),
                     fixed_w: w,
@@ -6847,6 +6859,8 @@ impl<'f> LineBuilder<'f> {
                     b.focused = focused;
                 }
                 b.inline_svg = item.inline_svg;
+                b.natural_size = item.natural_size;
+                b.image_object_style = item.image_object_style;
                 if let Some((rw, rh)) = item.replaced {
                     b.x += l.resolve_len(&b.props.margin[3], &b.props, None);
                     if b.props.inline_embedded_alignment {
@@ -6854,9 +6868,6 @@ impl<'f> LineBuilder<'f> {
                     }
                     b.width = rw;
                     b.height = rh;
-                    if item.inside_marker {
-                        b.natural_size = Some((rw, rh));
-                    }
                 }
                 placed.push(b);
             }

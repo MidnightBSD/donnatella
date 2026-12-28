@@ -259,6 +259,53 @@ pub fn paint_image(cr: &Context, img: &Image, x: f64, y: f64, w: f64, h: f64) {
     cr.restore().unwrap();
 }
 
+pub(crate) fn paint_fitted_image(
+    cr: &Context,
+    img: &Image,
+    box_node: &donnatella_layout::BoxNode,
+    content: [f64; 4],
+    style: &donnatella_layout::box_tree::ImageObjectStyle,
+) {
+    use donnatella_css::ObjectFit;
+
+    let [left, top, width, height] = content;
+    let raster = [f64::from(img.width), f64::from(img.height)];
+    if width <= 0.0 || height <= 0.0 || raster.contains(&0.0) {
+        return;
+    }
+    let (natural_width, natural_height) = box_node.natural_size.unwrap_or((raster[0], raster[1]));
+    let (x_scale, y_scale) = (width / raster[0], height / raster[1]);
+    let contain_scale = x_scale.min(y_scale);
+    let cover_scale = x_scale.max(y_scale);
+    let (object_width, object_height) = match style.fit {
+        ObjectFit::Fill => (width, height),
+        ObjectFit::None => (natural_width, natural_height),
+        ObjectFit::Contain => (raster[0] * contain_scale, raster[1] * contain_scale),
+        ObjectFit::Cover => (raster[0] * cover_scale, raster[1] * cover_scale),
+        ObjectFit::ScaleDown | ObjectFit::CoverScaleDown => {
+            let fit_scale = if style.fit == ObjectFit::ScaleDown { contain_scale } else { cover_scale };
+            if fit_scale * raster[0] < natural_width {
+                (raster[0] * fit_scale, raster[1] * fit_scale)
+            } else {
+                (natural_width, natural_height)
+            }
+        }
+    };
+    let [x, y] = style.position.0;
+    let em = box_node.props.font.size_px;
+    let object = [
+        left + x.resolve(width - object_width, em, style.root_font_size),
+        top + y.resolve(height - object_height, em, style.root_font_size),
+        object_width,
+        object_height,
+    ];
+    if let Some(surface) = background_surface(img) {
+        paint_background_pattern(
+            cr, surface.as_ref(), raster, object, content, donnatella_layout::BgRepeat::NoRepeat,
+        );
+    }
+}
+
 /// Paint `img` as a CSS background inside (x, y, w, h) with the given
 /// repeat mode, at the image's natural size.
 pub fn paint_background(

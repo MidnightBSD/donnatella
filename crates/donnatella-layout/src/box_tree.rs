@@ -5,7 +5,10 @@ mod ruby;
 
 use crate::counter_style::CounterStyles;
 use donnatella_css::logical::PhysicalSide;
-use donnatella_css::{parse_length_raw, Color, ComputedStyle, FontSpec, Length, PseudoElement, Token, Tokenizer};
+use donnatella_css::{
+    parse_length_raw, Color, ComputedStyle, FontSpec, Length, ObjectFit, ObjectPosition,
+    PseudoElement, Token, Tokenizer,
+};
 use donnatella_dom::{Document, MeterRegion, NodeId, NodeKind, TemporalInputKind, DOCUMENT_NODE};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -1472,8 +1475,10 @@ pub struct BoxNode {
     pub(crate) soft_break: bool,
     /// An outside marker sits beside the item and takes no space in its flow.
     pub outside_marker: Option<Box<BoxNode>>,
-    /// intrinsic (natural) size of replaced content, e.g. an <img>'s pixels
+    /// CSS natural size of replaced content, including responsive density.
     pub natural_size: Option<(f64, f64)>,
+    /// Fitting and positioning affect image painting without changing layout.
+    pub image_object_style: Option<Arc<ImageObjectStyle>>,
     /// An `<svg>` element inside HTML, copied into a document of its own with
     /// the page's computed paint on each element, and its root in that copy.
     pub inline_svg: Option<std::sync::Arc<(Document, NodeId)>>,
@@ -1638,6 +1643,7 @@ impl BoxNode {
             soft_break: false,
             outside_marker: None,
             natural_size: None,
+            image_object_style: None,
             inline_svg: None,
             attr_size: None,
             alt_text: None,
@@ -1676,6 +1682,13 @@ impl BoxNode {
 
 pub struct BoxTree {
     pub root: BoxNode,
+}
+
+#[derive(Debug)]
+pub struct ImageObjectStyle {
+    pub fit: ObjectFit,
+    pub position: ObjectPosition,
+    pub root_font_size: f64,
 }
 
 /// Elements that are replaced content.
@@ -3985,6 +3998,16 @@ fn build_children_with(
                 }
                 if is_img {
                     b.props.image_insets = Some([0.0; 4]);
+                    let fit = style.get("object-fit").and_then(ObjectFit::parse);
+                    let position = style.get("object-position")
+                        .and_then(|value| ObjectPosition::parse(&Tokenizer::tokenize(value)));
+                    if fit.is_some() || position.is_some() {
+                        b.image_object_style = Some(Arc::new(ImageObjectStyle {
+                            fit: fit.unwrap_or_default(),
+                            position: position.unwrap_or_default(),
+                            root_font_size: doc.document_element().and_then(css_size_px).unwrap_or(16.0),
+                        }));
+                    }
                     if let Some(&(nw, nh)) = images.replaced.get(&child) {
                         b.natural_size = Some((nw as f64, nh as f64));
                     } else if fallback == Some("") {

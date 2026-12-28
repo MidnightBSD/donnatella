@@ -1204,10 +1204,15 @@ fn paint_box_inner(
         }
         if let Some(img) = b.element.and_then(|el| images.elements.get(&el)) {
             if b.control_appearance.kind != donnatella_layout::box_tree::ControlKind::ImageButtonFallback {
-                let [x, y, width, height] = b.image_button_content_rect()
+                let content = b.image_button_content_rect()
                     .or_else(|| b.image_content_rect())
                     .unwrap_or([b.x, b.y, b.width, b.height]);
-                paint_image(cr, img, x, y, width, height);
+                if let Some(style) = &b.image_object_style {
+                    image::paint_fitted_image(cr, img, b, content, style);
+                } else {
+                    let [x, y, width, height] = content;
+                    paint_image(cr, img, x, y, width, height);
+                }
                 if clip {
                     cr.restore().unwrap();
                 }

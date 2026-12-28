@@ -171,3 +171,66 @@ fn auto_sizes_use_layout_and_the_selected_picture_sizes_list() {
         assert_eq!(source.density, density, "{id}");
     }
 }
+
+#[test]
+fn fitted_picture_paints_in_the_content_box_using_css_natural_size() {
+    fn find(node: &donnatella_layout::BoxNode, id: NodeId) -> Option<&donnatella_layout::BoxNode> {
+        (node.element == Some(id)).then_some(node)
+            .or_else(|| node.children.iter().find_map(|child| find(child, id)))
+    }
+
+    let doc = page(
+        "<picture><source srcset='photo.png 2x'><img id=photo src=fallback.png></picture>",
+    );
+    let node = image(&doc, "photo");
+    let pixels = (0..12).flat_map(|_| (0..24).flat_map(|x| {
+        if x < 12 { [255, 0, 0, 255] } else { [0, 0, 255, 255] }
+    })).collect::<Vec<_>>();
+    let sources = select_image_sources(&doc, viewport(100.0, 2.0));
+    let images = load_selected_images(&sources, &|url| {
+        assert!(url.ends_with("/photo.png"));
+        Some(Image { width: 24, height: 12, rgba: pixels.clone().into() })
+    });
+    let natural = image_intrinsic_sizes(&images, &sources);
+    assert_eq!(natural[&node], (12, 6));
+    let metrics = donnatella_render::PangoMetrics::new();
+    let red = [0, 0, 255, 255];
+    let blue = [255, 0, 0, 255];
+    let green = [0, 255, 0, 255];
+    let black = [0, 0, 0, 255];
+    let cases = [
+        ("", (3, 3, red), (36, 30, blue)),
+        ("object-fit: contain; object-fit: invalid; object-position: bottom right;", (8, 8, green), (36, 30, blue)),
+        ("object-fit: cover; object-position: right 50%;", (3, 6, blue), (36, 30, blue)),
+        ("object-fit: none; object-position: bottom 1px right 2px;", (25, 35, green), (36, 35, blue)),
+        ("object-fit: scale-down; object-position: 20% calc(50% + 2px);", (6, 22, red), (1, 22, green)),
+        ("object-fit: fill; object-position: 5px 0;", (3, 3, green), (36, 30, blue)),
+    ];
+    for (style, first, second) in cases {
+        let css = format!("body {{ margin: 0 }} img {{
+            display: block; width: 40px; height: 40px; padding: 3px;
+            border: 2px solid black; background: lime; {style}
+        }}");
+        let (tree, markers) = donnatella_render::layout_with_responsive_images(
+            &doc, &css, 100.0, None, &metrics, &natural, &Default::default(), &|_| None,
+        );
+        let target = find(&tree.root, node).unwrap();
+        assert_eq!(target.image_content_rect(), Some([5.0, 5.0, 40.0, 40.0]));
+        let resources = donnatella_render::ImageResources {
+            elements: &images, markers: &markers, posters: &Default::default(),
+        };
+        let mut surface = donnatella_render::render_to_surface_with_resources(
+            100, 70, &tree, resources, &metrics,
+        ).unwrap();
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        let at = |x: usize, y: usize| {
+            let start = (y + 5) * stride + (x + 5) * 4;
+            &data[start..start + 4]
+        };
+        assert_eq!(&data[..4], black, "{style}");
+        for (x, y, expected) in [first, second] {
+            assert_eq!(at(x, y), expected, "{style} at ({x}, {y}), {:?}", target.image_object_style);
+        }
+    }
+}
