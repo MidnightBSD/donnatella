@@ -4652,3 +4652,20 @@ fn fixed_table_definite_trailing_columns_share_the_grid_width() {
     assert!((table.width - 450.0).abs() < 0.01);
     assert!((cell.width - 100.0).abs() < 0.01, "first cell uses one of four tracks: {}", cell.width);
 }
+
+#[test]
+fn borderless_collapsed_table_definite_columns_extend_the_grid() {
+    for dir in ["ltr", "rtl"] {
+        let html = format!("<!doctype html><table id=t dir={dir}><col span=4 style='width:100px'><tr><td id=a>1</td><td>2</td></tr></table>");
+        let doc = donnatella_html::parse(&html);
+        let css = "body,table {margin:0} table {border-collapse:collapse} td {padding:0}";
+        let tree = build_and_layout(&doc, css, 800.0, &MockMetrics);
+        let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+        let cell = find(&tree.root, &|b| b.element == doc.get_element_by_id("a")).unwrap();
+        assert_eq!(table.width, 400.0, "{dir} table width");
+        assert_eq!(cell.width, 100.0, "{dir} first track width");
+        if dir == "rtl" {
+            assert_eq!(cell.x - table.x, 300.0, "RTL starts at the rightmost track");
+        }
+    }
+}

@@ -4083,10 +4083,28 @@ fn layout_table_f(
         }
     }
 
+    // A collapsed grid with painted borders still needs shared outer-edge
+    // sizing before extending it can preserve border geometry. Borderless
+    // collapsed grids have no such ambiguity.
+    let borderless = |style: &ResolvedProps| (0..4).all(|side| {
+        style.border_style[side] == BorderStyle::None
+            || l.resolve_len(&style.border_width[side], style, None) <= 0.0
+    });
+    let extend_collapsed = collapse && borderless(&props)
+        && b.table_columns.iter().all(|column| {
+            column.column.as_ref().is_none_or(|style| borderless(&style.props))
+                && column.group.as_ref().is_none_or(|style| borderless(&style.props))
+        })
+        && rows.iter().all(|row| {
+            borderless(&row.props)
+                && row.table_row_group_style.as_ref().is_none_or(|style| borderless(&style.props))
+                && row.children.iter().all(|cell| borderless(&cell.props))
+        });
+
     // A definite positive explicit column can extend the grid beyond the
     // cells present in the rows. Percentage and zero-sized trailing tracks
     // do not establish an intrinsic grid extent.
-    if !collapse {
+    if !collapse || extend_collapsed {
         for (index, width) in b.col_widths.iter().enumerate() {
             if *width == Length::Auto || width.has_percent() { continue; }
             let style = b.table_columns.get(index).and_then(|column| {
