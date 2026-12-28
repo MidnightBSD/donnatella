@@ -574,6 +574,9 @@ mod tests {
                         event.source === parent && event.isTrusted && event instanceof MessageEvent &&
                         method === parent.postMessage && Object.getPrototypeOf(method) === Function.prototype &&
                         Object.isFrozen(event.ports) && data.value === 7 && data.self === data &&
+                        data.date instanceof Date && data.date.getTime() === 123 && data.date === data.sameDate &&
+                        data.buffer instanceof ArrayBuffer && data.buffer.resizable && data.buffer.maxByteLength === 8 &&
+                        new Uint8Array(data.buffer)[0] === 42 &&
                         Object.getPrototypeOf(data) === Object.prototype}, 'https://example.test/');
                 };
             "#).unwrap();
@@ -592,10 +595,14 @@ mod tests {
             catch (error) { invalidData = error instanceof DOMException && error.name === 'DataCloneError'; }
             recipient.postMessage('wrong port', 'https://other.test');
             recipient.postMessage('default origin');
-            const payload = {value: 7};
+            const buffer = new ArrayBuffer(4, {maxByteLength: 8});
+            new Uint8Array(buffer)[0] = 42;
+            const date = new Date(123);
+            const payload = {value: 7, date, sameDate: date, buffer};
             payload.self = payload;
             recipient.postMessage(payload, {targetOrigin: 'https://other.test:8443/path'});
             payload.value = 99;
+            new Uint8Array(buffer)[0] = 20;
             invalidOrigin && invalidData && answer === null;
         "#).unwrap().as_boolean(), Some(true));
         engine.with_document(&mut receiver, |child| {

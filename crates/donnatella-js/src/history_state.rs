@@ -4,11 +4,16 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use boa_engine::builtins::object::OrdinaryObject;
-use boa_engine::object::{JsObject, builtins::JsArray};
+use boa_engine::builtins::{array_buffer::ArrayBuffer, date::Date};
+use boa_engine::gc::{Finalize, Trace};
+use boa_engine::object::{
+    JsObject,
+    builtins::{AlignedVec, JsArray, JsArrayBuffer, JsDate},
+};
 use boa_engine::property::PropertyKey;
 use boa_engine::realm::Realm;
 use boa_engine::{
-    Context, JsBigInt, JsError, JsNativeError, JsResult, JsString, JsValue, js_string,
+    Context, JsBigInt, JsData, JsError, JsNativeError, JsResult, JsString, JsValue, js_string,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -23,9 +28,45 @@ enum Value {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct ObjectData {
-    array_length: Option<u64>,
-    properties: Vec<(Vec<u16>, Value)>,
+enum ObjectData {
+    Properties {
+        array_length: Option<u64>,
+        properties: Vec<(Vec<u16>, Value)>,
+    },
+    Date(u64),
+    Buffer {
+        bytes: Vec<u8>,
+        maximum_length: Option<u64>,
+    },
+}
+
+#[derive(Clone, Trace, Finalize, JsData)]
+struct BufferGetters {
+    resizable: JsObject,
+    maximum_length: JsObject,
+}
+
+pub(crate) fn install_clone_intrinsics(ctx: &mut Context) -> JsResult<()> {
+    let prototype = ctx.intrinsics().constructors().array_buffer().prototype();
+    let mut getter = |name: &str| -> JsResult<JsObject> {
+        let descriptor = OrdinaryObject::get_own_property_descriptor(
+            &JsValue::undefined(),
+            &[prototype.clone().into(), js_string!(name).into()],
+            ctx,
+        )?;
+        Ok(descriptor
+            .as_object()
+            .expect("ArrayBuffer descriptor")
+            .get(js_string!("get"), ctx)?
+            .as_callable()
+            .expect("ArrayBuffer getter"))
+    };
+    let getters = BufferGetters {
+        resizable: getter("resizable")?,
+        maximum_length: getter("maxByteLength")?,
+    };
+    ctx.realm().host_defined_mut().insert(getters);
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -76,7 +117,11 @@ impl HistoryState {
         Self::serialize_for(value, &ctx.realm().clone(), ctx)
     }
 
-    pub(crate) fn serialize_for(value: &JsValue, error_realm: &Realm, ctx: &mut Context) -> JsResult<Self> {
+    pub(crate) fn serialize_for(
+        value: &JsValue,
+        error_realm: &Realm,
+        ctx: &mut Context,
+    ) -> JsResult<Self> {
         fn scalar(
             value: &JsValue,
             queued: &mut Vec<JsObject>,
@@ -102,10 +147,12 @@ impl HistoryState {
             if let Some(value) = value.as_bigint() {
                 return Ok(Value::BigInt(value.to_string_radix(10)));
             }
-            if let Some(object) = value
-                .as_object()
-                .filter(|object| object.is_array() || object.is::<OrdinaryObject>())
-            {
+            if let Some(object) = value.as_object().filter(|object| {
+                object.is_array()
+                    || object.is::<OrdinaryObject>()
+                    || object.is::<Date>()
+                    || object.is::<ArrayBuffer>()
+            }) {
                 let index = *seen.entry(object.clone()).or_insert_with(|| {
                     let index = queued.len();
                     queued.push(object);
@@ -114,7 +161,11 @@ impl HistoryState {
                 return Ok(Value::Object(index));
             }
             let previous = ctx.enter_realm(error_realm.clone());
-            let error = crate::dom_exception::new_error("DataCloneError", "The value cannot be serialized", ctx);
+            let error = crate::dom_exception::new_error(
+                "DataCloneError",
+                "The value cannot be serialized",
+                ctx,
+            );
             ctx.enter_realm(previous);
             Err(error)
         }
@@ -124,6 +175,48 @@ impl HistoryState {
         let root = scalar(value, &mut queued, &mut seen, error_realm, ctx)?;
         let mut objects = Vec::new();
         while let Some(object) = queued.get(objects.len()).cloned() {
+            if object.is::<Date>() {
+                let date = JsDate::from_object(object)?;
+                let time = date.get_time(ctx)?.as_number().expect("Date time value");
+                objects.push(ObjectData::Date(time.to_bits()));
+                continue;
+            }
+            if object.is::<ArrayBuffer>() {
+                let buffer = JsArrayBuffer::from_object(object.clone())?;
+                let Some(bytes) = buffer.to_vec() else {
+                    let previous = ctx.enter_realm(error_realm.clone());
+                    let error = crate::dom_exception::new_error(
+                        "DataCloneError",
+                        "A detached ArrayBuffer cannot be serialized",
+                        ctx,
+                    );
+                    ctx.enter_realm(previous);
+                    return Err(error);
+                };
+                let getters = ctx
+                    .realm()
+                    .host_defined()
+                    .get::<BufferGetters>()
+                    .cloned()
+                    .expect("installed ArrayBuffer clone intrinsics");
+                let receiver = JsValue::from(object);
+                let maximum_length = if getters.resizable.call(&receiver, &[], ctx)?.to_boolean() {
+                    Some(
+                        getters
+                            .maximum_length
+                            .call(&receiver, &[], ctx)?
+                            .as_number()
+                            .expect("buffer maximum length") as u64,
+                    )
+                } else {
+                    None
+                };
+                objects.push(ObjectData::Buffer {
+                    bytes,
+                    maximum_length,
+                });
+                continue;
+            }
             let array_length = if object.is_array() {
                 Some(JsArray::from_object(object.clone())?.length(ctx)?)
             } else {
@@ -152,7 +245,7 @@ impl HistoryState {
                     ));
                 }
             }
-            objects.push(ObjectData {
+            objects.push(ObjectData::Properties {
                 array_length,
                 properties,
             });
@@ -176,17 +269,45 @@ impl HistoryState {
         }
         let mut objects = Vec::with_capacity(self.0.objects.len());
         for entry in &self.0.objects {
-            let object = if let Some(length) = entry.array_length {
-                let array = JsArray::new(ctx)?;
-                array.set(js_string!("length"), length, true, ctx)?;
-                array.into()
-            } else {
-                JsObject::with_object_proto(ctx.intrinsics())
+            let object = match entry {
+                ObjectData::Properties {
+                    array_length: Some(length),
+                    ..
+                } => {
+                    let array = JsArray::new(ctx)?;
+                    array.set(js_string!("length"), *length, true, ctx)?;
+                    array.into()
+                }
+                ObjectData::Properties {
+                    array_length: None, ..
+                } => JsObject::with_object_proto(ctx.intrinsics()),
+                ObjectData::Date(bits) => {
+                    let date = JsDate::new(ctx);
+                    date.set_time(f64::from_bits(*bits), ctx)?;
+                    date.into()
+                }
+                ObjectData::Buffer {
+                    bytes,
+                    maximum_length,
+                } => {
+                    let buffer = JsArrayBuffer::from_byte_block(
+                        AlignedVec::from_iter(0, bytes.iter().copied()),
+                        ctx,
+                    )?;
+                    if let Some(maximum_length) = maximum_length {
+                        buffer.with_max_byte_length(*maximum_length).into()
+                    } else {
+                        buffer.into()
+                    }
+                }
             };
             objects.push(object);
         }
         for (object, entry) in objects.iter().zip(&self.0.objects) {
-            for (key, item) in &entry.properties {
+            let ObjectData::Properties { properties, .. } = entry else {
+                continue;
+            };
+            for (key, item) in properties {
                 object.create_data_property_or_throw(
                     JsString::from(key.as_slice()),
                     value(item, &objects),
