@@ -191,7 +191,12 @@ pub(crate) fn activate(cap: &ElCap, ctx: &mut Context) -> JsResult<()> {
             true
         }
         "show-popover" | "hide-popover" | "toggle-popover"
-            if cap.host.doc.borrow().popover_mode(target).is_some() => true,
+            if cap.host.doc.borrow().element_namespace(target)
+                == Some(&donnatella_dom::Namespace::Html) =>
+        {
+            // the event is for any HTML element; only a popover acts on it
+            cap.host.doc.borrow().popover_mode(target).is_some()
+        }
         custom if custom.starts_with("--") => false,
         _ => return Ok(()),
     };

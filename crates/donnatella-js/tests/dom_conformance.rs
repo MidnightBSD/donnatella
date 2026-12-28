@@ -169,6 +169,22 @@ fn clicks_activate_the_enclosing_control() {
 }
 
 #[test]
+fn clicks_inside_a_summary_open_it_and_commands_reach_any_html_element() {
+    holds(
+        "<details id=d><summary><a><span id=s>more</span></a></summary>x</details>\
+         <button id=b command=show-popover commandfor=plain></button><div id=plain></div>",
+        r#"
+        document.getElementById('s').click();
+        check('summary', document.getElementById('d').open);
+        let heard = 0;
+        document.getElementById('plain').addEventListener('command', () => heard++);
+        document.getElementById('b').click();
+        check('command', heard === 1);
+        "#,
+    );
+}
+
+#[test]
 fn handler_properties_run() {
     holds(
         "<form id=f><input id=i></form>",

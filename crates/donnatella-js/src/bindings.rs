@@ -1859,16 +1859,19 @@ impl ActivationTargets {
         let doc = cap.host.doc.borrow();
         let reaches = |node: &NodeId| bubbles || *node == cap.node;
         let element = |node| ElCap::new(cap.host.clone(), node);
-        // content inside a button is part of the button
+        // content inside a button or summary is part of it, and a link without
+        // an address is ordinary content
+        let is_link = |node: NodeId| (doc.is_html_element(node, "a") || doc.is_html_element(node, "area"))
+            && doc.has_attribute(node, "href");
         let button = std::iter::successors(Some(cap.node), |&node| doc.parent(node))
-            .take_while(|&node| !["a", "input", "label", "select", "textarea"].iter()
+            .take_while(|&node| !is_link(node) && !["input", "label", "select", "textarea"].iter()
                 .any(|name| doc.is_html_element(node, name)))
-            .find(|&node| doc.is_html_element(node, "button"))
+            .find(|&node| doc.is_html_element(node, "button") || doc.summary_details(node).is_some())
             .filter(reaches)
             .map(element);
         Self {
             label: doc.label_click_target(cap.node).filter(reaches).map(element),
-            link: click_hyperlink_target(&doc, cap.node).filter(reaches).map(element),
+            link: click_hyperlink_target(&doc, cap.node).filter(|&node| is_link(node) && reaches(&node)).map(element),
             button,
         }
     }
