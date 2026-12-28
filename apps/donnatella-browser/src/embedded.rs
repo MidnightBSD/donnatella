@@ -583,6 +583,7 @@ struct NestedPaint<'a> {
     responses: &'a mut NestedResponseCache,
     iframes: &'a mut crate::nested_iframes::NestedIframes,
     load_stylesheet: &'a dyn Fn(&str, &str) -> Option<String>,
+    image_client: Option<&'a donnatella_net::Client>,
     preview_wake: Option<&'a ObjectWake>,
 }
 
@@ -652,9 +653,9 @@ fn render_embedded_document_with_base(
         load(url).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
     };
     paint_embedded_document(
-        doc, Arc::from(source), [width.clamp(1, 4096), height.clamp(1, 4096)],
+        doc, Arc::from(source), [width.clamp(1, 4096), height.clamp(1, 4096)], 1.0,
         security_url, document_url, None, None, Default::default(), fetch, load,
-        &load_stylesheet, &mut nested_responses, &mut Default::default(), false, None, None, Default::default(),
+        &load_stylesheet, None, &mut nested_responses, &mut Default::default(), false, None, None, Default::default(),
     ).map(|document| *document)
 }
 
@@ -730,6 +731,7 @@ pub(crate) fn paint_embedded_document(
     doc: Document,
     source: Arc<str>,
     [width, height]: [u32; 2],
+    dpr: f64,
     security_url: &str,
     scroll_url: &str,
     css: Option<String>,
@@ -738,6 +740,7 @@ pub(crate) fn paint_embedded_document(
     fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
     load_stylesheet: &dyn Fn(&str, &str) -> Option<String>,
+    image_client: Option<&donnatella_net::Client>,
     nested_responses: &mut NestedResponseCache,
     nested_iframes: &mut crate::nested_iframes::NestedIframes,
     allow_lazy: bool,
@@ -751,10 +754,11 @@ pub(crate) fn paint_embedded_document(
         responses: nested_responses,
         iframes: nested_iframes,
         load_stylesheet,
+        image_client,
         preview_wake,
     };
     let result = paint_embedded_document_bounded(
-        doc, source, [width.clamp(1, 4096), height.clamp(1, 4096)], security_url,
+        doc, source, [width.clamp(1, 4096), height.clamp(1, 4096)], dpr, security_url,
         scroll_url, css, image_requests, scroll, fetch, load, MAX_NESTED_EMBED_DEPTH,
         &mut nested, None, allow_lazy, preview_policy, objects,
     );
@@ -804,10 +808,70 @@ fn admit_preview_response(
     Some(())
 }
 
+#[derive(Clone, Copy)]
+struct PreviewImages<'a> {
+    id: u64,
+    preloads: Option<&'a donnatella_render::ResponseImagePreloads>,
+}
+
+fn load_static_document_images(
+    doc: &Document,
+    css: &str,
+    viewport: donnatella_render::ImageViewport,
+    metrics: &PangoMetrics,
+    security_url: &str,
+    load: &dyn Fn(&str) -> Option<Vec<u8>>,
+    nested: &mut NestedPaint<'_>,
+    preview: Option<PreviewImages<'_>>,
+) -> EmbeddedImageRequests {
+    let preloads = preview.and_then(|preview| {
+        let preloads = preview.preloads?;
+        (!preloads.is_empty() && nested.iframes.start_image_preloads(preview.id)).then_some(preloads)
+    });
+    let client = crate::child_runtime::image_client_for_document(nested.image_client, doc);
+    let frames = std::cell::RefCell::new(&mut *nested.iframes);
+    let load_resource = |url: &str| {
+        if !allowed_from(security_url, url) {
+            return None;
+        }
+        let load = || match client.as_deref() {
+            Some(client) => donnatella_render::fetch_paint_resource(client, url),
+            None => load(url),
+        };
+        match preview {
+            Some(preview) => frames.borrow_mut().image_resource(preview.id, url, load),
+            None => load().map(Arc::from),
+        }
+    };
+    let decoded = std::cell::RefCell::new(HashMap::<String, Option<Image>>::new());
+    let load_decoded = |url: &str| {
+        decoded.borrow_mut().entry(url.to_owned()).or_insert_with(|| {
+            donnatella_render::decode_image(&load_resource(url)?)
+        }).clone()
+    };
+    let sources = donnatella_render::select_images_for_layout(doc, css, viewport, metrics);
+    if let Some(preloads) = preloads {
+        let used: HashSet<_> = sources.values().map(|source| source.url.as_str()).collect();
+        for url in preloads.urls(doc, viewport) {
+            if used.contains(url.as_str()) {
+                // Reuse the decoded bitmap in this paint even when the
+                // retained byte cache has reached its size limit.
+                let _ = load_decoded(&url);
+            } else {
+                let _ = load_resource(&url);
+            }
+        }
+    }
+    let images = donnatella_render::load_selected_images(&sources, &load_decoded);
+    let natural = donnatella_render::image_intrinsic_sizes(&images, &sources);
+    EmbeddedImageRequests { images, natural, deferred: HashMap::new() }
+}
+
 fn paint_embedded_document_bounded(
     doc: Document,
     source: Arc<str>,
     [width, height]: [u32; 2],
+    dpr: f64,
     security_url: &str,
     scroll_url: &str,
     css: Option<String>,
@@ -817,11 +881,12 @@ fn paint_embedded_document_bounded(
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
     depth: usize,
     nested_paint: &mut NestedPaint<'_>,
-    owner: Option<u64>,
+    preview: Option<PreviewImages<'_>>,
     allow_lazy: bool,
     preview_policy: PreviewPolicy,
     mut objects: Option<EmbeddedObjectPaint<'_>>,
 ) -> Option<Box<EmbeddedDocument>> {
+    let owner = preview.map(|preview| preview.id);
     let document_url = doc.url.clone().unwrap_or_default();
     let effective_base = document_base_url(&doc);
     let resource_allowed = |url: &str| allowed_from(security_url, url);
@@ -830,7 +895,7 @@ fn paint_embedded_document_bounded(
     let viewport = donnatella_render::ImageViewport {
         width: f64::from(width),
         height: Some(f64::from(height)),
-        device_pixel_ratio: 1.0,
+        device_pixel_ratio: dpr,
     };
     let css = css.unwrap_or_else(|| donnatella_render::collect_author_css(&doc, viewport, &|url| {
         resource_allowed(url)
@@ -839,12 +904,7 @@ fn paint_embedded_document_bounded(
     }));
     let metrics = PangoMetrics::new();
     let EmbeddedImageRequests { mut images, mut natural, mut deferred } = image_requests.unwrap_or_else(|| {
-        let sources = donnatella_render::select_images_for_layout(&doc, &css, viewport, &metrics);
-        let images = donnatella_render::load_selected_images(&sources, &|url| {
-            safe_load(url).and_then(|bytes| donnatella_render::decode_image(&bytes))
-        });
-        let natural = donnatella_render::image_intrinsic_sizes(&images, &sources);
-        EmbeddedImageRequests { images, natural, deferred: HashMap::new() }
+        load_static_document_images(&doc, &css, viewport, &metrics, security_url, load, nested_paint, preview)
     });
     let mut unavailable = donnatella_render::image::unavailable_images(&doc, &images);
     unavailable.retain(|node| !deferred.contains_key(node));
@@ -1039,9 +1099,9 @@ fn paint_embedded_document_bounded(
             let mut child_doc = source.document.clone();
             child_doc.scripting_enabled = false;
             if let Some(child) = paint_embedded_document_bounded(
-                child_doc, source.markup.clone(), viewport, child_security, child_url,
+                child_doc, source.markup.clone(), viewport, dpr, child_security, child_url,
                 None, None, Default::default(), fetch, load, depth - 1, nested_paint,
-                Some(request.id), false, preview_policy, None,
+                Some(PreviewImages { id: request.id, preloads: Some(&source.image_preloads) }), false, preview_policy, None,
             ) {
                 paint.images.insert(node, child.image.clone());
                 nested.insert(node, *child);
@@ -1052,7 +1112,7 @@ fn paint_embedded_document_bounded(
         let mut deferred = HashMap::new();
         load_nested_iframes(
             &mut paint.images, &mut nested, layout_document, &tree, &effective_base, security_url,
-            fetch, load, depth, nested_paint, owner, allow_lazy, preview_policy, &live_frames, &mut deferred,
+            fetch, load, depth, nested_paint, owner, dpr, allow_lazy, preview_policy, &live_frames, &mut deferred,
         );
         paint.lazy_iframes.deferred = crate::lazy_images::laid_out_loads(&tree.root, &mut deferred);
     }
@@ -1115,6 +1175,7 @@ fn load_nested_iframes(
     depth: usize,
     nested_paint: &mut NestedPaint<'_>,
     owner: Option<u64>,
+    parent_dpr: f64,
     allow_lazy: bool,
     preview_policy: PreviewPolicy,
     live_frames: &HashSet<NodeId>,
@@ -1125,7 +1186,9 @@ fn load_nested_iframes(
             continue;
         }
         let Some(frame) = nested_iframe_box(&tree.root, node) else { continue };
-        let viewport = ChildViewport::from_box(frame).size;
+        let viewport = ChildViewport::from_box(frame);
+        let dpr = viewport.device_pixel_ratio(Some(parent_dpr));
+        let viewport = viewport.size;
         let pixels = viewport[0] as usize * viewport[1] as usize;
         if pixels > nested_paint.budget.pixels { continue; }
 
@@ -1158,12 +1221,12 @@ fn load_nested_iframes(
         let child = (|| {
             let source_identity = request.source;
             let inline = source_identity.srcdoc.as_deref().filter(|_| request.response.is_none());
-            let (mut child, child_source, child_security_url, refresh_header) = if let Some(markup) = inline {
+            let (mut child, child_source, child_security_url, refresh_header, image_preloads) = if let Some(markup) = inline {
                 let mut child = parse_embedded_document(
                     markup, parent.url.as_deref().unwrap_or("about:blank"), &source_identity.base_url, "text/html", false, (None, None),
                 );
                 crate::refresh_referrer::inherit_for_srcdoc(&mut child, parent);
-                (child, Arc::<str>::from(markup), security_url.to_owned(), None)
+                (child, Arc::<str>::from(markup), security_url.to_owned(), None, None)
             } else {
                 let response = if let Some(response) = request.response {
                     response
@@ -1189,7 +1252,7 @@ fn load_nested_iframes(
                 document.character_encoding = decoded.encoding;
                 document.initialize_preferred_stylesheet_set(response.default_style.clone());
                 document.set_referrer_metadata(response.referrer_policy.map(|policy| policy.as_str().to_owned()), None);
-                (document, Arc::<str>::from(decoded.text), response.url.clone(), response.refresh_header.clone())
+                (document, Arc::<str>::from(decoded.text), response.url.clone(), response.refresh_header.clone(), Some(response))
             };
 
             if let Some(fragments) = nested_paint.iframes.fragments(owner, node, request.id) {
@@ -1214,9 +1277,10 @@ fn load_nested_iframes(
             };
             let child_security_url = if child_policy.opaque_origin { "about:blank" } else { &child_security_url };
             let mut child = paint_embedded_document_bounded(
-                child, child_source, viewport, child_security_url, &child_scroll_url,
+                child, child_source, viewport, dpr, child_security_url, &child_scroll_url,
                 None, None, Default::default(), fetch, load, depth - 1, nested_paint,
-                Some(request.id), allow_lazy && source_identity.allows_scripts(), child_policy, None,
+                Some(PreviewImages { id: request.id, preloads: image_preloads.as_deref().map(|response| &response.image_preloads) }),
+                allow_lazy && source_identity.allows_scripts(), child_policy, None,
             )?;
             if !child.load_pending {
                 nested_paint.iframes.observe_refresh(
@@ -2615,9 +2679,9 @@ mod tests {
         );
         let iframe = doc.get_elements_by_tag_name("iframe")[0];
         let frame = paint_embedded_document(
-            doc, Arc::from(source), [100, 100], url, url, None, None, Default::default(),
+            doc, Arc::from(source), [100, 100], 1.0, url, url, None, None, Default::default(),
             &fetch, &|url| panic!("stylesheet loaded as paint resource: {url}"),
-            &load_stylesheet, &mut Default::default(), &mut Default::default(), false, None, None, Default::default(),
+            &load_stylesheet, None, &mut Default::default(), &mut Default::default(), false, None, None, Default::default(),
         ).unwrap();
         let pixels = &frame.nested[&iframe].image.rgba;
         for expected in [[17, 225, 50, 255], [17, 34, 238, 255]] {
@@ -2652,9 +2716,9 @@ mod tests {
         let mut iframes = crate::nested_iframes::NestedIframes::default();
         for _ in 0..2 {
             let frame = paint_embedded_document(
-                doc.clone(), Arc::from(""), [80,80], "https://example.test/outer", "https://example.test/outer",
+                doc.clone(), Arc::from(""), [80,80], 1.0, "https://example.test/outer", "https://example.test/outer",
                 None, None, Default::default(), &fetch, &|_| None, &|_, _| None,
-                &mut responses, &mut iframes, false, None, None, Default::default(),
+                None, &mut responses, &mut iframes, false, None, None, Default::default(),
             ).expect("static preview renders");
             let inner = &frame.nested[&doc.get_elements_by_tag_name("iframe")[0]];
             assert!(!inner.document.scripting_enabled);
@@ -2662,6 +2726,128 @@ mod tests {
             assert!(inner.image.rgba.chunks_exact(4).any(|p| p[0] < 80 && p[1] < 80 && p[2] > 180), "SVG object not painted");
         }
         assert_eq!(requested.borrow().len(), 3, "responses must be reused on repaint");
+    }
+
+    #[test]
+    fn static_preview_preloads_use_child_dpr_and_share_retained_requests() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let (stop, stopped) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut requests = Vec::new();
+            while Instant::now() < deadline && matches!(stopped.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                let mut stream: TcpStream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(error) => panic!("{error}"),
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut request = BufReader::new(&stream);
+                let mut line = String::new();
+                request.read_line(&mut line).unwrap();
+                let path = line.split_ascii_whitespace().nth(1).unwrap().to_owned();
+                let mut referer = false;
+                loop {
+                    line.clear();
+                    if request.read_line(&mut line).unwrap() == 0 || line == "\r\n" { break; }
+                    referer |= line.to_ascii_lowercase().starts_with("referer:");
+                }
+                requests.push((path.clone(), referer));
+                let (status, headers, body) = match path.as_str() {
+                    "/preview" => (
+                        "302 Found",
+                        "Location: /final/index.html\r\nLink: </wrong.png>; rel=preload; as=image\r\n",
+                        "",
+                    ),
+                    "/final/index.html" => (
+                        "200 OK",
+                        concat!(
+                            "Content-Type: text/html\r\nReferrer-Policy: no-referrer\r\n",
+                            "Link: <low.svg>; rel=preload; as=image; imagesrcset=\"high.svg 3x\"\r\n",
+                            "Link: <fallback.svg>; rel=preload; as=image; imagesrcset=\"small.svg 150w, large.svg 450w\"; imagesizes=\"(min-width: 300px) 300px, 150px\"\r\n",
+                            "Link: <header.svg>; rel=preload; as=image; media=\"(max-width: 250px)\"\r\n",
+                        ),
+                        concat!(
+                            "<!doctype html><base href='/assets/'><img src=low.svg srcset='high.svg 3x'>",
+                            "<object data=/object.html type=text/html width=40 height=40></object>",
+                            "<embed src=/embed.html type=text/html width=40 height=40>",
+                        ),
+                    ),
+                    "/object.html" => (
+                        "200 OK",
+                        concat!(
+                            "Content-Type: text/html\r\nReferrer-Policy: no-referrer\r\n",
+                            "Link: <object-1.svg>; rel=preload; as=image; imagesrcset=\"object-3.svg 3x\"\r\n",
+                        ),
+                        "<!doctype html><img src=object-1.svg srcset='object-3.svg 3x'>",
+                    ),
+                    "/embed.html" => (
+                        "200 OK",
+                        concat!(
+                            "Content-Type: text/html\r\nReferrer-Policy: no-referrer\r\n",
+                            "Link: <embed-1.svg>; rel=preload; as=image; imagesrcset=\"embed-3.svg 3x\"\r\n",
+                        ),
+                        "<!doctype html><img src=embed-1.svg srcset='embed-3.svg 3x'>",
+                    ),
+                    _ => (
+                        "200 OK",
+                        "Content-Type: image/svg+xml\r\n",
+                        r#"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12"><rect width="12" height="12" fill="green"/></svg>"#,
+                    ),
+                };
+                write!(stream, "HTTP/1.1 {status}\r\n{headers}Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+            requests
+        });
+
+        let markup = "<iframe style='width:220px;height:80px;border:0;zoom:2' src=/preview></iframe>";
+        let doc = parse_embedded_document(markup, &url, &url, "text/html", false, (None, None));
+        let mut responses = NestedResponseCache::default();
+        let mut iframes = crate::nested_iframes::NestedIframes::default();
+        let client = donnatella_net::Client { timeout: Some(Duration::from_secs(2)), ..Default::default() };
+        let load_document = |url: &str| {
+            donnatella_net::fetch_http_with(&client, url).ok()
+                .map(|response| EmbeddedResponse::from_fetch(response, "text/html"))
+        };
+        for dpr in [1.5, 1.5, 0.5] {
+            iframes.begin_paint(HashSet::new());
+            let frame = paint_embedded_document(
+                doc.clone(), Arc::from(markup), [600, 190], dpr, &url, &url,
+                None, None, Default::default(), &load_document, &|_| None, &|_, _| None, Some(&client),
+                &mut responses, &mut iframes, false, None, None, Default::default(),
+            ).unwrap();
+            let child = &frame.nested[&doc.get_elements_by_tag_name("iframe")[0]];
+            assert_eq!(child.paint.viewport, [220, 80]);
+            assert_eq!(child.nested.len(), 2);
+            assert!(child.image.rgba.chunks_exact(4).any(|pixel| pixel == [0, 128, 0, 255]));
+        }
+        stop.send(()).unwrap();
+        assert_eq!(server.join().unwrap(), [
+            ("/preview".into(), false),
+            ("/final/index.html".into(), false),
+            ("/assets/high.svg".into(), false),
+            ("/assets/large.svg".into(), false),
+            ("/assets/header.svg".into(), false),
+            ("/object.html".into(), false),
+            ("/embed.html".into(), false),
+            ("/object-3.svg".into(), false),
+            ("/embed-3.svg".into(), false),
+            // A later device scale change reselects the img. The header
+            // source sets still belong to the initial viewport and DPR.
+            ("/assets/low.svg".into(), false),
+            ("/object-1.svg".into(), false),
+            ("/embed-1.svg".into(), false),
+        ]);
     }
 
     #[test]
@@ -2741,10 +2927,11 @@ mod tests {
             responses: &mut responses,
             iframes: &mut iframes,
             load_stylesheet: &|_, _| None,
+            image_client: None,
             preview_wake: None,
         };
         let preview = paint_embedded_document_bounded(
-            doc, Arc::from(""), [80,80], "https://example.test/outer", "https://example.test/outer",
+            doc, Arc::from(""), [80,80], 1.0, "https://example.test/outer", "https://example.test/outer",
             None, None, Default::default(), &fetch, &|_| None, 2, &mut nested, None, false, Default::default(), None,
         ).expect("budgeted preview renders");
         assert!(!preview.paint.loaded_objects.contains(&object));
@@ -2773,10 +2960,11 @@ mod tests {
             responses: &mut responses,
             iframes: &mut iframes,
             load_stylesheet: &|_, _| None,
+            image_client: None,
             preview_wake: None,
         };
         let preview = paint_embedded_document_bounded(
-            doc, Arc::from(""), [80,80], "https://example.test/outer", "https://example.test/outer",
+            doc, Arc::from(""), [80,80], 1.0, "https://example.test/outer", "https://example.test/outer",
             None, None, Default::default(), &fetch, &|_| None, 2, &mut nested, None, false, Default::default(), None,
         ).expect("budgeted preview renders");
         assert!(!preview.paint.loaded_objects.contains(&object));

@@ -95,9 +95,9 @@ or test-run logs; git history and commit messages hold those.
 - HTML images, including `picture` sources, paint `object-fit` and `object-position` inside the content box. Natural-size fitting uses density-adjusted dimensions, and positioning supports lengths, percentages, and physical edge offsets.
 - External SVG images use the fitted rectangle as their viewport, with optional natural dimensions, `viewBox`, and `preserveAspectRatio`. Nonrepeating SVG element backgrounds draw into their resolved background tiles.
 - Markup and dynamic `link rel=preload as=image` use `imagesrcset`, `imagesizes`, `media`, and `type` to select one image. Live links dispatch load or error and share the decoded resource cache with ordinary image requests.
-- Final HTTP `Link` response fields preload images in top-level GTK documents, live embedded documents, and dump renders or script runs with `--fetch`. Responsive candidates use the receiving document’s initial viewport and device pixel ratio and share its ordinary image cache.
-- Live iframe documents use the iframe element’s CSS zoom for device pixel ratio and responsive image selection, including image preloads and nested live frames. The child viewport uses unzoomed dimensions.
-- Open: general CSS zoom on other elements and fully zoom-aware iframe borders, padding, and static previews. HTTP Link preloads in static embedded previews or from 103 Early Hints, preloads with CORS or explicit integrity/referrer attributes, Resource Timing entries, fitting other replaced elements, `decoding` and `fetchPriority` scheduling, lazy loading in static embedded previews, and the full asynchronous request lifecycle.
+- Final HTTP `Link` response fields preload images in top-level GTK documents, live embedded documents, retained static previews, and dump renders or script runs with `--fetch`. Responsive candidates use the receiving document’s initial viewport and device pixel ratio and share its ordinary image cache.
+- Live iframe documents expose a device pixel ratio derived from the iframe element’s CSS zoom. Live and static iframe descendants use that ratio and their unzoomed viewport dimensions for responsive image selection and preloads.
+- Open: general CSS zoom on other elements and fully zoom-aware iframe borders and padding. HTTP Link preloads from 103 Early Hints, preloads with CORS or explicit integrity/referrer attributes, Resource Timing entries, fitting other replaced elements, `decoding` and `fetchPriority` scheduling, lazy loading in static embedded previews, and the full asynchronous request lifecycle.
 - The headless dump loads images eagerly.
 
 ### Scrolling
@@ -193,7 +193,7 @@ Gaps:
 
 Gaps:
 
-- Nested iframes inside static documents use static previews. Fragment links and declarative refresh work in those previews. Embedded rendering limits are 8 levels, 128 documents and 16 million pixels, with a static response cache of 128 entries or 16 MiB.
+- Nested iframes inside static documents use static previews. Fragment links and declarative refresh work in those previews. Embedded rendering limits are 8 levels, 128 documents and 16 million pixels, with separate static caches for document responses and images, each capped at 128 entries or 16 MiB.
 - `javascript:` frame URLs remain unsupported.
 - Script access to pending lazy contexts and the full asynchronous navigation lifecycle are incomplete.
 - Keyboard events in children lack full release timing.

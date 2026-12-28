@@ -86,7 +86,7 @@ impl ChildViewport {
         Self { size, zoom }
     }
 
-    fn device_pixel_ratio(self, parent: Option<f64>) -> f64 {
+    pub(crate) fn device_pixel_ratio(self, parent: Option<f64>) -> f64 {
         let ratio = parent.unwrap_or(1.0) * self.zoom;
         if ratio.is_finite() && ratio > 0.0 { ratio } else { 1.0 }
     }
@@ -746,7 +746,7 @@ fn pump_images(
 
 /// Embedded image loads belong to the child response, even when its
 /// resource requests run on the containing document's worker thread.
-fn image_client_for_document<'a>(
+pub(crate) fn image_client_for_document<'a>(
     client: Option<&'a donnatella_net::Client>,
     document: &Document,
 ) -> Option<std::borrow::Cow<'a, donnatella_net::Client>> {
@@ -1517,6 +1517,7 @@ impl ChildDocuments {
             document,
             body,
             viewport,
+            dpr,
             security_url,
             &child.committed_url,
             Some(css),
@@ -1525,6 +1526,7 @@ impl ChildDocuments {
             fetch,
             load,
             &embedded::fetch_stylesheet_text,
+            images,
             &mut child.nested_responses,
             &mut child.nested_iframes,
             child.scripts.enabled && images.is_some(),

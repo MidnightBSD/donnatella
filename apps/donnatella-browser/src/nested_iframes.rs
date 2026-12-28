@@ -10,6 +10,10 @@ use crate::refresh_referrer::RefreshReferrer;
 
 type Slot = (Option<u64>, NodeId);
 
+const MAX_PREVIEW_IMAGE_ENTRIES: usize = 128;
+const MAX_PREVIEW_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+
+
 #[derive(Default)]
 pub(crate) struct NestedIframes {
     slots: HashMap<Slot, Navigation>,
@@ -17,6 +21,9 @@ pub(crate) struct NestedIframes {
     visible: HashSet<u64>,
     next_id: u64,
     completed: Vec<(NodeId, u64)>,
+    started_image_preloads: HashSet<u64>,
+    image_resources: HashMap<(u64, String), Option<Arc<[u8]>>>,
+    image_resource_bytes: usize,
 }
 
 #[derive(Clone)]
@@ -67,6 +74,38 @@ impl NestedIframes {
 
     pub(crate) fn finish_paint(&mut self) {
         self.slots.retain(|slot, _| self.seen.contains(slot));
+        if self.started_image_preloads.is_empty() && self.image_resources.is_empty() { return; }
+        let active: HashSet<_> = self.slots.values().filter_map(|nav| Some(nav.current.as_ref()?.id)).collect();
+        self.started_image_preloads.retain(|id| active.contains(id));
+        self.image_resources.retain(|(id, _), bytes| {
+            let retain = active.contains(id);
+            if !retain {
+                self.image_resource_bytes -= bytes.as_ref().map_or(0, |bytes| bytes.len());
+            }
+            retain
+        });
+    }
+
+    pub(crate) fn start_image_preloads(&mut self, id: u64) -> bool {
+        self.started_image_preloads.insert(id)
+    }
+
+    pub(crate) fn image_resource(
+        &mut self, id: u64, url: &str, load: impl FnOnce() -> Option<Vec<u8>>,
+    ) -> Option<Arc<[u8]>> {
+        let key = (id, url.to_owned());
+        if let Some(resource) = self.image_resources.get(&key) {
+            return resource.clone();
+        }
+        let resource: Option<Arc<[u8]>> = load().map(Arc::from);
+        let bytes = resource.as_ref().map_or(0, |bytes| bytes.len());
+        if self.image_resources.len() < MAX_PREVIEW_IMAGE_ENTRIES
+            && self.image_resource_bytes.saturating_add(bytes) <= MAX_PREVIEW_IMAGE_BYTES
+        {
+            self.image_resource_bytes += bytes;
+            self.image_resources.insert(key, resource.clone());
+        }
+        resource
     }
 
     pub(crate) fn select(
