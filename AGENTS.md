@@ -140,6 +140,9 @@ instead of reading the environment. The paths below are the defaults.
   `compare`/`convert`; results land in `tools/wpt/last-run/` and COMPLIANCE.md).
 - Work on `master`; keep `COMPLIANCE.md` updated in the same commit as the
   feature/test that changes rendering behavior.
+  It describes the current state only: edit the section that covers your
+  change (including removing gaps you closed). Do not append dated "Update"
+  sections, bug-fix narratives or test-run logs; put those in the commit message.
 
 ## Code pointers
 

@@ -1,6 +1,6 @@
 # CSS Lists compatibility plan
 
-The [CSS Lists baseline](COMPLIANCE.md#css-lists-baseline-2026-12-26) recorded
+The [CSS Lists baseline](COMPLIANCE.md#css-lists) recorded
 69 pixel matches across 160 static reftests at WPT
 `078ddfbdf50e1444e3de9f3f47de93bee84e28c0`. Keep that revision pinned while
 measuring fixes. The older harness reported 101/180 with different coverage and
@@ -16,7 +16,7 @@ and block layout code with the grid work.
 
 - The fixed-viewport runner and nested-list parser correction are published.
 - The current build matches 124/160 static tests, up from 69/160.
-  The [implementation results](COMPLIANCE.md#css-lists-implementation-milestone)
+  The [implementation results](COMPLIANCE.md#css-lists)
   record individual test changes and remaining gaps.
 - List shorthands, string values, relative image URLs, marker boxes, basic
   `::marker` styles, URL marker resources, and linear and centered radial
