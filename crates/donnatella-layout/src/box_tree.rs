@@ -4252,11 +4252,6 @@ fn build_children_with(
                             }
                         }
                     }
-                    if style.get("height").is_none() {
-                        b.props.height = doc
-                            .get_attribute(child, "height")
-                            .and_then(|value| parse_html_length(&value));
-                    }
                 }
                 if name == "caption"
                     && doc.element_namespace(child) == Some(&donnatella_dom::Namespace::Html)

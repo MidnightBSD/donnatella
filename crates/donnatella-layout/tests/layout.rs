@@ -2071,6 +2071,39 @@ fn html_and_xhtml_table_border_mutations_update_presentational_hints() {
 }
 
 #[test]
+fn row_and_group_height_attributes_survive_display_changes_and_mutations() {
+    let html = donnatella_html::parse("<!doctype html><table><tbody id=g style='display:block' height=100><tr id=r style='display:block' height=0><td>x</td></tr></tbody></table>");
+    let xhtml = donnatella_xml::parse("<html xmlns='http://www.w3.org/1999/xhtml'><body><table><tbody id='g' style='display:block' height='100'><tr id='r' style='display:block' height='0'><td>x</td></tr></tbody></table></body></html>").unwrap();
+    for mut doc in [html, xhtml] {
+        let group = doc.get_element_by_id("g").unwrap();
+        let row = doc.get_element_by_id("r").unwrap();
+        for (height, expected) in [("100", 100.0), ("40px", 40.0), ("0", 0.0)] {
+            doc.set_attribute(group, "height", height);
+            let tree = build_and_layout(&doc, "", 400.0, &MockMetrics);
+            let group_box = find(&tree.root, &|b| b.element == Some(group)).unwrap();
+            let row_box = find(&tree.root, &|b| b.element == Some(row)).unwrap();
+            assert_eq!(group_box.props.height, Some(Length::Px(expected)), "group height={height}");
+            assert_eq!(group_box.height, expected, "used group height={height}");
+            assert_eq!(row_box.props.height, Some(Length::Px(0.0)), "row zero is honored");
+        }
+        let tree = build_and_layout(&doc, "#g {height:37px}", 400.0, &MockMetrics);
+        let group_box = find(&tree.root, &|b| b.element == Some(group)).unwrap();
+        assert_eq!(group_box.height, 37.0, "author CSS overrides the attribute");
+    }
+}
+
+#[test]
+fn table_row_group_height_attribute_contributes_to_row_sizing() {
+    for tag in ["thead", "tbody", "tfoot"] {
+        let html = format!("<!doctype html><table><{tag} height=100><tr id=r><td>x</td></tr></{tag}></table>");
+        let doc = donnatella_html::parse(&html);
+        let tree = build_and_layout(&doc, "", 400.0, &MockMetrics);
+        let row = find(&tree.root, &|b| b.element == doc.get_element_by_id("r")).unwrap();
+        assert_eq!(row.height, 100.0, "{tag} contributes its minimum height");
+    }
+}
+
+#[test]
 fn text_indent_shifts_first_line_only() {
     let doc = donnatella_html::parse(
         "<body><p style=\"text-indent: 20px; width: 100px\">aaaa bbbb cccc dddd eeee ffff gggg</p></body>",

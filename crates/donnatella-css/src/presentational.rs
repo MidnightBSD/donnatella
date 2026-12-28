@@ -65,6 +65,11 @@ pub(crate) fn for_element(
             if matches!(doc.element_name(node), Some("td" | "th")) {
                 hints.extend(table_cell_border_hints(doc, node));
             }
+            if matches!(doc.element_name(node), Some("tr" | "thead" | "tbody" | "tfoot")) {
+                if let Some(height) = doc.content_attribute(node, "height").and_then(dimension) {
+                    hints.push(Declaration { name: "height".into(), value: vec![height], important: false });
+                }
+            }
             return hints;
         }
         Some("br") => {
@@ -545,6 +550,21 @@ fn legacy_color(input: &str) -> Option<[u8; 3]> {
 #[cfg(test)]
 mod image_hint_tests {
     use super::*;
+
+    #[test]
+    fn table_row_and_group_height_hints_apply_independently_of_display() {
+        for tag in ["tr", "thead", "tbody", "tfoot"] {
+            for (value, expected) in [("0", Some("0px")), ("100junk", Some("100px")), ("25%", Some("25%")), ("-1", None), ("invalid", None)] {
+                let html = format!("<!doctype html><table><{tag} id=x height='{value}' style='display:block'></{tag}></table>");
+                let doc = donnatella_html::parse(&html);
+                let node = doc.get_element_by_id("x").unwrap();
+                let styles = crate::compute_styles(&doc, "");
+                assert_eq!(styles[&node].get("height"), expected, "{tag} height={value}");
+                let styles = crate::compute_styles(&doc, "#x {height:37px}");
+                assert_eq!(styles[&node].get("height"), Some("37px"), "{tag} author override");
+            }
+        }
+    }
 
     #[test]
     fn table_border_attributes_use_html_integer_rules_and_author_cascade() {
