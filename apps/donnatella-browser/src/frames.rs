@@ -1241,6 +1241,32 @@ impl FrameContent {
         Some((leaf?, point))
     }
 
+    pub(crate) fn live_control_anchor(&self, path: &[crate::embedded::LiveHop], node: NodeId) -> Option<[f64; 2]> {
+        let (leaf, _) = self.live_leaf_at(path, None)?;
+        let control = crate::control_box(&leaf.tree.root, node)?;
+        let mut point = [control.x + control.width / 2.0, control.y + control.height];
+        let mut nested = &self.nested;
+        let mut tree = &self.tree;
+        let mut viewports = Vec::with_capacity(path.len());
+        for hop in path {
+            let child = nested.get(&hop.node)?;
+            viewports.push((child, tree, hop.node));
+            nested = &child.nested;
+            tree = &child.tree;
+        }
+        for (child, tree, node) in viewports.into_iter().rev() {
+            point = child.point_to_parent(tree, node, point)?;
+        }
+        let [left, top, width, height] = self.slot.bounds;
+        if self.image.width == 0 || self.image.height == 0 || width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        Some([
+            left + (point[0] - self.offset[0]) * width / f64::from(self.image.width),
+            top + (point[1] - self.offset[1]) * height / f64::from(self.image.height),
+        ])
+    }
+
     pub(crate) fn caret_at(&self, node: NodeId, point: [f64; 2]) -> Option<u32> {
         if !self.document.text_selection_applies(node) { return None; }
         let control = crate::control_box(&self.tree.root, node)?;

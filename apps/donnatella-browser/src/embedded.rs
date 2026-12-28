@@ -131,6 +131,18 @@ impl EmbeddedDocument {
         ])
     }
 
+    pub(crate) fn point_to_parent(
+        &self, tree: &BoxTree, node: NodeId, point: [f64; 2],
+    ) -> Option<[f64; 2]> {
+        let [left, top, width, height] = nested_iframe_bounds(&tree.root, node)?;
+        let [raster_width, raster_height] = [self.image.width, self.image.height].map(f64::from);
+        if width <= 0.0 || height <= 0.0 || raster_width == 0.0 || raster_height == 0.0 { return None; }
+        Some([
+            left + (point[0] - self.offset[0]).clamp(0.0, raster_width) * width / raster_width,
+            top + (point[1] - self.offset[1]).clamp(0.0, raster_height) * height / raster_height,
+        ])
+    }
+
     pub(crate) fn nested_fragment_at(&self, x: f64, y: f64) -> Option<(Vec<NodeId>, String)> {
         if x < 0.0 || y < 0.0 || x >= f64::from(self.image.width) || y >= f64::from(self.image.height) {
             return None;

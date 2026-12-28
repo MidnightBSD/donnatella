@@ -6,7 +6,7 @@ use std::time::Instant;
 use donnatella_dom::NodeId;
 use donnatella_js::{DomHost, JsEngine, NavigationInitiator, NavigationRequest};
 
-use crate::child_events::{Action, Effect, NestedTarget};
+use crate::child_events::{Action, Effect, NestedTarget, SelectPicker};
 use crate::embedded::{self, LiveHop};
 use crate::{ControlAction, Submission};
 
@@ -15,6 +15,7 @@ use super::{Child, ChildDocuments, Navigation};
 pub(crate) struct InputResult {
     pub(crate) focus: Option<Option<NodeId>>,
     pub(crate) dirty: bool,
+    pub(crate) select: Option<SelectPicker>,
 }
 
 impl ChildDocuments {
@@ -108,49 +109,43 @@ fn interact_in_child(
                 return Some(InputResult {
                     focus: Some(None),
                     dirty: true,
+                    select: None,
                 });
             }
 
             // An explicit Location write or scripted action takes precedence.
+            let mut select = None;
             if output.request.is_none() {
-                if output.action.is_none()
-                    && matches!(
-                        &result.effect,
-                        Effect::Control(ControlAction::Navigate {
+                let scripted = output.action.is_some();
+                let mut effect = output.action.take().map_or_else(
+                    || std::mem::replace(&mut result.effect, Effect::None),
+                    Effect::Control,
+                );
+                match effect {
+                    Effect::Control(
+                        action @ ControlAction::Navigate {
                             request: Submission::Post { .. },
                             ..
-                        })
-                    )
-                {
-                    if let Effect::Control(action) =
-                        std::mem::replace(&mut result.effect, Effect::None)
-                    {
-                        output.action = Some(action);
+                        },
+                    ) => output.action = Some(action),
+                    _ => {
+                        select = take_select_picker(&mut effect);
+                        output.request = if scripted {
+                            leaf.document
+                                .with_engine(Some(engine), |leaf_engine| {
+                                    default_request(
+                                        &effect,
+                                        &leaf_engine.host,
+                                        leaf_engine.navigation_initiator(),
+                                        &leaf.security_url,
+                                        leaf.scripts.forms_allowed,
+                                    )
+                                })
+                                .flatten()
+                        } else {
+                            request
+                        };
                     }
-                }
-                let is_post = matches!(
-                    &output.action,
-                    Some(ControlAction::Navigate {
-                        request: Submission::Post { .. },
-                        ..
-                    })
-                );
-                if !is_post {
-                    output.request = if let Some(action) = output.action.take() {
-                        leaf.document
-                            .with_engine(Some(engine), |leaf_engine| {
-                                default_request(
-                                    &Effect::Control(action),
-                                    &leaf_engine.host,
-                                    leaf_engine.navigation_initiator(),
-                                    &leaf.security_url,
-                                    leaf.scripts.forms_allowed,
-                                )
-                            })
-                            .flatten()
-                    } else {
-                        request
-                    };
                 }
             }
             let doc = host.doc.borrow().clone();
@@ -177,9 +172,33 @@ fn interact_in_child(
             Some(InputResult {
                 focus: result.focus,
                 dirty: result.dirty || changed,
+                select: select.filter(|picker| {
+                    crate::child_events::select_picker_current(
+                        &result.document,
+                        picker.node,
+                        picker.multiple,
+                    )
+                }),
             })
         })
         .flatten()
+}
+
+fn take_select_picker(effect: &mut Effect) -> Option<SelectPicker> {
+    let Effect::Control(ControlAction::Select {
+        node,
+        choices,
+        multiple,
+        ..
+    }) = effect
+    else {
+        return None;
+    };
+    Some(SelectPicker {
+        node: *node,
+        choices: std::mem::take(choices),
+        multiple: *multiple,
+    })
 }
 
 fn default_request(
@@ -237,11 +256,20 @@ mod tests {
         let mut engine = JsEngine::new(root).unwrap();
         let fetch = |url: &str| {
             let html = match url {
-                "https://example.test/outer" => "<style>body{margin:12px}object{width:170.5px;height:100px}</style><object id=owner data=/middle></object>",
-                "https://example.test/middle" => "<style>body{margin:9px}embed{width:115.5px;height:60.5px}</style><embed id=owner src=/leaf>",
-                "https://example.test/leaf" => r#"
-                    <style>body{margin:6px}input{display:block}#slider{width:80px;direction:rtl}</style>
+                "https://example.test/outer" => {
+                    "<style>body{margin:12px}object{width:170.5px;height:100px}</style><object id=owner data=/middle></object>"
+                }
+                "https://example.test/middle" => {
+                    "<style>body{margin:9px}embed{width:115.5px;height:60.5px}</style><embed id=owner src=/leaf>"
+                }
+                "https://example.test/leaf" => {
+                    r#"
+                    <style>body{margin:6px}input{display:block}#slider{width:80px;direction:rtl}
+                    select{position:absolute;top:36px;right:0;width:55px;height:22px}</style>
                     <input id=entry size=5><input id=slider type=range min=0 max=10 value=5>
+                    <select id=picker onchange="document.body.setAttribute('data-choice',this.value)">
+                    <option value=first>First</option><option id=disabled disabled>Disabled</option>
+                    <option id=chosen value=chosen>Chosen</option></select>
                     <script>
                     const slider = document.getElementById('slider');
                     let events = '';
@@ -252,7 +280,8 @@ mod tests {
                         });
                     }
                     </script>
-                "#,
+                "#
+                }
                 _ => panic!("unexpected fixture request: {url}"),
             };
             Some(embedded::EmbeddedResponse {
@@ -285,6 +314,9 @@ mod tests {
         let embed = middle.document.get_element_by_id("owner").unwrap();
         let leaf = &middle.nested[&embed];
         let entry = leaf.document.get_element_by_id("entry").unwrap();
+        let select = leaf.document.get_element_by_id("picker").unwrap();
+        let disabled = leaf.document.get_element_by_id("disabled").unwrap();
+        let chosen = leaf.document.get_element_by_id("chosen").unwrap();
         let slider = leaf.document.get_element_by_id("slider").unwrap();
         let slider_box = crate::control_box(&leaf.tree.root, slider).unwrap();
         let track = slider_box.range_track().unwrap();
@@ -354,6 +386,14 @@ mod tests {
         let point = child_point(middle, embed, leaf, past_end);
         let point = child_point(&snapshot, object, middle, point);
         let bounds = [40.0, 30.0, 300.0, 180.0];
+        let chooser = crate::control_box(&leaf.tree.root, select).unwrap();
+        let anchor = [chooser.x + chooser.width / 2.0, chooser.y + chooser.height];
+        let anchor = child_point(middle, embed, leaf, anchor);
+        let anchor = child_point(&snapshot, object, middle, anchor);
+        let anchor = [
+            bounds[0] + anchor[0] * bounds[2] / f64::from(snapshot.image.width),
+            bounds[1] + anchor[1] * bounds[3] / f64::from(snapshot.image.height),
+        ];
         let point = [
             bounds[0] + point[0] * bounds[2] / f64::from(snapshot.image.width),
             bounds[1] + point[1] * bounds[3] / f64::from(snapshot.image.height),
@@ -364,6 +404,9 @@ mod tests {
             src: None,
             bounds,
         });
+        let projected_anchor = displayed.live_control_anchor(&target.path, select).unwrap();
+        assert!((projected_anchor[0] - anchor[0]).abs() < 0.01);
+        assert!((projected_anchor[1] - anchor[1]).abs() < 0.01);
         let (_, projected) = displayed.live_leaf_at(&target.path, Some(point)).unwrap();
         let projected = projected.unwrap();
         assert!((projected[0] - past_end[0]).abs() < 0.01);
@@ -412,9 +455,59 @@ mod tests {
                 .interact_nested(&target, action, Instant::now(), &mut engine)
                 .unwrap();
         }
+        let picker = children
+            .interact_nested(
+                &target,
+                Action::Click {
+                    hit: select,
+                    focus: Some(select),
+                    coordinates: (0, 0),
+                    range: None,
+                    nested_fragment: None,
+                    caret: None,
+                },
+                Instant::now(),
+                &mut engine,
+            )
+            .unwrap()
+            .select
+            .unwrap();
+        assert_eq!(picker.node, select);
+        assert!(
+            picker
+                .choices
+                .iter()
+                .any(|choice| choice.node == disabled && choice.disabled)
+        );
+        let choose = |option| Action::Select {
+            node: select,
+            option,
+            active: true,
+        };
+        assert!(
+            !children
+                .interact_nested(&target, choose(disabled), Instant::now(), &mut engine)
+                .unwrap()
+                .dirty
+        );
+        assert!(
+            children
+                .interact_nested(&target, choose(chosen), Instant::now(), &mut engine)
+                .unwrap()
+                .dirty
+        );
         let outer = children.slots.get_mut(&frame).unwrap();
         let middle = outer.embedded_objects.slots.get_mut(&object).unwrap();
         let leaf = middle.embedded_objects.slots.get_mut(&embed).unwrap();
+        let choice = leaf
+            .document
+            .with_engine(Some(&mut engine), |engine| {
+                let doc = engine.host.doc.borrow();
+                doc.content_attribute(doc.get_elements_by_tag_name("body")[0], "data-choice")
+                    .map(str::to_owned)
+            })
+            .flatten();
+        assert_eq!(choice.as_deref(), Some("chosen"));
         assert_eq!(
             leaf.document
                 .with_engine(Some(&mut engine), |engine| {
@@ -440,20 +533,29 @@ mod tests {
                 .borrow_mut()
                 .set_attribute(embed, "src", "/leaf");
         });
-        assert!(children
-            .interact_nested(&target, key(), Instant::now(), &mut engine)
-            .is_none());
-        assert!(children
-            .interact_nested(
-                &target,
-                Action::RangeMove {
-                    id: 7,
-                    position: None,
-                    released: true
-                },
-                Instant::now(),
-                &mut engine
-            )
-            .is_none());
+        assert!(
+            children
+                .interact_nested(&target, key(), Instant::now(), &mut engine)
+                .is_none()
+        );
+        assert!(
+            children
+                .interact_nested(&target, choose(chosen), Instant::now(), &mut engine)
+                .is_none()
+        );
+        assert!(
+            children
+                .interact_nested(
+                    &target,
+                    Action::RangeMove {
+                        id: 7,
+                        position: None,
+                        released: true
+                    },
+                    Instant::now(),
+                    &mut engine
+                )
+                .is_none()
+        );
     }
 }

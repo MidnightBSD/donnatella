@@ -36,6 +36,17 @@ pub(crate) struct NestedFocus {
     pub node: NodeId,
 }
 
+pub(crate) struct SelectPicker {
+    pub node: NodeId,
+    pub choices: Vec<crate::forms::SelectOption>,
+    pub multiple: bool,
+}
+
+pub(crate) fn select_picker_current(doc: &Document, node: NodeId, multiple: bool) -> bool {
+    interactive(doc, node) && doc.is_html_element(node, "select")
+        && doc.has_attribute(node, "multiple") == multiple && !is_disabled(doc, node)
+}
+
 pub(crate) enum Action {
     Focus(Option<NodeId>),
     Click {

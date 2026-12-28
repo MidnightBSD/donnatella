@@ -3071,7 +3071,12 @@ through native or scripted activation. History retains the response, and
 superseded or stale responses are discarded. Loopback GTK tests covered
 native and timer-driven submission, formdata edits, Back and Forward
 without resubmission, 204 responses, stale replacement, and sandboxed
-form denial. Other navigation targets, native pickers, non-document
+form denial.
+
+Native GTK select choosers anchor to the leaf control. GTK tests in both
+element types covered skipping disabled options, selection and form
+submission, and ignoring a chooser result after its embedding source
+changes. Other navigation targets, other native pickers, non-document
 navigation destinations, per-entry scroll restoration, network reload,
 Blob URLs, and obsolete plugins remain open.
 [HTML embed resource processing](https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-embed-element).
