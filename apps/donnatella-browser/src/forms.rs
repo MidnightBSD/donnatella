@@ -26,7 +26,7 @@ impl Submission {
 }
 
 pub(crate) use donnatella_js::form_entries::{Submitter, form_controls};
-use donnatella_js::form_entries::{FormEntry as Entry, EntryValue, collect_entries};
+use donnatella_js::form_entries::{FormEntry as Entry, EntryValue, collect_entries, urlencoded};
 
 pub(crate) use donnatella_dom::{FormFile as UploadedFile, SelectOption};
 
@@ -99,37 +99,6 @@ fn normalize_newlines(value: &str) -> String {
         }
     }
     normalized
-}
-
-fn encode_component(value: &str, output: &mut String) {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    for byte in normalize_newlines(value).bytes() {
-        match byte {
-            b' ' => output.push('+'),
-            b'*' | b'-' | b'.' | b'_' => output.push(char::from(byte)),
-            _ if byte.is_ascii_alphanumeric() => output.push(char::from(byte)),
-            _ => {
-                output.push('%');
-                output.push(char::from(HEX[usize::from(byte >> 4)]));
-                output.push(char::from(HEX[usize::from(byte & 15)]));
-            }
-        }
-    }
-}
-
-fn urlencoded(entries: &[Entry]) -> String {
-    let mut output = String::new();
-    for (index, entry) in entries.iter().enumerate() {
-        if index != 0 {
-            output.push('&');
-        }
-        if index != 0 || !entry.legacy_isindex {
-            encode_component(&entry.name, &mut output);
-            output.push('=');
-        }
-        encode_component(entry.pair_value(), &mut output);
-    }
-    output
 }
 
 fn plain_text(entries: &[Entry]) -> String {
@@ -351,7 +320,7 @@ pub(crate) fn build_submission_from_entries(
         if http && entries.iter().any(|entry| entry.contains_password) {
             return None;
         }
-        url.query = Some(urlencoded(&entries));
+        url.query = Some(urlencoded(doc, form, &entries));
         return Some(Submission::Get {
             url: url.to_string(),
         });
@@ -368,7 +337,7 @@ pub(crate) fn build_submission_from_entries(
     } else {
         (
             "application/x-www-form-urlencoded".to_owned(),
-            urlencoded(&entries).into_bytes(),
+            urlencoded(doc, form, &entries).into_bytes(),
         )
     };
     Some(Submission::Post {

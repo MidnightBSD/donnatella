@@ -135,6 +135,7 @@ Gaps:
 Supported:
 
 - GET and POST (URL-encoded, multipart, plain text), externally associated controls, `formtarget`/`target`/`base target`, new and named tabs, named iframes and objects.
+- URL-encoded submissions use the first encoding in `accept-charset`, else the document's (UTF-16 pages send UTF-8), with numeric character references for unmappable characters; multipart and plain text are UTF-8. In the CLI dump tool only `GET` submissions into a named frame navigate.
 - `submit` event with `submitter`, `requestSubmit()`, `submit()`, `method=dialog`, `FormData` and the `formdata` event.
 - `form.elements`, `document.forms`, `labels`, `RadioNodeList`, named access; form ownership set by the parser survives table foster placement and moves.
 - Constraint validation: required, custom errors, email/URL type, number and date/time ranges, step, `pattern`; `checkValidity()`, `reportValidity()`, `invalid` events, `:in-range`/`:out-of-range` and validity selectors.

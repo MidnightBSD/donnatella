@@ -103,6 +103,9 @@ fn frame_document(response: &donnatella_net::FetchResponse, scripting: bool) -> 
 #[derive(Default)]
 struct Frames {
     seen: std::collections::HashSet<FrameSource>,
+    /// Form submissions waiting to load: the target frame's name and the URL.
+    submitted: Rc<std::cell::RefCell<Vec<(String, String)>>>,
+    navigations: usize,
     realms: Vec<donnatella_js::DocumentRealm>,
 }
 
@@ -125,7 +128,20 @@ impl Frames {
                 .filter(|frame| !self.seen.contains(frame))
                 .collect()
         };
-        for frame in &pending {
+        let submitted: Vec<(String, String)> = self.submitted.borrow_mut().drain(..).collect();
+        let navigated: Vec<FrameSource> = {
+            let doc = engine.host.doc.borrow();
+            submitted.into_iter().filter_map(|(target, url)| {
+                let node = doc.get_elements_by_tag_name("iframe").into_iter()
+                    .chain(doc.get_elements_by_tag_name("frame"))
+                    .find(|&node| doc.is_frame_element(node) && doc.get_attribute(node, "name") == Some(&target))?;
+                let sandbox = doc.get_attribute(node, "sandbox").map(str::to_owned);
+                Some((node, doc.frame_connection_epoch(node), Some(url), None, sandbox))
+            }).collect()
+        };
+        let loads = pending.iter().map(|frame| (frame, false))
+            .chain(navigated.iter().map(|frame| (frame, true)));
+        for (frame, navigation) in loads {
             let (node, epoch, src, srcdoc, sandbox) = frame;
             let (node, epoch) = (*node, *epoch);
             let permits = |flag: &str| sandbox.as_deref().is_none_or(|tokens| {
@@ -139,11 +155,16 @@ impl Frames {
                 doc.get_attribute(node, "src") != src.as_deref()
                     || doc.get_attribute(node, "srcdoc") != frame.3.as_deref()
             };
-            if changed {
+            if changed && !navigation {
                 continue;
             }
-            // a page that keeps adding frames must still end
-            if self.seen.len() >= 64 || !self.seen.insert(frame.clone()) {
+            // a page that keeps adding or navigating frames must still end
+            if navigation {
+                self.navigations += 1;
+                if self.navigations > 512 {
+                    continue;
+                }
+            } else if self.seen.len() >= 64 || !self.seen.insert(frame.clone()) {
                 continue;
             }
             let target = src.as_deref().filter(|src| !src.is_empty() && *src != "about:blank").and_then(|src| {
@@ -203,7 +224,28 @@ impl Frames {
             }
             let _ = engine.dispatch_ui_event(node, donnatella_js::UiEvent { kind: "load", bubbles: false, cancelable: false });
         }
-        pending.len()
+        pending.len() + navigated.len()
+    }
+
+    /// Queue `GET` submissions that target a frame by name.
+    fn submit_into_frames(&self, engine: &donnatella_js::JsEngine) {
+        let submitted = self.submitted.clone();
+        engine.set_form_submitter(true, Rc::new(move |doc, form, submitter, entries| {
+            let attribute = |name: &str, replaced: &str| {
+                submitter.and_then(|button| doc.get_attribute(button.node, replaced))
+                    .or_else(|| doc.get_attribute(form, name))
+            };
+            let target = attribute("target", "formtarget").filter(|target| !target.is_empty());
+            let get = attribute("method", "formmethod").is_none_or(|method| !method.eq_ignore_ascii_case("post"));
+            let (Some(target), true) = (target, get) else { return };
+            let action = attribute("action", "formaction").unwrap_or_default();
+            let Some(mut url) = doc.url.as_deref()
+                .and_then(|base| donnatella_net::Url::parse(base).ok())
+                .and_then(|base| base.join(action).ok()) else { return };
+            url.query = Some(donnatella_js::form_entries::urlencoded(doc, form, &entries));
+            url.fragment = None;
+            submitted.borrow_mut().push((target.to_string(), url.to_string()));
+        }));
     }
 
     /// Run due timers in every frame; returns how long until the next one.
@@ -408,6 +450,7 @@ fn main() -> ExitCode {
             }
         };
         engine.set_viewport(width, viewport_height.map(f64::from));
+        frames.submit_into_frames(&engine);
         // XMLHttpRequest and fetch, restricted to the page's own origin
         engine.set_requester(donnatella_js::network_requester(donnatella_net::Client {
             cookies: Some(store()),

@@ -300,3 +300,14 @@ fn streams() {
     engine.pump_timers().unwrap();
     engine.eval("if (seen.sort().join() !== 'A,B,bytes 1,2,3,done') throw new Error(seen.join());").unwrap();
 }
+
+#[test]
+fn forms_submit_in_the_documents_encoding() {
+    let mut doc = donnatella_html::parse("<form id=f></form><form id=g accept-charset=utf-8></form>");
+    doc.character_encoding = "Shift_JIS";
+    let entries = [donnatella_js::form_entries::FormEntry::text("a b", "\u{391}\u{ac00}\n")];
+    let form = |id| doc.get_element_by_id(id).unwrap();
+    let encode = |id| donnatella_js::form_entries::urlencoded(&doc, form(id), &entries);
+    assert_eq!(encode("f"), "a+b=%83%9F%26%2344032%3B%0D%0A");
+    assert_eq!(encode("g"), "a+b=%CE%91%EA%B0%80%0D%0A");
+}

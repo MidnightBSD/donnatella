@@ -72,6 +72,67 @@ impl FormEntry {
     }
 }
 
+/// The encoding a form's submission is written in: the first encoding
+/// `accept-charset` names, else the document's own.
+fn submission_encoding(doc: &Document, form: NodeId) -> &'static encoding_rs::Encoding {
+    let chosen = match doc.get_attribute(form, "accept-charset") {
+        Some(labels) => labels.split_ascii_whitespace()
+            .find_map(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
+            .unwrap_or(encoding_rs::UTF_8),
+        None => encoding_rs::Encoding::for_label(doc.character_encoding.as_bytes())
+            .unwrap_or(encoding_rs::UTF_8),
+    };
+    // UTF-16 pages submit UTF-8
+    chosen.output_encoding()
+}
+
+fn encode_component(value: &str, encoding: &'static encoding_rs::Encoding, output: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut normalized = String::with_capacity(value.len());
+    let mut characters = value.chars().peekable();
+    while let Some(character) = characters.next() {
+        match character {
+            '\r' => {
+                characters.next_if_eq(&'\n');
+                normalized.push_str("\r\n");
+            }
+            '\n' => normalized.push_str("\r\n"),
+            _ => normalized.push(character),
+        }
+    }
+    // a character the encoding lacks becomes a numeric character reference
+    let (bytes, _, _) = encoding.encode(&normalized);
+    for &byte in bytes.iter() {
+        match byte {
+            b' ' => output.push('+'),
+            b'*' | b'-' | b'.' | b'_' => output.push(char::from(byte)),
+            _ if byte.is_ascii_alphanumeric() => output.push(char::from(byte)),
+            _ => {
+                output.push('%');
+                output.push(char::from(HEX[usize::from(byte >> 4)]));
+                output.push(char::from(HEX[usize::from(byte & 15)]));
+            }
+        }
+    }
+}
+
+/// `application/x-www-form-urlencoded` for a form's entry list.
+pub fn urlencoded(doc: &Document, form: NodeId, entries: &[FormEntry]) -> String {
+    let encoding = submission_encoding(doc, form);
+    let mut output = String::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if index != 0 {
+            output.push('&');
+        }
+        if index != 0 || !entry.legacy_isindex {
+            encode_component(&entry.name, encoding, &mut output);
+            output.push('=');
+        }
+        encode_component(entry.pair_value(), encoding, &mut output);
+    }
+    output
+}
+
 fn normalized_input_value(kind: &str, value: &str, multiple: bool) -> String {
     match kind {
         "hidden" | "submit" | "image" => value.to_owned(),
