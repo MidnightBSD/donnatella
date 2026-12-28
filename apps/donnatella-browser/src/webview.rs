@@ -26,6 +26,7 @@ pub struct PageState {
     pub character_encoding: &'static str,
     pub content_type: String,
     pub(crate) refresh_header: Option<String>,
+    pub(crate) default_style: Option<String>,
     pub last_width: std::cell::Cell<f64>,
     /// Visible viewport height (scrolled-window allocation); used to
     /// resolve percentage heights. 0 = unknown.

@@ -192,6 +192,7 @@ pub(crate) struct EmbeddedResponse {
     pub(crate) content_type: String,
     pub(crate) body: Vec<u8>,
     pub(crate) refresh_header: Option<String>,
+    pub(crate) default_style: Option<String>,
 }
 
 impl EmbeddedResponse {
@@ -200,6 +201,7 @@ impl EmbeddedResponse {
             url: response.final_url.to_string(),
             content_type: response.header("content-type").unwrap_or(default_type).into(),
             refresh_header: response.header("refresh").map(str::to_owned),
+            default_style: donnatella_render::default_stylesheet_set(&response).map(str::to_owned),
             body: response.body,
         }
     }
@@ -291,6 +293,7 @@ pub(crate) fn render_embedded_document_with_frame_margins(
     let fetch = |url: &str| {
         load(url).map(|body| EmbeddedResponse {
             refresh_header: None,
+            default_style: None,
             url: url.to_owned(),
             content_type: "text/html".to_owned(),
             body,
@@ -576,6 +579,7 @@ fn load_nested_iframes(
                 &decoded.text, &response.url, &response.url, &response.content_type, false, (None, None),
             );
             document.character_encoding = decoded.encoding;
+            document.initialize_preferred_stylesheet_set(response.default_style.clone());
             (document, Arc::<str>::from(decoded.text), response.url.clone())
         };
 
@@ -1121,7 +1125,7 @@ fn fetch_object(
     let response = if let Some(response) = posted {
         response
     } else if is_about_blank(url) {
-        fetched = EmbeddedResponse { url: url.to_owned(), content_type: "text/html".into(), body: Vec::new(), refresh_header: None };
+        fetched = EmbeddedResponse { url: url.to_owned(), content_type: "text/html".into(), body: Vec::new(), refresh_header: None, default_style: None };
         &fetched
     } else {
         let Some(response) = fetch(request.kind, url) else { return CachedObject::Error };
@@ -1179,6 +1183,7 @@ fn fetch_object(
             document, &response.url, &inherited_base, request.scripting, (None, None),
         );
         document.character_encoding = decoded.encoding;
+        document.initialize_preferred_stylesheet_set(response.default_style.clone());
         let revision = *next_revision;
         *next_revision += 1;
         CachedObject::Document(Arc::new(ObjectSource {
@@ -1344,6 +1349,7 @@ mod tests {
                 };
                 Some(EmbeddedResponse {
                     refresh_header: None,
+                    default_style: None,
                     url: url.to_owned(),
                     content_type: "text/html".into(),
                     body: body.as_bytes().to_vec(),
@@ -1373,6 +1379,7 @@ mod tests {
         let frames = load_iframe_fixture(
             &parent, &|_| Some([96, 40]), &|url| Some(EmbeddedResponse {
                 refresh_header: None,
+                default_style: None,
                 url: url.to_owned(),
                 content_type: "text/html".into(),
                 body: child.as_bytes().to_vec(),
@@ -1401,12 +1408,14 @@ mod tests {
         let object = parent.get_elements_by_tag_name("object")[0];
         let framed = EmbeddedResponse {
             refresh_header: None,
+            default_style: None,
             url: "https://another.test/redirected/iframe".into(),
             content_type: "text/html".into(),
             body: b"<style>body { margin: 0 } div { background: #f00; height: 50px }</style><div></div>".to_vec(),
         };
         let object_document = EmbeddedResponse {
             refresh_header: None,
+            default_style: None,
             url: "https://example.test/redirected/object".into(),
             content_type: "text/html".into(),
             body: b"<style>body { margin: 0 } div { background: #00f; height: 50px }</style><div></div>".to_vec(),
@@ -1559,6 +1568,7 @@ mod tests {
             requested.borrow_mut().push(url.to_owned());
             Some(EmbeddedResponse {
                 refresh_header: None,
+                default_style: None,
                 url: url.to_owned(),
                 content_type: "text/html".into(),
                 body: b"<p>child</p>".to_vec(),
@@ -1721,7 +1731,7 @@ mod object_tests {
                 "https://example.test/bad" => ("image/png", b"invalid PNG".as_slice()),
                 _ => panic!("object should not be fetched: {url}"),
             };
-            Some(EmbeddedResponse { url: url.into(), content_type: content_type.into(), body: body.into(), refresh_header: None })
+            Some(EmbeddedResponse { url: url.into(), content_type: content_type.into(), body: body.into(), refresh_header: None, default_style: None })
         };
         let load = |doc: &Document, cache: &mut ObjectResourceCache| {
             let styles = donnatella_layout::style_page(doc, "", Some(800.0), None);
@@ -1759,7 +1769,7 @@ mod object_tests {
             assert_eq!(url, "https://example.test/child");
             fetches.set(fetches.get() + 1);
             Some(EmbeddedResponse {
-                refresh_header: None, url: url.into(), content_type: "text/html".into(),
+                refresh_header: None, default_style: None, url: url.into(), content_type: "text/html".into(),
                 body: br#"<p id=status>initial</p><script>
                     let visits = 0;
                     function update() {document.getElementById('status').textContent=String(++visits)}
@@ -1803,6 +1813,7 @@ mod object_tests {
             fetches.set(fetches.get() + 1);
             Some(EmbeddedResponse {
                 refresh_header: None,
+                default_style: None,
                 url: url.into(),
                 content_type: "text/html".into(),
                 body: br#"<p id=status>initial</p><script>
@@ -1832,7 +1843,7 @@ mod object_tests {
             let body = if url.ends_with("child.html") { b"<style>body{background:red}</style>child".to_vec() }
                 else if url.ends_with("image.svg") { b"<svg xmlns='http://www.w3.org/2000/svg' width='7' height='5'><rect width='7' height='5' fill='red'/></svg>".to_vec() }
                 else { b"not valid content".to_vec() };
-            Some(EmbeddedResponse { refresh_header: None, url: url.into(), content_type: "application/octet-stream".into(), body })
+            Some(EmbeddedResponse { refresh_header: None, default_style: None, url: url.into(), content_type: "application/octet-stream".into(), body })
         }, &HashMap::new(), &HashMap::new());
         assert_eq!(resources.documents[&doc.get_element_by_id("html").unwrap()].natural_size, (96, 48));
         let svg = &resources.documents[&doc.get_element_by_id("image").unwrap()];
@@ -1863,6 +1874,7 @@ mod object_tests {
                 content_type: format!("{mime}; charset=utf-8"),
                 body: SVG.as_bytes().to_vec(),
                 refresh_header: None,
+                default_style: None,
             }), &HashMap::new(), &HashMap::new());
             let child = loaded.documents.remove(&node).unwrap()
                 .render(node, page, [80, 40], &|_| None, &mut Default::default()).unwrap();
@@ -1880,6 +1892,7 @@ mod object_tests {
         doc.url = Some("https://example.test/page.html".into());
         let resources = load_object_fixture(&doc, &|url| Some(EmbeddedResponse {
             refresh_header: None,
+            default_style: None,
             url: if url.ends_with("remote") { "file:///tmp/private".into() } else { url.into() },
             content_type: "text/html; charset=utf-8".into(), body: b"<p>hello</p>".to_vec(),
         }), &HashMap::new(), &HashMap::new());
@@ -1899,6 +1912,7 @@ mod object_tests {
         let child = doc.get_element_by_id("child").unwrap();
         let fetch = |url: &str| Some(EmbeddedResponse {
             refresh_header: None,
+            default_style: None,
             url: url.into(),
             content_type: "text/html".into(),
             body: if url.ends_with("/start") {
@@ -2043,7 +2057,7 @@ mod object_tests {
                 "unsupported" => ("application/x-unsupported", b"plugin".as_slice()),
                 _ => panic!("inactive embed should not fetch: {url}"),
             };
-            Some(EmbeddedResponse { url: url.into(), content_type: mime.into(), body: body.into(), refresh_header: None })
+            Some(EmbeddedResponse { url: url.into(), content_type: mime.into(), body: body.into(), refresh_header: None, default_style: None })
         };
         let mut cache = ObjectResourceCache::default();
         let resources = load_object_resources(&parent, Some(&styles), &fetch, &HashMap::new(), &HashMap::new(),
@@ -2072,6 +2086,7 @@ mod object_tests {
         doc.url = Some("https://example.test/page".into());
         let resources = load_object_fixture(&doc, &|url| Some(EmbeddedResponse {
             refresh_header: None,
+            default_style: None,
             url: url.into(), content_type: "application/xhtml+xml".into(),
             body: b"<html xmlns='http://www.w3.org/1999/xhtml'><body><p>child</p></body></html>".to_vec(),
         }), &HashMap::new(), &HashMap::new());
@@ -2090,6 +2105,7 @@ mod object_tests {
         parent.set_url(Some("https://example.test/page".into()));
         let objects = load_object_fixture(&parent, &|url| Some(EmbeddedResponse {
             refresh_header: None,
+            default_style: None,
             url: url.to_owned(), content_type: "text/html".into(),
             body: b"<style>html,body{margin:0}iframe{display:block;border:0}</style><iframe src='nested.html' width='40' height='30'></iframe>".to_vec(),
         }), &HashMap::new(), &HashMap::new());
@@ -2099,7 +2115,7 @@ mod object_tests {
             object, "https://example.test/page", [80, 50],
             &|url| {
                 assert_eq!(url, "https://example.test/nested.html");
-                Some(EmbeddedResponse { refresh_header: None, url: url.to_owned(), content_type: "text/html".into(), body: b"<style>html,body{margin:0;background:#0000ff}</style>".to_vec() })
+                Some(EmbeddedResponse { refresh_header: None, default_style: None, url: url.to_owned(), content_type: "text/html".into(), body: b"<style>html,body{margin:0;background:#0000ff}</style>".to_vec() })
             },
             &|_| None, &mut Default::default(), None,
         ).expect("object document renders");

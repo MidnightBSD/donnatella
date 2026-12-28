@@ -252,6 +252,7 @@ impl Child {
                 margins,
             );
             document.character_encoding = encoding;
+            document.initialize_preferred_stylesheet_set(response.and_then(|response| response.default_style.clone()));
             (document, markup, response.and_then(|response| response.refresh_header.clone()))
         };
         if let Some(initiator) = &key.blank_initiator {
@@ -1033,6 +1034,7 @@ mod tests {
         let fetch = |url: &str| {
             Some(EmbeddedResponse {
                 refresh_header: None,
+                default_style: None,
                 url: url.to_owned(),
                 content_type: "text/html".to_owned(),
                 body: br#"<div id=next></div><script>
@@ -1128,6 +1130,7 @@ mod tests {
             fetches.set(fetches.get() + 1);
             Some(EmbeddedResponse {
                 refresh_header: None,
+                default_style: None,
                 url: url.to_owned(),
                 content_type: "text/html".to_owned(),
                 body: br#"<p id=status>initial</p><script>
@@ -1197,6 +1200,7 @@ mod tests {
                 content_type: "text/html".into(),
                 body: b"<meta http-equiv=refresh content='0; url=/blocked'>".to_vec(),
                 refresh_header: Some("0; url=/redirect".into()),
+                default_style: None,
             }),
             &|_| None,
         ).unwrap();
@@ -1220,6 +1224,7 @@ mod tests {
             *requests.borrow_mut().entry(url.to_owned()).or_default() += 1;
             Some(EmbeddedResponse {
                 refresh_header: None,
+                default_style: None,
                 url: url.to_owned(),
                 content_type: "text/html".into(),
                 body: b"<p>nested</p>".to_vec(),

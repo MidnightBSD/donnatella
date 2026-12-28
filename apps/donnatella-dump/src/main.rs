@@ -2,12 +2,14 @@
 //!
 //! Usage:
 //!   donnatella-dump [OPTIONS] <file>
+//!   donnatella-dump [OPTIONS] --fetch <url>
 //!   cat page.html | donnatella-dump -
 //!
 //! Options:
-//!   --mode html5|html4|xhtml   parser mode (default: html5)
+//!   --mode html5|html4|xhtml   parser mode (default: HTML5, or XHTML for XML responses)
 //!   --serialize                print serialized HTML instead of the tree
 //!   --url <url>                set the document URL
+//!   --fetch <url>              load an HTTP(S) document and its response headers
 //!   --no-scripting             parse with scripting disabled
 //!   --render <out.png>         lay out and render the page to a PNG
 //!   --css <file.css>           extra author stylesheet for --render
@@ -72,9 +74,10 @@ fn fetch_url(url: &str) -> Option<donnatella_net::FetchResponse> {
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
-    let mut mode = "html5".to_string();
+    let mut mode = None;
     let mut serialize = false;
     let mut url: Option<String> = None;
+    let mut fetch = None;
     let mut scripting = true;
     let mut render: Option<String> = None;
     let mut css_file: Option<String> = None;
@@ -86,9 +89,16 @@ fn main() -> ExitCode {
 
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--mode" => mode = args.next().unwrap_or_else(|| "html5".into()),
+            "--mode" => mode = Some(args.next().unwrap_or_else(|| "html5".into())),
             "--serialize" => serialize = true,
             "--url" => url = args.next(),
+            "--fetch" => {
+                let Some(input_url) = args.next() else {
+                    eprintln!("error: --fetch requires an HTTP(S) URL");
+                    return ExitCode::from(2);
+                };
+                fetch = Some(input_url);
+            }
             "--no-scripting" => scripting = false,
             "--render" => render = args.next(),
             "--css" => css_file = args.next(),
@@ -111,19 +121,33 @@ fn main() -> ExitCode {
             }
             "--run-scripts" => run_scripts = true,
             "-h" | "--help" => {
-                eprintln!("usage: donnatella-dump [--mode html5|html4|xhtml] [--serialize] [--url URL] [--no-scripting] [--run-scripts] [--render out.png [--css file.css] [--width px] [--height px] [--device-pixel-ratio n]] <file|->");
+                eprintln!("usage: donnatella-dump [--mode html5|html4|xhtml] [--serialize] [--no-scripting] [--run-scripts] [--render out.png [--css file.css] [--width px] [--height px] [--device-pixel-ratio n]] ([--url BASE] <file|-> | --fetch URL)");
                 return ExitCode::from(2);
             }
             _ => file = Some(a),
         }
     }
 
-    let Some(path) = file else {
-        eprintln!("error: no input file (use - for stdin)");
-        return ExitCode::from(2);
-    };
-
-    let input = if path == "-" {
+    let mut content_type = String::new();
+    let mut default_style = None;
+    let input = if let Some(input_url) = fetch {
+        if file.is_some() || url.is_some() {
+            eprintln!("error: --fetch supplies both the document and its URL");
+            return ExitCode::from(2);
+        }
+        let client = donnatella_net::Client { cookies: Some(store()), ..Default::default() };
+        let response = match donnatella_net::fetch_http_with(&client, &input_url) {
+            Ok(response) => response,
+            Err(error) => {
+                eprintln!("error: cannot fetch {}: {}", input_url, error);
+                return ExitCode::from(1);
+            }
+        };
+        url = Some(response.final_url.to_string());
+        content_type = response.header("content-type").unwrap_or_default().to_owned();
+        default_style = donnatella_render::default_stylesheet_set(&response).map(str::to_owned);
+        response.body
+    } else if file.as_deref() == Some("-") {
         let mut buf = Vec::new();
         use std::io::Read;
         if std::io::stdin().read_to_end(&mut buf).is_err() {
@@ -131,7 +155,7 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
         buf
-    } else {
+    } else if let Some(path) = file {
         match std::fs::read(&path) {
             Ok(s) => s,
             Err(e) => {
@@ -139,13 +163,19 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
         }
+    } else {
+        eprintln!("error: supply an input file, - for stdin, or --fetch URL");
+        return ExitCode::from(2);
     };
+    let media_type = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    let xml = matches!(media_type.as_str(), "application/xml" | "text/xml") || media_type.ends_with("+xml");
+    let mode = mode.as_deref().unwrap_or(if xml { "xhtml" } else { "html5" });
     let decoded = donnatella_html::decode_markup_with_scripting(
-        &input, "", matches!(mode.as_str(), "xhtml" | "xml"), None, scripting,
+        &input, &content_type, matches!(mode, "xhtml" | "xml"), None, scripting,
     );
     let input = decoded.text;
 
-    let mut doc: Document = match mode.as_str() {
+    let mut doc: Document = match mode {
         "html5" => donnatella_html::parse_with_scripting(&input, donnatella_html::ParserMode::Html5, scripting),
         "html4" => donnatella_html::parse_with_scripting(&input, donnatella_html::ParserMode::Html4, scripting),
         "xhtml" | "xml" => match donnatella_xml::parse(&input) {
@@ -161,6 +191,7 @@ fn main() -> ExitCode {
         }
     };
     doc.character_encoding = decoded.encoding;
+    doc.initialize_preferred_stylesheet_set(default_style);
     doc.set_url(url);
     // Subresource fetches (stylesheets, fonts, images, scripts) carry the
     // page URL as Referer; several CDNs refuse font/CSS requests without

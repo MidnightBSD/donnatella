@@ -60,3 +60,6 @@ cargo test          # 140 tests across the workspace
 cargo run -p donnatella-dump -- page.html --render out.png --run-scripts
 cargo run -p donnatella-browser   # GTK4 front end (raphael-style UI)
 ```
+
+Use `donnatella-dump --fetch https://example.com/ --render out.png` to
+render an HTTP response with its headers and final URL after redirects.

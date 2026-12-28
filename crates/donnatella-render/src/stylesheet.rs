@@ -9,6 +9,17 @@ use donnatella_net::{FetchResponse, Url};
 
 use crate::{ImageViewport, resolve_document_base};
 
+/// Preferred set established by the document response before any sheets associate.
+pub fn default_stylesheet_set(response: &FetchResponse) -> Option<&str> {
+    if !matches!(response.final_url.scheme(), "http" | "https") {
+        return None;
+    }
+    response.headers.iter().rev()
+        .find(|(name, _)| name.eq_ignore_ascii_case("default-style"))
+        .map(|(_, value)| value.trim_matches([' ', '\t']))
+        .filter(|title| !title.is_empty())
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub enum AuthorSheet {
     Inline { base: String, text: String },
@@ -262,6 +273,35 @@ mod tests {
         height: Some(600.0),
         device_pixel_ratio: 1.0,
     };
+
+    #[test]
+    fn response_selects_the_last_stylesheet_set_in_header_order() {
+        let mut response = FetchResponse {
+            final_url: Url::parse("https://example.test/page").unwrap(),
+            crossed_origin: false,
+            status: 200,
+            reason: "OK".into(),
+            version: "HTTP/1.1".into(),
+            headers: vec![
+                ("Default-Style".into(), "First".into()),
+                ("default-style".into(), "\tExact, Name ".into()),
+            ],
+            body: Vec::new(),
+        };
+        let mut doc = donnatella_html::parse("\
+            <style>.persistent { color: black }</style>
+            <style title='First'>.first { color: red }</style>
+            <link rel='alternate stylesheet' title='Exact, Name' href='alternate.css'>
+            <style title='Exact, Name'>.matching { color: green }</style>
+            <style title='exact, name'>.different_case { color: red }</style>");
+        doc.initialize_preferred_stylesheet_set(default_stylesheet_set(&response).map(str::to_owned));
+        let css = collect_author_css(&doc, VIEWPORT, &|_| Some(".linked { color: blue }".into()));
+        assert!(css.contains(".persistent") && css.contains(".linked") && css.contains(".matching"));
+        assert!(!css.contains(".first") && !css.contains(".different_case"));
+
+        response.headers.push(("DEFAULT-STYLE".into(), "\t ".into()));
+        assert_eq!(default_stylesheet_set(&response), None);
+    }
 
     #[test]
     fn stylesheet_sets_apply_the_preferred_title_in_document_order() {

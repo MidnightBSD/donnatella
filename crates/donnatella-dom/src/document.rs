@@ -330,6 +330,13 @@ impl Document {
         self.preferred_stylesheet_set.get().map(String::as_str)
     }
 
+    /// Initialize a new document's preferred set before sheets associate.
+    pub fn initialize_preferred_stylesheet_set(&mut self, title: Option<String>) {
+        if let Some(title) = title.filter(|title| !title.is_empty()) {
+            self.preferred_stylesheet_set = std::sync::OnceLock::from(title);
+        }
+    }
+
     /// The first eligible associated sheet establishes the preferred set.
     pub fn record_preferred_stylesheet(&self, title: &str) -> bool {
         self.track_stylesheet_associations

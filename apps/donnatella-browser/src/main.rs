@@ -95,6 +95,7 @@ enum InboxMsg {
         character_encoding: &'static str,
         content_type: String,
         refresh_header: Option<String>,
+        default_style: Option<String>,
     },
     LoadError {
         tab_id: usize,
@@ -732,6 +733,7 @@ fn build_ui(app: &Application) {
                         character_encoding,
                         content_type,
                         refresh_header,
+                        default_style,
                     } => {
                         eprintln!("[donnatella] inbox Loaded tab={} url={} bytes={} ctype={}", tab_id, url, html.len(), content_type);
                         if let Some(tab) = tabs.borrow().iter().find(|t| t.id == tab_id).cloned() {
@@ -747,6 +749,7 @@ fn build_ui(app: &Application) {
                                 p.character_encoding = character_encoding;
                                 p.content_type = content_type;
                                 p.refresh_header = refresh_header;
+                                p.default_style = default_style;
                                 p.loading_document = false;
                                 p.pending_fragment_scroll = Some(FragmentScroll::NewDocument);
                                 record_history(&mut p, &url, history);
@@ -1331,6 +1334,7 @@ fn make_tab(
         character_encoding: "UTF-8",
         content_type: String::new(),
         refresh_header: None,
+        default_style: None,
         last_width: Cell::new(0.0),
         viewport_height: Cell::new(0.0),
         device_pixel_ratio: Cell::new(f64::from(scrolled.scale_factor())),
@@ -1610,6 +1614,7 @@ fn load_request_with_history(
                     tab_id, seq, requested_url, history, url, html: html.into(), content_type: "text/html".into(),
                     character_encoding: "UTF-8",
                     refresh_header: None,
+                    default_style: None,
                 });
                 return;
             }
@@ -1639,6 +1644,7 @@ fn load_request_with_history(
             character_encoding: decoded.encoding,
             content_type: content_type.into(),
             refresh_header: response.header("refresh").map(str::to_owned),
+            default_style: donnatella_render::default_stylesheet_set(&response).map(str::to_owned),
         });
     });
 }
@@ -1971,6 +1977,7 @@ fn close_page(page: &Rc<RefCell<PageState>>) {
     p.navigation_seq += 1;
     p.html.clear();
     p.refresh_header = None;
+    p.default_style = None;
 }
 
 fn render_request(page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Option<u64>) -> RenderRequest {
@@ -2025,11 +2032,11 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         }
     }
     let (sender, receiver) = channel();
-    let (url, html, ctype, character_encoding, refresh_header, navigation) = {
+    let (url, html, ctype, character_encoding, refresh_header, default_style, navigation) = {
         let mut p = page.borrow_mut();
         let navigation = p.navigation_seq;
         p.live = Some(LivePage { navigation, sender });
-        (p.url.clone(), p.html.clone(), p.content_type.clone(), p.character_encoding, p.refresh_header.clone(), navigation)
+        (p.url.clone(), p.html.clone(), p.content_type.clone(), p.character_encoding, p.refresh_header.clone(), p.default_style.clone(), navigation)
     };
     // clone the shared caches out so the worker only moves Send types (Arc)
     let css_cache = page.borrow().css_cache.clone();
@@ -2063,6 +2070,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             donnatella_html::parse_document(&html)
         };
         doc.character_encoding = character_encoding;
+        doc.initialize_preferred_stylesheet_set(default_style);
         let RenderRequest { seq, width, vh, dpr, icon_navigation, forms, .. } = &request;
         let (seq, width, vh, dpr, icon_navigation) = (*seq, *width, *vh, *dpr, *icon_navigation);
         let image_client = donnatella_net::Client {

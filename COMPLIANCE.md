@@ -981,9 +981,23 @@ in document order. Static rendering processes candidates in document
 order. Alternate links can establish the preferred set after they have
 been explicitly enabled. `CSSStyleSheet.disabled` reflects whether the
 sheet is enabled and can override set selection. User selection of
-alternate sets and `Default-Style` response headers remain open.
+alternate sets remains open.
 [HTML stylesheet links](https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet)
 [CSSOM stylesheet sets](https://drafts.csswg.org/cssom/#css-style-sheet-sets)
+
+An HTTP `Default-Style` field in the final document response initializes
+the preferred set before linked and inline sheets associate. Repeated
+fields follow response order, so the last title applies. An empty final
+field restores ordinary selection. The GTK browser carries the value
+into tab and embedded documents. `donnatella-dump --fetch URL` applies it
+to both static rendering and scripted layout.
+[CSSOM Default-Style](https://drafts.csswg.org/cssom/#the-http-default-style-header)
+
+Loopback tests verified linked and inline set selection after redirects
+in a GTK tab, iframe, object document, and HTML4 frame. Headless HTML
+and XHTML pixels verified the selected set. Additional headless cases
+covered an empty final field, a header on the redirect alone, and an
+unmatched title. The disabled link did not issue a request.
 
 Scripted documents deliver trusted, non-bubbling `load` and `error` events
 for connected `style` and stylesheet `link` elements at document task
