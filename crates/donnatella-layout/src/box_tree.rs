@@ -1570,8 +1570,8 @@ pub struct BoxNode {
     /// A `<button>` with markup inside: it shrinks to fit, and its content is
     /// centered vertically.
     pub(crate) button: bool,
-    /// Unlaid content needed again when percentage heights are remeasured.
-    pub(crate) table_cell_percentage_content: Option<std::sync::Arc<[BoxNode]>>,
+    /// Unlaid content needed for percentage or vertical image remeasurement.
+    pub(crate) table_cell_source_content: Option<std::sync::Arc<[BoxNode]>>,
     pub suppress_empty_cell_paint: bool,
     /// No row or column survives in one dimension of this cell's span.
     pub table_cell_fully_collapsed: bool,
@@ -1714,7 +1714,7 @@ impl BoxNode {
             suppress_border_paint: false,
             button: false,
             table_cell_empty: false,
-            table_cell_percentage_content: None,
+            table_cell_source_content: None,
             suppress_empty_cell_paint: false,
             table_cell_fully_collapsed: false,
             table_cell_clip: false,

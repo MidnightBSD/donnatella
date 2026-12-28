@@ -4671,10 +4671,10 @@ fn layout_table_f(
         let mut baselines = Vec::with_capacity(placement.len());
         for (cell, &(col, cs, _)) in row.children.iter_mut().zip(placement) {
             let cw = cell_w_of(col, cs);
-            if let Some(content) = &cell.table_cell_percentage_content {
+            if let Some(content) = &cell.table_cell_source_content {
                 cell.children = content.to_vec();
             } else if cell.children.iter().any(has_percentage_height) {
-                cell.table_cell_percentage_content = Some(cell.children.clone().into());
+                cell.table_cell_source_content = Some(cell.children.clone().into());
             }
             layout_cell_content(cell, cell_x_of(col), 0.0, cw, &intrinsic_context, cb);
             let baseline = if cell.props.vertical_align == VAlign::Baseline {
@@ -4874,7 +4874,7 @@ fn layout_table_f(
             let table_sets_cell_height = table_height_definite || (table_height_specified && cell.element.is_some());
             let cell_height_specified = table_height_value(cell.props.height, &cell.props, None, l).is_some();
             if table_sets_cell_height || cell_height_specified {
-                if let Some(children) = &cell.table_cell_percentage_content {
+                if let Some(children) = &cell.table_cell_source_content {
                     let height = (spanned - cell_vertical_edges(cell, l)).max(0.0);
                     let final_context = intrinsic_context.with_containing_height(Some(height));
                     cell.children = children.to_vec();
@@ -4966,6 +4966,51 @@ fn vertical_simple_intrinsic(cell: &BoxNode) -> Option<[f64; 2]> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct VerticalIntrinsic {
+    size: [f64; 2],
+    block_image: Option<NodeId>,
+}
+
+/// A single loaded block image has a physical intrinsic size without needing
+/// vertical inline text layout. Inline images and broken images need their
+/// respective strut or fallback formatting and remain on the ordinary path.
+fn vertical_cell_intrinsic(cell: &BoxNode, l: &Layout) -> Option<VerticalIntrinsic> {
+    if let Some(size) = vertical_simple_intrinsic(cell) {
+        return Some(VerticalIntrinsic { size, block_image: None });
+    }
+    if cell.props.vertical_align != VAlign::Middle { return None; }
+    let children = cell.table_cell_source_content.as_deref().unwrap_or(&cell.children);
+    let [wrapper] = children else { return None };
+    if wrapper.kind != BoxKind::AnonymousBlock { return None; }
+    let [image] = wrapper.children.as_slice() else { return None };
+    let p = &image.props;
+    let zero = |lengths: &[Length]| lengths.iter().all(|v| *v == Length::Px(0.0));
+    let simple_dimension = |value: Option<Length>| {
+        value.is_none_or(|v| v == Length::Auto || matches!(v, Length::Px(_)))
+    };
+    if image.kind != BoxKind::Replaced || !p.is_html_image || p.display != Display::Block
+        || image.natural_size.is_none_or(|(width, height)| width <= 0.0 || height <= 0.0)
+        || image.outside_marker.is_some() || !image.children.is_empty()
+        || p.position != Position::Static || p.float != FloatSide::None || !p.transform.is_empty()
+        || p.min_width.is_some() || p.max_width.is_some() || p.min_height.is_some() || p.max_height.is_some()
+        || !simple_dimension(p.width) || !simple_dimension(p.height)
+        || !zero(&p.margin) || !zero(&p.padding) || !zero(&p.border_width)
+    { return None; }
+    let (width, height) = replaced_border_size(image, l);
+    Some(VerticalIntrinsic { size: [width, height], block_image: Some(image.element?) })
+}
+
+fn vertical_find_image(node: &BoxNode, id: NodeId) -> Option<&BoxNode> {
+    if node.element == Some(id) && node.kind == BoxKind::Replaced { return Some(node); }
+    node.children.iter().find_map(|child| vertical_find_image(child, id))
+}
+
+fn vertical_find_image_mut(node: &mut BoxNode, id: NodeId) -> Option<&mut BoxNode> {
+    if node.element == Some(id) && node.kind == BoxKind::Replaced { return Some(node); }
+    node.children.iter_mut().find_map(|child| vertical_find_image_mut(child, id))
+}
+
 /// Lay out the supported definite and simple intrinsic cells on vertical axes.
 /// Complex tracks continue through the existing table path until their sizing,
 /// painting and conflict resolution can all use logical axes together.
@@ -5009,12 +5054,13 @@ fn layout_vertical_measured_grid(
                     || cell.props.writing_mode != p.writing_mode
                     || !(auto(cell.props.width) || matches!(cell.props.width, Some(Length::Px(_))))
                     || !(auto(cell.props.height) || matches!(cell.props.height, Some(Length::Px(_))))
-                    || ((auto(cell.props.width) || auto(cell.props.height)) && vertical_simple_intrinsic(cell).is_none())
+                    || ((auto(cell.props.width) || auto(cell.props.height)) && vertical_cell_intrinsic(cell, l).is_none())
                     || cell.props.min_width.is_some() || cell.props.max_width.is_some()
                     || cell.props.min_height.is_some() || cell.props.max_height.is_some()
                     || cell.props.table_char_alignment.is_some()
                     || cell.props.html_align_hint.is_some() || cell.props.html_align_char
                     || cell.children.iter().any(has_percentage_height)
+                    || cell.table_cell_source_content.as_ref().is_some_and(|source| source.iter().any(has_percentage_height))
                     || cell.props.padding.iter().any(|v| v.has_percent())
             })
     }) { return None; }
@@ -5090,7 +5136,7 @@ fn layout_vertical_measured_grid(
     let outer_width = |cell: &BoxNode| {
         let edges = horizontal_edges(cell, None, l);
         let intrinsic = if has_intrinsic {
-            vertical_simple_intrinsic(cell).unwrap_or([0.0, 0.0])
+            vertical_cell_intrinsic(cell, l).map_or([0.0, 0.0], |intrinsic| intrinsic.size)
         } else { [0.0, 0.0] };
         let width = cell.props.width.filter(|width| *width != Length::Auto)
             .map(|width| l.resolve_len(&width, &cell.props, None).max(0.0));
@@ -5118,7 +5164,7 @@ fn layout_vertical_measured_grid(
     }
     let mut col_heights = vec![0.0_f64; ncols];
     let mut cell_heights: Vec<Vec<f64>> = Vec::with_capacity(nrows);
-    let mut intrinsic_content: Vec<Vec<Option<[f64; 2]>>> = Vec::with_capacity(nrows);
+    let mut intrinsic_content: Vec<Vec<Option<VerticalIntrinsic>>> = Vec::with_capacity(nrows);
     let mut context = l.with_containing_height(None);
     context.inside_table_cell = true;
     for (r, row) in rows.iter_mut().enumerate() {
@@ -5129,7 +5175,12 @@ fn layout_vertical_measured_grid(
             cell.table_cell_fully_collapsed = false;
             cell.table_cell_clip = false;
             cell.suppress_empty_cell_paint = !p.border_collapse && cell.table_cell_empty;
-            let intrinsic = if has_intrinsic { vertical_simple_intrinsic(cell) } else { None };
+            let intrinsic = if has_intrinsic { vertical_cell_intrinsic(cell, l) } else { None };
+            if let Some(source) = &cell.table_cell_source_content {
+                cell.children = source.to_vec();
+            } else if intrinsic.is_some_and(|content| content.block_image.is_some()) {
+                cell.table_cell_source_content = Some(cell.children.clone().into());
+            }
             let width = row_widths[r..r + rs].iter().sum::<f64>() + hs * (rs - 1) as f64;
             layout_cell_content(cell, 0.0, 0.0, width, &context, cb);
             let edges = cell_vertical_edges(cell, l);
@@ -5138,8 +5189,14 @@ fn layout_vertical_measured_grid(
                 .map_or(0.0, |height| {
                     if cell.props.box_sizing == BoxSizing::BorderBox { height.max(edges) } else { height + edges }
                 });
-            let natural = intrinsic.map_or(0.0, |size| size[1] + edges);
-            let height = specified.max(natural).max(cell.height);
+            let natural = intrinsic.map_or(0.0, |content| content.size[1] + edges);
+            // A block image has no inline text strut. Its temporary anonymous
+            // line may include horizontal line metrics, so use its real size.
+            let height = if intrinsic.is_some_and(|content| content.block_image.is_some()) {
+                specified.max(natural)
+            } else {
+                specified.max(natural).max(cell.height)
+            };
             measured.push(height);
             intrinsic_row.push(intrinsic);
             if cs == 1 {
@@ -5202,11 +5259,28 @@ fn layout_vertical_measured_grid(
             translate(cell, cx - cell.x, cy - cell.y);
             cell.width = cw;
             cell.height = ch;
-            if let Some([content_width, content_height]) = intrinsic_content[row_index][i] {
+            if let Some(content) = intrinsic_content[row_index][i] {
+                let [content_width, content_height] = content.size;
                 let block_extra = (cw - horizontal_edges(cell, None, l) - content_width).max(0.0);
                 let inline_extra = (ch - cell_vertical_edges(cell, l) - content_height).max(0.0);
                 let dy = if cell.props.direction_rtl { inline_extra } else { 0.0 };
-                for child in &mut cell.children { translate(child, block_extra / 2.0, dy); }
+                if let Some(id) = content.block_image {
+                    let left = l.resolve_len(&cell.props.padding[3], &cell.props, Some(cw))
+                        + l.resolve_len(&cell.props.border_width[3], &cell.props, None);
+                    let top = l.resolve_len(&cell.props.padding[0], &cell.props, Some(cw))
+                        + l.resolve_len(&cell.props.border_width[0], &cell.props, None);
+                    let target = [cell.x + left + block_extra / 2.0, cell.y + top + dy];
+                    if let Some(wrapper) = cell.children.first_mut() {
+                        if let Some(image_y) = vertical_find_image(wrapper, id).map(|image| image.y) {
+                            translate(wrapper, 0.0, target[1] - image_y);
+                            if let Some(image) = vertical_find_image_mut(wrapper, id) {
+                                translate(image, target[0] - image.x, 0.0);
+                            }
+                        }
+                    }
+                } else {
+                    for child in &mut cell.children { translate(child, block_extra / 2.0, dy); }
+                }
             }
         }
         block += row_widths[row_index] + hs;
@@ -7826,6 +7900,30 @@ fn layout_inline_run_f(
 #[cfg(test)]
 mod vertical_intrinsic_tests {
     use super::*;
+
+    #[test]
+    fn image_intrinsic_requires_a_loaded_unstyled_block_image() {
+        let metrics = crate::MockMetrics;
+        let l = Layout::new(&metrics);
+        let mut cell = BoxNode::new(BoxKind::TableCell, None, ResolvedProps::default());
+        cell.props.vertical_align = VAlign::Middle;
+        let mut wrapper = BoxNode::new(BoxKind::AnonymousBlock, None, ResolvedProps::default());
+        let mut image = BoxNode::new(BoxKind::Replaced, Some(1), ResolvedProps::default());
+        image.props.is_html_image = true;
+        image.props.display = Display::Block;
+        image.natural_size = Some((20.0, 30.0));
+        wrapper.children.push(image);
+        cell.children.push(wrapper);
+        assert_eq!(vertical_cell_intrinsic(&cell, &l).map(|value| value.size), Some([20.0, 30.0]));
+        cell.children[0].children[0].props.display = Display::Inline;
+        assert!(vertical_cell_intrinsic(&cell, &l).is_none(), "inline image needs its strut");
+        cell.children[0].children[0].props.display = Display::Block;
+        cell.children[0].children[0].natural_size = None;
+        assert!(vertical_cell_intrinsic(&cell, &l).is_none(), "missing image needs fallback layout");
+        cell.children[0].children[0].natural_size = Some((20.0, 30.0));
+        cell.children[0].children[0].props.width = Some(Length::Percent(50.0));
+        assert!(vertical_cell_intrinsic(&cell, &l).is_none(), "percentage image sizing is cyclic");
+    }
 
     #[test]
     fn simple_intrinsic_excludes_non_block_displays_and_markers() {
