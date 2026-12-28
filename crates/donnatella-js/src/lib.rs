@@ -67,7 +67,7 @@ use donnatella_dom::{Document, NodeId, DOCUMENT_NODE};
 
 pub use events::UiEvent;
 pub use bindings::media_playback::{MediaCommand, MediaPosition, MediaSeek};
-pub use host::{DomHost, ImageRequest, Loader};
+pub use host::{DomHost, ImageRequest, Loader, ValidationStamp};
 pub use history_state::{HistoryEdit, HistoryPosition, HistoryState};
 pub use xhr::{network_requester, Requester, ScriptRequest, ScriptResponse};
 
@@ -966,7 +966,10 @@ impl JsEngine {
 
     /// Consume interactive constraint-validation feedback for the front end.
     pub fn take_validation_feedback(&self) -> Option<NodeId> {
-        self.host.validation_feedback.take()
+        self.host.validation_feedback.take().filter(|&node| {
+            let doc = self.host.doc.borrow();
+            doc.is_connected(node) && doc.control_validation_fails(node)
+        })
     }
 
     pub fn take_picker_request(&self) -> Option<NodeId> {

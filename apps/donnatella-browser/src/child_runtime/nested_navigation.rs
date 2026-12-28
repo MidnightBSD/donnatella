@@ -256,7 +256,7 @@ impl NestedNavigation {
                 if let Some(hop) = crate::embedded::LiveHop::from_runtime(&current_doc, node, navigation.token.clone()) {
                     let validation = match action {
                         ControlAction::Validation { node } => navigation.output.validation_snapshot.take()
-                            .map(|(revision, document)| crate::child_events::NestedValidation { path: vec![hop], node, revision, document }),
+                            .map(|(revision, document, stamp)| crate::child_events::NestedValidation { path: vec![hop], node, revision, document, stamp }),
                         ControlAction::NestedValidation(mut validation) => {
                             validation.path.insert(0, hop);
                             Some(validation)

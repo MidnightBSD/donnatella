@@ -5,11 +5,20 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use boa_engine::gc::{Finalize, GcRefCell, Trace};
 use boa_engine::{JsData, JsObject, JsValue};
 use donnatella_dom::{Document, NodeId};
+
+/// A freshness check for a queued validation snapshot.
+#[derive(Clone)]
+pub struct ValidationStamp(Arc<AtomicU64>, u64);
+
+impl ValidationStamp {
+    pub fn is_current(&self) -> bool { self.0.load(Ordering::Acquire) == self.1 }
+}
 
 /// Fetches an external resource (script src, module imports, etc.) by URL.
 /// Returns the raw bytes, or `None` if unavailable (offline mode). Shared
@@ -131,6 +140,8 @@ impl NavigationSandbox {
 /// (listeners) are traced normally.
 #[derive(Trace, Finalize, JsData)]
 pub struct DomHost {
+    #[unsafe_ignore_trace]
+    validation_epoch: Arc<AtomicU64>,
     #[unsafe_ignore_trace]
     pub doc: Rc<RefCell<Document>>,
     /// Weak canonical identities for node wrappers and their captured operations.
@@ -397,6 +408,7 @@ impl DomHost {
             changing_popover: Cell::new(false),
             animation_frames: GcRefCell::new(Vec::new()),
             time_origin: Instant::now(),
+            validation_epoch: Arc::new(AtomicU64::new(0)),
             dirty: Cell::new(false),
             selectedcontent_job_pending: Cell::new(false),
             slot_change_job_pending: Cell::new(false),
@@ -468,7 +480,12 @@ impl DomHost {
         std::mem::take(&mut *self.console_log.lock().unwrap())
     }
 
+    pub fn validation_stamp(&self) -> ValidationStamp {
+        ValidationStamp(self.validation_epoch.clone(), self.validation_epoch.load(Ordering::Acquire))
+    }
+
     pub fn mark_dirty(&self) {
+        self.validation_epoch.fetch_add(1, Ordering::AcqRel);
         self.dirty.set(true);
         self.layout_stale.set(true);
     }

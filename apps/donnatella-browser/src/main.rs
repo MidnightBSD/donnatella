@@ -994,26 +994,20 @@ fn build_ui(app: &Application) {
                                         }).flatten();
                                         let nested = child_events::NestedTarget { outer: target.clone(), outer_resource, path: validation.path };
                                         show_nested_picker(&tab, navigation, nested,
-                                            child_events::NestedPicker::Validation { node: validation.node, revision: validation.revision, document: validation.document }, &status);
+                                            child_events::NestedPicker::Validation { node: validation.node, revision: validation.revision, document: validation.document, stamp: validation.stamp }, &status);
                                         None
                                     }
                                     action => Some(action),
                                 };
                                 if let Some(action) = action {
                                 let current = if matches!(&action, ControlAction::Validation { .. }) {
-                                    output.validation_snapshot.is_some_and(|(revision, mut document)| {
+                                    output.validation_snapshot.is_some_and(|(revision, document, stamp)| {
+                                        if !stamp.is_current() { return false; }
                                         let page = tab.page.borrow();
                                         let mut state = page.child_frames(target.source).lock().unwrap();
                                         let Some(frame) = state.child_mut(target.source.node()) else { return false };
-                                        if !Arc::ptr_eq(&frame.document_token, &target.token) || revision < frame.revision { return false; }
-                                        if frame.document.url.as_deref().zip(document.url.as_deref())
-                                            .is_some_and(|(current, worker)| fragment::same_document(current, worker)) {
-                                            document.set_url(frame.document.url.clone());
-                                        }
-                                        frame.base_url = embedded::document_base_url(&document);
-                                        frame.document = document;
-                                        frame.revision = revision;
-                                        true
+                                        if !Arc::ptr_eq(&frame.document_token, &target.token) { return false; }
+                                        frame.install_validation_snapshot(revision, document, &stamp)
                                     })
                                 } else { true };
                                 if current { perform_child_control_action(action, &tab.page, &tab.webview, target.source, &url_entry, &status); }
@@ -5750,7 +5744,8 @@ fn show_nested_picker(
 ) {
     use child_events::{Action, NestedPicker};
 
-    if let NestedPicker::Validation { node, revision, document } = picker {
+    if let NestedPicker::Validation { node, revision, document, stamp } = picker {
+        if !stamp.is_current() { return; }
         let source = target.outer.source;
         let owner = source.node();
         let valid = with_document(&tab.page, |doc| {
@@ -5766,7 +5761,7 @@ fn show_nested_picker(
                 && Arc::ptr_eq(&frame.document_token, &target.outer.token)) else { return };
             let _ = frame;
             let Some(frame) = state.child_mut(owner) else { return };
-            if !frame.install_live_leaf_snapshot(&target.path, revision, document) { return; }
+            if !stamp.is_current() || !frame.install_live_leaf_snapshot(&target.path, revision, document, Some(&stamp)) { return; }
             let Some((leaf, _)) = frame.live_leaf_at(&target.path, None) else { return };
             if !(child_events::PickerControl::Validation { node }).is_current(&leaf.document) { return; }
             let message = leaf.document.validation_message(node);
@@ -5781,6 +5776,7 @@ fn show_nested_picker(
                 top + (rect.1 + rect.3 - frame.offset[1]) * sy];
             (message, anchor, offsets, surfaces)
         };
+        if !stamp.is_current() { return; }
         set_frame_focus(&tab.page, &tab.webview, Some(source));
         clear_nested_focus(&tab.page);
         tab.page.borrow_mut().nested_focus = Some(child_events::NestedFocus { target: target.clone(), node, sequential: true });
@@ -6174,6 +6170,8 @@ fn finish_child_interaction(
     }).unwrap_or(false) {
         return;
     }
+    let validation_stale = matches!(&output.action, Some(ControlAction::Validation { .. }))
+        && output.validation_snapshot.as_ref().is_none_or(|(_, _, stamp)| !stamp.is_current());
     let edited_history = !output.edits.is_empty();
     apply_scripted_child_edits(&tab.page, &target, output.edits);
     let link = {
@@ -6186,7 +6184,7 @@ fn finish_child_interaction(
         if result.revision < frame.revision && matches!(&result.effect, Effect::NestedFragment(_)) {
             return;
         }
-        if result.revision >= frame.revision {
+        if !validation_stale && result.revision >= frame.revision {
             let mut document = result.document;
             if !edited_history && frame.document.url.as_deref().zip(document.url.as_deref())
                 .is_some_and(|(current, worker)| fragment::same_document(current, worker))
@@ -6223,7 +6221,7 @@ fn finish_child_interaction(
             ChildGet::Rejected => {}
         }
     }
-    let effect = output.action.map_or(result.effect, Effect::Control);
+    let effect = if validation_stale { Effect::None } else { output.action.map_or(result.effect, Effect::Control) };
     let navigating = match effect {
         Effect::Control(action) => perform_child_control_action(action, &tab.page, &tab.webview, source, entry, status),
         Effect::Link(_) | Effect::ServerMap { .. } => link.is_some_and(|link| follow_child_link(&tab.page, source, link, entry, status)),

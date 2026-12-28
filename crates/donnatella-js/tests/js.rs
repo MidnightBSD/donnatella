@@ -4391,3 +4391,19 @@ fn interactive_validation_reports_only_uncanceled_invalid_controls() {
     assert_eq!(fixed.eval("i.reportValidity()").unwrap().as_boolean(), Some(false));
     assert_eq!(fixed.take_validation_feedback(), None, "a repaired control must not receive stale feedback");
 }
+
+#[test]
+fn validation_snapshot_stamp_tracks_timer_mutations() {
+    let mut engine = engine_with("<!doctype html><input id=i required>");
+    engine.eval("var i=document.getElementById('i'); i.reportValidity(); setTimeout(() => { i.value='fixed'; }, 0)").unwrap();
+    assert!(engine.take_validation_feedback().is_some());
+    let stamp = engine.host.validation_stamp();
+    assert!(stamp.is_current());
+    engine.pump_timers_until_quiet(5).unwrap();
+    assert!(!stamp.is_current(), "timer mutation invalidates an already queued snapshot");
+    assert!(engine.eval("i.checkValidity()").unwrap().to_boolean());
+
+    let mut engine = engine_with("<!doctype html><input id=i required>");
+    engine.eval("var i=document.getElementById('i'); i.reportValidity(); i.value='fixed'").unwrap();
+    assert_eq!(engine.take_validation_feedback(), None, "same-task repair cancels queued feedback");
+}

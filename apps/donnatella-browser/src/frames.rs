@@ -1244,6 +1244,20 @@ pub(crate) struct FormPaint {
 }
 
 impl FrameContent {
+    /// Install feedback state only if no later script change has been published.
+    pub(crate) fn install_validation_snapshot(
+        &mut self, revision: u64, mut document: Document, stamp: &donnatella_js::ValidationStamp,
+    ) -> bool {
+        if !stamp.is_current() || revision < self.revision { return false; }
+        if self.document.url.as_deref().zip(document.url.as_deref())
+            .is_some_and(|(current, worker)| crate::fragment::same_document(current, worker)) {
+            document.set_url(self.document.url.clone());
+        }
+        self.base_url = crate::embedded::document_base_url(&document);
+        self.document = document;
+        self.revision = revision;
+        true
+    }
     pub(crate) fn tab_targets(&self) -> Vec<FrameTabTarget> {
         let mut ordered = Vec::new();
         let mut nested = crate::embedded::live_nested_focus_targets(&self.document, &self.tree, &self.nested);
@@ -1363,7 +1377,9 @@ impl FrameContent {
     /// Install a newer leaf snapshot only while every embedding hop remains live.
     pub(crate) fn install_live_leaf_snapshot(
         &mut self, path: &[crate::embedded::LiveHop], revision: u64, document: Document,
+        stamp: Option<&donnatella_js::ValidationStamp>,
     ) -> bool {
+        if stamp.is_some_and(|stamp| !stamp.is_current()) { return false; }
         fn install(doc: &Document, nested: &mut HashMap<NodeId, crate::embedded::EmbeddedDocument>,
             path: &[crate::embedded::LiveHop], revision: u64, mut document: Document) -> bool {
             let Some((hop, rest)) = path.split_first() else { return false };

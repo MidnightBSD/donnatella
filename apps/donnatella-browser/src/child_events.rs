@@ -42,10 +42,11 @@ pub(crate) struct NestedValidation {
     pub node: NodeId,
     pub revision: u64,
     pub document: Document,
+    pub stamp: donnatella_js::ValidationStamp,
 }
 
 pub(crate) enum NestedPicker {
-    Validation { node: NodeId, revision: u64, document: Document },
+    Validation { node: NodeId, revision: u64, document: Document, stamp: donnatella_js::ValidationStamp },
     Select { node: NodeId, choices: Vec<crate::forms::SelectOption>, multiple: bool },
     Color { node: NodeId, color: donnatella_css::Color, alpha: bool },
     Files { node: NodeId, accept: Option<String>, multiple: bool },

@@ -138,7 +138,7 @@ Supported:
 - `submit` event with `submitter`, `requestSubmit()`, `submit()`, `method=dialog`, `FormData` and the `formdata` event.
 - Submissions use the selected `accept-charset` or document encoding, including the encoding name in hidden `_charset_` controls. HTML4 and XHTML accept comma-separated encoding lists. `new FormData(form)` uses UTF-8 for `_charset_`.
 - `form.elements`, `document.forms`, `labels`, `RadioNodeList`, named access; form ownership set by the parser survives table foster placement and moves.
-- Constraint validation: required, custom errors, email/URL type, user-edited text length, number and date/time ranges, step, `pattern`; `checkValidity()`, `reportValidity()`, `invalid` events, `:in-range`/`:out-of-range` and validity selectors. Interactive validation focuses an uncanceled invalid control and shows a browser prompt in top-level and live embedded documents.
+- Constraint validation: required, custom errors, email/URL type, user-edited text length, number and date/time ranges, step, `pattern`; `checkValidity()`, `reportValidity()`, `invalid` events, `:in-range`/`:out-of-range` and validity selectors. Interactive validation focuses an uncanceled invalid control and shows a browser prompt in top-level and live embedded documents. Queued embedded prompts are discarded if later script changes make their document snapshot stale; unrelated document changes can also suppress a queued prompt.
 
 Gaps:
 

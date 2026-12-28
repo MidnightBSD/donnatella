@@ -184,7 +184,7 @@ pub(crate) struct HistoryOutput {
     pub(crate) edits: Vec<HistoryEdit>,
     pub(crate) request: Option<NavigationRequest>,
     pub(crate) action: Option<crate::ControlAction>,
-    pub(crate) validation_snapshot: Option<(u64, Document)>,
+    pub(crate) validation_snapshot: Option<(u64, Document, donnatella_js::ValidationStamp)>,
     pub(crate) parent_post: Option<ParentPost>,
 }
 
@@ -516,7 +516,7 @@ impl Child {
         let mut validation_snapshot = None;
         let (edits, request, picker) = self.document.with_engine(agent, |engine| {
             let validation = engine.take_validation_feedback().map(|node| {
-                validation_snapshot = Some((self.events.revision, engine.host.doc.borrow().clone()));
+                validation_snapshot = Some((self.events.revision, engine.host.doc.borrow().clone(), engine.host.validation_stamp()));
                 crate::ControlAction::Validation { node }
             }).or_else(|| self.nested_navigation.take_validation(&engine.host.doc.borrow(), &self.embedded_objects)
                 .map(crate::ControlAction::NestedValidation));

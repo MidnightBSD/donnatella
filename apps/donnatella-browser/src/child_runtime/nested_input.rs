@@ -113,7 +113,7 @@ fn interact_in_child(
                 }
                 _ => None,
             };
-            let (mut result, request, targeted_get, focused) =
+            let (mut result, request, targeted_get, focused, leaf_stamp) =
                 leaf.document.with_engine(Some(engine), |leaf_engine| {
                     let result = leaf.events.interact_at(leaf_engine, action, input_time);
                     let request = default_request(
@@ -134,7 +134,7 @@ fn interact_in_child(
                         })?;
                         Some(ControlAction::Navigate { request: Submission::Get { url }, target: Some(target) })
                     }).flatten();
-                    (result, request, targeted_get, leaf_engine.focused_node())
+                    (result, request, targeted_get, leaf_engine.focused_node(), leaf_engine.host.validation_stamp())
                 })?;
             let mut output = leaf.take_history_output(Some(engine));
             if !route_current() {
@@ -167,9 +167,9 @@ fn interact_in_child(
                     }
                     _ => {
                         picker = if let Effect::Control(ControlAction::Validation { node }) = &effect {
-                            let (revision, document) = output.validation_snapshot.take()
-                                .unwrap_or_else(|| (result.revision, result.document.clone()));
-                            Some(NestedPicker::Validation { node: *node, revision, document })
+                            let (revision, document, stamp) = output.validation_snapshot.take()
+                                .unwrap_or_else(|| (result.revision, result.document.clone(), leaf_stamp));
+                            Some(NestedPicker::Validation { node: *node, revision, document, stamp })
                         } else { take_picker(&mut effect) }.or_else(|| {
                             let (node, initial, require_focus) = match effect {
                                 Effect::Control(ControlAction::Suggestions { node })
@@ -888,12 +888,21 @@ mod tests {
             let (leaf, _) = displayed.live_leaf_at(&target.path, None).unwrap();
             (leaf.document.clone(), leaf.runtime.as_ref().unwrap().revision)
         };
-        assert!(displayed.install_live_leaf_snapshot(&target.path, revision + 1, leaf_document.clone()));
-        assert!(!displayed.install_live_leaf_snapshot(&target.path, revision, leaf_document.clone()),
+        assert!(displayed.install_live_leaf_snapshot(&target.path, revision + 1, leaf_document.clone(), None));
+        assert!(!displayed.install_live_leaf_snapshot(&target.path, revision, leaf_document.clone(), None),
             "an older feedback snapshot must not overwrite newer leaf state");
+        let queued_stamp = engine.host.validation_stamp();
+        let direct_snapshot = displayed.document.clone();
+        let direct_revision = displayed.revision;
+        engine.eval("document.body.setAttribute('data-timer-update', 'new')").unwrap();
+        assert!(!displayed.install_validation_snapshot(direct_revision, direct_snapshot, &queued_stamp),
+            "a timer mutation rejects an equal-revision direct-child validation snapshot");
+        assert!(!displayed.install_live_leaf_snapshot(
+            &target.path, revision + 1, leaf_document.clone(), Some(&queued_stamp)),
+            "a timer mutation rejects an equal-revision validation snapshot");
         let mut stale_path = target.path.clone();
         stale_path.last_mut().unwrap().token = Arc::new(());
-        assert!(!displayed.install_live_leaf_snapshot(&stale_path, revision + 2, leaf_document),
+        assert!(!displayed.install_live_leaf_snapshot(&stale_path, revision + 2, leaf_document, None),
             "a replaced leaf token must reject feedback");
         let projected_anchor = displayed.live_control_anchor(&target.path, select).unwrap();
         assert!((projected_anchor[0] - anchor[0]).abs() < 0.01);
