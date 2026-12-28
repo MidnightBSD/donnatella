@@ -4128,6 +4128,16 @@ fn build_children_with(
                         .get_attribute(child, "border")
                         .and_then(|v| v.trim().parse::<f64>().ok())
                         .unwrap_or(0.0);
+                    // A positive border with no rules attribute implies rules=all.
+                    let rules = doc.get_attribute(child, "rules").map(|value| value.to_ascii_lowercase());
+                    b.table_rules = match rules.as_deref() {
+                        Some("groups") => TableRules::Groups,
+                        Some("rows") => TableRules::Rows,
+                        Some("cols") => TableRules::Cols,
+                        Some("all") => TableRules::All,
+                        None if border_attr > 0.0 => TableRules::All,
+                        _ => TableRules::None,
+                    };
                     if ["border", "border-width", "border-style"].iter().all(|property| style.get(property).is_none()) {
                         // `frame` picks which outer edges get the border
                         // (default: all of them when border > 0)
@@ -4147,12 +4157,12 @@ fn build_children_with(
                         }
                         let w = if border_attr > 0.0 { border_attr } else { 1.0 };
                         for (i, side) in ["top", "right", "bottom", "left"].into_iter().enumerate() {
-                            if sides[i]
+                            if (sides[i] || b.table_rules == TableRules::Groups)
                                 && style.get(&format!("border-{side}-width")).is_none()
                                 && style.get(&format!("border-{side}-style")).is_none()
                             {
                                 b.props.border_width[i] = Length::Px(w);
-                                b.props.border_style[i] = BorderStyle::Solid;
+                                b.props.border_style[i] = if sides[i] { BorderStyle::Solid } else { BorderStyle::Hidden };
                             }
                         }
                     }
@@ -4185,23 +4195,6 @@ fn build_children_with(
                             }
                         }
                     }
-                    // rules: absent + border>0 implies rules=all (HTML 4)
-                    b.table_rules = match doc.get_attribute(child, "rules").map(|r| r.to_ascii_lowercase()) {
-                        Some(r) => match r.as_str() {
-                            "groups" => TableRules::Groups,
-                            "rows" => TableRules::Rows,
-                            "cols" => TableRules::Cols,
-                            "all" => TableRules::All,
-                            _ => TableRules::None,
-                        },
-                        None => {
-                            if border_attr > 0.0 {
-                                TableRules::All
-                            } else {
-                                TableRules::None
-                            }
-                        }
-                    };
                 }
                 out.push(b);
             }

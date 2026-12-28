@@ -337,6 +337,7 @@ Supported: block and inline flow, `inline-block` (shrink-to-fit), `list-item`, `
 
 Supported: background color; one image layer (`url()`, linear and radial gradients, repeating forms) with repeat, position and size; per-side border width, style and color; `border-radius`; `opacity`; `visibility`; `overflow` clipping and scrolling; `clip-path: inset()`; `text-decoration` (underline, overline, line-through).
 
+- Logical border shorthands and longhands map to physical sides using the element's writing mode and direction. Logical and physical declarations share the cascade.
 - No multiple background layers, conic gradients, `box-shadow`, `text-shadow`, `filter` or CSS `outline`.
 - Explicit radial centers and radii and gradient interpolation hints are incomplete.
 - Outside collapsed tables, `ridge`/`outset`/`groove`/`inset` paint as solid; `dashed`, `dotted` and `double` are drawn.
@@ -404,9 +405,9 @@ Supported:
 - `vertical-align` including baseline; percentage row, group and cell heights in definite tables.
 - Table, group, column, row and cell background layers (colors, images, gradients).
 - `visibility: collapse` on rows, columns and groups.
-- HTML hints: `cellpadding`, `cellspacing`, `border`, `frame`, `rules`, `width`, `align`, `valign`, `bgcolor`.
+- HTML hints: `cellpadding`, `cellspacing`, `border`, `frame`, `rules`, `width`, `align`, `valign`, `bgcolor`. `rules=groups` adds collapsed rules at row- and column-group boundaries, using logical border properties that author CSS can override.
 
-Gaps: collapsed-border T-junctions and crossings, some collapsed gradient geometry, column-span clipping with collapsed tracks, row-group outlines, mixed row-height constraints, baseline alignment in vertical tables, inline-table baselines. `rules=groups` draws only between row groups. `width: fit-content` still uses the automatic width fallback.
+Gaps: collapsed-border T-junctions and crossings, some collapsed gradient geometry, column-span clipping with collapsed tracks, row-group outlines, mixed row-height constraints, baseline alignment in vertical tables, inline-table baselines. `width: fit-content` still uses the automatic width fallback.
 
 #### Table DOM
 
@@ -522,7 +523,7 @@ Most recent recorded score per directory. Rows were measured at different times 
 | `css/css-position` | 35/167 |
 | `css/css-ruby` | 53/141 |
 | `css/css-shadow` (scripts on) | 22/69 |
-| `css/css-tables` | 58/104 |
+| `css/css-tables` | 59/104 |
 | `css/css-text` | 382/1292 |
 | `css/css-ui` | 867/908 |
 | `css/css-values` | 35/106 |

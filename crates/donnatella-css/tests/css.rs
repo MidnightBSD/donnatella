@@ -621,6 +621,38 @@ fn physical_border_shorthands_compete_in_the_longhand_cascade() {
 }
 
 #[test]
+fn logical_borders_cascade_with_physical_sides_in_the_element_axes() {
+    let doc = donnatella_html::parse("<div><p id=target></p></div>");
+    let mut engine = donnatella_css::StyleEngine::new();
+    engine.set_user_agent_stylesheet_text("#target { border-inline-start-color: red }");
+    engine.add_stylesheet_text(
+        "div { writing-mode: vertical-rl; direction: rtl }
+         p { --stroke: 4px solid aqua;
+             border-block: var(--stroke);
+             border-right-width: 6px;
+             border-inline-width: thin thick;
+             border-bottom-width: var(--missing, medium);
+             border-inline-style: solid dotted;
+             border-bottom-color: green;
+             border-inline-end-color: blue !important;
+             border-top-color: orange }",
+    );
+    let styles = engine.compute_all(&doc);
+    let style = &styles[&doc.get_element_by_id("target").unwrap()];
+    for (side, width, line, color) in [
+        ("right", "6px", "solid", "aqua"),
+        ("left", "4px", "solid", "aqua"),
+        ("bottom", "3px", "solid", "green"),
+        ("top", "5px", "dotted", "blue"),
+    ] {
+        assert_eq!(style.get(&format!("border-{side}-width")), Some(width));
+        assert_eq!(style.get(&format!("border-{side}-style")), Some(line));
+        assert_eq!(style.get(&format!("border-{side}-color")), Some(color));
+    }
+    assert_eq!(style.get("border-block-start-width"), Some("6px"));
+}
+
+#[test]
 fn border_shorthand_parses_color_functions_and_ignores_invalid_declarations() {
     let doc = donnatella_html::parse("<p id=border></p>");
     let styles = compute_styles(

@@ -1112,7 +1112,7 @@ fn winning_declarations<'a>(
         let mut name = declaration.decl.name.as_str();
         if let Some(axes) = axes {
             name = axes.physical(name).unwrap_or(name);
-            if !logical::PHYSICAL_BOX_PROPERTIES.contains(&name) {
+            if !logical::PHYSICAL_BOX_PROPERTIES.contains(&name) && borders::initial(name).is_none() {
                 continue;
             }
         }
@@ -1142,14 +1142,22 @@ fn apply_logical_box_properties(
     parent: Option<&ComputedStyle>,
 ) {
     let is_margin_shorthand = |name: &str| matches!(name, "margin-inline" | "margin-block");
-    if !matched.iter().any(|m| logical::is_box_property(&m.decl.name) || is_margin_shorthand(&m.decl.name)) {
+    let has_logical_border = matched.iter().any(|m| {
+        borders::logical_longhand(&m.decl.name).is_some() || borders::is_logical_shorthand(&m.decl.name)
+    });
+    if !has_logical_border && !matched.iter().any(|m| {
+        logical::is_box_property(&m.decl.name) || is_margin_shorthand(&m.decl.name)
+    }) {
         return;
     }
     let mut lookup = |name: &str| style.custom.get(name).cloned();
-    // A variable can provide both halves of a logical margin shorthand.
-    // Expand it after substitution, then retain the original declaration rank.
+    // Expand shorthands after substitution and preserve declaration rank.
     let mut expanded = None;
-    for m in matched.iter().filter(|m| is_margin_shorthand(&m.decl.name)) {
+    for (index, m) in matched.iter().enumerate().filter(|(_, m)| is_margin_shorthand(&m.decl.name)
+        || has_logical_border && (borders::is_shorthand(&m.decl.name)
+            || borders::initial(&m.decl.name).is_some()
+            || borders::logical_longhand(&m.decl.name).is_some()))
+    {
         let raw = tokens_to_string(&m.decl.value);
         if find_var_function(&raw).is_none() {
             continue;
@@ -1157,19 +1165,30 @@ fn apply_logical_box_properties(
         let value = substitute_vars(&raw, &mut lookup).unwrap_or_else(|| "unset".into());
         let mut declaration = m.decl.as_ref().clone();
         declaration.value = Tokenizer::tokenize(&value);
-        let mut longhands = logical_margin_declarations(declaration.clone());
+        let expand = if is_margin_shorthand(&m.decl.name) {
+            logical_margin_declarations
+        } else {
+            borders::cascade_declarations
+        };
+        let mut longhands = expand(declaration.clone());
         if longhands.is_empty() {
             declaration.value = vec![Token::Ident("unset".into())];
-            longhands = logical_margin_declarations(declaration);
+            longhands = expand(declaration);
         }
-        expanded.get_or_insert_with(|| matched.to_vec()).extend(longhands.into_iter()
-            .map(|decl| MatchedDeclaration { decl: Cow::Owned(decl), ..m.clone() }));
+        let mut computed = longhands.into_iter()
+            .map(|decl| MatchedDeclaration { decl: Cow::Owned(decl), ..m.clone() });
+        let declarations = expanded.get_or_insert_with(|| matched.to_vec());
+        if let Some(first) = computed.next() {
+            declarations[index] = first;
+            declarations.extend(computed);
+        }
     }
     let axes = style.axes(parent);
     let values: Vec<_> = winning_declarations(expanded.as_deref().unwrap_or(matched), Some(axes))
         .into_iter()
+        .filter(|(name, _)| has_logical_border || borders::initial(name).is_none())
         .map(|(name, winner)| {
-            let initial = logical::initial(name);
+            let initial = borders::initial(name).unwrap_or_else(|| logical::initial(name));
             let value = winner.map_or_else(|| initial.into(), |winner| {
                 let raw = tokens_to_string(&winner.decl.value);
                 let value = substitute_vars(&raw, &mut lookup).unwrap_or_else(|| "unset".into());
@@ -1188,7 +1207,7 @@ fn apply_logical_box_properties(
 
 fn has_origin_rank(name: &str) -> bool {
     matches!(name, "color" | "font-family" | "font-size" | "empty-cells" | "visibility" | "min-width"
-        | "contain" | "contain-intrinsic-size")
+        | "contain" | "contain-intrinsic-size" | "border-collapse")
         // any author `* { margin: 0 }` beats a more specific built-in rule
         || name.starts_with("margin")
         || name.starts_with("padding")

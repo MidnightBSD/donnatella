@@ -89,6 +89,17 @@ td, th { display: table-cell }
 th { font-weight: bold; text-align: center }
 col { display: table-column }
 colgroup { display: table-column-group }
+table[rules="groups" i] { border-collapse: collapse; border-color: black }
+table[rules="groups" i]:not([border]):not([frame]) { border-style: hidden }
+table[rules="groups" i] > colgroup {
+    border-inline-width: 1px;
+    border-inline-style: solid;
+}
+table[rules="groups" i] > :is(thead, tbody, tfoot) {
+    border-block-width: 1px;
+    border-block-style: solid;
+    border-color: inherit;
+}
 head, title, script, style, meta, link, base, basefont, template, source, datalist, param { display: none }
 img[sizes="auto" i], img[sizes^="auto," i] {
     contain: size !important;

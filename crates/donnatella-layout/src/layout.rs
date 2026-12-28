@@ -3880,19 +3880,7 @@ fn layout_table_f(
                     }
                 }
             }
-            TableRules::Groups => {
-                for &gr in &group_starts {
-                    if gr > 0 && gr < nrows {
-                        for cell in &mut rows[gr].children {
-                            if !cell.css_border {
-                                cell.props.border_width[0] = one;
-                                cell.props.border_style[0] = solid;
-                            }
-                        }
-                    }
-                }
-            }
-            TableRules::None => {}
+            TableRules::Groups | TableRules::None => {}
         }
     }
 
