@@ -304,7 +304,12 @@ impl Document {
             let size = size.strip_prefix('+').unwrap_or(size);
             let digits = size.bytes().take_while(u8::is_ascii_digit).count();
             if digits != 0 {
-                return size[..digits].parse().unwrap_or(usize::MAX);
+                let parsed = size[..digits].parse().unwrap_or(usize::MAX);
+                if parsed != 0 {
+                    return parsed;
+                }
+                // Chromium treats size=0 as the default single-select size
+                // for option selection while preserving the reflected value.
             }
         }
         if self.has_attribute(select, "multiple") { 4 } else { 1 }

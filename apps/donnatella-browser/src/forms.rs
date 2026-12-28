@@ -639,6 +639,16 @@ mod tests {
     }
 
     #[test]
+    fn zero_select_size_submits_the_default_single_option() {
+        let (doc, form) = document(
+            "<form><select name=pick size=0><option value=first>First</option><option value=second>Second</option></select></form>",
+        );
+        assert_eq!(build_submission(&doc, form, None), Some(Submission::Get {
+            url: "https://example.test/start?pick=first#document".into(),
+        }));
+    }
+
+    #[test]
     fn live_option_attribute_state_is_used() {
         let (mut doc, form) = document(
             r#"

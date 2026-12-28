@@ -3,6 +3,43 @@
 use donnatella_dom::{serialize_document, Document, Namespace, NodeKind, DOCUMENT_NODE};
 
 #[test]
+fn select_zero_size_uses_the_default_display_size_for_selectedness() {
+    let mut doc = Document::new();
+    let root = doc.create_element("html", Namespace::Html);
+    let single = doc.create_element("select", Namespace::Html);
+    let first = doc.create_element("option", Namespace::Html);
+    let second = doc.create_element("option", Namespace::Html);
+    let prefix = doc.create_element("select", Namespace::Html);
+    let prefix_first = doc.create_element("option", Namespace::Html);
+    let prefix_second = doc.create_element("option", Namespace::Html);
+    let multiple = doc.create_element("select", Namespace::Html);
+    let multiple_option = doc.create_element("option", Namespace::Html);
+    doc.set_attribute(single, "size", "2");
+    doc.set_attribute(prefix, "size", "2");
+    doc.set_attribute(multiple, "size", "0");
+    doc.set_attribute(multiple, "multiple", "");
+    doc.append_child(DOCUMENT_NODE, root);
+    doc.append_child(root, single);
+    doc.append_child(single, first);
+    doc.append_child(single, second);
+    doc.append_child(root, prefix);
+    doc.append_child(prefix, prefix_first);
+    doc.append_child(prefix, prefix_second);
+    doc.append_child(root, multiple);
+    doc.append_child(multiple, multiple_option);
+
+    assert!(!doc.option_selected(first));
+    doc.set_attribute(single, "size", "0");
+    assert!(doc.option_selected(first));
+    assert!(!doc.option_selected(prefix_first));
+    doc.set_attribute(prefix, "size", "2x");
+    assert!(!doc.option_selected(prefix_first));
+    doc.set_attribute(prefix, "size", "1x");
+    assert!(doc.option_selected(prefix_first));
+    assert!(!doc.option_selected(multiple_option));
+}
+
+#[test]
 fn embed_resource_revision_tracks_its_source_type_and_connection() {
     let mut doc = Document::new();
     let root = doc.create_element("html", Namespace::Html);
