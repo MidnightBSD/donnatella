@@ -1768,9 +1768,9 @@ fn el_compare_document_position(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx
             if a == b {
                 0
             } else if is_descendant(&doc, b, a) {
-                8 | 4 // CONTAINS | FOLLOWING
+                16 | 4 // `b` is CONTAINED_BY this node | FOLLOWING
             } else if is_descendant(&doc, a, b) {
-                16 | 2 // CONTAINED_BY | PRECEDING
+                8 | 2 // `b` CONTAINS this node | PRECEDING
             } else {
                 let order = doc.document_order();
                 let ia = order.iter().position(|&n| n == a);
@@ -3085,7 +3085,7 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
     }
     navigator.create_data_property_or_throw(js_string!("cookieEnabled"), JsValue::from(true), ctx)?;
     picker::install_user_activation(&navigator, &host, ctx)?;
-    let langs = JsArray::from_iter([JsValue::from(JsString::from("en-US"))], ctx);
+    let langs = JsArray::from_iter(["en-US", "en"].map(|tag| JsValue::from(JsString::from(tag))), ctx);
     navigator.create_data_property_or_throw(js_string!("languages"), JsValue::from(langs), ctx)?;
     // no plugins: empty, but present, since older libraries index into them
     for name in ["mimeTypes", "plugins"] {
@@ -4716,7 +4716,8 @@ fn loc_get_hostname(_t: &JsValue, _a: &[JsValue], cap: &Cap, _ctx: &mut Context)
 }
 
 fn loc_get_port(_t: &JsValue, _a: &[JsValue], cap: &Cap, _ctx: &mut Context) -> JsResult2<JsValue> {
-    let p = loc_part(cap, |u| u.port_or_default().map(|p| p.to_string()).unwrap_or_default());
+    // empty for the scheme's default port, which parsing drops
+    let p = loc_part(cap, |u| u.port.map(|p| p.to_string()).unwrap_or_default());
     Ok(JsValue::from(JsString::from(p)))
 }
 
@@ -4726,9 +4727,10 @@ fn loc_get_protocol(_t: &JsValue, _a: &[JsValue], cap: &Cap, _ctx: &mut Context)
 }
 
 fn loc_get_origin(_t: &JsValue, _a: &[JsValue], cap: &Cap, _ctx: &mut Context) -> JsResult2<JsValue> {
-    let o = loc_part(cap, |u| {
-        let port = u.port_or_default().map(|p| p.to_string()).unwrap_or_default();
-        format!("{}://{}:{}", u.scheme(), u.host_str(), port)
+    let o = loc_part(cap, |u| match (u.scheme(), u.port) {
+        ("http" | "https", Some(port)) => format!("{}://{}:{port}", u.scheme(), u.host_str()),
+        ("http" | "https", None) => format!("{}://{}", u.scheme(), u.host_str()),
+        _ => "null".to_string(),
     });
     Ok(JsValue::from(JsString::from(o)))
 }

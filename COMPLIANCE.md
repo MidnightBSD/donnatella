@@ -192,7 +192,7 @@ Gaps:
 
 - History traversal across documents does not restore scroll position, script state or form state.
 - Scripted reload is limited to live nested object and embed HTTP(S) GET documents.
-- No indexed window access, `window.postMessage`, or cross-origin `focus`/`blur`/`close`.
+- No indexed window access, messages between windows, or cross-origin `focus`/`blur`/`close`.
 - A cross-origin child cannot write an ancestor's location.
 - Window proxies keep reflected properties configurable and reject non-configurable definitions.
 
@@ -281,11 +281,15 @@ The browser keeps each page's script engine and live document until navigation. 
 | Observers | `IntersectionObserver`, `ResizeObserver`, `matchMedia` | `IntersectionObserver` root bounds ignore scrolling; `ResizeObserver` reports the border box for content and padding boxes too |
 | Network | `XMLHttpRequest`, `fetch` with `Headers`/`Request`/`Response` | Same origin only (no CORS, cross-origin redirects refused), asynchronous only, `fetch` bodies are text |
 | URL | `URL`, `URLSearchParams` | No IDNA or IPv4 normalization; one percent-encoding set for path, query and fragment; no `createObjectURL` |
-| Messaging | `MessageChannel` | No `window.postMessage`, `BroadcastChannel`, `WebSocket`, `EventSource` or `Worker` |
+| Messaging | `MessageChannel`, `window.postMessage` to the same window | No messages between windows or frames; no `BroadcastChannel`, `WebSocket`, `EventSource` or `Worker` |
 | Animation and matrices | `Element.animate`, `DOMMatrix` | Animations finish at once; `DOMMatrix` arithmetic is approximate |
-| Cancellation | `AbortController` | Stub: nothing is aborted; no `AbortSignal` interface |
+| Cancellation | `AbortController`, `AbortSignal` (`abort`, `timeout`, `any`) | An aborted `fetch` rejects but its request still completes; `addEventListener` ignores `signal` |
+| `navigator` | Firefox's shape: a `Navigator` interface with identity strings, `languages`, `sendBeacon`, `javaEnabled`, empty `plugins`/`mimeTypes`, `permissions` and `geolocation` (both always refuse) | No `serviceWorker`, `clipboard`, `mediaDevices`, `storage`, `locks`, `credentials`, `mediaSession` or `mediaCapabilities`; `sendBeacon` is same-origin text only |
+| `window` | `name`, `status`, `length`, `clientInformation`, `visualViewport`, screen position and scroll limits | `open()` returns `null`; `focus`, `blur`, `close`, `stop`, `print` and move/resize do nothing; `getSelection()` is always empty; no `on…` handler properties beyond the events raised |
+| `document` | Node members, `compareDocumentPosition`, `children`, `anchors`, `embeds`, body color and `dir` reflection, `lastModified`, `fonts` | `fonts` always reports loaded; `execCommand` and full screen refuse; no `elementFromPoint`, `createRange`, `createAttribute` or `evaluate` (XPath) |
+| Traversal and files | `TreeWalker`, `NodeIterator`, `NodeFilter`, `FileReader`, `DOMRect`, `DOMPoint` | |
 
-Not implemented: `customElements`, `Range`, `Selection`, `TreeWalker`, streams, `indexedDB`, `caches`, `crypto.subtle`, `FileReader`, Media Source Extensions (so YouTube embeds do not play).
+Not implemented: `customElements`, `Range`, text `Selection`, streams, `indexedDB`, `caches`, `cookieStore`, `crypto.subtle`, Media Source Extensions (so YouTube embeds do not play).
 
 Layout measurements (`offset*`, `client*`, `getBoundingClientRect`, `getClientRects`, scroll properties, `window.innerWidth`/`Height`) lay the page out on demand:
 

@@ -76,7 +76,7 @@ pub(super) fn install_user_activation(
         )?;
     }
     navigator.define_property_or_throw(
-        js_string!("userActivation"), PropertyDescriptor::builder().value(object).enumerable(true).build(), ctx,
+        js_string!("userActivation"), PropertyDescriptor::builder().value(object).enumerable(true).configurable(true).build(), ctx,
     )?;
     Ok(())
 }

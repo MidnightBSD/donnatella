@@ -32,5 +32,6 @@ pub(crate) fn install(host: &std::rc::Rc<crate::host::DomHost>, ctx: &mut Contex
     if let Some(define) = define.as_callable() {
         define.call(&JsValue::undefined(), &[random.into(), supports.into(), mutations.into()], ctx)?;
     }
+    ctx.eval(Source::from_bytes(include_str!("window.js")))?;
     Ok(())
 }
