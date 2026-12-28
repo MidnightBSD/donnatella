@@ -219,9 +219,9 @@ impl EmbeddedResponse {
     }
 }
 
-const MAX_NESTED_EMBED_DEPTH: usize = 8;
-const MAX_NESTED_EMBED_DOCUMENTS: usize = 128;
-const MAX_NESTED_EMBED_PIXELS: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_NESTED_EMBED_DEPTH: usize = 8;
+pub(crate) const MAX_NESTED_EMBED_DOCUMENTS: usize = 128;
+pub(crate) const MAX_NESTED_EMBED_PIXELS: usize = 16 * 1024 * 1024;
 const MAX_NESTED_RESPONSE_CACHE_ENTRIES: usize = 128;
 pub(crate) const MAX_NESTED_RESPONSE_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -319,7 +319,7 @@ fn render_embedded_document_with_base(
 ) -> Option<EmbeddedDocument> {
     let doc = parse_embedded_document(source, document_url, inherited_base, content_type, scripting, (margin_width, margin_height));
     let mut nested_responses = NestedResponseCache::default();
-    paint_embedded_document(doc, Arc::from(source), [width.clamp(1, 4096), height.clamp(1, 4096)], security_url, document_url, None, None, Default::default(), fetch, load, &mut nested_responses, &mut Default::default(), false)
+    paint_embedded_document(doc, Arc::from(source), [width.clamp(1, 4096), height.clamp(1, 4096)], security_url, document_url, None, None, Default::default(), fetch, load, &mut nested_responses, &mut Default::default(), false, None)
 }
 
 pub(crate) fn parse_embedded_document(
@@ -366,6 +366,11 @@ fn finish_embedded_document(
     doc
 }
 
+pub(crate) struct EmbeddedObjectPaint<'a> {
+    pub(crate) resources: ObjectResources,
+    pub(crate) render: &'a mut dyn FnMut(NodeId, ObjectDocument, [u32; 2]) -> Option<EmbeddedDocument>,
+}
+
 pub(crate) fn paint_embedded_document(
     doc: Document,
     source: Arc<str>,
@@ -380,6 +385,7 @@ pub(crate) fn paint_embedded_document(
     nested_responses: &mut NestedResponseCache,
     nested_iframes: &mut crate::nested_iframes::NestedIframes,
     allow_lazy: bool,
+    objects: Option<EmbeddedObjectPaint<'_>>,
 ) -> Option<EmbeddedDocument> {
     let mut nested = NestedPaint {
         budget: NestedBudget { remaining: MAX_NESTED_EMBED_DOCUMENTS, pixels: MAX_NESTED_EMBED_PIXELS },
@@ -389,7 +395,7 @@ pub(crate) fn paint_embedded_document(
     let result = paint_embedded_document_bounded(
         doc, source, [width.clamp(1, 4096), height.clamp(1, 4096)], security_url,
         scroll_url, css, image_requests, scroll, fetch, load, MAX_NESTED_EMBED_DEPTH,
-        &mut nested, None, allow_lazy,
+        &mut nested, None, allow_lazy, objects,
     );
     nested.iframes.finish_paint();
     result
@@ -423,6 +429,7 @@ fn paint_embedded_document_bounded(
     nested_paint: &mut NestedPaint<'_>,
     owner: Option<u64>,
     allow_lazy: bool,
+    mut objects: Option<EmbeddedObjectPaint<'_>>,
 ) -> Option<EmbeddedDocument> {
     let document_url = doc.url.clone().unwrap_or_default();
     let effective_base = document_base_url(&doc);
@@ -464,14 +471,26 @@ fn paint_embedded_document_bounded(
     );
     natural.retain(|&node, _| !doc.is_html_element(node, "video"));
     natural.extend(posters.iter().map(|(&node, poster)| (node, poster.natural_size())));
-    let (mut tree, markers) = donnatella_render::layout_with_responsive_images(
+    let (loaded_objects, object_images) = if let Some(objects) = &mut objects {
+        let object_images: HashSet<_> = objects.resources.images.keys().copied().collect();
+        let loaded = object_images.iter().copied().chain(objects.resources.documents.keys().copied()).collect();
+        natural.extend(objects.resources.images.iter().map(|(&node, image)| (node, image.natural_size())));
+        natural.extend(objects.resources.documents.iter().map(|(&node, child)| (node, child.natural_size)));
+        images.extend(objects.resources.images.drain());
+        (loaded, object_images)
+    } else {
+        (HashSet::new(), HashSet::new())
+    };
+    let (mut tree, markers) = donnatella_render::layout_with_embedded_objects(
         &doc,
         &css,
-        f64::from(width),
-        Some(f64::from(height)),
+        viewport.width,
+        viewport.height,
         &metrics,
         &natural,
         &unavailable,
+        &loaded_objects,
+        &object_images,
         &|url| safe_load(url),
     );
     donnatella_layout::apply_scroll_offsets(&mut tree, &scroll.elements);
@@ -484,6 +503,8 @@ fn paint_embedded_document_bounded(
         css,
         natural,
         unavailable,
+        loaded_objects,
+        object_images,
         element_scroll: scroll.elements,
         viewport_scroll_requested: scroll.viewport.is_some(),
         lazy_images: crate::lazy_images::LazyImages {
@@ -496,6 +517,17 @@ fn paint_embedded_document_bounded(
         .and_then(|(_, name)| crate::fragment::scroll_y(&doc, &tree.root, name)).unwrap_or(0.0);
     let offset = paint.constrain(scroll.viewport.unwrap_or([0.0, y]));
     let mut nested = HashMap::new();
+    if let Some(mut objects) = objects {
+        for node in doc.get_elements_by_tag_name("*") {
+            let Some(document) = objects.resources.documents.remove(&node) else { continue };
+            let Some([_, _, width, height]) = nested_iframe_bounds(&tree.root, node) else { continue };
+            let viewport = [width, height].map(|dimension| dimension.ceil().clamp(1.0, 4096.0) as u32);
+            if let Some(child) = (objects.render)(node, document, viewport) {
+                paint.images.insert(node, child.image.clone());
+                nested.insert(node, child);
+            }
+        }
+    }
     if depth > 0 && nested_paint.budget.remaining > 0 {
         let mut deferred = HashMap::new();
         load_nested_iframes(
@@ -589,7 +621,7 @@ fn load_nested_iframes(
         let Some(child) = paint_embedded_document_bounded(
             child, child_source, viewport, &child_security_url, &child_scroll_url,
             None, None, Default::default(), fetch, load, depth - 1, nested_paint,
-            Some(request.id), allow_lazy && source_identity.allows_scripts(),
+            Some(request.id), allow_lazy && source_identity.allows_scripts(), None,
         ) else { continue };
         let mut child = child;
         child.embedding_source = Some(source_identity);
@@ -599,8 +631,8 @@ fn load_nested_iframes(
 }
 
 pub(crate) fn nested_iframe_bounds(root: &donnatella_layout::BoxNode, node: NodeId) -> Option<[f64; 4]> {
-    if root.element == Some(node) && root.kind == donnatella_layout::BoxKind::Replaced {
-        return Some([root.x, root.y, root.width, root.height]);
+    if root.kind == donnatella_layout::BoxKind::Replaced {
+        return (root.element == Some(node)).then_some([root.x, root.y, root.width, root.height]);
     }
     root.children.iter().find_map(|child| nested_iframe_bounds(child, node))
 }
@@ -615,6 +647,8 @@ pub(crate) struct ChildPaint {
     css: String,
     natural: HashMap<NodeId, (u32, u32)>,
     unavailable: HashSet<NodeId>,
+    loaded_objects: HashSet<NodeId>,
+    object_images: HashSet<NodeId>,
     pub(crate) lazy_images: crate::lazy_images::LazyImages,
     pub(crate) lazy_iframes: crate::lazy_images::LazyLoads<u64>,
     element_scroll: HashMap<NodeId, [f64; 2]>,
@@ -638,8 +672,8 @@ impl ChildPaint {
             replaced: &self.natural,
             unavailable: &self.unavailable,
             markers: &markers,
-            objects: &Default::default(),
-            object_images: &Default::default(),
+            objects: &self.loaded_objects,
+            object_images: &self.object_images,
         });
         donnatella_layout::Layout::new(metrics).run_with_viewport(&mut tree, width, Some(height));
         donnatella_layout::apply_scroll_offsets(&mut tree, &self.element_scroll);
@@ -914,9 +948,14 @@ struct ObjectAttempt {
 pub(crate) struct ObjectResourceCache {
     entries: HashMap<NodeId, ObjectAttempt>,
     next_revision: u64,
+    request_limit: Option<usize>,
 }
 
 impl ObjectResourceCache {
+    pub(crate) fn set_nested_request_limit(&mut self, limit: usize) {
+        self.request_limit = Some(limit);
+    }
+
     pub(crate) fn restart(&mut self, node: NodeId, epoch: u64) {
         let Some(mut attempt) = self.entries.remove(&node) else { return };
         if matches!(attempt.response, CachedObject::Error | CachedObject::Fallback) { return; }
@@ -965,21 +1004,51 @@ impl ObjectDocument {
         children: &mut crate::child_runtime::ChildDocuments,
         agent: Option<&mut donnatella_js::JsEngine>,
     ) -> Option<EmbeddedDocument> {
-        use crate::child_runtime::{ScriptSettings, Source};
-        let (epoch, source, document) = match &self.source {
+        let (epoch, source, document) = self.source_parts();
+        let scripts = crate::child_runtime::ScriptSettings {
+            enabled: document.scripting_enabled, opaque_origin: false, forms_allowed: true,
+            meta_refresh_allowed: true, link_policy: crate::page_runtime::LinkPolicy::Unrestricted,
+        };
+        children.render_with_agent(
+            node, epoch, None, source, parent_url, None,
+            scripts, viewport, (None, None), fetch, load, agent,
+        )
+    }
+
+    pub(crate) fn render_nested(
+        &self,
+        node: NodeId,
+        parent_url: &str,
+        viewport: [u32; 2],
+        mut scripts: crate::child_runtime::ScriptSettings,
+        fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
+        load: &dyn Fn(&str) -> Option<Vec<u8>>,
+        children: &mut crate::child_runtime::ChildDocuments,
+        agent: Option<&mut donnatella_js::JsEngine>,
+        budget: &mut crate::child_runtime::LiveEmbedBudget,
+    ) -> Option<EmbeddedDocument> {
+        let (epoch, source, document) = self.source_parts();
+        scripts.enabled &= document.scripting_enabled;
+        budget.descend(viewport, |budget| {
+            children.render_with_budget(
+                node, epoch, None, source, parent_url, None,
+                scripts, viewport, (None, None), fetch, load, agent, budget,
+            )
+        })
+    }
+
+    fn source_parts(&self) -> (u64, crate::child_runtime::Source<'_>, &Document) {
+        use crate::child_runtime::Source;
+        match &self.source {
             ObjectDocumentSource::Loaded(source) => {
                 (source.revision, Source::Object(source), &source.document)
             }
             ObjectDocumentSource::Restored { entry, epoch } => {
                 (*epoch, Source::History(entry), &entry.response.document)
             }
-        };
-        let scripts = ScriptSettings { enabled: document.scripting_enabled, opaque_origin: false, forms_allowed: true, meta_refresh_allowed: true, link_policy: crate::page_runtime::LinkPolicy::Unrestricted };
-        children.render_with_agent(
-            node, epoch, None, source, parent_url, None,
-            scripts, viewport, (None, None), fetch, load, agent,
-        )
+        }
     }
+
 }
 
 /// Load active object and embed resources. Objects without a usable resource
@@ -999,6 +1068,9 @@ pub(crate) fn load_object_resources(
     let mut resources = ObjectResources::default();
     let mut active_requests = HashSet::new();
     for node in parent.get_elements_by_tag_name("*") {
+        if cache.request_limit.is_some_and(|limit| active_requests.len() >= limit) {
+            break;
+        }
         let Some(resource) = EmbeddedKind::of(parent, node) else { continue };
         if parent.in_dormant_object_declaration(node)
             || resource == EmbeddedKind::Embed && parent.embed_represents_nothing(node)
@@ -1244,6 +1316,20 @@ pub(crate) fn link_for_hit(doc: &Document, hit: NodeId) -> Option<(String, Optio
         }
         node = doc.parent(node)?;
     }
+}
+
+pub(crate) fn fetch_object_response(
+    client: &donnatella_net::Client, kind: EmbeddedKind, url: &str,
+) -> Option<EmbeddedResponse> {
+    let request = donnatella_net::Url::parse(url).ok()?;
+    let response = match request.scheme() {
+        "http" | "https" => donnatella_net::fetch_http_with(client, url),
+        _ => donnatella_net::fetch_with(client, url),
+    }.ok()?;
+    if kind == EmbeddedKind::Object && !(200..300).contains(&response.status) {
+        return None;
+    }
+    Some(EmbeddedResponse::from_fetch(response, ""))
 }
 
 pub(crate) fn allowed_from(base_url: &str, target_url: &str) -> bool {

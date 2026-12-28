@@ -2600,17 +2600,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         } = embedded::load_object_resources(
             &doc,
             Some(&page_styles),
-            &|kind, u| {
-                let request = donnatella_net::Url::parse(u).ok()?;
-                let response = match request.scheme() {
-                    "http" | "https" => donnatella_net::fetch_http_with(&image_client, u),
-                    _ => donnatella_net::fetch_with(&image_client, u),
-                }.ok()?;
-                if kind == embedded::EmbeddedKind::Object && !(200..300).contains(&response.status) {
-                    return None;
-                }
-                Some(embedded::EmbeddedResponse::from_fetch(response, ""))
-            },
+            &|kind, url| embedded::fetch_object_response(&image_client, kind, url),
             &iframe_urls,
             &posted_responses,
             &child_epochs,

@@ -100,6 +100,9 @@ struct Child {
     security_url: String,
     token: Arc<()>,
     events: child_events::State,
+    pending_window_load: bool,
+    object_cache: embedded::ObjectResourceCache,
+    embedded_objects: ChildDocuments,
     nested_responses: embedded::NestedResponseCache,
     nested_iframes: crate::nested_iframes::NestedIframes,
     image_cache: HashMap<String, Option<DecodedImageResource>>,
@@ -354,6 +357,7 @@ impl Child {
         let events = child_events::State::default();
         let mut static_refresh = DeclarativeRefresh::default();
         let mut image_cache = HashMap::new();
+        let mut pending_window_load = false;
         let document = if let Some(mut runtime) = runtime {
             runtime.with_engine(agent, |engine| {
                 if let crate::page_runtime::LinkPolicy::Sandboxed { top, top_with_activation, .. } = scripts.link_policy {
@@ -387,13 +391,10 @@ impl Child {
                 let _ = engine.pump_jobs();
                 pump_images(engine, image_viewport, images, &security_url, &mut image_cache);
                 let _ = engine.pump_stylesheet_tasks();
-                if !adopt_initial {
-                    let _ = engine.dispatch_event(DOCUMENT_NODE, "load");
+                pending_window_load = !adopt_initial && has_nested_objects(&engine.host.doc.borrow());
+                if !pending_window_load {
+                    finish_window_load(engine, !adopt_initial, image_viewport, images, &security_url, &mut image_cache);
                 }
-                engine.finish_initial_image_loading();
-                pump_images(engine, image_viewport, images, &security_url, &mut image_cache);
-                let _ = engine.pump_jobs();
-                engine.refresh_document_loaded();
             });
             ChildDocument::Scripted(runtime)
         } else {
@@ -418,6 +419,13 @@ impl Child {
             security_url,
             token: Arc::default(),
             events,
+            pending_window_load,
+            object_cache: embedded::ObjectResourceCache::default(),
+            embedded_objects: if let Some(client) = images {
+                ChildDocuments::with_image_client(client.clone())
+            } else {
+                ChildDocuments::default()
+            },
             nested_responses: embedded::NestedResponseCache::default(),
             nested_iframes: crate::nested_iframes::NestedIframes::default(),
             image_cache,
@@ -541,6 +549,64 @@ fn report(engine: &JsEngine) {
     }
 }
 
+fn has_nested_objects(document: &Document) -> bool {
+    ["embed", "object"].iter().any(|tag| {
+        document.get_elements_by_tag_name(tag).into_iter().any(|node| document.is_html_element(node, tag))
+    })
+}
+
+fn finish_window_load(
+    engine: &mut JsEngine, fire_load: bool, viewport: ImageViewport,
+    images: Option<&donnatella_net::Client>, security_url: &str,
+    cache: &mut HashMap<String, Option<DecodedImageResource>>,
+) {
+    if fire_load {
+        let _ = engine.dispatch_event(DOCUMENT_NODE, "load");
+    }
+    engine.finish_initial_image_loading();
+    pump_images(engine, viewport, images, security_url, cache);
+    let _ = engine.pump_jobs();
+    engine.refresh_document_loaded();
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct LiveEmbedBudget {
+    depth: usize,
+    documents: usize,
+    pixels: usize,
+}
+
+impl Default for LiveEmbedBudget {
+    fn default() -> Self {
+        Self {
+            depth: 0,
+            documents: embedded::MAX_NESTED_EMBED_DOCUMENTS,
+            pixels: embedded::MAX_NESTED_EMBED_PIXELS,
+        }
+    }
+}
+
+impl LiveEmbedBudget {
+    fn available(&self) -> bool {
+        self.depth < embedded::MAX_NESTED_EMBED_DEPTH && self.documents > 0 && self.pixels > 0
+    }
+
+    pub(crate) fn descend<T>(
+        &mut self, viewport: [u32; 2], render: impl FnOnce(&mut Self) -> Option<T>,
+    ) -> Option<T> {
+        let pixels = viewport[0] as usize * viewport[1] as usize;
+        if !self.available() || pixels > self.pixels {
+            return None;
+        }
+        self.documents -= 1;
+        self.pixels -= pixels;
+        self.depth += 1;
+        let result = render(self);
+        self.depth -= 1;
+        result
+    }
+}
+
 /// One slot keeps the same response and runtime until it navigates or its
 /// owning element changes source. The page worker drops this set on unload.
 #[derive(Default)]
@@ -591,15 +657,29 @@ impl ChildDocuments {
         self.slots.retain(|&node, _| active(node));
     }
 
-    pub(crate) fn next_timer_delay(&mut self, mut agent: Option<&mut JsEngine>) -> Option<Duration> {
+    pub(crate) fn next_timer_delay(&mut self, agent: Option<&mut JsEngine>) -> Option<Duration> {
+        self.next_timer_delay_with_refresh(agent, true)
+    }
+
+    fn next_timer_delay_with_refresh(
+        &mut self, mut agent: Option<&mut JsEngine>, include_refresh: bool,
+    ) -> Option<Duration> {
         self.slots.values_mut().filter_map(|child| {
             child.document.with_engine(agent.as_deref_mut(), |engine| {
                 if engine.host.dirty.get() {
                     return Some(Duration::ZERO);
                 }
                 let next_frame = engine.has_animation_frames().then_some(Duration::from_millis(16));
-                engine.next_timer_delay().into_iter().chain(next_frame).min()
-            }).unwrap_or_else(|| child.static_refresh.next_delay())
+                let current = if include_refresh {
+                    engine.next_timer_delay()
+                } else {
+                    engine.next_script_task_delay()
+                };
+                // The frontend only accepts declarative navigations for its
+                // outer child slots. Do not wake on an unhandled refresh.
+                let nested = child.embedded_objects.next_timer_delay_with_refresh(Some(engine), false);
+                current.into_iter().chain(next_frame).chain(nested).min()
+            }).unwrap_or_else(|| include_refresh.then(|| child.static_refresh.next_delay()).flatten())
         }).min()
     }
 
@@ -619,8 +699,9 @@ impl ChildDocuments {
                     pump_images(engine, image_viewport(child.viewport, dpr), images,
                         &child.security_url, &mut child.image_cache);
                 }
+                let nested_dirty = child.embedded_objects.pump_timers(Some(engine));
                 report(engine);
-                engine.take_dirty()
+                engine.take_dirty() | nested_dirty
             }).unwrap_or(false);
         }
         dirty
@@ -756,7 +837,29 @@ impl ChildDocuments {
         margins: (Option<&str>, Option<&str>),
         fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
         load: &dyn Fn(&str) -> Option<Vec<u8>>,
+        agent: Option<&mut JsEngine>,
+    ) -> Option<EmbeddedDocument> {
+        self.render_with_budget(
+            node, epoch, frame_connection, source, parent_url, parent_encoding, scripts, viewport,
+            margins, fetch, load, agent, &mut LiveEmbedBudget::default(),
+        )
+    }
+
+    pub(crate) fn render_with_budget(
+        &mut self,
+        node: NodeId,
+        epoch: u64,
+        frame_connection: Option<u64>,
+        source: Source<'_>,
+        parent_url: &str,
+        parent_encoding: Option<&'static str>,
+        scripts: ScriptSettings,
+        viewport: [u32; 2],
+        margins: (Option<&str>, Option<&str>),
+        fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
+        load: &dyn Fn(&str) -> Option<Vec<u8>>,
         mut agent: Option<&mut JsEngine>,
+        budget: &mut LiveEmbedBudget,
     ) -> Option<EmbeddedDocument> {
         let history = self.history.get(&node);
         let history_position = history.map_or_else(
@@ -808,7 +911,7 @@ impl ChildDocuments {
         let child = self.slots.get_mut(&node)?;
         Self::paint_child(
             child, viewport, margins, fetch, load, images, dpr,
-            self.viewport_offsets.get(&node), self.visible_images.get(&node), agent,
+            self.viewport_offsets.get(&node), self.visible_images.get(&node), agent, budget,
         )
     }
 
@@ -849,7 +952,7 @@ impl ChildDocuments {
         Self::paint_child(
             child, viewport.map(|dimension| dimension.clamp(1, 4096)), margins,
             fetch, load, self.image_client.as_ref(), self.dpr.unwrap_or(1.0),
-            self.viewport_offsets.get(&node), self.visible_images.get(&node), agent,
+            self.viewport_offsets.get(&node), self.visible_images.get(&node), agent, &mut LiveEmbedBudget::default(),
         )
     }
 
@@ -864,7 +967,39 @@ impl ChildDocuments {
         viewport_offset: Option<&(Option<String>, Arc<()>, [f64; 2])>,
         visible: Option<&crate::lazy_images::ChildRequests>,
         mut agent: Option<&mut JsEngine>,
+        budget: &mut LiveEmbedBudget,
     ) -> Option<EmbeddedDocument> {
+        let budget_at_entry = *budget;
+        let mut last = None;
+        for _ in 0..8 {
+            // The budget limits each presented subtree. Reflow after a load
+            // handler can reuse responses and lay out the same slots again.
+            *budget = budget_at_entry;
+            let (snapshot, dirty) = Self::paint_child_pass(
+                child, viewport, margins, fetch, load, images, dpr,
+                viewport_offset, visible, agent.as_deref_mut(), budget,
+            )?;
+            last = Some(snapshot);
+            if !dirty {
+                break;
+            }
+        }
+        last
+    }
+
+    fn paint_child_pass(
+        child: &mut Child,
+        viewport: [u32; 2],
+        margins: (Option<&str>, Option<&str>),
+        fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
+        load: &dyn Fn(&str) -> Option<Vec<u8>>,
+        images: Option<&donnatella_net::Client>,
+        dpr: f64,
+        viewport_offset: Option<&(Option<String>, Arc<()>, [f64; 2])>,
+        visible: Option<&crate::lazy_images::ChildRequests>,
+        mut agent: Option<&mut JsEngine>,
+        budget: &mut LiveEmbedBudget,
+    ) -> Option<(EmbeddedDocument, bool)> {
         let image_viewport = image_viewport(viewport, dpr);
         if let Some((_, token, offset)) = viewport_offset {
             if Arc::ptr_eq(token, &child.token) {
@@ -901,18 +1036,17 @@ impl ChildDocuments {
                 (Some(css), images, viewport_scroll, elements, Some(initiator))
             },
         );
-        let mut css = css;
+        let css = css.unwrap_or_else(|| {
+            donnatella_render::collect_author_css(&document, image_viewport, &|url| {
+                embedded::allowed_from(security_url, url).then(|| load(url)).flatten()
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            })
+        });
         let image_requests = if images_from_script.is_some() {
             images_from_script
         } else if let Some(client) = images {
-            let author_css = css.get_or_insert_with(|| {
-                donnatella_render::collect_author_css(&document, image_viewport, &|url| {
-                    embedded::allowed_from(security_url, url).then(|| load(url)).flatten()
-                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                })
-            });
             let sources = donnatella_render::select_images_for_layout(
-                &document, author_css, image_viewport, &donnatella_render::PangoMetrics::new(),
+                &document, &css, image_viewport, &donnatella_render::PangoMetrics::new(),
             );
             let cache = std::cell::RefCell::new(&mut child.image_cache);
             let decoded = donnatella_render::load_selected_images(&sources, &|url| {
@@ -929,13 +1063,68 @@ impl ChildDocuments {
             viewport: viewport_scroll.map(|request| request.offset),
         };
         child.nested_iframes.begin_paint(visible.map_or_else(Default::default, |requests| requests.iframes.clone()));
+        let safe_fetch = |url: &str| {
+            if !embedded::allowed_from(security_url, url) { return None; }
+            let response = fetch(url)?;
+            embedded::allowed_from(security_url, &response.url).then_some(response)
+        };
+        let has_objects = has_nested_objects(&document);
+        if !has_objects {
+            child.object_cache = embedded::ObjectResourceCache::default();
+        }
+        let mut objects = if budget.available() && has_objects {
+            child.object_cache.set_nested_request_limit(budget.documents);
+            let styles = donnatella_layout::style_page(&document, &css, Some(image_viewport.width), image_viewport.height);
+            embedded::load_object_resources(
+                &document, Some(&styles), &|kind, url| {
+                    if !embedded::allowed_from(security_url, url) { return None; }
+                    let response = if let Some(client) = images {
+                        embedded::fetch_object_response(client, kind, url)?
+                    } else {
+                        fetch(url)?
+                    };
+                    embedded::allowed_from(security_url, &response.url).then_some(response)
+                },
+                &HashMap::new(), &HashMap::new(), &HashMap::new(), &HashMap::new(),
+                &mut child.object_cache,
+            )
+        } else {
+            embedded::ObjectResources::default()
+        };
+        let embed_sizes = objects.images.iter().map(|(&node, image)| (node, image.natural_size()))
+            .chain(objects.documents.iter().map(|(&node, child)| (node, child.natural_size)))
+            .filter_map(|(node, size)| document.is_html_element(node, "embed")
+                .then(|| (node, (document.embed_resource_revision(node), size))))
+            .collect();
+        child.document.with_engine(agent.as_deref_mut(), |engine| engine.set_embed_intrinsic_sizes(embed_sizes));
+        let object_completions = std::mem::take(&mut objects.completions);
+        let parent_url = document.url.as_deref().unwrap_or("about:blank").to_owned();
+        let scripts = child.scripts;
+        let embedded_objects = &mut child.embedded_objects;
+        embedded_objects.dpr = Some(dpr);
+        let parent_runtime = &mut child.document;
+        let mut render_object = |node, object: embedded::ObjectDocument, viewport| {
+            if let ChildDocument::Scripted(runtime) = parent_runtime {
+                runtime.with_engine(agent.as_deref_mut(), |engine| {
+                    object.render_nested(
+                        node, &parent_url, viewport, scripts, &safe_fetch, load,
+                        embedded_objects, Some(engine), budget,
+                    )
+                })
+            } else {
+                object.render_nested(
+                    node, &parent_url, viewport, scripts, &safe_fetch, load,
+                    embedded_objects, None, budget,
+                )
+            }
+        };
         let mut snapshot = embedded::paint_embedded_document(
             document,
             body,
             viewport,
             security_url,
             &child.committed_url,
-            css,
+            Some(css),
             image_requests,
             scroll,
             fetch,
@@ -943,13 +1132,40 @@ impl ChildDocuments {
             &mut child.nested_responses,
             &mut child.nested_iframes,
             child.scripts.enabled && images.is_some(),
+            Some(embedded::EmbeddedObjectPaint { resources: objects, render: &mut render_object }),
         )?;
-        let completions = child.nested_iframes.take_completed();
-        child.document.with_engine(agent, |engine| {
+        let completed_frames = child.nested_iframes.take_completed();
+        child.embedded_objects.retain(|node| snapshot.nested.contains_key(&node));
+        let pending_window_load = std::mem::take(&mut child.pending_window_load);
+        let dirty = child.document.with_engine(agent, |engine| {
+            for tag in ["embed", "object"] {
+                for node in snapshot.document.get_elements_by_tag_name(tag) {
+                    if !snapshot.document.is_html_element(node, tag) { continue; }
+                    let realm = child.embedded_objects.document_realm(node);
+                    if tag == "embed" {
+                        engine.set_embed_document(node, snapshot.document.embed_resource_revision(node), realm);
+                    } else {
+                        engine.set_object_document(node, snapshot.document.object_resource_revision(node), realm);
+                    }
+                }
+            }
+            for completion in object_completions {
+                if engine.host.dirty.get() {
+                    break;
+                }
+                if completion.needs_child && !snapshot.nested.contains_key(&completion.node) {
+                    continue;
+                }
+                let current = child.object_cache.claim_completion(&completion, &engine.host.doc.borrow());
+                if current {
+                    let _ = engine.dispatch_ui_event(completion.node, UiEvent::notification(completion.kind));
+                    let _ = engine.pump_jobs();
+                }
+            }
             if let Some(request) = viewport_scroll {
                 engine.sync_viewport_scroll(snapshot.viewport_offset(), Some(request.revision));
             }
-            for (node, id) in completions {
+            for (node, id) in completed_frames {
                 let current = {
                     let doc = engine.host.doc.borrow();
                     doc.is_connected(node) && doc.is_html_element(node, "iframe")
@@ -964,7 +1180,15 @@ impl ChildDocuments {
                     let _ = engine.pump_jobs();
                 }
             }
-        });
+            if pending_window_load {
+                if engine.host.dirty.get() {
+                    child.pending_window_load = true;
+                } else {
+                    finish_window_load(engine, true, image_viewport, images, security_url, &mut child.image_cache);
+                }
+            }
+            engine.host.dirty.get()
+        }).unwrap_or(false);
         snapshot.document_token = child.token.clone();
         if matches!(child.document, ChildDocument::Scripted(_)) {
             snapshot.runtime = Some(child_events::Snapshot {
@@ -978,7 +1202,7 @@ impl ChildDocuments {
             url: child.committed_url.clone(),
             state: None,
         });
-        Some(snapshot)
+        Some((snapshot, dirty))
     }
 }
 
@@ -987,6 +1211,49 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+
+    #[test]
+    fn nested_embed_retargeting_completes_before_the_containing_window_load() {
+        let fetch = |url: &str| {
+            let (content_type, body) = match url {
+                "https://example.test/document" => ("text/html", br#"
+                    <!doctype html><body>
+                    <embed id=preview src=/first.svg onload="loaded(this)">
+                    <embed src=/hidden.svg hidden><embed src="file:///tmp/nested-embed-forbidden.svg">
+                    <script>
+                    const events = [];
+                    function loaded(embed) {
+                        const root = embed.getSVGDocument().documentElement;
+                        events.push(root.id + ':' + embed.getBoundingClientRect().width);
+                        if (root.id === 'first') embed.src = '/second.svg';
+                    }
+                    window.onload = () => document.body.setAttribute('data-order', events.join(','));
+                    </script>
+                "#.as_slice()),
+                "https://example.test/first.svg" => ("image/svg+xml",
+                    br#"<svg xmlns="http://www.w3.org/2000/svg" id="first" width="40" height="20"/>"#.as_slice()),
+                "https://example.test/second.svg" => ("image/svg+xml",
+                    br#"<svg xmlns="http://www.w3.org/2000/svg" id="second" width="70" height="20"/>"#.as_slice()),
+                _ => panic!("unexpected embedded resource request: {url}"),
+            };
+            Some(EmbeddedResponse {
+                url: url.into(), content_type: content_type.into(), body: body.into(),
+                refresh_header: None, default_style: None,
+            })
+        };
+        let mut children = ChildDocuments::default();
+        let snapshot = children.render(
+            1, 0, Source::Url("https://example.test/document"), "https://example.test/",
+            None, ScriptSettings::for_frame(true, None), [240, 100], (None, None), &fetch, &|_| None,
+        ).unwrap();
+        let document = &snapshot.document;
+        let body = document.get_elements_by_tag_name("body")[0];
+        assert_eq!(document.get_attribute(body, "data-order"), Some("first:40,second:70"));
+        let preview = document.get_element_by_id("preview").unwrap();
+        let displayed = &snapshot.nested[&preview];
+        assert_eq!(displayed.url, "https://example.test/second.svg");
+        assert_eq!((displayed.image.width, displayed.image.height), (70, 20));
+    }
 
     #[test]
     fn lazy_visibility_belongs_to_the_child_document_that_was_painted() {

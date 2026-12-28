@@ -3006,8 +3006,8 @@ and use their own `about:` URLs. SVG document access requires an
 and `javascript:` frame source navigation remain open.
 
 GTK loads HTML, XHTML, XML, SVG, plain text, and supported raster images
-in `embed` elements in the outer document. The response MIME type determines
-the document type. SVG and raster images contribute intrinsic dimensions.
+in `embed` elements in the outer document and in live child documents.
+The response MIME type determines the document type. SVG and raster images contribute intrinsic dimensions.
 An embed without source or type attributes or inside media fallback takes
 up no space. An active embed can load inside object fallback.
 `HTMLEmbedElement.getSVGDocument()` returns the live same-origin
@@ -3024,7 +3024,22 @@ local assertion shim. The MIME fixture's Blob URLs used loopback HTTP
 responses. After Window named access was enabled, the original
 `embed-svg-navigation-resets-size.html` assertions passed in GTK using a
 local testharness reporter and the fixture's own named element access.
-Live nested embeds, Blob URLs, and obsolete plugins remain open.
+The child runtime paints nested SVG, raster, and HTML resources, including
+objects handled by the same loader. A nested embed's document scripts run
+before its load event, and initial embed loads precede the containing
+window's load. Nested SVG dimensions are visible to script, and changing
+the resource replaces its registered document. A loopback GTK test covered
+all three resource types in a live iframe, same-origin SVG access from two
+levels, a timer-driven SVG repaint, and sandbox origin and scripting
+restrictions. The nested HTML response also honored its `Default-Style`
+header. A runtime regression
+test checked load order across a source replacement and suppression of
+hidden and disallowed file requests. The pinned hidden-embed case and
+both object-fallback cases passed in a live iframe with a local testharness
+shim. The hidden document and inactive fallback resources were never
+requested. Live nested navigation and native
+interaction, processing embeds in static iframe previews, Blob URLs, and
+obsolete plugins remain open.
 [HTML embed resource processing](https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-embed-element).
 
 ### Window named element access
