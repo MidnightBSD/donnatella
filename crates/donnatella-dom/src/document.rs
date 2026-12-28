@@ -59,6 +59,7 @@ enum FrameInitializationState {
 /// `NodeId` handles.
 #[derive(Debug, Clone)]
 pub struct Document {
+    tree_version: u64,
     arena: Vec<Node>,
     legacy_isindex_inputs: std::collections::BTreeSet<NodeId>,
     legacy_xhtml_transitional: bool,
@@ -164,6 +165,7 @@ impl Document {
             legacy_xhtml_transitional: false,
             activated_object_declarations: BTreeSet::new(),
             defined_custom_elements: BTreeSet::new(),
+            tree_version: 0,
             embedded_resource_revisions: BTreeMap::new(),
             stylesheet_revisions: BTreeMap::new(),
             stylesheet_rule_overrides: BTreeMap::new(),
@@ -293,7 +295,18 @@ impl Document {
         &self.arena[id as usize]
     }
 
+    /// Counts changes to the tree and its attributes, so live collections can
+    /// keep their members until something changes.
+    pub fn tree_version(&self) -> u64 {
+        self.tree_version
+    }
+
+    fn touch_tree(&mut self) {
+        self.tree_version = self.tree_version.wrapping_add(1);
+    }
+
     pub fn node_mut(&mut self, id: NodeId) -> &mut Node {
+        self.touch_tree();
         &mut self.arena[id as usize]
     }
 
@@ -651,6 +664,7 @@ impl Document {
     }
 
     fn detach_node(&mut self, child: NodeId, update_selection: bool) {
+        self.touch_tree();
         assert!(self.is_live_node(child), "cannot detach an invalid or transferred node");
         let select = update_selection.then(|| self.select_affected_by_option_subtree(child)).flatten();
         if let Some(p) = self.arena[child as usize].parent {
@@ -713,6 +727,7 @@ impl Document {
 
     /// Grow or truncate the option list without adding or removing groups.
     pub fn resize_select_options(&mut self, select: NodeId, length: usize) {
+        self.touch_tree();
         const MAX_AUTOMATIC_OPTIONS: usize = 100_000;
         let options = self.select_option_nodes(select);
         match length.cmp(&options.len()) {
@@ -828,6 +843,7 @@ impl Document {
     }
 
     fn link_child_before(&mut self, parent: NodeId, child: NodeId, reference: Option<NodeId>) {
+        self.touch_tree();
         self.arena[child as usize].parent = Some(parent);
         let children = &mut self.arena[parent as usize].children;
         if let Some(index) = reference.and_then(|node| children.iter().position(|&child| child == node)) {
@@ -840,6 +856,7 @@ impl Document {
 
     /// Reparent an existing node within one tree without running removal or insertion steps.
     pub fn move_before(&mut self, parent: NodeId, child: NodeId, reference: Option<NodeId>) -> Result<(), MoveError> {
+        self.touch_tree();
         if !self.is_live_node(parent) || !self.is_live_node(child)
             || !(parent == DOCUMENT_NODE || self.is_element(parent) || self.is_document_fragment(parent))
             || self.shadow_including_root(parent) != self.shadow_including_root(child)
@@ -1064,6 +1081,7 @@ impl Document {
     fn transfer_from(
         &mut self, source: &mut Document, root: NodeId, children_only: bool,
     ) -> Result<SubtreeTransfer, TransferError> {
+        source.touch_tree();
         let Some(root_node) = source.arena.get(root as usize) else { return Err(TransferError::InvalidRoot) };
         match root_node.kind {
             NodeKind::Transferred => return Err(TransferError::InvalidRoot),
@@ -1352,6 +1370,7 @@ impl Document {
 
     /// Set (or add) an attribute on an element. Returns true if replaced.
     pub fn set_attribute(&mut self, id: NodeId, name: &str, value: &str) -> bool {
+        self.touch_tree();
         let name_lc = name.to_ascii_lowercase();
         let slots = self.snapshot_slot_attribute_change(id, &name_lc);
         if self.is_element(id) {
@@ -1383,6 +1402,7 @@ impl Document {
 
     /// Set an attribute by expanded name. Replacing one retains its original prefix.
     pub fn set_attribute_ns(&mut self, id: NodeId, attribute: Attribute) {
+        self.touch_tree();
         let name = attribute.name.clone();
         let slots = attribute.namespace.is_none().then(|| self.snapshot_slot_attribute_change(id, &name));
         if self.is_element(id) {
@@ -1505,6 +1525,7 @@ impl Document {
     }
 
     pub fn remove_attribute(&mut self, id: NodeId, name: &str) -> bool {
+        self.touch_tree();
         let name_lc = name.to_ascii_lowercase();
         let slots = self.snapshot_slot_attribute_change(id, &name_lc);
         if self.has_attribute(id, name) {
@@ -1646,6 +1667,7 @@ impl Document {
 
     /// Replace character data or replace an element's children with one text node.
     pub fn set_text_content(&mut self, id: NodeId, text: &str) {
+        self.touch_tree();
         match &mut self.arena[id as usize].kind {
             NodeKind::Text { data } | NodeKind::Cdata { data } | NodeKind::Comment { data } | NodeKind::ProcessingInstruction { data, .. } => {
                 let old = std::mem::replace(data, text.to_owned());

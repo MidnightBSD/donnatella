@@ -768,6 +768,7 @@ fn build_element_object(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsObject> {
         add("matches", el_matches)?;
         add("closest", el_closest)?;
         add("getElementsByTagName", el_get_elements_by_tag_name)?;
+        add("getElementsByClassName", el_get_elements_by_class_name)?;
         add("getElementsByTagNameNS", el_get_elements_by_tag_name_ns)?;
         add("cloneNode", el_clone_node)?;
         add("compareDocumentPosition", el_compare_document_position)?;
@@ -1289,26 +1290,14 @@ fn el_get_elements_by_tag_name_ns(_: &JsValue, args: &[JsValue], cap: &ElCap, ct
     table::tag_collection_ns(cap, namespace, local, ctx)
 }
 
+fn el_get_elements_by_class_name(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let names = arg_string(args, 0, ctx)?;
+    table::class_collection(cap, &names, ctx)
+}
+
 fn el_get_elements_by_tag_name(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let name = arg_string(args, 0, ctx)?;
-    let nodes = {
-        let doc = cap.host.doc.borrow();
-        descendants(&doc, cap.node)
-            .filter(|&n| {
-                doc.element_name(n).is_some_and(|tag| {
-                    name == "*" || tag.eq_ignore_ascii_case(&name)
-                })
-            })
-            .collect::<Vec<_>>()
-    };
-    let arr = JsArray::from_iter(
-        nodes
-            .into_iter()
-            .map(|n| node_to_js(&cap.host, n, ctx))
-            .collect::<Result<Vec<_>, _>>()?,
-        ctx,
-    );
-    Ok(JsValue::from(arr))
+    table::live_list(cap, table::LiveList::TagName(name), ctx)
 }
 
 fn is_descendant(doc: &Document, node: NodeId, ancestor: NodeId) -> bool {
@@ -1502,12 +1491,7 @@ fn el_get_parent(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -
 }
 
 fn el_get_child_nodes(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let children = cap.host.doc.borrow().children(cap.node).to_vec();
-    let items = children
-        .into_iter()
-        .map(|n| node_to_js(&cap.host, n, ctx))
-        .collect::<Result<Vec<_>, _>>()?;
-    table::node_list(items, ctx)
+    table::live_list(cap, table::LiveList::ChildNodes, ctx)
 }
 
 fn el_get_first_child(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
@@ -1640,14 +1624,7 @@ fn el_get_owner_document(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut C
 }
 
 fn el_get_children(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let kids = element_children(&cap.host.doc.borrow(), cap.node);
-    let arr = JsArray::from_iter(
-        kids.into_iter()
-            .map(|n| node_to_js(&cap.host, n, ctx))
-            .collect::<Result<Vec<_>, _>>()?,
-        ctx,
-    );
-    Ok(JsValue::from(arr))
+    table::live_list(cap, table::LiveList::Children, ctx)
 }
 
 fn el_get_child_element_count(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
@@ -3870,15 +3847,7 @@ fn doc_get_elements_by_tag_name_ns(this: &JsValue, args: &[JsValue], cap: &Cap, 
 
 fn doc_get_elements_by_tag_name(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     let name = arg_string(args, 0, ctx)?;
-    let nodes = cap.host.doc.borrow().get_elements_by_tag_name(&name);
-    let arr = JsArray::from_iter(
-        nodes
-            .into_iter()
-            .map(|n| node_to_js(&cap.host, n, ctx))
-            .collect::<Result<Vec<_>, _>>()?,
-        ctx,
-    );
-    Ok(JsValue::from(arr))
+    table::live_list(&ElCap::new(cap.host.clone(), DOCUMENT_NODE), table::LiveList::TagName(name), ctx)
 }
 
 fn doc_get_elements_by_class_name(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {

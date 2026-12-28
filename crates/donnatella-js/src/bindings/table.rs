@@ -256,6 +256,9 @@ enum Collection {
     WindowNamed(String),
     Classes(Vec<String>),
     QualifiedTag { namespace: String, local: String },
+    ChildNodes,
+    Children,
+    TagName(String),
 }
 
 enum CollectionProperty {
@@ -278,7 +281,13 @@ pub(super) fn descendant_elements(doc: &Document, root: NodeId) -> Vec<NodeId> {
 
 impl Collection {
     fn is_node_list(&self) -> bool {
-        matches!(self, Self::Labels | Self::NamedFormControls(_) | Self::NamedFormImages(_))
+        matches!(self, Self::Labels | Self::ChildNodes | Self::NamedFormControls(_) | Self::NamedFormImages(_))
+    }
+
+    /// Whether the members depend on nothing but the tree and its attributes,
+    /// so they can be kept until the document's tree version moves.
+    fn cacheable(&self) -> bool {
+        matches!(self, Self::ChildNodes | Self::Children | Self::TagName(_) | Self::Classes(_) | Self::QualifiedTag { .. })
     }
 
     fn writable_indices(&self) -> bool {
@@ -286,6 +295,20 @@ impl Collection {
     }
 
     fn members(&self, doc: &Document, root: NodeId) -> Vec<NodeId> {
+        if matches!(self, Self::ChildNodes) {
+            return doc.children(root).to_vec();
+        }
+        if matches!(self, Self::Children) {
+            return doc.children(root).iter().copied().filter(|&child| doc.is_element(child)).collect();
+        }
+        if let Self::TagName(name) = self {
+            // HTML elements in an HTML document match without regard to case
+            let lower = name.to_ascii_lowercase();
+            return descendant_elements(doc, root).into_iter().filter(|&node| {
+                let html = !doc.is_xml && doc.element_namespace(node) == Some(&Namespace::Html);
+                name == "*" || doc.element_name(node) == Some(if html { &lower } else { name })
+            }).collect();
+        }
         if matches!(self, Self::Labels) {
             return doc.labels_for(root);
         }
@@ -403,6 +426,15 @@ struct CollectionBinding {
     cap: ElementCapture,
     #[unsafe_ignore_trace]
     kind: Collection,
+    #[unsafe_ignore_trace]
+    cache: Rc<std::cell::RefCell<Option<MemberCache>>>,
+}
+
+struct MemberCache {
+    document: usize,
+    root: NodeId,
+    version: u64,
+    members: Rc<[NodeId]>,
 }
 
 impl CollectionBinding {
@@ -417,12 +449,24 @@ impl CollectionBinding {
         } else {
             Collection::SelectElement
         };
-        Self { cap: cap.capture(), kind }
+        Self { cap: cap.capture(), kind, cache: Default::default() }
     }
 
-    fn members(&self) -> Vec<NodeId> {
+    fn members(&self) -> Rc<[NodeId]> {
         let cap = self.cap.resolved();
-        let members = self.kind.members(&cap.host.doc.borrow(), cap.node);
+        let doc = cap.host.doc.borrow();
+        if !self.kind.cacheable() {
+            return self.kind.members(&doc, cap.node).into();
+        }
+        let key = (Rc::as_ptr(&cap.host) as usize, cap.node, doc.tree_version());
+        if let Some(cache) = self.cache.borrow().as_ref() {
+            if (cache.document, cache.root, cache.version) == key {
+                return cache.members.clone();
+            }
+        }
+        let members: Rc<[NodeId]> = self.kind.members(&doc, cap.node).into();
+        *self.cache.borrow_mut() =
+            Some(MemberCache { document: key.0, root: key.1, version: key.2, members: members.clone() });
         members
     }
 
@@ -432,7 +476,7 @@ impl CollectionBinding {
         }
         let cap = self.cap.resolved();
         let doc = cap.host.doc.borrow();
-        let mut matches = self.kind.members(&doc, cap.node).into_iter()
+        let mut matches = self.members().iter().copied().collect::<Vec<_>>().into_iter()
             .filter(|&node| collection_name_matches(&doc, node, name));
         if matches!(self.kind, Collection::FormElement) {
             if let Some(first) = matches.next() {
@@ -743,6 +787,31 @@ pub(super) fn tag_collection_ns(cap: &ElCap, namespace: String, local: String, c
     new_collection(cap, Collection::QualifiedTag { namespace, local }, ctx)
 }
 
+/// The live `childNodes`, `children` and `getElementsByTagName` lists. The
+/// first two are the same object every time.
+pub(super) fn live_list(cap: &ElCap, list: LiveList, ctx: &mut Context) -> JsResult2<JsValue> {
+    let (kind, key) = match list {
+        LiveList::ChildNodes => (Collection::ChildNodes, "childNodes"),
+        LiveList::Children => (Collection::Children, "children"),
+        LiveList::TagName(name) => return new_collection(cap, Collection::TagName(name), ctx),
+    };
+    let owner = if cap.node == DOCUMENT_NODE {
+        cap.host.document_obj.borrow().clone()
+    } else {
+        Some(element_obj(&cap.host, cap.node, ctx)?)
+    };
+    match owner {
+        Some(owner) => cached_list(&owner, JsString::from(key), cap, kind, ctx),
+        None => new_collection(cap, kind, ctx),
+    }
+}
+
+pub(super) enum LiveList {
+    ChildNodes,
+    Children,
+    TagName(String),
+}
+
 pub(super) fn class_collection(cap: &ElCap, name: &str, ctx: &mut Context) -> JsResult2<JsValue> {
     let classes = name.split(is_html_space).filter(|class| !class.is_empty()).map(str::to_owned).collect();
     new_collection(cap, Collection::Classes(classes), ctx)
@@ -791,11 +860,18 @@ fn associated_collection(element: &JsObject, cap: &ElCap, kind: Collection, ctx:
 
 fn cached_form_named_list(cap: &ElCap, kind: Collection, ctx: &mut Context) -> JsResult2<JsValue> {
     let key = match &kind {
-        Collection::NamedFormControls(name) => js_string!(format!("controls:{name}")),
-        Collection::NamedFormImages(name) => js_string!(format!("images:{name}")),
+        Collection::NamedFormControls(name) => JsString::from(format!("controls:{name}")),
+        Collection::NamedFormImages(name) => JsString::from(format!("images:{name}")),
         _ => unreachable!("named form lists only"),
     };
     let form = element_obj(&cap.host, cap.node, ctx)?;
+    cached_list(&form, key, cap, kind, ctx)
+}
+
+/// The list kept under `key` for `owner`, made on first use.
+fn cached_list(owner: &JsObject, key: impl Into<boa_engine::property::PropertyKey>, cap: &ElCap, kind: Collection, ctx: &mut Context) -> JsResult2<JsValue> {
+    let key = key.into();
+    let form = owner.clone();
     let cache = ctx.realm().host_defined().get::<CollectionInterface>()
         .expect("collection interface").form_named_lists.clone();
     let lists = if let Some(lists) = cache.get(&form, ctx)?.as_object() {
@@ -818,13 +894,14 @@ fn new_collection(cap: &ElCap, kind: Collection, ctx: &mut Context) -> JsResult2
     let data = CollectionBinding {
         cap: cap.capture(),
         kind,
+        cache: Default::default(),
     };
     let prototype = {
         let realm_data = ctx.realm().host_defined();
         let interface = realm_data.get::<CollectionInterface>().expect("collection interface");
         match data.kind {
             Collection::SelectOptions => &interface.options_prototype,
-            Collection::Labels => &interface.node_list_prototype,
+            Collection::Labels | Collection::ChildNodes => &interface.node_list_prototype,
             Collection::FormControls => &interface.form_collection_prototype,
             Collection::NamedFormControls(_) | Collection::NamedFormImages(_) => &interface.radio_list_prototype,
             _ => &interface.prototype,
@@ -933,7 +1010,7 @@ fn collection_own_keys(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRe
     let data = CollectionBinding::for_target(&target);
     let cap = data.cap.resolved();
     let doc = cap.host.doc.borrow();
-    let members = data.kind.members(&doc, cap.node);
+    let members = data.members();
     let mut keys: Vec<JsValue> = (0..members.len()).map(|i| JsString::from(i.to_string()).into()).collect();
     let names = if matches!(data.kind, Collection::FormElement) {
         let past = doc.past_form_names(cap.node);
@@ -944,7 +1021,7 @@ fn collection_own_keys(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRe
     } else if data.kind.is_node_list() || matches!(data.kind, Collection::SelectElement) {
         Vec::new()
     } else {
-        members.into_iter().flat_map(|node| [
+        members.iter().flat_map(|&node| [
             doc.get_attribute(node, "id"),
             (doc.element_namespace(node) == Some(&Namespace::Html)).then(|| doc.get_attribute(node, "name")).flatten(),
         ].into_iter().flatten()).map(str::to_owned).collect()
@@ -1012,7 +1089,7 @@ pub(super) fn select_lookup(
     this: &JsValue, args: &[JsValue], named: bool, ctx: &mut Context,
 ) -> JsResult2<JsValue> {
     let (host, node) = super::metadata::receiver(this, super::metadata::Interface::Select, ctx)?;
-    let data = CollectionBinding { cap: ElCap::new(host, node).capture(), kind: Collection::SelectElement };
+    let data = CollectionBinding { cap: ElCap::new(host, node).capture(), kind: Collection::SelectElement, cache: Default::default() };
     if named {
         required_argument(args)?;
         let name = arg_string(args, 0, ctx)?;

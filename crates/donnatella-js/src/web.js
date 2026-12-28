@@ -338,11 +338,6 @@
       return want;
     },
     getAttributeNames() { return Array.from(this.attributes, (a) => a.name); },
-    getElementsByClassName(names) {
-      const wanted = String(names).split(/\s+/).filter(Boolean);
-      if (!wanted.length) return [];
-      return Array.from(this.querySelectorAll(wanted.map((n) => '.' + global.CSS.escape(n)).join('')));
-    },
     insertAdjacentElement(position, node) {
       const parent = this.parentNode;
       switch (String(position).toLowerCase()) {
