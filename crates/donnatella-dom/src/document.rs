@@ -125,6 +125,7 @@ pub struct Document {
     /// CSS `url()` resolution and the JS `document.URL` property).
     pub url: Option<String>,
     pub(crate) fragment_target: Option<NodeId>,
+    pointer_active: Option<NodeId>,
     /// Inherited fallback base for an inline child document such as iframe srcdoc.
     pub inherited_base_url: Option<String>,
     referrer: Option<std::sync::Arc<ReferrerMetadata>>,
@@ -244,6 +245,7 @@ impl Document {
             container_frame_margin_height: None,
             url: None,
             fragment_target: None,
+            pointer_active: None,
             inherited_base_url: None,
             referrer: None,
             scripting_enabled: true,
@@ -1383,6 +1385,26 @@ impl Document {
     }
 
     // ---- element helpers ------------------------------------------------------
+
+    /// Update the element engaged by the primary pointer in this document.
+    /// A painted text run engages its containing element.
+    pub fn set_pointer_active(&mut self, hit: Option<NodeId>) -> bool {
+        let node = hit
+            .filter(|&id| self.is_live_node(id) && self.is_connected(id))
+            .and_then(|id| {
+                std::iter::successors(Some(id), |&id| self.flat_parent(id))
+                    .find(|&id| self.is_element(id))
+            });
+        std::mem::replace(&mut self.pointer_active, node) != node
+    }
+
+    /// The pressed element and its flat-tree ancestors match :active.
+    pub fn is_pointer_active(&self, node: NodeId) -> bool {
+        self.pointer_active.is_some_and(|target| {
+            self.is_connected(target)
+                && std::iter::successors(Some(target), |&id| self.flat_parent(id)).any(|id| id == node)
+        })
+    }
 
     pub fn is_element(&self, id: NodeId) -> bool {
         self.kind(id).is_element()

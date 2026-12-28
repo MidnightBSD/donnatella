@@ -2,7 +2,7 @@
 
 use donnatella_dom::{Document, Namespace, NodeId, QuirksMode};
 
-use crate::{Color, colors::NAMED_COLORS, tokenizer::{Token, Tokenizer}, values::Declaration};
+use crate::{Color, colors::NAMED_COLORS, tokenizer::{Token, Tokenizer}, values::{Declaration, tokens_to_string}};
 
 pub(crate) fn for_element(
     doc: &Document, node: NodeId, viewport_width: f64, viewport_height: Option<f64>,
@@ -12,14 +12,6 @@ pub(crate) fn for_element(
     }
     let (property, keyword) = match doc.element_name(node) {
         Some("body") => return body_hints(doc, node),
-        Some("a" | "area") if doc.has_attribute(node, "href") => {
-            let color = doc.body().filter(|&body| doc.is_html_element(body, "body"))
-                .and_then(|body| doc.get_attribute(body, "link"))
-                .and_then(parse_legacy_color);
-            return color.map_or_else(Vec::new, |color| vec![Declaration {
-                name: "color".into(), value: vec![color_token(color)], important: false,
-            }]);
-        }
         Some("img") => {
             let source = crate::responsive_image::image_dimension_source(doc, node, viewport_width, viewport_height);
             let mut hints = image_dimensions(doc, source);
@@ -85,6 +77,50 @@ pub(crate) fn for_element(
         _ => return Vec::new(),
     };
     vec![Declaration { name: property.into(), value: vec![Token::Ident(keyword)], important: false }]
+}
+
+/// The body attributes define document-level system colors.
+pub(crate) struct BodyLinkColors([Option<Color>; 3]);
+
+impl BodyLinkColors {
+    pub(crate) fn new(doc: &Document) -> Self {
+        let body = doc.body().filter(|&body| doc.is_html_element(body, "body"));
+        Self(["link", "vlink", "alink"].map(|attribute| {
+            body.and_then(|node| doc.get_attribute(node, attribute)).and_then(parse_legacy_color)
+        }))
+    }
+
+    pub(crate) fn resolve(&self, style: &mut crate::ComputedStyle) {
+        if self.0.iter().all(Option::is_none) {
+            return;
+        }
+        for (property, value) in &mut style.props {
+            if !(property == "color" || property.ends_with("-color")
+                || matches!(property.as_str(), "background" | "background-image" | "fill" | "stroke"
+                    | "box-shadow" | "text-shadow" | "text-decoration" | "filter"))
+            {
+                continue;
+            }
+            let mut replaced = false;
+            let mut tokens = Tokenizer::tokenize(value);
+            for token in &mut tokens {
+                let Token::Ident(name) = token else { continue };
+                let color = match name.to_ascii_lowercase().as_str() {
+                    "linktext" => self.0[0],
+                    "visitedtext" => self.0[1],
+                    "activetext" => self.0[2],
+                    _ => None,
+                };
+                if let Some(color) = color {
+                    *token = color_token(color);
+                    replaced = true;
+                }
+            }
+            if replaced {
+                *value = tokens_to_string(&tokens);
+            }
+        }
+    }
 }
 
 /// Normalize the ASCII case-insensitive legacy horizontal alignment keywords.

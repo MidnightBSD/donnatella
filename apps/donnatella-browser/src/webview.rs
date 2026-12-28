@@ -76,6 +76,7 @@ pub struct PageState {
     pub(crate) scrollbar_drag: Option<crate::frame_scroll::ScrollbarDrag>,
     pub(crate) divider_drag: Option<crate::frames::DividerDrag>,
     pub(crate) range_pointer: Option<crate::RangePointer>,
+    pub(crate) link_press: Option<crate::LinkPress>,
     pub(crate) pointer_sequence: u64,
     pub(crate) dialog_pointer_down: Option<crate::dialog_input::PointerDown>,
     pub(crate) popover_pointer_down: Option<crate::dialog_input::PopoverPointerDown>,
@@ -296,15 +297,16 @@ impl WebView {
                     }
                 }
             });
-            #[cfg(feature = "media")]
-            {
-                let weak = obj.downgrade();
-                click.connect_cancel(move |_, _| {
-                    if let Some(w) = weak.upgrade() {
-                        w.clear_media_control();
+            let weak = obj.downgrade();
+            click.connect_cancel(move |_, _| {
+                if let Some(w) = weak.upgrade() {
+                    #[cfg(feature = "media")]
+                    w.clear_media_control();
+                    if let Some(page) = w.page() {
+                        crate::clear_active_pointer(&page);
                     }
-                });
-            }
+                }
+            });
             obj.add_controller(click);
         }
         #[cfg(feature = "media")]

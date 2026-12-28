@@ -275,6 +275,12 @@ impl JsEngine {
 
     /// Set the viewport that scripts measure the page against (800x600 by
     /// default).
+    pub fn set_pointer_active(&self, node: Option<NodeId>) {
+        if self.host.doc.borrow_mut().set_pointer_active(node) {
+            self.host.layout_stale.set(true);
+        }
+    }
+
     pub fn set_viewport(&self, width: f64, height: Option<f64>) {
         self.host.set_viewport(width, height);
     }

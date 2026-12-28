@@ -4347,3 +4347,51 @@ fn inline_table_baseline_uses_first_row_without_baseline_cells() {
         assert!((outer.y + MockMetrics.text_baseline(&outer.text, &outer.props.font) - expected).abs() < 0.01, "{row}");
     }
 }
+
+#[test]
+fn body_defines_link_system_colors_and_pointer_active_selectors() {
+    let html = concat!(
+        "<body link='#13579b' alink='#d02468' vlink='#2468ac'>",
+        "<a id='first' href='#first'><span id='label'>First</span></a>",
+        "<a id='second' href='#second'>Second</a>",
+        "<a id='placeholder'>Named anchor</a><p id='custom'>Custom</p></body>",
+    );
+    let xml = format!("<html xmlns='http://www.w3.org/1999/xhtml'>{html}</html>");
+    for mut doc in [
+        donnatella_html::parse(html),
+        donnatella_html::parse_with_mode(html, donnatella_html::ParserMode::Html4),
+        donnatella_xml::parse(&xml).unwrap(),
+    ] {
+        let [first, label, second, placeholder, custom] =
+            ["first", "label", "second", "placeholder", "custom"].map(|id| doc.get_element_by_id(id).unwrap());
+        let css = concat!(
+            "a:active span { background-color: VisitedText; }",
+            "#second { color: green; }",
+            "#custom { --ink: ActiveText; color: var(--ink); background-color: LinkText; }",
+        );
+        let styles = donnatella_layout::style_document(&doc, css);
+        assert_eq!(styles[&first].get("color"), Some("#13579b"));
+        assert_eq!(styles[&label].get("background-color"), None);
+        assert_eq!(styles[&placeholder].get("color"), None);
+        assert_eq!(styles[&custom].get("color"), Some("#d02468"));
+        assert_eq!(styles[&custom].get("background-color"), Some("#13579b"));
+
+        let label_text = doc.children(label)[0];
+        assert!(doc.set_pointer_active(Some(label_text)));
+        let styles = donnatella_layout::style_document(&doc, css);
+        assert_eq!(styles[&first].get("color"), Some("#d02468"));
+        assert_eq!(styles[&label].get("color"), Some("#d02468"));
+        assert_eq!(styles[&label].get("background-color"), Some("#2468ac"));
+        assert_eq!(styles[&second].get("color"), Some("green"));
+        assert!(doc.set_pointer_active(Some(second)));
+        assert_eq!(
+            donnatella_layout::style_document(&doc, css)[&second].get("color"),
+            Some("green")
+        );
+
+        assert!(doc.set_pointer_active(None));
+        let styles = donnatella_layout::style_document(&doc, css);
+        assert_eq!(styles[&first].get("color"), Some("#13579b"));
+        assert_eq!(styles[&label].get("background-color"), None);
+    }
+}

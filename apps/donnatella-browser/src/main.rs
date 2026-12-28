@@ -855,6 +855,7 @@ fn build_ui(app: &Application) {
                                 // new page: no focused control / typed values
                                 p.forms = FormState::default();
                                 p.range_pointer = None;
+                                p.link_press = None;
                                 // the old page's scripts stop with its thread
                                 p.live = None;
                                 url
@@ -1586,6 +1587,7 @@ fn make_tab(
         scrollbar_drag: None,
         divider_drag: None,
         range_pointer: None,
+        link_press: None,
         pointer_sequence: 0,
         dialog_pointer_down: None,
         popover_pointer_down: None,
@@ -1630,6 +1632,8 @@ fn make_tab(
     }));
     webview.set_release_handler(Box::new({
         let page = page.clone();
+        let url_entry = url_entry.clone();
+        let status = status.clone();
         let widget = webview.downgrade();
         move |x, y| {
             page.borrow_mut().scrollbar_drag = None;
@@ -1637,6 +1641,7 @@ fn make_tab(
             dialog_input::release(&page, x, y);
             if let Some(widget) = widget.upgrade() {
                 move_range_pointer(&page, &widget, [x, y], true);
+                release_link(&page, &widget, x, y, &url_entry, &status);
                 #[cfg(feature = "media")]
                 if let Some(media::Scrub::Commit(action)) = widget.move_scrub(x, true) {
                     if !seek_media_control(&page, action) {
@@ -1851,6 +1856,7 @@ fn load_request_with_history(
         let mut page = page.borrow_mut();
         page.navigation_seq += 1;
         page.range_pointer = None;
+        page.link_press = None;
         page.loading_document = true;
         page.navigation_seq
     };
@@ -2213,6 +2219,7 @@ struct RenderRequest {
     child_snapshots: frames::ChildSnapshots,
     inline_posts: HashMap<frames::InlineTarget, std::sync::Arc<embedded::EmbeddedResponse>>,
     forms: FormState,
+    pointer_active: Option<NodeId>,
 }
 
 impl RenderRequest {
@@ -2318,6 +2325,7 @@ fn render_request(page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Op
         child_offsets,
         child_snapshots,
         forms: p.forms.clone(),
+        pointer_active: p.range_pointer.as_ref().and_then(|pointer| pointer.active_element),
     }
 }
 
@@ -2998,7 +3006,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         });
         let RenderRequest {
             seq, width, vh, dpr, icon_navigation, visible_lazy_images, visible_lazy_iframes, visible_child_lazy_images, element_scroll, mut iframe_urls, inline_sources, inline_posts,
-            mut child_epochs, mut child_history, mut child_offsets, mut child_snapshots, forms,
+            mut child_epochs, mut child_history, mut child_offsets, mut child_snapshots, forms, pointer_active,
         } = request;
         for (&node, &epoch) in &restarted_objects {
             iframe_urls.remove(&node);
@@ -3014,6 +3022,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         children.set_visible_images(dpr, visible_child_lazy_images);
         engine.set_viewport(width, (vh > 0.0).then_some(vh));
         live.apply(&mut engine, &forms);
+        engine.set_pointer_active(pointer_active);
         if size != (width, vh) {
             size = (width, vh);
             let _ = engine.dispatch_ui_event(donnatella_dom::DOCUMENT_NODE, UiEvent::notification("resize"));
@@ -4817,6 +4826,7 @@ enum RangeEdit {
 }
 
 pub(crate) struct RangePointer {
+    active_element: Option<NodeId>,
     id: u64,
     point: [f64; 2],
     pressed: bool,
@@ -7123,6 +7133,86 @@ fn show_child_color_picker(
     });
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum LinkPress {
+    Anchor(NodeId),
+    MapArea(NodeId),
+}
+
+fn clear_active_pointer(page: &Rc<RefCell<PageState>>) -> Option<LinkPress> {
+    let (press, changed) = {
+        let mut state = page.borrow_mut();
+        let active = state.range_pointer.as_mut().and_then(|pointer| pointer.active_element.take());
+        (state.link_press.take(), active.is_some() && !state.loading_document)
+    };
+    if changed {
+        rerender_page(page);
+    }
+    press
+}
+
+fn activate_pointer_element(page: &Rc<RefCell<PageState>>, node: NodeId, link: Option<LinkPress>) {
+    {
+        let mut state = page.borrow_mut();
+        if state.loading_document {
+            return;
+        }
+        if let Some(pointer) = state.range_pointer.as_mut() {
+            pointer.active_element = Some(node);
+        }
+        state.link_press = link;
+    }
+    rerender_page(page);
+}
+
+fn pressed_anchor(doc: &Document, hit: NodeId) -> Option<NodeId> {
+    if !doc.dialog_allows_interaction(hit) || hit_control(doc, hit).is_some() {
+        return None;
+    }
+    let link = ancestor_element(doc, hit, "a")?;
+    doc.has_attribute(link, "href").then_some(link)
+}
+
+fn map_click_at(page: &Rc<RefCell<PageState>>, hit: NodeId, point: (f64, f64)) -> Option<page_runtime::MapClick> {
+    with_document(page, |doc| {
+        if !image_map::has_map(doc, hit) || !doc.dialog_allows_interaction(hit) {
+            return None;
+        }
+        let rect = with_image_box(page, doc, hit, image_rect)?;
+        let area = image_map::area_at(doc, hit, point, rect)?;
+        Some(page_runtime::MapClick { image: hit, area, point, rect })
+    }).flatten()
+}
+
+fn release_link(page: &Rc<RefCell<PageState>>, widget: &WebView, x: f64, y: f64, url_entry: &Entry, status: &Label) {
+    let Some(press) = clear_active_pointer(page) else { return };
+    let Some(hit) = page_hit(page, x, y) else { return };
+    match press {
+        LinkPress::Anchor(link) => {
+            if with_document(page, |doc| pressed_anchor(doc, hit)).flatten() != Some(link) {
+                return;
+            }
+            let pointer = page.borrow().pointer_sequence;
+            if !offer_to_page(page, Activation::Click { hit, x, y, pointer }) {
+                click_default(page, widget, hit, (x, y), pointer, url_entry, status);
+            }
+        }
+        LinkPress::MapArea(area) => {
+            if let Some(click) = map_click_at(page, hit, (x, y)).filter(|click| click.area == area) {
+                if !offer_to_page(page, Activation::MapClick(click)) {
+                    click_map_default(page, widget, click, url_entry, status);
+                }
+            }
+        }
+    }
+}
+
+fn page_hit(page: &Rc<RefCell<PageState>>, x: f64, y: f64) -> Option<NodeId> {
+    let state = page.borrow();
+    let tree = state.tree.lock().unwrap();
+    tree.as_ref().and_then(|tree| donnatella_layout::hit_test_visible_overflow(&tree.root, x, y))
+}
+
 fn handle_click(
     page: &Rc<RefCell<PageState>>,
     widget: &WebView,
@@ -7133,11 +7223,12 @@ fn handle_click(
 ) {
     #[cfg(feature = "media")]
     widget.clear_media_control();
+    clear_active_pointer(page);
     let pointer = {
         let mut state = page.borrow_mut();
         state.pointer_sequence += 1;
         let id = state.pointer_sequence;
-        state.range_pointer = Some(RangePointer { id, point: [x, y], pressed: true, drag: None, child: None });
+        state.range_pointer = Some(RangePointer { id, point: [x, y], pressed: true, drag: None, child: None, active_element: None });
         id
     };
     title_tooltip::dismiss_keyboard(page);
@@ -7180,12 +7271,7 @@ fn handle_click(
         }
         return;
     }
-    let hit = {
-        let state = page.borrow();
-        let guard = state.tree.lock().unwrap();
-        guard.as_ref().and_then(|tree| donnatella_layout::hit_test_visible_overflow(&tree.root, x, y))
-    };
-    let Some(hit) = hit else {
+    let Some(hit) = page_hit(page, x, y) else {
         set_frame_focus(page, widget, None);
         return;
     };
@@ -7211,22 +7297,27 @@ fn handle_click(
     if with_document(page, |doc| doc.dialog_allows_interaction(hit)).unwrap_or(false) {
         set_frame_focus(page, widget, None);
     }
-    let map_click = with_document(page, |doc| {
-        if !image_map::has_map(doc, hit) || !doc.dialog_allows_interaction(hit) {
-            return None;
-        }
-        let rect = with_image_box(page, doc, hit, image_rect)?;
-        let point = (x, y);
-        let area = image_map::area_at(doc, hit, point, rect)?;
-        Some(page_runtime::MapClick { image: hit, area, point, rect })
-    }).flatten();
-    if let Some(click) = map_click {
-        if !offer_to_page(page, Activation::MapClick(click)) {
-            click_map_default(page, widget, click, url_entry, status);
+    if let Some(click) = map_click_at(page, hit, (x, y)) {
+        let link = with_document(page, |doc| image_map::area_href(doc, click.image, click.area).is_some())
+            .unwrap_or(false);
+        if link && !page.borrow().loading_document {
+            activate_pointer_element(page, click.area, Some(LinkPress::MapArea(click.area)));
+        } else {
+            activate_pointer_element(page, click.area, None);
+            if !offer_to_page(page, Activation::MapClick(click)) {
+                click_map_default(page, widget, click, url_entry, status);
+            }
         }
         return;
     }
     let interactive = with_document(page, |doc| doc.dialog_allows_interaction(hit)).unwrap_or(false);
+    if interactive && !page.borrow().loading_document {
+        let link = with_document(page, |doc| pressed_anchor(doc, hit)).flatten();
+        activate_pointer_element(page, hit, link.map(LinkPress::Anchor));
+        if link.is_some() {
+            return;
+        }
+    }
     if !interactive || !offer_to_page(page, Activation::Click { hit, x, y, pointer }) {
         click_default(page, widget, hit, (x, y), pointer, url_entry, status);
     }

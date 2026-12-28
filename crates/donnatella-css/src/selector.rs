@@ -1003,7 +1003,7 @@ fn match_pseudo(doc: &Document, el: NodeId, pc: &PseudoClass, state: &PseudoStat
             .iter()
             .any(|s| match_from(doc, el, s, s.compounds.len() - 1, state, scope)),
         PseudoClass::Hover => state.hover,
-        PseudoClass::Active => state.active,
+        PseudoClass::Active => state.active || doc.is_pointer_active(el),
         PseudoClass::Focus => state.focus,
         PseudoClass::Target => doc.fragment_target() == Some(el),
         PseudoClass::Link => {

@@ -603,6 +603,7 @@ impl StyleEngine {
         let mut ruby_inline_flows = BTreeSet::new();
         let mut pseudo_out: BTreeMap<(NodeId, selector::PseudoElement), ComputedStyle> = BTreeMap::new();
         let state = PseudoState::default();
+        let body_link_colors = crate::presentational::BodyLinkColors::new(doc);
         let shadow_dom = doc.has_shadow_roots();
         let shadow_rules = if shadow_dom {
             self.shadow_rules(doc, &doc.shadow_including_elements())
@@ -795,6 +796,7 @@ impl StyleEngine {
                 ruby_inline_flows.insert(el);
             }
             apply_logical_box_properties(&mut cs, &matched, parent_style);
+            body_link_colors.resolve(&mut cs);
             self.resolve_viewport_lengths(&mut cs);
             // `rem` on the root element itself refers to the initial size.
             let root_px = font_size_px(doc.document_element().and_then(|root| out.get(&root)));
@@ -847,6 +849,7 @@ impl StyleEngine {
                                 | "font-style" | "font-weight" | "quotes" | "counter-reset" | "counter-increment" | "counter-set"
                         ) && !matches!(value.to_ascii_lowercase().as_str(), "inherit" | "unset")
                     });
+                    body_link_colors.resolve(&mut pcs);
                     self.resolve_viewport_lengths(&mut pcs);
                     pseudo_out.insert((el, pe), pcs);
                     continue;
@@ -856,6 +859,7 @@ impl StyleEngine {
                     resolve_variables(&mut pcs, None);
                     resolve_inherited_keywords(&mut pcs, None);
                     apply_logical_box_properties(&mut pcs, &ms, None);
+                    body_link_colors.resolve(&mut pcs);
                     self.resolve_viewport_lengths(&mut pcs);
                     compute_font_size(&mut pcs, None, root_px);
                     pseudo_out.insert((el, pe), pcs);
@@ -877,6 +881,7 @@ impl StyleEngine {
                     false,
                 );
                 apply_logical_box_properties(&mut pcs, &ms, element_style);
+                body_link_colors.resolve(&mut pcs);
                 self.resolve_viewport_lengths(&mut pcs);
                 compute_font_size(&mut pcs, element_style, root_px);
                 if let Some(el_cs) = element_style {

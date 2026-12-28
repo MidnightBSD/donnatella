@@ -153,7 +153,8 @@ small { font-size: smaller }
 big { font-size: larger }
 u, ins { text-decoration: underline }
 s, strike, del { text-decoration: line-through }
-a { color: blue }
+a:link, area:link { color: LinkText }
+a:link:active, area:link:active { color: ActiveText }
 "#;
 
 /// Compute styles with the UA sheet plus author CSS.

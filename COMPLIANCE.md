@@ -27,7 +27,7 @@ or test-run logs; git history and commit messages hold those.
 ### Document and DOM elements
 
 - `HTMLHtmlElement`/`HeadElement`/`BodyElement`, live `document.head`/`body`, checked document mutations with `DOMException`.
-- Legacy body `bgcolor`, `text`, `background`, `link` are presentation hints. **Visited/active link color hints are not applied.**
+- Legacy body `bgcolor`, `text` and `background` are presentation hints. The body’s `link`, `alink` and `vlink` define document-level CSS link system colors. A top-level link uses the active color while the pointer is held. History-based visited styling and active pointer styling inside child documents remain open.
 - `document.title`, `HTMLTitleElement.text` and `HTMLMetaElement` reflection; standalone SVG titles.
 - `base` `href`/`target` drive `baseURI`, links, images and navigation.
 - `q`/`blockquote` `cite`, `ins`/`del` `cite`/`dateTime`, `time`, `data`; anchor/area URL properties and `relList`; `map.areas`; `div align`, `pre width`.
