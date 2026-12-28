@@ -84,7 +84,8 @@ or test-run logs; git history and commit messages hold those.
 - Top-level same-document fragment changes from links, the address bar, and script dispatch `hashchange`. Browser history traversal dispatches `popstate` before `hashchange` when the fragment changes.
 - Top-level `pushState` and `replaceState` update the address and store structured state without a fetch or fragment event. `history.back()`, `forward()` and `go()` traverse the same history as the toolbar. Entries from the current document restore state without rebuilding the page. Traversal from another document can reload the backing resource of a rewritten URL and restore its state.
 - Top-level `location.reload()` and `history.go(0)` revalidate HTTP(S) GET documents and preserve the current history entry on a same-URL response.
-- Open: `javascript:` URLs, scripted targets in deeper nested contexts, arbitrary history scroll restoration, a back-forward cache for full document state, scripted reload of POST or non-network documents, and blob URLs. Tabs opened from a sandbox require `allow-popups-to-escape-sandbox`.
+- Tab history entries restore horizontal and vertical viewport offsets on traversal and reload. `history.scrollRestoration` selects automatic or manual restoration per tab entry. Scripted scrolling during the destination render takes precedence.
+- Open: `javascript:` URLs, scripted targets in deeper nested contexts, restoration of in-page scroll regions, a back-forward cache for full document state, scripted reload of POST or non-network documents, and blob URLs. Tabs opened from a sandbox require `allow-popups-to-escape-sandbox`.
 
 ### Images
 

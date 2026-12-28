@@ -1,6 +1,6 @@
 //! Session history entries for the top-level browsing context.
 
-use donnatella_js::{HistoryEdit, HistoryPosition, HistoryState};
+use donnatella_js::{HistoryEdit, HistoryPosition, HistoryScrollRestoration, HistoryState};
 
 use crate::{HistoryAction, fragment};
 
@@ -11,6 +11,8 @@ struct Entry {
     document: u64,
     state: Option<HistoryState>,
     network_get: bool,
+    viewport_offset: Option<[f64; 2]>,
+    scroll_restoration: HistoryScrollRestoration,
 }
 
 #[derive(Default)]
@@ -58,6 +60,37 @@ impl TabHistory {
             .is_some_and(|entry| entry.network_get)
     }
 
+    pub(crate) fn scroll_restoration(&self) -> HistoryScrollRestoration {
+        self.entries
+            .get(self.index)
+            .map_or(HistoryScrollRestoration::Auto, |entry| {
+                entry.scroll_restoration
+            })
+    }
+
+    pub(crate) fn update_scroll_restoration(
+        &mut self,
+        index: usize,
+        mode: HistoryScrollRestoration,
+    ) {
+        if let Some(entry) = self.entries.get_mut(index) {
+            entry.scroll_restoration = mode;
+        }
+    }
+
+    pub(crate) fn save_viewport(&mut self, offset: [f64; 2]) {
+        if let Some(entry) = self.entries.get_mut(self.index) {
+            entry.viewport_offset = Some(offset);
+        }
+    }
+
+    pub(crate) fn restored_viewport(&self) -> Option<[f64; 2]> {
+        let entry = self.entries.get(self.index)?;
+        (entry.scroll_restoration == HistoryScrollRestoration::Auto)
+            .then_some(entry.viewport_offset)
+            .flatten()
+    }
+
     fn push(&mut self, entry: Entry) {
         self.entries.truncate(self.index + 1);
         self.entries.push(entry);
@@ -77,6 +110,8 @@ impl TabHistory {
             document,
             state: None,
             network_get,
+            viewport_offset: None,
+            scroll_restoration: HistoryScrollRestoration::Auto,
         };
         if self.entries.is_empty() {
             self.push(entry);
@@ -117,6 +152,7 @@ impl TabHistory {
                 let next = Entry {
                     url: url.to_owned(),
                     state: None,
+                    viewport_offset: None,
                     ..previous.clone()
                 };
                 if matches!(action, HistoryAction::Replace) {
@@ -131,10 +167,14 @@ impl TabHistory {
     }
 
     pub(crate) fn edit(&mut self, edit: HistoryEdit) {
+        self.save_viewport(edit.viewport_offset);
         let previous = &self.entries[self.index];
         let next = Entry {
             url: edit.url,
             state: Some(edit.state),
+            scroll_restoration: edit
+                .scroll_restoration
+                .unwrap_or(previous.scroll_restoration),
             ..previous.clone()
         };
         if edit.replace {
@@ -229,6 +269,69 @@ mod tests {
         }
         assert_eq!(history.position().length, 3);
         assert_eq!(history.destination(1), None);
+    }
+
+    #[test]
+    fn scroll_mode_and_viewport_are_stored_per_entry() {
+        use HistoryScrollRestoration::{Auto, Manual};
+
+        let resource = "https://example.test/page";
+        let mut history = TabHistory::default();
+        history.loaded(resource.into(), HistoryAction::Push, 1, true);
+        let mut engine = engine(resource);
+        engine
+            .set_child_history_position(&history.position(), false)
+            .unwrap();
+        engine.set_tab_history_scroll_restoration(history.scroll_restoration());
+        engine.sync_viewport_scroll([140.0, 320.0], None);
+        engine
+            .eval(
+                r##"
+            history.scrollRestoration = "manual";
+            history.pushState(null, "", "#first");
+            history.scrollRestoration = "auto";
+            history.pushState(null, "", "#second");
+        "##,
+            )
+            .unwrap();
+        for edit in engine.take_history_edits() {
+            history.edit(edit);
+        }
+        for (index, mode) in engine.take_history_scroll_updates() {
+            history.update_scroll_restoration(index, mode);
+        }
+        history.save_viewport([190.0, 920.0]);
+        assert_eq!(history.scroll_restoration(), Auto);
+        assert_eq!(history.restored_viewport(), Some([190.0, 920.0]));
+        history
+            .fragment(resource, HistoryAction::Traverse(0))
+            .unwrap();
+        assert_eq!(history.scroll_restoration(), Manual);
+        assert_eq!(history.restored_viewport(), None);
+        history.update_scroll_restoration(0, Auto);
+        assert_eq!(history.restored_viewport(), Some([140.0, 320.0]));
+        history
+            .fragment(
+                "https://example.test/page#first",
+                HistoryAction::Traverse(1),
+            )
+            .unwrap();
+        assert_eq!(history.scroll_restoration(), Auto);
+        history
+            .fragment(
+                "https://example.test/page#second",
+                HistoryAction::Traverse(2),
+            )
+            .unwrap();
+        history.loaded(
+            "https://example.test/other".into(),
+            HistoryAction::Push,
+            2,
+            true,
+        );
+        assert_eq!(history.restored_viewport(), None);
+        history.loaded(resource.into(), HistoryAction::Traverse(2), 3, true);
+        assert_eq!(history.restored_viewport(), Some([190.0, 920.0]));
     }
 
     #[test]

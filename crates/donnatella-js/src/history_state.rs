@@ -37,12 +37,20 @@ struct Graph {
 #[derive(Clone, Debug, PartialEq)]
 pub struct HistoryState(Arc<Graph>);
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HistoryScrollRestoration {
+    #[default]
+    Auto,
+    Manual,
+}
+
 #[derive(Clone, Debug)]
 pub struct HistoryEdit {
     pub url: String,
     pub state: HistoryState,
     pub replace: bool,
     pub viewport_offset: [f64; 2],
+    pub scroll_restoration: Option<HistoryScrollRestoration>,
 }
 
 #[derive(Clone, Default)]

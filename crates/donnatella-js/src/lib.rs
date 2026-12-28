@@ -68,7 +68,7 @@ use donnatella_dom::{Document, NodeId, DOCUMENT_NODE};
 pub use events::UiEvent;
 pub use bindings::media_playback::{MediaCommand, MediaPosition, MediaSeek};
 pub use host::{DomHost, ImageRequest, Loader, ValidationStamp};
-pub use history_state::{HistoryEdit, HistoryPosition, HistoryState};
+pub use history_state::{HistoryEdit, HistoryPosition, HistoryScrollRestoration, HistoryState};
 pub use xhr::{network_requester, Requester, ScriptRequest, ScriptResponse};
 
 /// Report an uncaught error to the console, appending the JS stack trace
@@ -1170,6 +1170,15 @@ impl JsEngine {
     pub fn take_history_edits(&self) -> Vec<HistoryEdit> {
         std::mem::take(&mut *self.host.history_edits.borrow_mut())
     }
+
+    pub fn set_tab_history_scroll_restoration(&self, mode: HistoryScrollRestoration) {
+        self.host.history_scroll_restoration.set(Some(mode));
+    }
+
+    pub fn take_history_scroll_updates(&self) -> Vec<(usize, HistoryScrollRestoration)> {
+        std::mem::take(&mut *self.host.history_scroll_updates.borrow_mut())
+    }
+
 
     /// A location navigation for callers that do not expose child history.
     pub fn take_navigation(&self) -> Option<String> {

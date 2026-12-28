@@ -250,6 +250,10 @@ pub struct DomHost {
     pub(crate) child_history_state: GcRefCell<JsValue>,
     #[unsafe_ignore_trace]
     pub(crate) history_edits: RefCell<Vec<crate::HistoryEdit>>,
+    #[unsafe_ignore_trace]
+    pub(crate) history_scroll_restoration: Cell<Option<crate::HistoryScrollRestoration>>,
+    #[unsafe_ignore_trace]
+    pub(crate) history_scroll_updates: RefCell<Vec<(usize, crate::HistoryScrollRestoration)>>,
     /// The JS `document` object, stored during `bindings::install` so element
     /// `ownerDocument` and `defaultView` can reference it.
     pub document_obj: GcRefCell<Option<JsObject>>,
@@ -451,6 +455,8 @@ impl DomHost {
             opaque_child_history: Cell::new(false),
             child_history_state: GcRefCell::new(JsValue::null()),
             history_edits: RefCell::new(Vec::new()),
+            history_scroll_restoration: Cell::new(None),
+            history_scroll_updates: RefCell::new(Vec::new()),
             document_obj: GcRefCell::new(None),
             current_script: RefCell::default(),
             requester: RefCell::new(None),

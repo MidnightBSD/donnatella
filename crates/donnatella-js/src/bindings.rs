@@ -3131,6 +3131,16 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
     );
     history.define_property_or_throw(js_string!("state"),
         PropertyDescriptor::builder().get(nf(state, ctx)).enumerable(true).configurable(true).build(), ctx)?;
+    let restoration = NativeFunction::from_copy_closure_with_captures(
+        |_, _, cap: &Cap, _| Ok(match cap.host.history_scroll_restoration.get() {
+            Some(crate::HistoryScrollRestoration::Auto) => js_string!("auto").into(),
+            Some(crate::HistoryScrollRestoration::Manual) => js_string!("manual").into(),
+            None => JsValue::undefined(),
+        }), cap.clone(),
+    );
+    let set_restoration = NativeFunction::from_copy_closure_with_captures(history_set_scroll_restoration, cap.clone());
+    history.define_property_or_throw(js_string!("scrollRestoration"), PropertyDescriptor::builder()
+        .get(nf(restoration, ctx)).set(nf(set_restoration, ctx)).enumerable(true).configurable(true).build(), ctx)?;
     for (name, function) in [
         ("back", NativeFunction::from_copy_closure_with_captures(|_, _, cap: &Cap, ctx| history_traverse(cap, -1, ctx), cap.clone())),
         ("forward", NativeFunction::from_copy_closure_with_captures(|_, _, cap: &Cap, ctx| history_traverse(cap, 1, ctx), cap.clone())),
@@ -3834,6 +3844,21 @@ fn history_traverse(cap: &Cap, delta: i32, ctx: &mut Context) -> JsResult2<JsVal
     Ok(JsValue::undefined())
 }
 
+fn history_set_scroll_restoration(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    if cap.host.history_scroll_restoration.get().is_none() {
+        return Ok(JsValue::undefined());
+    }
+    let mode = match arg_string(args, 0, ctx)?.as_str() {
+        "auto" => crate::HistoryScrollRestoration::Auto,
+        "manual" => crate::HistoryScrollRestoration::Manual,
+        _ => return Err(JsNativeError::typ().with_message("Invalid history scroll restoration mode").into()),
+    };
+    allow_location_navigation(&cap.host, ctx)?;
+    cap.host.history_scroll_restoration.set(Some(mode));
+    cap.host.history_scroll_updates.borrow_mut().push((cap.host.child_history_index.get(), mode));
+    Ok(JsValue::undefined())
+}
+
 fn history_push_state(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     history_edit(args, cap, ctx, false)
 }
@@ -3893,7 +3918,9 @@ fn history_edit(args: &[JsValue], cap: &Cap, ctx: &mut Context, replace: bool) -
     }
     *cap.host.child_history_state.borrow_mut() = cloned;
     let viewport_offset = cap.host.scroll_position(DOCUMENT_NODE);
-    cap.host.history_edits.borrow_mut().push(crate::HistoryEdit { url, state, replace, viewport_offset });
+    cap.host.history_edits.borrow_mut().push(crate::HistoryEdit {
+        url, state, replace, viewport_offset, scroll_restoration: cap.host.history_scroll_restoration.get(),
+    });
     Ok(JsValue::undefined())
 }
 

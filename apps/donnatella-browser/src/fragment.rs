@@ -38,6 +38,7 @@ pub(crate) fn commit_tab_fragment(
     previous_url: &str,
     url: &str,
     traversal: bool,
+    restored_viewport: Option<[f64; 2]>,
 ) -> Option<NodeId> {
     let declaration = {
         let mut doc = engine.host.doc.borrow_mut();
@@ -52,6 +53,9 @@ pub(crate) fn commit_tab_fragment(
     };
     if traversal {
         let _ = engine.dispatch_popstate();
+    }
+    if let Some(offset) = restored_viewport {
+        engine.sync_viewport_scroll(offset, None);
     }
     if fragment_changed(previous_url, url) {
         let _ = engine.dispatch_hashchange(previous_url, url);
@@ -130,9 +134,9 @@ mod tests {
                     e.target === window, !!document.querySelector(":target")].join("|"));
             };
         "#).unwrap();
-        commit_tab_fragment(&mut engine, base, &target, false);
-        commit_tab_fragment(&mut engine, &target, &target, false);
-        commit_tab_fragment(&mut engine, &target, base, true);
+        commit_tab_fragment(&mut engine, base, &target, false, None);
+        commit_tab_fragment(&mut engine, &target, &target, false, None);
+        commit_tab_fragment(&mut engine, &target, base, true, None);
         engine.eval(r#"document.body.setAttribute("data-events", events.join(";"))"#).unwrap();
         let doc = engine.host.doc.borrow();
         let actual = doc.get_attribute(doc.body().unwrap(), "data-events").unwrap();

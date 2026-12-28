@@ -83,19 +83,33 @@ enum HistoryAction {
     Reload,
 }
 
-pub(crate) struct FragmentScroll {
-    url: String,
+enum NavigationScrollTarget {
+    Fragment { url: String, reset_if_missing: bool },
+    Viewport([f64; 2]),
+}
+
+pub(crate) struct NavigationScroll {
+    target: NavigationScrollTarget,
     revision: u64,
-    reset_if_missing: bool,
+}
+
+fn queue_navigation_scroll(page: &mut PageState, target: NavigationScrollTarget) {
+    page.navigation_scroll_revision += 1;
+    page.navigation_scroll_waiting = true;
+    page.pending_navigation_scroll = Some(NavigationScroll { target, revision: page.navigation_scroll_revision });
 }
 
 fn queue_fragment_scroll(page: &mut PageState, url: &str, reset_if_missing: bool) {
-    page.fragment_scroll_revision += 1;
-    let reset_if_missing = reset_if_missing
-        || page.pending_fragment_scroll.as_ref().is_some_and(|previous| previous.reset_if_missing);
-    page.pending_fragment_scroll = Some(FragmentScroll {
-        url: url.to_owned(), revision: page.fragment_scroll_revision, reset_if_missing,
+    let reset_if_missing = reset_if_missing || page.pending_navigation_scroll.as_ref().is_some_and(|previous| {
+        matches!(previous.target, NavigationScrollTarget::Fragment { reset_if_missing: true, .. })
     });
+    queue_navigation_scroll(page, NavigationScrollTarget::Fragment { url: url.to_owned(), reset_if_missing });
+}
+
+fn cancel_navigation_scroll(page: &mut PageState) {
+    page.navigation_scroll_revision += 1;
+    page.navigation_scroll_waiting = false;
+    page.pending_navigation_scroll = None;
 }
 
 enum InboxMsg {
@@ -167,7 +181,12 @@ enum InboxMsg {
     },
     /// A script navigated via `location.href` / `location.assign`.
     Navigate { tab_id: usize, navigation: u64, url: String, replace: bool },
-    TabHistoryEdits { tab_id: usize, navigation: u64, edits: Vec<donnatella_js::HistoryEdit> },
+    TabHistoryEdits {
+        tab_id: usize,
+        navigation: u64,
+        edits: Vec<donnatella_js::HistoryEdit>,
+        scroll_updates: Vec<(usize, donnatella_js::HistoryScrollRestoration)>,
+    },
     TabHistoryNavigation { tab_id: usize, navigation: u64, delta: i32 },
     Refresh { tab_id: usize, navigation: u64, url: String },
     FragmentNavigation { tab_id: usize, navigation: u64, url: String, history: HistoryAction },
@@ -803,7 +822,13 @@ fn build_ui(app: &Application) {
                                 p.referrer_policy = referrer_policy;
                                 p.style_sets = Default::default();
                                 p.loading_document = false;
-                                queue_fragment_scroll(&mut p, &url, true);
+                                if let Some(offset) = p.history.restored_viewport()
+                                    .filter(|_| matches!(history, HistoryAction::Traverse(_) | HistoryAction::Reload))
+                                {
+                                    queue_navigation_scroll(&mut p, NavigationScrollTarget::Viewport(offset));
+                                } else {
+                                    queue_fragment_scroll(&mut p, &url, true);
+                                }
                                 // new page: nothing shared with the previous one, so its
                                 // thread cannot write into this one's document or caches
                                 p.css_cache = Default::default();
@@ -864,20 +889,23 @@ fn build_ui(app: &Application) {
                             }
                         }
                     }
-                    InboxMsg::TabHistoryEdits { tab_id, navigation, edits } => {
+                    InboxMsg::TabHistoryEdits { tab_id, navigation, edits, scroll_updates } => {
                         let tab = tabs.borrow().iter().find(|tab| {
                             tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
                         }).cloned();
                         let Some(tab) = tab else { continue };
-                        let Some(url) = edits.last().map(|edit| edit.url.clone()) else { continue };
+                        let url = edits.last().map(|edit| edit.url.clone());
                         {
                             let mut page = tab.page.borrow_mut();
                             for edit in edits { page.history.edit(edit); }
-                            page.url = url.clone();
+                            for (index, mode) in scroll_updates { page.history.update_scroll_restoration(index, mode); }
+                            if let Some(url) = &url { page.url = url.clone(); }
                         }
-                        with_document(&tab.page, |doc| doc.url = Some(url.clone()));
-                        if current_tab(&tabs, &notebook).is_some_and(|current| current.id == tab_id) {
-                            url_entry.set_text(&url);
+                        if let Some(url) = url {
+                            with_document(&tab.page, |doc| doc.url = Some(url.clone()));
+                            if current_tab(&tabs, &notebook).is_some_and(|current| current.id == tab_id) {
+                                url_entry.set_text(&url);
+                            }
                         }
                     }
                     InboxMsg::TabHistoryNavigation { tab_id, navigation, delta } => {
@@ -913,19 +941,27 @@ fn build_ui(app: &Application) {
                         }).cloned();
                         let Some(tab) = tab else { continue };
                         let traversal = matches!(history, HistoryAction::Traverse(_));
-                        let (previous_url, position) = {
+                        let (previous_url, position, restoration, offset) = {
                             let mut page = tab.page.borrow_mut();
                             let previous_url = std::mem::replace(&mut page.url, url.clone());
                             let position = page.history.fragment(&url, history);
-                            if !traversal || fragment::fragment_changed(&previous_url, &url) {
+                            let restoration = page.history.scroll_restoration();
+                            let offset = if traversal { page.history.restored_viewport() } else { None };
+                            if let Some(offset) = offset {
+                                queue_navigation_scroll(&mut page, NavigationScrollTarget::Viewport(offset));
+                            } else if !traversal || (restoration == donnatella_js::HistoryScrollRestoration::Auto
+                                && fragment::fragment_changed(&previous_url, &url))
+                            {
                                 queue_fragment_scroll(&mut page, &url, false);
+                            } else if traversal {
+                                cancel_navigation_scroll(&mut page);
                             }
-                            (previous_url, position)
+                            (previous_url, position, restoration, offset)
                         };
                         with_document(&tab.page, |doc| doc.set_url(Some(url.clone())));
                         if let Some(live) = &tab.page.borrow().live {
                             let _ = live.sender.send(PageCmd::FragmentUrl {
-                                previous_url, url: url.clone(), traversal, position,
+                                previous_url, url: url.clone(), traversal, position, restoration, offset,
                             });
                         }
                         if current_tab(&tabs, &notebook).is_some_and(|current| current.id == tab_id) {
@@ -1291,14 +1327,13 @@ fn build_ui(app: &Application) {
                             let mut page = tab.page.borrow_mut();
                             // Start at the top now, so that the full render keeps
                             // the user's place. A fragment needs its final layout.
-                            if page.pending_fragment_scroll.as_ref().is_some_and(|scroll| scroll.url.contains('#')) {
-                                None
-                            } else {
-                                page.pending_fragment_scroll.take()
-                            }
+                            let starts_at_top = page.pending_navigation_scroll.as_ref().is_some_and(|scroll| {
+                                matches!(&scroll.target, NavigationScrollTarget::Fragment { url, .. } if !url.contains('#'))
+                            });
+                            if starts_at_top { page.pending_navigation_scroll.take() } else { None }
                         };
                         if let Some(scroll) = pending {
-                            scroll_to_fragment(&tab, paint.height, scroll);
+                            present_navigation_scroll(&tab, [paint.width, paint.height], scroll);
                         }
                         if !paint.title.is_empty() {
                             tab.tab_title.set_text(&paint.title);
@@ -1362,7 +1397,7 @@ fn build_ui(app: &Application) {
                             });
                             let pending_scroll = {
                                 let mut page = tab.page.borrow_mut();
-                                std::mem::take(&mut page.pending_fragment_scroll)
+                                std::mem::take(&mut page.pending_navigation_scroll)
                             };
                             {
                                 let mut page = tab.page.borrow_mut();
@@ -1374,9 +1409,10 @@ fn build_ui(app: &Application) {
                                 page.scrollports = scrollports;
                             }
                             if let Some(scroll) = viewport_scroll {
+                                cancel_navigation_scroll(&mut tab.page.borrow_mut());
                                 present_viewport_scroll(&tab, seq, [width, height], scroll);
                             } else if let Some(scroll) = pending_scroll {
-                                scroll_to_fragment(&tab, height, scroll);
+                                present_navigation_scroll(&tab, [width, height], scroll);
                             } else if let Some(scrolled) = tab.webview.ancestor(ScrolledWindow::static_type())
                                 .and_then(|ancestor| ancestor.downcast::<ScrolledWindow>().ok())
                             {
@@ -1499,8 +1535,10 @@ fn make_tab(
         history: Default::default(),
         loading_document: false,
         download_pending: false,
-        pending_fragment_scroll: None,
-        fragment_scroll_revision: 0,
+        pending_navigation_scroll: None,
+        navigation_scroll_revision: 0,
+        navigation_scroll_waiting: false,
+        viewport: scrolled.downgrade(),
         html: String::new(),
         character_encoding: "UTF-8",
         content_type: String::new(),
@@ -1742,6 +1780,14 @@ fn load_request_with_history(
     status: &Label,
 ) {
     let url = request.url();
+    {
+        let mut page = page.borrow_mut();
+        if !page.loading_document && !page.navigation_scroll_waiting {
+            if let Some(viewport) = page.viewport.upgrade() {
+                page.history.save_viewport([viewport.hadjustment().value(), viewport.vadjustment().value()]);
+            }
+        }
+    }
     let same_document = {
         let p = page.borrow();
         !p.loading_document && p.live.is_some() && matches!(request, Submission::Get { .. })
@@ -1846,48 +1892,59 @@ fn traverse_history(tab: &Tab, delta: isize, entry: &Entry, status: &Label) {
     }
 }
 
-fn scroll_to_fragment(tab: &Tab, height: i32, scroll: FragmentScroll) {
-    let Some(scrolled) = tab.webview.ancestor(ScrolledWindow::static_type())
-        .and_then(|ancestor| ancestor.downcast::<ScrolledWindow>().ok()) else { return };
+fn present_navigation_scroll(tab: &Tab, size: [i32; 2], scroll: NavigationScroll) {
+    let Some(viewport) = tab.page.borrow().viewport.upgrade() else { return };
     let seq = tab.page.borrow().navigation_seq;
-    let FragmentScroll { url, revision, reset_if_missing } = scroll;
-    let y = if let Some((_, fragment)) = url.split_once('#') {
-        with_document(&tab.page, |doc| {
-            let page = tab.page.borrow();
-            let tree = page.tree.lock().unwrap();
-            fragment::scroll_y(doc, &tree.as_ref()?.root, fragment)
-        }).flatten()
-    } else {
-        Some(0.0)
-    };
-    let Some(y) = y.or_else(|| reset_if_missing.then_some(0.0)) else { return };
-    let adjustment = scrolled.vadjustment();
-    let set_position = move || {
-        adjustment.set_value(y.clamp(adjustment.lower(), (adjustment.upper() - adjustment.page_size()).max(adjustment.lower())));
+    let NavigationScroll { target, revision } = scroll;
+    let offset = match target {
+        NavigationScrollTarget::Viewport(offset) => offset.map(Some),
+        NavigationScrollTarget::Fragment { url, reset_if_missing } => {
+            let y = if let Some((_, fragment)) = url.split_once('#') {
+                with_document(&tab.page, |doc| {
+                    let page = tab.page.borrow();
+                    let tree = page.tree.lock().unwrap();
+                    fragment::scroll_y(doc, &tree.as_ref()?.root, fragment)
+                }).flatten()
+            } else {
+                Some(0.0)
+            };
+            let Some(y) = y.or_else(|| reset_if_missing.then_some(0.0)) else {
+                tab.page.borrow_mut().navigation_scroll_waiting = false;
+                return;
+            };
+            [reset_if_missing.then_some(0.0), Some(y)]
+        }
     };
     let page = Rc::downgrade(&tab.page);
-    let adjustment = scrolled.vadjustment();
-    let viewport = scrolled.downgrade();
+    let viewport = viewport.downgrade();
     let mut remaining = 8;
-    // The GtkViewport updates its adjustment after the new texture is laid out.
-    glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
-        let Some(page) = page.upgrade() else { return glib::ControlFlow::Break };
+    // GtkViewport updates its adjustment after the new texture is laid out.
+    glib::timeout_add_local(Duration::from_millis(16), move || {
+        let (Some(page), Some(viewport)) = (page.upgrade(), viewport.upgrade()) else {
+            return glib::ControlFlow::Break;
+        };
         {
             let state = page.borrow();
-            if state.navigation_seq != seq || state.fragment_scroll_revision != revision {
+            if state.navigation_seq != seq || state.navigation_scroll_revision != revision {
                 return glib::ControlFlow::Break;
             }
         }
+        let adjustments = [viewport.hadjustment(), viewport.vadjustment()];
         remaining -= 1;
-        if adjustment.upper() >= f64::from(height) || remaining == 0 {
-            set_position();
-            if let Some(viewport) = viewport.upgrade() {
-                resume_lazy_images(&page, &viewport);
-            }
-            glib::ControlFlow::Break
-        } else {
-            glib::ControlFlow::Continue
+        if remaining > 0 && (0..2).any(|axis| offset[axis].is_some()
+            && adjustments[axis].upper() < f64::from(size[axis]))
+        {
+            return glib::ControlFlow::Continue;
         }
+        for (adjustment, offset) in adjustments.iter().zip(offset) {
+            if let Some(offset) = offset {
+                adjustment.set_value(offset.clamp(adjustment.lower(),
+                    (adjustment.upper() - adjustment.page_size()).max(adjustment.lower())));
+            }
+        }
+        page.borrow_mut().navigation_scroll_waiting = false;
+        resume_lazy_images(&page, &viewport);
+        glib::ControlFlow::Break
     });
 }
 
@@ -1932,8 +1989,9 @@ fn report(engine: &mut donnatella_js::JsEngine, tab_id: usize, navigation: u64) 
         devtools::console_inbox().lock().unwrap().push(m);
     }
     let edits = engine.take_history_edits();
-    if !edits.is_empty() {
-        inbox().lock().unwrap().push(InboxMsg::TabHistoryEdits { tab_id, navigation, edits });
+    let scroll_updates = engine.take_history_scroll_updates();
+    if !edits.is_empty() || !scroll_updates.is_empty() {
+        inbox().lock().unwrap().push(InboxMsg::TabHistoryEdits { tab_id, navigation, edits, scroll_updates });
     }
     use donnatella_js::NavigationRequest;
     let message = match engine.take_navigation_request() {
@@ -2137,7 +2195,14 @@ enum PageCmd {
     MediaResult(media::MediaResult),
     #[cfg(feature = "media")]
     SeekMediaControl(media::ControlSeek),
-    FragmentUrl { previous_url: String, url: String, traversal: bool, position: Option<donnatella_js::HistoryPosition> },
+    FragmentUrl {
+        previous_url: String,
+        url: String,
+        traversal: bool,
+        position: Option<donnatella_js::HistoryPosition>,
+        restoration: donnatella_js::HistoryScrollRestoration,
+        offset: Option<[f64; 2]>,
+    },
     ChildFragmentUrl(NodeId, Arc<()>, child_history::Commit),
     ChildReloaded(Box<ChildReload>),
     NestedPostLoaded {
@@ -2231,13 +2296,13 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
     }
     let (sender, receiver) = channel();
     let (url, html, ctype, resource_is_xhtml, character_encoding, refresh_header, default_style,
-        referrer_policy, navigation, history_position) = {
+        referrer_policy, navigation, history_position, restoration) = {
         let mut p = page.borrow_mut();
         let navigation = p.navigation_seq;
         p.live = Some(LivePage { navigation, sender });
         let resource_is_xhtml = p.history.current_resource_url().unwrap_or(&p.url).ends_with(".xhtml");
         (p.url.clone(), p.html.clone(), p.content_type.clone(), resource_is_xhtml, p.character_encoding,
-            p.refresh_header.clone(), p.default_style.clone(), p.referrer_policy.clone(), navigation, p.history.position())
+            p.refresh_header.clone(), p.default_style.clone(), p.referrer_policy.clone(), navigation, p.history.position(), p.history.scroll_restoration())
     };
     // clone the shared caches out so the worker only moves Send types (Arc)
     let css_cache = page.borrow().css_cache.clone();
@@ -2418,6 +2483,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             }
         };
         let _ = engine.set_child_history_position(&history_position, false);
+        engine.set_tab_history_scroll_restoration(restoration);
         eprintln!("[donnatella] render tab={} phase=js", tab_id);
         engine.set_stylesheet_resource_loader(Rc::new(move |url| {
             let early = early_sheets.borrow_mut().remove(url);
@@ -2522,11 +2588,12 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         Ok(PageCmd::SelectStylesheetSet(title)) => {
                             dirty = engine.select_stylesheet_set(title);
                         }
-                        Ok(PageCmd::FragmentUrl { previous_url, url, traversal, position }) => {
+                        Ok(PageCmd::FragmentUrl { previous_url, url, traversal, position, restoration, offset }) => {
                             if let Some(position) = position {
                                 let _ = engine.set_child_history_position(&position, false);
+                                engine.set_tab_history_scroll_restoration(restoration);
                             }
-                            fragment::commit_tab_fragment(&mut engine, &previous_url, &url, traversal);
+                            fragment::commit_tab_fragment(&mut engine, &previous_url, &url, traversal, offset);
                         }
                         Ok(PageCmd::ChildFragmentUrl(node, token, change)) => {
                             dirty = commit_child_fragment(tab_id, navigation, &mut engine, &frame_state, &mut children,
@@ -2685,11 +2752,12 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         repaint |= engine.take_dirty();
                         continue;
                     }
-                    Ok(PageCmd::FragmentUrl { previous_url, url, traversal, position }) => {
+                    Ok(PageCmd::FragmentUrl { previous_url, url, traversal, position, restoration, offset }) => {
                         if let Some(position) = position {
                             let _ = engine.set_child_history_position(&position, false);
+                            engine.set_tab_history_scroll_restoration(restoration);
                         }
-                        if let Some(node) = fragment::commit_tab_fragment(&mut engine, &previous_url, &url, traversal) {
+                        if let Some(node) = fragment::commit_tab_fragment(&mut engine, &previous_url, &url, traversal, offset) {
                             let doc = engine.host.doc.borrow();
                             let epoch = iframe_state.lock().unwrap().restart_inline_object(&doc, node);
                             object_cache.restart(node, epoch);
