@@ -7,8 +7,11 @@
 //! - [`post_with`] submits a request body over HTTP/1.x
 //! - redirects (301/302/303/307/308) are followed up to `max_redirects`
 
+mod cache;
 mod cancellation;
 mod cors;
+mod pool;
+pub use cache::HttpCache;
 pub use cancellation::RequestCancellation;
 pub use cors::{CorsMode, fetch_cors_with};
 
@@ -80,6 +83,11 @@ pub struct Client {
     /// `Accept-Language` header value. Sites negotiate localized content
     /// on it, so a browser-like default is sent.
     pub accept_language: String,
+    /// Where to keep responses to GET requests, if anywhere.
+    pub cache: Option<Arc<HttpCache>>,
+    /// Check with the server before using anything from the cache, as for a
+    /// page the user reloads.
+    pub revalidate: bool,
 }
 
 impl Default for Client {
@@ -98,6 +106,8 @@ impl Default for Client {
             cancellation: None,
             accept: None,
             accept_language: "en-US,en;q=0.9".to_string(),
+            cache: None,
+            revalidate: false,
         }
     }
 }
@@ -240,7 +250,13 @@ pub fn request_same_origin(
             req.header(name, value);
         }
         let authority = current.authority();
-        let response = if current.scheme() == "https" {
+        let repeatable = matches!(method.as_str(), "GET" | "HEAD");
+        if let Some(cache) = client.cache.as_ref().filter(|_| !repeatable) {
+            cache.invalidate(&current);
+        }
+        let response = if repeatable && may_pool(client) {
+            pool::send_http1(client, &current, &req, || connect_http1(&current, client))?
+        } else if current.scheme() == "https" {
             let stream = tls_connect(&current, client, &[b"http/1.1"])?;
             http1::send_with_body(stream, &req, &authority, body, client.max_response_bytes)?
         } else {
@@ -490,12 +506,13 @@ fn connect_tcp(url: &Url, timeout: Option<Duration>) -> Result<TcpStream> {
     Err(Error::Io(last_err.unwrap()))
 }
 
+/// Session tickets live in the config, so sharing one per ALPN list is what
+/// allows later connections to a host to resume.
+static TLS_CONFIGS: Mutex<Vec<(Vec<Vec<u8>>, Arc<rustls::ClientConfig>)>> = Mutex::new(Vec::new());
+
 #[allow(deprecated)] // ring provider is deprecated upstream (no PQ), still fine for us
 fn tls_config(alpn: &[&[u8]]) -> Result<Arc<rustls::ClientConfig>> {
-    // Session tickets live in the config, so sharing one per ALPN list is
-    // what allows later connections to a host to resume.
-    static CONFIGS: Mutex<Vec<(Vec<Vec<u8>>, Arc<rustls::ClientConfig>)>> = Mutex::new(Vec::new());
-    let mut configs = CONFIGS.lock().unwrap();
+    let mut configs = TLS_CONFIGS.lock().unwrap();
     if let Some((_, cfg)) = configs.iter().find(|(protocols, _)| protocols == alpn) {
         return Ok(cfg.clone());
     }
@@ -535,15 +552,111 @@ fn tls_connect(
     Ok(tls_stream)
 }
 
+/// GET one hop, from the cache if the client has one.
 fn fetch_http(client: &Client, url: &Url) -> Result<FetchResponse> {
-    let authority = url.authority();
-    let target = url.request_target();
-
-    let version = client.forced_version.unwrap_or(Version::Http11);
     let cookie = client
         .cookies
         .as_ref()
         .and_then(|store| store.cookie_header(&url.to_string()));
+    let Some(cache) = client.cache.as_ref().filter(|_| client.forced_version.is_none()) else {
+        return fetch_network(client, url, cookie.as_deref(), &[]);
+    };
+    let request_header = |name: &str| match name {
+        "accept" => Some(client.accept.clone().unwrap_or_else(|| "*/*".into())),
+        "accept-encoding" => Some(ACCEPT_ENCODING.into()),
+        "accept-language" => Some(client.accept_language.clone()),
+        "cookie" => cookie.clone(),
+        "origin" => client.origin.clone(),
+        "referer" => referer_for(client, url),
+        "user-agent" => Some(client.user_agent.clone()),
+        _ => None,
+    };
+    let key = cache::Key::new(url, client.origin.as_deref(), client.cookies.is_some());
+    let stored = cache.load(&key).filter(|entry| entry.matches(&request_header));
+    let response = match stored {
+        Some(entry) if entry.is_fresh() && !client.revalidate => entry.into_response(url.clone()),
+        stored => {
+            let requested = cache::now();
+            let conditions = stored.as_ref().map(|entry| entry.validators()).unwrap_or_default();
+            let mut response = fetch_network(client, url, cookie.as_deref(), &conditions)?;
+            if response.status == 304 {
+                if let Some(entry) = stored {
+                    response = entry.updated_by(&response);
+                }
+            }
+            match cache::Entry::new(&response, requested, &request_header) {
+                Some(entry) => cache.store(&key, &entry),
+                // What was stored is outdated, unless the server just failed.
+                None if response.status < 500 => cache.remove(&key),
+                None => {}
+            }
+            response
+        }
+    };
+    http1::check_body_size(response.body.len(), client.max_response_bytes)?;
+    Ok(response)
+}
+
+/// A request that can be cancelled or uses a protocol of its own needs a
+/// connection of its own.
+fn may_pool(client: &Client) -> bool {
+    client.cancellation.is_none() && client.forced_version.is_none()
+}
+
+fn connect_http1(url: &Url, client: &Client) -> Result<pool::Stream> {
+    Ok(if url.scheme() == "https" {
+        pool::Stream::Tls(Box::new(tls_connect(url, client, &[b"http/1.1"])?))
+    } else {
+        pool::Stream::Plain(connect_http(url, client)?)
+    })
+}
+
+/// GET one hop over a pooled connection.
+fn fetch_pooled(client: &Client, url: &Url, cookie: Option<&str>, extra: &[(&'static str, String)]) -> Result<FetchResponse> {
+    let target = url.request_target();
+    let limit = client.max_response_bytes;
+    let mut opened = None;
+    if url.scheme() == "https" || client.h2c_prior_knowledge {
+        let request = crate::h2client::request(&url.authority(), "GET", &target, client, cookie, url, extra)?;
+        match pool::send_http2(client, url, &request) {
+            Ok(pool::Sent::Http2(response)) => return response.into_fetch(url.clone(), limit),
+            Ok(pool::Sent::Http1(stream)) => opened = stream,
+            Err(Error::H2(e)) if url.scheme() == "https" => {
+                // Some servers reset h2 streams (or our h2 use trips them);
+                // retry the request once over HTTP/1.1.
+                eprintln!("[donnatella-net] h2 fetch failed ({}), retrying over HTTP/1.1", e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let mut request = http1_req("GET", url, &target, Version::Http11, client, cookie);
+    for (name, value) in extra {
+        request.header(name, value);
+    }
+    let response = match opened {
+        Some(stream) => pool::send_http1_on(client, url, &request, stream),
+        None => pool::send_http1(client, url, &request, || connect_http1(url, client)),
+    }?;
+    into_fetch(response, url.clone(), limit)
+}
+
+fn fetch_network(client: &Client, url: &Url, cookie: Option<&str>, extra: &[(&'static str, String)]) -> Result<FetchResponse> {
+    if may_pool(client) {
+        return fetch_pooled(client, url, cookie, extra);
+    }
+    let authority = url.authority();
+    let target = url.request_target();
+
+    let version = client.forced_version.unwrap_or(Version::Http11);
+    let http1_request = || {
+        let mut request = http1_req("GET", url, &target, version, client, cookie);
+        if version != Version::Http09 {
+            for (name, value) in extra {
+                request.header(name, value);
+            }
+        }
+        request
+    };
 
     if url.scheme() == "https" {
         let tls_stream = tls_connect(url, client, &[b"h2", b"http/1.1"])?;
@@ -555,7 +668,7 @@ fn fetch_http(client: &Client, url: &Url) -> Result<FetchResponse> {
                 "GET",
                 &target,
                 client,
-                cookie.as_deref(),
+                cookie,
                 url.clone(),
             ) {
                 Ok(resp) => return Ok(resp),
@@ -565,12 +678,12 @@ fn fetch_http(client: &Client, url: &Url) -> Result<FetchResponse> {
                     // retry the request once over HTTP/1.1 on a fresh connection.
                     eprintln!("[donnatella-net] h2 fetch failed ({}), retrying over HTTP/1.1", e);
                     let fallback = tls_connect(url, client, &[b"http/1.1"])?;
-                    let resp = http1::send_with_body(fallback, &http1_req("GET", url, &target, version, client, cookie.as_deref()), &authority, &[], client.max_response_bytes)?;
+                    let resp = http1::send_with_body(fallback, &http1_request(), &authority, &[], client.max_response_bytes)?;
                     return into_fetch(resp, url.clone(), client.max_response_bytes);
                 }
             }
         }
-        let resp = http1::send_with_body(tls_stream, &http1_req("GET", url, &target, version, client, cookie.as_deref()), &authority, &[], client.max_response_bytes)?;
+        let resp = http1::send_with_body(tls_stream, &http1_request(), &authority, &[], client.max_response_bytes)?;
         return into_fetch(resp, url.clone(), client.max_response_bytes);
     }
 
@@ -584,11 +697,11 @@ fn fetch_http(client: &Client, url: &Url) -> Result<FetchResponse> {
             "GET",
             &target,
             client,
-            cookie.as_deref(),
+            cookie,
             url.clone(),
         );
     }
-    let resp = http1::send_with_body(stream, &http1_req("GET", url, &target, version, client, cookie.as_deref()), &authority, &[], client.max_response_bytes)?;
+    let resp = http1::send_with_body(stream, &http1_request(), &authority, &[], client.max_response_bytes)?;
     into_fetch(resp, url.clone(), client.max_response_bytes)
 }
 
@@ -599,6 +712,9 @@ fn post_http(client: &Client, url: &Url, post: PostBody<'_>) -> Result<FetchResp
     }
     if url.scheme() == "http" && client.h2c_prior_knowledge && client.forced_version.is_none() {
         return Err(Error::Http("POST over HTTP/2 cleartext is unsupported".into()));
+    }
+    if let Some(cache) = &client.cache {
+        cache.invalidate(url);
     }
     let cookie = client
         .cookies

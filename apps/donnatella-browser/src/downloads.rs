@@ -124,6 +124,15 @@ impl Request {
     }
 }
 
+/// The user's download directory (`XDG_DOWNLOAD_DIR` in `user-dirs.dirs`).
+/// Where that is not set up, its usual name and then the home directory.
+fn folder() -> Option<std::path::PathBuf> {
+    let home = glib::home_dir();
+    glib::user_special_dir(glib::UserDirectory::Downloads).into_iter()
+        .chain([home.join("Downloads"), home])
+        .find(|folder| folder.is_dir())
+}
+
 impl Ready {
     pub(crate) fn prompt(
         self,
@@ -138,6 +147,9 @@ impl Ready {
             .initial_name(&self.name)
             .modal(true)
             .build();
+        if let Some(folder) = folder() {
+            dialog.set_initial_folder(Some(&gio::File::for_path(folder)));
+        }
         glib::MainContext::default().spawn_local(async move {
             let message = match dialog.save_future(parent.as_ref()).await {
                 Ok(file) => {

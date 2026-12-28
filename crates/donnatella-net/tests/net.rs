@@ -5,11 +5,12 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use donnatella_net::client::{fetch_with, fetch_with_version, Client};
+use donnatella_net::client::{fetch, fetch_with, fetch_with_version, Client};
 use donnatella_net::http1::Version;
 use donnatella_net::{post_with, Error};
 use donnatella_net::sync_io::BlockingIo;
@@ -325,7 +326,7 @@ fn redirect_remembers_an_origin_change_even_when_the_final_origin_matches() {
     let first_server = thread::spawn(move || {
         let (mut start, _) = first.accept().unwrap();
         assert_eq!(capture_request(&mut start).line, "GET /start HTTP/1.1");
-        write!(start, "HTTP/1.1 302 Found\r\nLocation: http://{other_addr}/hop\r\nContent-Length: 0\r\n\r\n").unwrap();
+        write!(start, "HTTP/1.1 302 Found\r\nLocation: http://{other_addr}/hop\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
         let (mut end, _) = first.accept().unwrap();
         assert_eq!(capture_request(&mut end).line, "GET /end HTTP/1.1");
         end.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").unwrap();
@@ -962,7 +963,7 @@ fn anonymous_cors_redirect_checks_each_origin_and_drops_credentials_after_crossi
         let request = capture_request(&mut start);
         assert_eq!(request.header("Origin"), None);
         assert_eq!(request.header("Cookie"), Some("seed=yes"));
-        write!(start, "HTTP/1.1 302 Found\r\nLocation: http://{second_address}/hop\r\nContent-Length: 0\r\n\r\n").unwrap();
+        write!(start, "HTTP/1.1 302 Found\r\nLocation: http://{second_address}/hop\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
         let (mut end, _) = first.accept().unwrap();
         let request = capture_request(&mut end);
         assert_eq!(request.header("Origin"), Some("null"));
@@ -1033,4 +1034,215 @@ fn cancelling_an_http_fetch_closes_the_active_connection() {
     cancellation.cancel();
     assert!(worker.join().unwrap().is_err());
     server.join().unwrap();
+}
+
+// ---- connection reuse and caching -------------------------------------------
+
+/// A server that keeps connections open. `answer` gets the connection number,
+/// the request's number on it and the request head; `None` hangs up. Returns
+/// the base URL and a log of (connection, head).
+fn keep_alive_server(
+    answer: impl Fn(usize, usize, &str) -> Option<String> + Send + Sync + 'static,
+) -> (String, Arc<Mutex<Vec<(usize, String)>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let (seen, answer) = (log.clone(), Arc::new(answer));
+    thread::spawn(move || {
+        for (connection, stream) in listener.incoming().enumerate() {
+            let (mut stream, seen, answer) = (stream.unwrap(), seen.clone(), answer.clone());
+            thread::spawn(move || {
+                for number in 0.. {
+                    let mut head = Vec::new();
+                    let mut byte = [0];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if stream.read(&mut byte).unwrap_or(0) == 0 { return; }
+                        head.push(byte[0]);
+                    }
+                    let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+                    seen.lock().unwrap().push((connection, head.clone()));
+                    let Some(response) = answer(connection, number, &head) else { return };
+                    stream.write_all(response.as_bytes()).unwrap();
+                }
+            });
+        }
+    });
+    (url, log)
+}
+
+fn ok(headers: &str, body: &str) -> Option<String> {
+    Some(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{headers}\r\n{body}", body.len()))
+}
+
+fn connections(log: &Mutex<Vec<(usize, String)>>) -> Vec<usize> {
+    log.lock().unwrap().iter().map(|(connection, _)| *connection).collect()
+}
+
+#[test]
+fn http1_connections_are_reused() {
+    let (url, log) = keep_alive_server(|_, number, _| match number {
+        1 => Some("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n1\r\n0\r\n\r\n".into()),
+        _ => ok("", &number.to_string()),
+    });
+    for expected in ["0", "1", "2"] {
+        assert_eq!(fetch(&url).unwrap().body, expected.as_bytes());
+    }
+    assert_eq!(connections(&log), [0, 0, 0]);
+    // A POST must not risk being lost on a connection that is going away.
+    post_with(&Client::default(), &url, "text/plain", b"").unwrap();
+    assert_eq!(connections(&log), [0, 0, 0, 1]);
+    assert!(log.lock().unwrap()[3].1.contains("connection: close"));
+}
+
+#[test]
+fn connections_with_an_unclear_end_are_not_reused() {
+    for headers in ["Connection: close\r\n", "Connection: x, Close\r\n", "Content-Length: 1\r\n"] {
+        let (url, log) = keep_alive_server(move |_, _, _| ok(headers, "a"));
+        for _ in 0..2 {
+            assert_eq!(fetch(&url).unwrap().body, b"a");
+        }
+        assert_eq!(connections(&log), [0, 1], "{headers}");
+    }
+    // Bytes after the response must not become the next one.
+    let (url, log) = keep_alive_server(|_, _, _| ok("", "a").map(|response| response + "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nX"));
+    for _ in 0..2 {
+        assert_eq!(fetch(&url).unwrap().body, b"a");
+    }
+    assert_eq!(connections(&log), [0, 1]);
+}
+
+#[test]
+fn a_connection_closed_while_idle_is_replaced() {
+    // Hangs up on the second request without a word.
+    let (url, log) = keep_alive_server(|_, number, _| if number == 0 { ok("", "a") } else { None });
+    for _ in 0..2 {
+        assert_eq!(fetch(&url).unwrap().body, b"a");
+    }
+    assert_eq!(connections(&log), [0, 0, 1]);
+    // A new connection gets no second chance.
+    let (url, log) = keep_alive_server(|_, _, _| None);
+    assert!(fetch(&url).is_err());
+    assert_eq!(connections(&log), [0]);
+}
+
+#[test]
+fn concurrent_requests_share_one_http2_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counter = accepted.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            counter.fetch_add(1, Ordering::SeqCst);
+            thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                    let mut conn = h2::server::handshake(BlockingIo::new(stream.unwrap())).await.unwrap();
+                    // Answer nothing until all six are waiting.
+                    let mut waiting = Vec::new();
+                    while let Some(request) = conn.accept().await {
+                        let (request, respond) = request.unwrap();
+                        waiting.push((request.uri().path().to_owned(), respond));
+                        if waiting.len() == 6 {
+                            for (path, mut respond) in waiting.drain(..) {
+                                let mut send = respond.send_response(http::Response::new(()), false).unwrap();
+                                send.send_data(path.into(), true).unwrap();
+                            }
+                        }
+                    }
+                });
+            });
+        }
+    });
+    let client = Client { h2c_prior_knowledge: true, ..Default::default() };
+    for _ in 0..2 {
+        thread::scope(|scope| {
+            for n in 0..6 {
+                let (client, url) = (&client, &url);
+                scope.spawn(move || {
+                    let response = fetch_with(client, &format!("{url}{n}")).unwrap();
+                    assert_eq!(response.text(), format!("/{n}"));
+                });
+            }
+        });
+    }
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+}
+
+struct CacheDir(std::path::PathBuf);
+
+impl CacheDir {
+    fn new(name: &str) -> (CacheDir, Client) {
+        let dir = std::env::temp_dir().join(format!("donnatella-net-{name}-{}", std::process::id()));
+        let cache = Some(Arc::new(donnatella_net::HttpCache::new(dir.clone())));
+        (CacheDir(dir), Client { cache, ..Default::default() })
+    }
+}
+
+impl Drop for CacheDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn fresh_responses_come_from_the_cache_without_their_cookies() {
+    let (_dir, client) = CacheDir::new("fresh");
+    let store = Arc::new(donnatella_storage::Store::in_memory().unwrap());
+    let client = Client { cookies: Some(store.clone()), ..client };
+    let (url, log) = keep_alive_server(|_, number, _| ok("Cache-Control: max-age=60\r\nSet-Cookie: a=1\r\n", &number.to_string()));
+    assert_eq!(fetch_with(&client, &format!("{url}/#x")).unwrap().body, b"0");
+    store.store_set_cookie(&url, "a=2");
+    let cached = fetch_with(&client, &format!("{url}/#y")).unwrap();
+    assert_eq!((cached.status, cached.text()), (200, "0".into()));
+    assert!(cached.final_url.to_string().ends_with("#y"));
+    assert_eq!(store.cookie_header(&url).as_deref(), Some("a=2"));
+    assert_eq!(log.lock().unwrap().len(), 1);
+    // The size limit still applies, a reload asks, and so does no cache.
+    let small = Client { max_response_bytes: Some(0), ..client.clone() };
+    assert!(matches!(fetch_with(&small, &url), Err(Error::ResponseTooLarge)));
+    assert_eq!(fetch_with(&Client { revalidate: true, ..client.clone() }, &url).unwrap().body, b"1");
+    assert_eq!(fetch(&url).unwrap().body, b"2");
+    // A POST may have changed the page.
+    post_with(&client, &url, "text/plain", b"").unwrap();
+    assert_ne!(fetch_with(&client, &url).unwrap().body, b"1");
+}
+
+#[test]
+fn stale_responses_are_revalidated() {
+    let (_dir, client) = CacheDir::new("stale");
+    let (url, log) = keep_alive_server(|_, number, head| {
+        if head.contains("if-none-match: \"v1\"") && number == 1 {
+            Some("HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nX-New: yes\r\nCache-Control: max-age=60\r\n\r\n".into())
+        } else {
+            ok("ETag: \"v1\"\r\nContent-Type: text/css\r\nCache-Control: no-cache\r\n", "body")
+        }
+    });
+    assert_eq!(fetch_with(&client, &url).unwrap().status, 200);
+    for _ in 0..2 {
+        let response = fetch_with(&client, &url).unwrap();
+        assert_eq!((response.status, response.text()), (200, "body".into()));
+        assert_eq!(response.header("content-type"), Some("text/css"));
+        assert_eq!(response.header("x-new"), Some("yes"));
+    }
+    assert_eq!(log.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn different_requests_do_not_share_cached_responses() {
+    let (_dir, client) = CacheDir::new("keys");
+    let (url, log) = keep_alive_server(|_, _, _| ok("Cache-Control: max-age=60\r\nVary: Accept\r\n", "a"));
+    let images = Client { accept: Some("image/*".into()), ..client.clone() };
+    let cors = Client { origin: Some("http://other.test".into()), ..client.clone() };
+    let cookies = Client { cookies: Some(Arc::new(donnatella_storage::Store::in_memory().unwrap())), ..client.clone() };
+    for (n, client) in [&client, &cors, &cookies, &images].into_iter().enumerate() {
+        for _ in 0..2 {
+            fetch_with(client, &url).unwrap();
+        }
+        assert_eq!(log.lock().unwrap().len(), n + 1);
+    }
+    let (url, log) = keep_alive_server(|_, _, _| ok("Cache-Control: no-store\r\nETag: \"1\"\r\n", "a"));
+    for _ in 0..2 {
+        fetch_with(&client, &url).unwrap();
+    }
+    assert_eq!(log.lock().unwrap().len(), 2);
 }

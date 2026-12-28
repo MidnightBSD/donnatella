@@ -90,10 +90,17 @@ same URL when unsure what "correct" looks like.
 
 ## Per-user data
 
+Locations follow the XDG Base Directory Specification; get them from
+`donnatella_storage::dirs` and create them with `dirs::create` (mode 0700)
+instead of reading the environment. The paths below are the defaults.
+
 - Cookies + persistent `localStorage`: `~/.local/share/donnatella/donnatella.sqlite`
   (system sqlite3 via rusqlite). `sessionStorage` is in-memory only.
 - Downloaded webfonts (`@font-face`): `~/.cache/donnatella/fonts/`, registered
   with fontconfig as app fonts before `PangoMetrics::new()` is called.
+- HTTP cache: `~/.cache/donnatella/http/`, at most 256 MiB, one file per
+  response. Not used for pages loaded in private mode. Safe to delete anytime.
+- "Save Download" starts in the user's `XDG_DOWNLOAD_DIR` (`user-dirs.dirs`).
 
 ## Environment gotchas (MidnightBSD m5)
 
@@ -195,6 +202,15 @@ same URL when unsure what "correct" looks like.
   threads); its loaders take a prefetched result first and otherwise fetch as
   before, so script and event order do not change. CSS backgrounds and
   webfonts are requested the same way once styles are known.
+- Early paint: `apps/donnatella-browser/src/early_paint.rs` shows markup and
+  stylesheets before scripts run (log: `phase=early`, `inbox EarlyPaint`). It
+  publishes no document or box tree, so clicks work only after the first full
+  render (`inbox Rendered`).
+- Connections: `crates/donnatella-net/src/client/pool.rs` shares one HTTP/2
+  connection per origin and keeps idle HTTP/1.1 connections. Only GET/HEAD use
+  it; requests with a `cancellation` or a forced version get their own.
+- HTTP cache: `crates/donnatella-net/src/client/cache.rs`, opt-in through
+  `Client::cache`. In the browser, start from `page_client()`.
 - Style matching: `RuleIndex` in `crates/donnatella-css/src/cascade.rs` buckets
   rules by the rightmost compound's id/class/type. A new selector feature that
   can match without those must land in `universal`.

@@ -18,6 +18,7 @@ mod datalist;
 mod devtools;
 mod download_filename;
 mod downloads;
+mod early_paint;
 mod child_runtime;
 mod child_events;
 mod child_history;
@@ -57,7 +58,7 @@ use forms::{build_submission_with_files, default_submitter, dialog_submission, e
 use webview::{PageState, WebView};
 use donnatella_js::{JsEngine, UiEvent};
 use page_runtime::{Activation, LiveForms, ScriptActions};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(feature = "media")]
 use std::collections::BTreeMap;
 use std::sync::mpsc::{channel, RecvTimeoutError, SendError, Sender};
@@ -165,6 +166,8 @@ enum InboxMsg {
         ticket: u64,
         result: Result<Option<embedded::EmbeddedResponse>, &'static str>,
     },
+    /// A picture of the page to look at while its scripts load and run.
+    EarlyPaint { tab_id: usize, navigation: u64, paint: early_paint::EarlyPaint },
     /// Timers or requests changed a page.
     Rerender { tab_id: usize, navigation: u64 },
     /// A page's handlers have run for the user's action.
@@ -195,13 +198,7 @@ pub(crate) fn store() -> std::sync::Arc<donnatella_storage::Store> {
     static STORE: OnceLock<std::sync::Arc<donnatella_storage::Store>> = OnceLock::new();
     STORE
         .get_or_init(|| {
-            match donnatella_storage::Store::open(&donnatella_storage::Store::default_path()) {
-                Ok(s) => std::sync::Arc::new(s),
-                Err(e) => {
-                    eprintln!("[donnatella] storage open failed ({}), using in-memory", e);
-                    std::sync::Arc::new(donnatella_storage::Store::in_memory().expect("in-memory store"))
-                }
-            }
+            std::sync::Arc::new(donnatella_storage::Store::open_default())
         })
         .clone()
 }
@@ -216,11 +213,24 @@ fn fetch_for_page(page_url: &str, url: &str) -> Option<donnatella_net::FetchResp
 }
 
 fn fetch_url(url: &str) -> Option<donnatella_net::FetchResponse> {
-    let client = donnatella_net::Client {
-        cookies: Some(store()),
-        ..Default::default()
-    };
-    donnatella_net::fetch_with(&client, url).ok()
+    donnatella_net::fetch_with(&page_client(), url).ok()
+}
+
+/// Settings for requests on behalf of a page: shared cookies and HTTP cache.
+fn page_client() -> donnatella_net::Client {
+    donnatella_net::Client { cookies: Some(store()), cache: http_cache(), ..Default::default() }
+}
+
+/// Pages loaded while private mode is on are neither read from nor written to the
+/// cache on disk.
+static PRIVATE_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn http_cache() -> Option<Arc<donnatella_net::HttpCache>> {
+    static CACHE: OnceLock<Option<Arc<donnatella_net::HttpCache>>> = OnceLock::new();
+    if PRIVATE_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    CACHE.get_or_init(|| donnatella_net::HttpCache::for_user().map(Arc::new)).clone()
 }
 
 fn main() {
@@ -601,6 +611,7 @@ fn build_ui(app: &Application) {
         move |b| {
             let on = b.is_active();
             private_mode.set(on);
+            PRIVATE_MODE.store(on, std::sync::atomic::Ordering::Relaxed);
             status.set_label(if on { "private mode on" } else { "private mode off" });
         }
     });
@@ -1160,6 +1171,26 @@ fn build_ui(app: &Application) {
                             tab.tab_icon.set_visible(true);
                         }
                     }
+                    InboxMsg::EarlyPaint { tab_id, navigation, paint } => {
+                        let tab = tabs.borrow().iter()
+                            .find(|tab| tab.id == tab_id && tab.page.borrow().navigation_seq == navigation)
+                            .cloned();
+                        let Some(tab) = tab else { continue };
+                        eprintln!("[donnatella] inbox EarlyPaint tab={} {}x{}", tab_id, paint.width, paint.height);
+                        tab.webview.show_pixels(paint.pixels, paint.width, paint.height, None);
+                        let pending = {
+                            let mut page = tab.page.borrow_mut();
+                            // Start at the top now, so that the full render keeps
+                            // the user's place. A fragment needs its final layout.
+                            if page.url.contains('#') { page.pending_fragment_scroll } else { page.pending_fragment_scroll.take() }
+                        };
+                        if let Some(scroll) = pending {
+                            scroll_to_fragment(&tab, paint.height, scroll);
+                        }
+                        if !paint.title.is_empty() {
+                            tab.tab_title.set_text(&paint.title);
+                        }
+                    }
                     InboxMsg::Rendered {
                         tab_id,
                         seq,
@@ -1622,6 +1653,10 @@ fn load_request_with_history(
         page.loading_document = true;
         page.navigation_seq
     };
+    let client = donnatella_net::Client {
+        revalidate: matches!(history, HistoryAction::Reload),
+        ..page_client()
+    };
     spawn_worker(move || {
         donnatella_net::set_thread_referer(Some(navigation_referer).filter(|u| {
             donnatella_net::Url::parse(u).is_ok_and(|p| matches!(p.scheme(), "http" | "https"))
@@ -1644,9 +1679,9 @@ fn load_request_with_history(
                 });
                 return;
             }
-            Submission::Get { url } => match fetch_url(&url) {
-                Some(response) => response,
-                None => { failed(&url); return; }
+            Submission::Get { url } => match donnatella_net::fetch_with(&client, &url) {
+                Ok(response) => response,
+                Err(_) => { failed(&url); return; }
             },
             Submission::Post { url, content_type, body } => {
                 match post_navigation(&url, &content_type, &body) {
@@ -1792,8 +1827,7 @@ fn present_viewport_scroll(tab: &Tab, seq: u64, size: [i32; 2], request: donnate
 }
 
 fn post_navigation(url: &str, content_type: &str, body: &[u8]) -> donnatella_net::Result<donnatella_net::FetchResponse> {
-    let client = donnatella_net::Client { cookies: Some(store()), ..Default::default() };
-    donnatella_net::post_with(&client, url, content_type, body)
+    donnatella_net::post_with(&page_client(), url, content_type, body)
 }
 
 /// Forward what a round of script execution produced.
@@ -1970,6 +2004,17 @@ struct RenderRequest {
     forms: FormState,
 }
 
+impl RenderRequest {
+    /// Replace this request before it was painted, keeping what only it has.
+    fn supersede_with(&mut self, next: RenderRequest) {
+        let previous = std::mem::replace(self, next);
+        self.icon_navigation = self.icon_navigation.or(previous.icon_navigation);
+        for (node, offset) in previous.element_scroll {
+            self.element_scroll.entry(node).or_insert(offset);
+        }
+    }
+}
+
 enum PageCmd {
     Render(RenderRequest),
     #[cfg(feature = "media")]
@@ -2101,10 +2146,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let RenderRequest { seq, width, vh, dpr, icon_navigation, forms, .. } = &request;
         let (seq, width, vh, dpr, icon_navigation) = (*seq, *width, *vh, *dpr, *icon_navigation);
         let image_client = donnatella_net::Client {
-            cookies: Some(store()),
             // Browsers send an image-specific Accept; some CDNs negotiate on it.
             accept: Some("image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8".to_string()),
-            ..Default::default()
+            ..page_client()
         };
         let mut children = child_runtime::ChildDocuments::with_image_client(image_client.clone());
         let mut object_cache = embedded::ObjectResourceCache::default();
@@ -2150,8 +2194,41 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             prefetch.request_images(images.into_iter().map(|(_, image)| image.url));
         }
 
+        // Stylesheets the early paint has loaded, for the script engine to take.
+        let early_sheets = Rc::new(RefCell::new(HashMap::new()));
+        let load_stylesheet = {
+            let (page_url, prefetch) = (url.clone(), prefetch.clone());
+            move |url: &str| {
+                let resource = prefetch.response(url)
+                    .unwrap_or_else(|| fetch_for_page(&page_url, url))
+                    .and_then(|response| donnatella_render::stylesheet_resource(&page_url, response));
+                if resource.is_none() {
+                    eprintln!("[donnatella] css fetch {url} failed");
+                }
+                resource
+            }
+        };
+        // Rebuilt only when the page's fonts change: it caches measurements.
+        let mut page_metrics = None;
+        if !use_frameset && icon_navigation.is_some() && early_paint::is_useful(&doc) {
+            let viewport = donnatella_render::ImageViewport {
+                width, height: (vh > 0.0).then_some(vh), device_pixel_ratio: dpr,
+            };
+            let metrics = &*page_metrics.get_or_insert_with(donnatella_render::PangoMetrics::new);
+            let paint = early_paint::paint(&doc, viewport, metrics, &|url| {
+                early_sheets.borrow_mut().entry(url.to_owned()).or_insert_with(|| load_stylesheet(url))
+                    .as_ref().map(|sheet: &donnatella_render::StylesheetResource| sheet.text.clone())
+            });
+            if let Some(paint) = paint {
+                eprintln!("[donnatella] render tab={} phase=early {}x{}", tab_id, paint.width, paint.height);
+                inbox().lock().unwrap().push(InboxMsg::EarlyPaint { tab_id, navigation, paint });
+            }
+        }
+
         // ECMAScript; external scripts are cached per page as well
         let script_prefetch = prefetch.clone();
+        let script_wait = Rc::new(Cell::new(Duration::ZERO));
+        let script_waited = script_wait.clone();
         let mut engine = match donnatella_js::JsEngine::with_storage(
             doc,
             Some(Rc::new(move |u: &str| {
@@ -2163,7 +2240,10 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 {
                     return Some(code.clone().into_bytes());
                 }
-                match script_prefetch.response(u).unwrap_or_else(|| fetch_url(u)) {
+                let asked = Instant::now();
+                let response = script_prefetch.response(u).unwrap_or_else(|| fetch_url(u));
+                script_waited.set(script_waited.get() + asked.elapsed());
+                match response {
                     Some(r) if (200..300).contains(&r.status) => {
                         js_cache.lock().unwrap().push((
                             u.to_string(),
@@ -2183,21 +2263,14 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             }
         };
         eprintln!("[donnatella] render tab={} phase=js", tab_id);
-        let stylesheet_page_url = url.clone();
-        let stylesheet_prefetch = prefetch.clone();
         engine.set_stylesheet_resource_loader(Rc::new(move |url| {
-            let body = stylesheet_prefetch.response(url)
-                .unwrap_or_else(|| fetch_for_page(&stylesheet_page_url, url))
-                .and_then(|response| donnatella_render::stylesheet_resource(&stylesheet_page_url, response));
-            if body.is_none() {
-                eprintln!("[donnatella] css fetch {url} failed");
-            }
-            body
+            let early = early_sheets.borrow_mut().remove(url);
+            early.unwrap_or_else(|| load_stylesheet(url))
         }));
         let script_actions = Rc::new(ScriptActions::default());
         script_actions.attach(&engine, true, page_runtime::LinkPolicy::Unrestricted);
         engine.set_viewport(width, (vh > 0.0).then_some(vh));
-        engine.set_requester(donnatella_js::network_requester(store()));
+        engine.set_requester(donnatella_js::network_requester(page_client()));
         #[cfg(feature = "media")]
         engine.enable_native_media();
         engine.enable_declarative_refresh(refresh_header.as_deref());
@@ -2216,6 +2289,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         }
         // run chained zero-delay timers too (e.g. jQuery's ready callback)
         let _ = engine.pump_timers_until_quiet(50);
+        eprintln!("[donnatella] render tab={} phase=scripts done waited={:.2?}", tab_id, script_wait.get());
         let allow_file_images = donnatella_net::Url::parse(&url).is_ok_and(|url| url.scheme() == "file");
         let load_image = |url: &str| {
             if !allow_file_images && donnatella_net::Url::parse(url).ok()?.scheme() == "file" {
@@ -2353,8 +2427,15 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 .clone()
         };
         let mut installed_fonts = Vec::new();
-        // rebuilt only when the page's fonts change: it caches measurements
-        let mut page_metrics = None;
+        // Showing the early paint can resize the viewport. Render once, for
+        // the newest size, and handle everything else in order after that.
+        let mut backlog = VecDeque::new();
+        while let Ok(command) = receiver.try_recv() {
+            match command {
+                PageCmd::Render(next) => request.supersede_with(next),
+                other => backlog.push_back(other),
+            }
+        }
         let mut pending = Some(request);
         // A render request can be queued before the worker clears the old instance.
         let mut restarted_objects = HashMap::new();
@@ -2384,9 +2465,10 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     let due = Duration::from_millis(250).saturating_sub(asked.elapsed());
                     wait = Some(wait.map_or(due, |wait| wait.min(due)));
                 }
-                let command = match wait {
-                    Some(wait) => receiver.recv_timeout(wait),
-                    None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                let command = match (backlog.pop_front(), wait) {
+                    (Some(command), _) => Ok(command),
+                    (None, Some(wait)) => receiver.recv_timeout(wait),
+                    (None, None) => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
                 };
                 match command {
                     Ok(PageCmd::Render(request)) => request,

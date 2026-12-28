@@ -42,12 +42,12 @@ mod fc {
     }
 }
 
+/// `$XDG_CACHE_HOME/donnatella/fonts`. Without a home directory, fonts go to
+/// a directory of this process, not to one that another user could prepare.
 fn cache_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    base.join("donnatella").join("fonts")
+    donnatella_storage::dirs::cache_dir()
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("donnatella-{}", std::process::id())))
+        .join("fonts")
 }
 
 fn ext_for(url: &str) -> &'static str {
@@ -157,7 +157,7 @@ pub fn install_webfonts(
             continue;
         }
         let dir = cache_dir();
-        if std::fs::create_dir_all(&dir).is_err() {
+        if donnatella_storage::dirs::create(&dir).is_err() {
             continue;
         }
         let path = cache_path(&abs);

@@ -2,9 +2,7 @@
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let url = args[0].clone();
-    let store = donnatella_storage::Store::open(&donnatella_storage::Store::default_path())
-        .map(std::sync::Arc::new)
-        .unwrap_or_else(|_| std::sync::Arc::new(donnatella_storage::Store::in_memory().unwrap()));
+    let store = std::sync::Arc::new(donnatella_storage::Store::open_default());
     let client = donnatella_net::Client { cookies: Some(store), ..Default::default() };
     match donnatella_net::fetch_with(&client, &url) {
         Ok(r) => {

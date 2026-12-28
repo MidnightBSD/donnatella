@@ -28,10 +28,7 @@ fn store() -> Arc<donnatella_storage::Store> {
     static STORE: OnceLock<Arc<donnatella_storage::Store>> = OnceLock::new();
     STORE
         .get_or_init(|| {
-            match donnatella_storage::Store::open(&donnatella_storage::Store::default_path()) {
-                Ok(s) => Arc::new(s),
-                Err(_) => Arc::new(donnatella_storage::Store::in_memory().expect("in-memory store")),
-            }
+            std::sync::Arc::new(donnatella_storage::Store::open_default())
         })
         .clone()
 }

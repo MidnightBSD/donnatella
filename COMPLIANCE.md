@@ -3630,6 +3630,17 @@ customElements and MouseEvent/KeyboardEvent constructors.
     present (brotli + glyf/loca transform reversal is not reimplemented);
     without the tool the raw woff2 is registered as before, which works
     on freetype builds with woff2 support.
+- HTTP/2 connections are shared by all GET requests to an origin, and
+  HTTP/1.1 connections are kept alive for up to 30 s. A GET is repeated once
+  if a kept connection turns out to be closed; POST always uses a new one.
+- The browser keeps a private HTTP cache (RFC 9111) on disk, with `max-age`,
+  `Expires`, `Age`, `no-store`, `no-cache`, `Vary` and revalidation by `ETag`
+  or `Last-Modified`. Reloading revalidates the document. Not supported:
+  heuristic freshness (such responses are revalidated), `stale-while-revalidate`,
+  range requests, and several `Vary` variants of one URL (the last one wins).
+- The browser paints markup and stylesheets once before scripts run. Unlike
+  other browsers it does so even if a script in `<head>` is still pending, so
+  a page may briefly show content that its scripts then change.
 - The font cache now stores decoded sfnt under a `.font` name, invalidating
   raw-compressed caches from earlier versions.
 - Verified: woff1-only and woff2-only `@font-face` pages render in the

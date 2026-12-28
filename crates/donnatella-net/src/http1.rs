@@ -6,7 +6,8 @@
 //! - 1.0: full request line + headers; body delimited by Content-Length or
 //!   connection close.
 //! - 1.1: same, plus `Transfer-Encoding: chunked` and `Connection: close`
-//!   semantics. We always send `Connection: close` and read one response.
+//!   semantics. [`send`] asks for `Connection: close` and reads one response;
+//!   `exchange` can instead keep the connection for another request.
 
 use std::io::{self, Read, Write};
 
@@ -82,6 +83,8 @@ pub struct BufferedStream<S> {
     stream: S,
     buf: Vec<u8>,
     pos: usize,
+    /// Whether the peer has sent anything at all.
+    received: bool,
 }
 
 impl<S: Read> BufferedStream<S> {
@@ -90,6 +93,7 @@ impl<S: Read> BufferedStream<S> {
             stream,
             buf: Vec::new(),
             pos: 0,
+            received: false,
         }
     }
 
@@ -100,6 +104,7 @@ impl<S: Read> BufferedStream<S> {
             let mut tmp = [0u8; 8192];
             let n = self.stream.read(&mut tmp)?;
             self.buf.extend_from_slice(&tmp[..n]);
+            self.received |= n > 0;
             Ok(n)
         } else {
             Ok(self.buf.len() - self.pos)
@@ -193,6 +198,74 @@ pub(crate) fn send_with_body<S: Read + Write>(
     body: &[u8],
     limit: Option<usize>,
 ) -> io::Result<Response> {
+    exchange(stream, req, host, body, limit, false).map(|(response, _)| response).map_err(|failure| failure.error)
+}
+
+/// A request that got no usable response.
+pub(crate) struct Failure {
+    pub error: io::Error,
+    /// The peer hung up without sending a single byte, as it does when it
+    /// closes an idle connection just as we reuse it.
+    pub closed_unanswered: bool,
+}
+
+/// Send one request and read its response. With `persistent`, also return the
+/// stream if the server leaves it open and the response ended exactly where
+/// its framing said, so that another request can follow.
+pub(crate) fn exchange<S: Read + Write>(
+    stream: S,
+    req: &Request,
+    host: &str,
+    body: &[u8],
+    limit: Option<usize>,
+    persistent: bool,
+) -> Result<(Response, Option<S>), Failure> {
+    let mut bs = BufferedStream::new(stream);
+    match exchange_buffered(&mut bs, req, host, body, limit, persistent) {
+        Ok(response) => {
+            let reusable = persistent && bs.pos == bs.buf.len() && keeps_connection(req, &response);
+            Ok((response, reusable.then(|| bs.into_inner())))
+        }
+        Err(error) => {
+            let closed_unanswered = !bs.received && matches!(error.kind(),
+                io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted | io::ErrorKind::BrokenPipe | io::ErrorKind::NotConnected);
+            Err(Failure { error, closed_unanswered })
+        }
+    }
+}
+
+/// Whether the connection can carry another request after `response`.
+/// Anything ambiguous about where the body ended rules that out.
+fn keeps_connection(req: &Request, response: &Response) -> bool {
+    let values = |name: &'static str| {
+        response.headers.iter().filter(move |(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim())
+    };
+    if response.version != Version::Http11
+        || response.status == 101
+        || values("connection").any(|v| v.split(',').any(|token| token.trim().eq_ignore_ascii_case("close")))
+    {
+        return false;
+    }
+    if req.method.eq_ignore_ascii_case("HEAD") || matches!(response.status, 204 | 304) {
+        return true;
+    }
+    let (encodings, lengths) = (values("transfer-encoding").count(), values("content-length").count());
+    match (encodings, lengths) {
+        (1, 0) => values("transfer-encoding").all(|v| v.eq_ignore_ascii_case("chunked")),
+        (0, 1) => true,
+        _ => false,
+    }
+}
+
+fn exchange_buffered<S: Read + Write>(
+    bs: &mut BufferedStream<S>,
+    req: &Request,
+    host: &str,
+    body: &[u8],
+    limit: Option<usize>,
+    persistent: bool,
+) -> io::Result<Response> {
     let breaks_line = |s: &str| s.contains(['\r', '\n', '\0']);
     if breaks_line(&req.method)
         || breaks_line(&req.target)
@@ -201,7 +274,6 @@ pub(crate) fn send_with_body<S: Read + Write>(
     {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "line break in request head"));
     }
-    let mut bs = BufferedStream::new(stream);
 
     // --- write request line + headers ---
     let mut head = String::new();
@@ -235,7 +307,7 @@ pub(crate) fn send_with_body<S: Read + Write>(
                 head.push_str(&format!("Host: {}\r\n", host));
             }
             if !has_conn && req.version == Version::Http11 {
-                head.push_str("Connection: close\r\n");
+                head.push_str(if persistent { "Connection: keep-alive\r\n" } else { "Connection: close\r\n" });
             }
             if !has_cl && (!body.is_empty() || req.method.eq_ignore_ascii_case("POST")) {
                 head.push_str(&format!("Content-Length: {}\r\n", body.len()));
@@ -289,7 +361,7 @@ pub(crate) fn send_with_body<S: Read + Write>(
             })?;
         let reason = parts.next().unwrap_or("").to_string();
 
-        let headers = read_headers(&mut bs)?;
+        let headers = read_headers(bs)?;
 
         if status == 101 || !(100..200).contains(&status) {
             break (version, status, reason, headers);
@@ -299,7 +371,7 @@ pub(crate) fn send_with_body<S: Read + Write>(
     let body = if req.method.eq_ignore_ascii_case("HEAD") || matches!(status, 101 | 204 | 304) {
         Vec::new()
     } else {
-        read_body(&mut bs, &headers, limit)?
+        read_body(bs, &headers, limit)?
     };
     Ok(Response {
         version,
@@ -373,7 +445,7 @@ fn read_body<S: Read>(
         return bs.read_exact(n);
     }
     // No length: read until EOF. For 1.1 without length and without chunked,
-    // the server must close; we sent Connection: close.
+    // the server must close.
     bs.read_to_end_limited(limit)
 }
 

@@ -33,9 +33,8 @@ pub struct ScriptResponse {
 
 pub type Requester = Box<dyn Fn(&ScriptRequest) -> Option<ScriptResponse>>;
 
-/// A requester that uses the network, with cookies from `store`.
-pub fn network_requester(store: Arc<donnatella_storage::Store>) -> Requester {
-    let client = donnatella_net::Client { cookies: Some(store), ..Default::default() };
+/// A requester that uses the network the way `client` is set up to.
+pub fn network_requester(client: donnatella_net::Client) -> Requester {
     Box::new(move |request| {
         let response = donnatella_net::request_same_origin(
             &client, &request.method, &request.url, &request.headers, &request.body,

@@ -24,6 +24,8 @@
 //! assert_eq!(store.local_get("https://example.com", "theme"), Some("dark".to_string()));
 //! ```
 
+pub mod dirs;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -232,7 +234,7 @@ fn now_secs() -> i64 {
 }
 
 /// Parse the three HTTP date formats (IMF-fixdate, RFC 850, asctime).
-fn parse_http_date(s: &str) -> Option<i64> {
+pub fn parse_http_date(s: &str) -> Option<i64> {
     let toks: Vec<&str> = s
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == ':'))
         .filter(|t| !t.is_empty())
@@ -326,7 +328,7 @@ impl Store {
     /// Open (creating if needed) the database at `path`.
     pub fn open(path: &Path) -> rusqlite::Result<Store> {
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            let _ = dirs::create(parent);
         }
         let conn = Connection::open(path)?;
         conn.execute_batch("PRAGMA journal_mode=WAL;")?;
@@ -347,13 +349,21 @@ impl Store {
     }
 
     /// Default on-disk location: `$XDG_DATA_HOME/donnatella/donnatella.sqlite`
-    /// or `~/.local/share/donnatella/donnatella.sqlite`.
-    pub fn default_path() -> PathBuf {
-        let base = std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
-        base.join("donnatella").join("donnatella.sqlite")
+    /// or `~/.local/share/donnatella/donnatella.sqlite`. `None` for a user
+    /// without a home directory: a shared one is no place for cookies.
+    pub fn default_path() -> Option<PathBuf> {
+        Some(dirs::data_dir()?.join("donnatella.sqlite"))
+    }
+
+    /// Open the store at its default location, or one that is forgotten at
+    /// exit if that is impossible.
+    pub fn open_default() -> Store {
+        let opened = Self::default_path().ok_or_else(|| "no home directory".to_string())
+            .and_then(|path| Self::open(&path).map_err(|e| e.to_string()));
+        opened.unwrap_or_else(|e| {
+            eprintln!("[donnatella] storage open failed ({}), using in-memory", e);
+            Self::in_memory().expect("in-memory store")
+        })
     }
 
     /// Save a URL or refresh the title of an existing bookmark.
