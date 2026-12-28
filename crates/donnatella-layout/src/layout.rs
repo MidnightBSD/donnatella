@@ -12,7 +12,7 @@ use crate::box_tree::DialogBox;
 use crate::box_tree::{
     is_collapsible_space,
     AlignContent, AlignItems, AlignSelf, BorderStyle, BoxKind, BoxNode, BoxSizing, BoxTree, CaptionSide,
-    ClearSide, ControlAppearance, ControlKind, Display, FlexBasis, FlexDirection, FlexWrap, FloatSide, JustifyContent, LineHeight, Position,
+    ClearSide, ControlAppearance, ControlKind, Display, FlexBasis, FlexDirection, FlexWrap, FloatSide, JustifyContent, LineHeight, Overflow, Position,
     ResolvedProps, RubySpacing, TableCellBackground, TableLayout, TableRowGroupKind, TableRules,
     TableBackgroundImage, TableBackgroundLayer, TableBackgroundSource, TableTrackStyle, TextAlign, VAlign, Visibility,
 };
@@ -3573,39 +3573,70 @@ fn inline_table_first_baseline(table: &BoxNode, l: &Layout) -> f64 {
     }).reduce(f64::max)).unwrap_or(row.y + row.height / 2.0)
 }
 
-/// Align baseline inline tables with ordinary text. Other inline-level boxes
-/// keep their existing placement until the general line baseline model handles
-/// all vertical-align values and the parent strut together.
-fn align_inline_tables_with_text(items: &mut [BoxNode], heights: &[f64], line_y: f64, l: &Layout) -> Option<f64> {
+/// Find the last in-flow line of an inline block. A block-level table does
+/// not itself establish an inline-block baseline, but an inline table does.
+fn inline_block_last_baseline(node: &BoxNode, l: &Layout) -> Option<f64> {
+    if matches!(node.props.position, Position::Absolute | Position::Fixed)
+        || node.props.float != FloatSide::None || node.props.display == Display::Table {
+        return None;
+    }
+    if node.props.display == Display::InlineTable { return Some(inline_table_first_baseline(node, l)); }
+    if node.kind == BoxKind::Line {
+        return node.children.iter().filter_map(|child| {
+            if child.props.display == Display::InlineTable { Some(inline_table_first_baseline(child, l)) }
+            else {
+                match child.kind {
+                    BoxKind::TextRun | BoxKind::Marker if !child.text.is_empty() =>
+                        Some(child.y + l.metrics.text_baseline(&child.text, &child.props.font)),
+                    BoxKind::Replaced => Some(child.y + child.height),
+                    BoxKind::InlineBlock => inline_block_last_baseline(child, l).or(Some(child.y + child.height)),
+                    _ => None,
+                }
+            }
+        }).reduce(f64::max).or(Some(node.y + node.height));
+    }
+    node.children.iter().rev().find_map(|child| inline_block_last_baseline(child, l))
+}
+
+/// Align static baseline inline tables, text, replaced boxes and inline blocks.
+/// Non-baseline and positioned inline content uses the existing line path.
+fn align_inline_tables_with_neighbors(
+    items: &mut [BoxNode], heights: &[f64], margins: &[(f64, f64)], line_y: f64, l: &Layout,
+) -> Option<f64> {
     if !items.iter().any(|item| item.props.display == Display::InlineTable)
         || items.iter().any(|item| {
-            if item.props.display == Display::InlineTable {
-                item.props.vertical_align != VAlign::Baseline || item.props.position != Position::Static
-            } else {
-                !matches!(item.kind, BoxKind::TextRun | BoxKind::Marker) || item.natural_size.is_some()
-                    || item.props.vertical_align != VAlign::Baseline
-            }
+            item.props.position != Position::Static || item.props.vertical_align != VAlign::Baseline
+                || !matches!(item.kind, BoxKind::TextRun | BoxKind::Marker | BoxKind::Replaced | BoxKind::InlineBlock)
+                || item.ruby_base_row.is_some()
         }) { return None; }
-    let baseline = |item: &BoxNode| {
+    let baseline = |item: &BoxNode, bottom: f64| {
         if item.props.display == Display::InlineTable { inline_table_first_baseline(item, l) }
-        else { item.y + l.metrics.text_baseline(&item.text, &item.props.font) }
+        else if item.kind == BoxKind::InlineBlock {
+            if item.props.overflow.iter().all(|mode| *mode == Overflow::Visible) {
+                inline_block_last_baseline(item, l).unwrap_or(item.y + item.height + bottom)
+            } else { item.y + item.height + bottom }
+        } else if item.kind == BoxKind::Replaced || item.natural_size.is_some() {
+            item.y + item.height + bottom
+        } else { item.y + l.metrics.text_baseline(&item.text, &item.props.font) }
     };
-    let target = items.iter().zip(heights).map(|(item, height)| {
-        if item.props.display == Display::InlineTable { baseline(item) } else {
+    let target = items.iter().zip(heights).zip(margins).map(|((item, height), &(top, bottom))| {
+        if matches!(item.kind, BoxKind::TextRun | BoxKind::Marker) && item.natural_size.is_none() {
             let leading = (height - l.metrics.natural_line_height(&item.props.font)) / 2.0;
             item.y + leading + l.metrics.text_baseline(&item.text, &item.props.font)
                 .max(l.metrics.text_baseline("", &item.props.font))
+        } else {
+            baseline(item, bottom).max(line_y + top + baseline(item, bottom) - item.y)
         }
     }).fold(line_y, f64::max);
-    for item in items.iter_mut() {
-        let dy = target - baseline(item);
+    for (item, &(_, bottom)) in items.iter_mut().zip(margins) {
+        let dy = target - baseline(item, bottom);
         translate(item, 0.0, dy);
     }
-    Some(items.iter().zip(heights).map(|(item, height)| {
-        if item.props.display == Display::InlineTable { item.y + item.height - line_y } else {
+    Some(items.iter().zip(heights).zip(margins).map(|((item, height), &(_, bottom))| {
+        if matches!(item.kind, BoxKind::TextRun | BoxKind::Marker) && item.natural_size.is_none() {
             let leading = (height - l.metrics.natural_line_height(&item.props.font)) / 2.0;
             item.y + height - leading - line_y
-        }
+        } else { item.y + item.height + bottom - line_y }
     }).fold(0.0, f64::max))
 }
 
@@ -6694,6 +6725,13 @@ impl<'f> LineBuilder<'f> {
         let mut h = h0;
         let mut placed: Vec<BoxNode> = Vec::new();
         let run_heights: Vec<f64> = self.cur.iter().map(|(item, _)| item.line_height).collect();
+        let run_margins: Vec<(f64, f64)> = self.cur.iter().map(|(item, _)| {
+            let props = item.ibox.as_ref().map(|node| &node.props).or(item.style.as_deref());
+            props.map_or((0.0, 0.0), |props| {
+                (l.resolve_len(&props.margin[0], props, Some(self.width)),
+                 l.resolve_len(&props.margin[2], props, Some(self.width)))
+            })
+        }).collect();
         let other_strut = self.cur.iter()
             .filter(|(item, _)| {
                 let props = item.style.as_deref().or_else(|| item.ibox.as_ref().map(|b| &b.props));
@@ -6843,7 +6881,7 @@ impl<'f> LineBuilder<'f> {
             }
         }
         if !ruby {
-            if let Some(height) = align_inline_tables_with_text(&mut placed, &run_heights, self.line_y, l) {
+            if let Some(height) = align_inline_tables_with_neighbors(&mut placed, &run_heights, &run_margins, self.line_y, l) {
                 h = h.max(height);
             } else {
                 h = align_inline_embedded(&mut placed, self.line_y, h, other_strut, l);

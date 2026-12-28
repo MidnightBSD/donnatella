@@ -4395,3 +4395,62 @@ fn body_defines_link_system_colors_and_pointer_active_selectors() {
         assert_eq!(styles[&label].get("background-color"), None);
     }
 }
+
+#[test]
+fn inline_table_baseline_aligns_replaced_and_inline_block_neighbors() {
+    let html = "<div>OUTER<table id=t><tr><td style='vertical-align:baseline'>TABLE</td></tr></table><img id=img width=20 height=30><span id=visible>FIRST<br>LAST</span><span id=empty></span><span id=clip>CLIPPED</span></div><div id=after>AFTER</div>";
+    let doc = donnatella_html::parse(html);
+    let css = "body,div {margin:0} table {display:inline-table;border-spacing:0} td {padding:0} img {margin:5px 0 7px} #visible,#empty,#clip {display:inline-block;margin:3px 0 6px;height:50px} #empty {width:20px} #clip {overflow:hidden}";
+    let tree = build_and_layout(&doc, css, 800.0, &MockMetrics);
+    let element = |id| find(&tree.root, &|b| b.element == doc.get_element_by_id(id)).unwrap();
+    let run = |text| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == text).unwrap();
+    let baseline = |run: &BoxNode| run.y + MockMetrics.text_baseline(&run.text, &run.props.font);
+    let shared = baseline(run("OUTER"));
+    assert!((baseline(run("TABLE")) - shared).abs() < 0.01);
+    assert!((baseline(run("LAST")) - shared).abs() < 0.01, "visible inline-block last line");
+    assert!((element("img").y + element("img").height + 7.0 - shared).abs() < 0.01, "replaced bottom margin edge");
+    for id in ["empty", "clip"] {
+        let b = element(id);
+        assert!((b.y + b.height + 6.0 - shared).abs() < 0.01, "{id} bottom margin edge");
+    }
+    let after = element("after");
+    for id in ["t", "img", "visible", "empty", "clip"] {
+        let b = element(id);
+        let bottom_margin = if id == "img" { 7.0 } else if id == "t" { 0.0 } else { 6.0 };
+        assert!(after.y + 0.01 >= b.y + b.height + bottom_margin, "line clears {id}");
+    }
+}
+
+#[test]
+fn inline_block_with_block_table_uses_its_bottom_baseline() {
+    let html = "<div>OUTER<table><tr><td style='vertical-align:baseline'>TABLE</td></tr></table><span id=block><table style='display:table'><tr><td>INNER</td></tr></table></span></div>";
+    let doc = donnatella_html::parse(html);
+    let css = "body,div {margin:0} table {display:inline-table;border-spacing:0} td {padding:0} #block {display:inline-block;height:60px;margin-bottom:5px}";
+    let tree = build_and_layout(&doc, css, 800.0, &MockMetrics);
+    let outer = find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == "OUTER").unwrap();
+    let block = find(&tree.root, &|b| b.element == doc.get_element_by_id("block")).unwrap();
+    let shared = outer.y + MockMetrics.text_baseline(&outer.text, &outer.props.font);
+    assert!((shared - block.y - block.height - 5.0).abs() < 0.01, "block table does not supply inline-block baseline");
+}
+
+#[test]
+fn inline_block_with_inline_table_uses_its_first_row_baseline() {
+    let html = "<div>OUTER<table><tr><td style='vertical-align:baseline'>TABLE</td></tr></table><span id=block><table><caption>CAPTION</caption><tr><td style='vertical-align:baseline'>INNER</td></tr></table></span></div>";
+    let doc = donnatella_html::parse(html);
+    let css = "body,div {margin:0} table {display:inline-table;border-spacing:0} td,caption {padding:0} #block {display:inline-block;height:80px}";
+    let tree = build_and_layout(&doc, css, 800.0, &MockMetrics);
+    let run = |text| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == text).unwrap();
+    let baseline = |run: &BoxNode| run.y + MockMetrics.text_baseline(&run.text, &run.props.font);
+    assert!((baseline(run("OUTER")) - baseline(run("INNER"))).abs() < 0.01);
+}
+
+#[test]
+fn inline_table_bottom_margin_remains_in_line_after_baseline_shift() {
+    let html = "<div>TEXT<table id=t><tr><td style='vertical-align:baseline'>TABLE</td></tr></table><img width=10 height=70></div><div id=after>AFTER</div>";
+    let doc = donnatella_html::parse(html);
+    let css = "body,div {margin:0} table {display:inline-table;border-spacing:0;margin-bottom:30px} td {padding:0}";
+    let tree = build_and_layout(&doc, css, 600.0, &MockMetrics);
+    let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+    let after = find(&tree.root, &|b| b.element == doc.get_element_by_id("after")).unwrap();
+    assert!(after.y + 0.01 >= table.y + table.height + 30.0, "line includes the shifted table's bottom margin");
+}

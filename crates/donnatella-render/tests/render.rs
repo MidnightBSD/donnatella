@@ -1246,3 +1246,21 @@ fn inline_table_first_row_shares_pango_baseline_with_surrounding_text() {
     assert!((baseline(outer) - baseline(first)).abs() < 0.01);
     assert!(baseline(second) > baseline(first));
 }
+
+#[test]
+fn inline_table_and_mixed_neighbors_share_pango_baseline() {
+    fn find<'a>(node: &'a donnatella_layout::BoxNode, pred: &impl Fn(&donnatella_layout::BoxNode) -> bool) -> Option<&'a donnatella_layout::BoxNode> {
+        if pred(node) { return Some(node); }
+        node.children.iter().find_map(|child| find(child, pred))
+    }
+    let doc = donnatella_html::parse("<div>OUTER<table><tr><td style='vertical-align:baseline'>TABLE</td></tr></table><img id=i width=20 height=32><span id=b>FIRST<br>LAST</span></div>");
+    let css = "body,div {margin:0} div {font:24px sans-serif} table {display:inline-table;border-spacing:0} td {padding:2px;font-size:36px} img {margin:4px 0 6px} #b {display:inline-block;font-size:18px;margin:3px 0 5px;height:65px}";
+    let metrics = PangoMetrics::new();
+    let tree = donnatella_layout::build_and_layout(&doc, css, 900.0, &metrics);
+    let run = |text| find(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::TextRun && b.text == text).unwrap();
+    let image = find(&tree.root, &|b| b.element == doc.get_element_by_id("i")).unwrap();
+    let baseline = |run: &donnatella_layout::BoxNode| run.y + metrics.text_baseline(&run.text, &run.props.font);
+    let shared = baseline(run("OUTER"));
+    for text in ["TABLE", "LAST"] { assert!((baseline(run(text)) - shared).abs() < 0.01, "{text}"); }
+    assert!((image.y + image.height + 6.0 - shared).abs() < 0.01);
+}
