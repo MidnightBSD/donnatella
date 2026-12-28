@@ -896,6 +896,7 @@ fn layout_block_with_child_height_context(
                 b.props.direction,
                 b.props.word_break == crate::box_tree::WordBreak::BreakAll
                     || b.props.line_break == crate::box_tree::LineBreak::Anywhere,
+                b.props.bidi_plaintext,
                 b.props.white_space,
                 floats,
                 indent,
@@ -6374,6 +6375,27 @@ fn reorder_overrides(items: &mut [(InlineItem, f64)], depth: usize, parent: crat
     }
 }
 
+/// P2/P3 pick the first strong character outside directional isolates.
+fn plaintext_direction(text: &str) -> crate::box_tree::Direction {
+    use crate::box_tree::Direction;
+    use donnatella_dom::Directionality;
+
+    let mut isolates = 0usize;
+    for ch in text.chars() {
+        match ch {
+            '\u{2066}'..='\u{2068}' => isolates += 1,
+            '\u{2069}' => isolates = isolates.saturating_sub(1),
+            _ if isolates == 0 => match donnatella_dom::strong_direction(ch) {
+                Some(Directionality::Ltr) => return Direction::Ltr,
+                Some(Directionality::Rtl) => return Direction::Rtl,
+                None => {}
+            },
+            _ => {}
+        }
+    }
+    Direction::Ltr
+}
+
 /// Resolve right-to-left text, isolation and explicit bidi controls with the
 /// shaping backend's Unicode bidi engine.
 /// Directional controls are temporary: the resulting fragments retain their
@@ -6381,11 +6403,12 @@ fn reorder_overrides(items: &mut [(InlineItem, f64)], depth: usize, parent: crat
 fn resolve_bidi_paragraph(
     original: &mut Vec<InlineItem>,
     l: &Layout,
-    base: crate::box_tree::Direction,
+    base: &mut crate::box_tree::Direction,
     force: bool,
+    plaintext: bool,
 ) -> bool {
     use crate::box_tree::{BidiScope, BidiScopeKind, Direction};
-    if !force && base != Direction::Rtl && !original.iter().any(|item| {
+    if !plaintext && !force && *base != Direction::Rtl && !original.iter().any(|item| {
         !item.bidi_scopes.is_empty()
             || item.text.as_ref().is_some_and(|text| {
                 !text.is_ascii() && (l.metrics.text_has_rtl(text) || text.chars()
@@ -6443,7 +6466,10 @@ fn resolve_bidi_paragraph(
     for scope in open.into_iter().rev() {
         input.push_str(ending_controls(scope));
     }
-    let Some(levels) = l.metrics.bidi_levels(&input, base) else {
+    if plaintext {
+        *base = plaintext_direction(&input);
+    }
+    let Some(levels) = l.metrics.bidi_levels(&input, *base) else {
         *original = items;
         return false;
     };
@@ -7248,6 +7274,7 @@ pub fn layout_inline_run(
         None,
         crate::box_tree::Direction::Ltr,
         false,
+        false,
         crate::box_tree::WhiteSpace::Normal,
         &[],
         0.0,
@@ -7265,6 +7292,7 @@ fn layout_inline_run_f(
     align_last: Option<TextAlign>,
     direction: crate::box_tree::Direction,
     break_all: bool,
+    plaintext: bool,
     white_space: crate::box_tree::WhiteSpace,
     floats: &[FloatRect],
     first_indent: f64,
@@ -7273,12 +7301,31 @@ fn layout_inline_run_f(
     let mut items = Vec::new();
     flatten_inline(run, l, width, cb, &mut items);
     let distribute_characters = matches!(align, TextAlign::RubyJustify { spacing: RubySpacing::InterCharacter, .. });
-    let paragraph_bidi = resolve_bidi_paragraph(&mut items, l, direction, distribute_characters);
+    // Close and reopen CSS bidi scopes on either side of forced breaks,
+    // then resolve each paragraph before wrapping it into visual lines.
+    let mut remaining = items.into_iter().peekable();
+    let paragraphs = std::iter::from_fn(|| {
+        remaining.peek()?;
+        let mut paragraph = Vec::new();
+        let mut end = None;
+        for item in remaining.by_ref() {
+            if item.break_clear.is_some() {
+                end = Some(item);
+                break;
+            }
+            paragraph.push(item);
+        }
+        let mut base = direction;
+        let resolved = resolve_bidi_paragraph(&mut paragraph, l, &mut base, distribute_characters, plaintext);
+        paragraph.extend(end);
+        Some(paragraph.into_iter().map(move |item| (item, base, resolved)))
+    });
     let can_wrap = white_space.wraps();
     let mut lb = LineBuilder::new(x, y, width, align, align_last, direction, break_all, can_wrap, floats, first_indent);
-    lb.paragraph_bidi = paragraph_bidi;
     let mut pending_space = None;
-    for item in items {
+    for (item, base, resolved) in paragraphs.flatten() {
+        lb.direction = base;
+        lb.paragraph_bidi = resolved;
         if item.bidi_ghost {
             lb.word.push((item, 0.0));
         } else if let Some(clear) = item.break_clear {

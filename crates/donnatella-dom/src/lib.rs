@@ -43,7 +43,7 @@ mod text_selection;
 
 pub use document::{Document, FrameInitialization, MoveError, SubtreeTransfer, TransferError};
 pub use dialog::DialogCloseMode;
-pub use directionality::Directionality;
+pub use directionality::{Directionality, strong_direction};
 pub use fragment::{AncestorReveal, IndicatedPart};
 pub use forms::FormFile;
 pub use gauge::{Meter, MeterRegion, Progress};

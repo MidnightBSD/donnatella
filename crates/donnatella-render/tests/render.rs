@@ -1017,7 +1017,7 @@ fn bdi_markers_do_not_change_break_all_word_wrapping() {
 }
 
 #[test]
-fn bidi_paragraph_context_survives_forced_break_inside_isolate() {
+fn forced_break_restarts_bidi_paragraph_context_inside_isolate() {
     use donnatella_layout::{build_and_layout, BoxKind, BoxNode};
     fn collect<'a>(node: &'a BoxNode, out: &mut Vec<&'a BoxNode>) {
         if node.kind == BoxKind::TextRun && !node.text.trim().is_empty() { out.push(node); }
@@ -1030,8 +1030,8 @@ fn bidi_paragraph_context_survives_forced_break_inside_isolate() {
     let find = |text: &str| *runs.iter().find(|run| run.text == text).unwrap();
     let (start, first, last, end) = (find("א"), find("b"), find("c"), find("ד"));
     let baseline = |run: &BoxNode| run.y + metrics.text_baseline(&run.text, &run.props.font);
-    assert!((baseline(start) - baseline(first)).abs() < 0.01 && first.x < start.x);
-    assert!((baseline(last) - baseline(end)).abs() < 0.01 && end.x < last.x);
+    assert!((baseline(start) - baseline(first)).abs() < 0.01 && start.x < first.x);
+    assert!((baseline(last) - baseline(end)).abs() < 0.01 && last.x < end.x);
     assert!(last.y > first.y);
 }
 

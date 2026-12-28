@@ -18,13 +18,17 @@ impl Directionality {
     }
 }
 
-fn first_strong(text: &str) -> Option<Directionality> {
-    let classes = CodePointMapData::<BidiClass>::new();
-    text.chars().find_map(|ch| match classes.get(ch) {
+/// The Unicode bidirectional class of a strong directional character.
+pub fn strong_direction(ch: char) -> Option<Directionality> {
+    match CodePointMapData::<BidiClass>::new().get(ch) {
         BidiClass::LeftToRight => Some(Directionality::Ltr),
         BidiClass::RightToLeft | BidiClass::ArabicLetter => Some(Directionality::Rtl),
         _ => None,
-    })
+    }
+}
+
+fn first_strong(text: &str) -> Option<Directionality> {
+    text.chars().find_map(strong_direction)
 }
 
 impl Document {

@@ -953,6 +953,7 @@ pub struct ResolvedProps {
     pub resolved_bidi_level: Option<u8>,
     /// Inline direction, used to lay out table columns.
     pub direction_rtl: bool,
+    pub bidi_plaintext: bool,
     /// Whether the writing mode has a vertical inline axis.
     pub vertical_writing: bool,
     pub white_space_pre: bool,
@@ -1111,6 +1112,7 @@ impl Default for ResolvedProps {
             bidi_scopes: Vec::new(),
             resolved_bidi_level: None,
             direction_rtl: false,
+            bidi_plaintext: false,
             vertical_writing: false,
             white_space_pre: false,
             white_space: WhiteSpace::Normal,
@@ -2413,6 +2415,7 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
     }
     p.direction_rtl = get("direction").is_some_and(|value| value.eq_ignore_ascii_case("rtl"));
     p.direction = if p.direction_rtl { Direction::Rtl } else { Direction::Ltr };
+    p.bidi_plaintext = get("unicode-bidi").is_some_and(|value| value.eq_ignore_ascii_case("plaintext"));
     p.vertical_writing = get("writing-mode").is_some_and(|value| {
         matches!(value.to_ascii_lowercase().as_str(), "vertical-rl" | "vertical-lr" | "sideways-rl" | "sideways-lr")
     });
@@ -4833,6 +4836,7 @@ pub(crate) fn make_anonymous_block(run: Vec<BoxNode>, parent: &ResolvedProps) ->
         text_align: align,
         text_align_last: parent.text_align_last,
         direction: parent.direction,
+        bidi_plaintext: parent.bidi_plaintext,
         word_break: parent.word_break,
         line_break: parent.line_break,
         text_indent: parent.text_indent,

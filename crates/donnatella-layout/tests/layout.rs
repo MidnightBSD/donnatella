@@ -377,6 +377,22 @@ fn br_forces_line_break() {
 }
 
 #[test]
+fn plaintext_bidi_uses_each_forced_paragraphs_first_unisolated_character() {
+    let tree = layout(
+        "<div dir=rtl>First<br><span>אב</span>\n<bdi dir=rtl>א</bdi> Last</div>",
+        "body { margin: 0 } div { unicode-bidi: plaintext; white-space: pre-line; width: 200px }",
+        250.0,
+    );
+    let mut lines = Vec::new();
+    find_all(&tree.root, &|b| b.kind == BoxKind::Line, &mut lines);
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0].children.first().unwrap().x, 0.0);
+    let second = lines[1].children.last().unwrap();
+    assert_eq!(second.x + second.width, 200.0);
+    assert_eq!(lines[2].children.first().unwrap().x, 0.0);
+}
+
+#[test]
 fn display_none_removes_box() {
     let tree = layout("<body><p>visible</p><p style=\"display: none\">hidden</p></body>", "", 400.0);
     let text = collect_text(&tree.root);
