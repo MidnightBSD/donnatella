@@ -32,6 +32,7 @@ pub(crate) fn for_element(
         Some("applet") if doc.legacy_html_compatibility => return embedded_hints(doc, node, "applet"),
         Some("font") => return font_hints(doc, node),
         Some("hr") => return horizontal_rule(doc, node),
+        Some("table") => return table_border_hints(doc, node),
         Some("textarea") if doc.content_attribute(node, "wrap")
             .is_some_and(|value| value.eq_ignore_ascii_case("off")) =>
         {
@@ -61,6 +62,9 @@ pub(crate) fn for_element(
                         .is_some_and(|value| matches!(value, Token::Dimension(width, _) if width > 0.0));
                 add("white-space", if fixed_width_quirk { "normal" } else { "nowrap" });
             }
+            if matches!(doc.element_name(node), Some("td" | "th")) {
+                hints.extend(table_cell_border_hints(doc, node));
+            }
             return hints;
         }
         Some("br") => {
@@ -83,6 +87,66 @@ pub(crate) fn for_element(
         _ => return Vec::new(),
     };
     vec![Declaration { name: property.into(), value: vec![Token::Ident(keyword)], important: false }]
+}
+
+fn table_border_width(doc: &Document, table: NodeId) -> Option<f64> {
+    doc.content_attribute(table, "border").map(|value| nonnegative_integer(value).unwrap_or(1.0))
+}
+
+fn table_rules(doc: &Document, table: NodeId) -> bool {
+    doc.content_attribute(table, "rules").is_some_and(|value| {
+        ["none", "groups", "rows", "cols", "all"].iter().any(|rule| value.eq_ignore_ascii_case(rule))
+    })
+}
+
+fn table_border_hints(doc: &Document, table: NodeId) -> Vec<Declaration> {
+    let border = table_border_width(doc, table);
+    let frame = doc.content_attribute(table, "frame").map(str::to_ascii_lowercase);
+    let frame = match frame.as_deref() {
+        Some("void") => Some([false; 4]),
+        Some("above") => Some([true, false, false, false]),
+        Some("below") => Some([false, false, true, false]),
+        Some("lhs") => Some([false, false, false, true]),
+        Some("rhs") => Some([false, true, false, false]),
+        Some("hsides") => Some([true, false, true, false]),
+        Some("vsides") => Some([false, true, false, true]),
+        Some("box" | "border") => Some([true; 4]),
+        _ => None,
+    };
+    let sides = frame.or_else(|| border.filter(|&width| width > 0.0).map(|_| [true; 4]))
+        .or_else(|| table_rules(doc, table).then_some([false; 4]));
+    let mut hints = Vec::new();
+    for (index, side) in ["top", "right", "bottom", "left"].into_iter().enumerate() {
+        if let Some(width) = border.or_else(|| frame.map(|_| 1.0)) {
+            hints.push(Declaration { name: format!("border-{side}-width"), value: vec![Token::Dimension(width, "px".into())], important: false });
+        }
+        if let Some(sides) = sides {
+            hints.push(Declaration { name: format!("border-{side}-style"), value: vec![Token::Ident(if sides[index] { "outset" } else { "hidden" }.into())], important: false });
+        }
+    }
+    hints
+}
+
+fn table_cell_border_hints(doc: &Document, cell: NodeId) -> Vec<Declaration> {
+    let Some(row) = doc.parent(cell).filter(|&node| doc.is_html_element(node, "tr")) else { return Vec::new() };
+    let Some(parent) = doc.parent(row) else { return Vec::new() };
+    let table = if doc.is_html_element(parent, "table") {
+        Some(parent)
+    } else if ["thead", "tbody", "tfoot"].iter().any(|name| doc.is_html_element(parent, name)) {
+        doc.parent(parent).filter(|&node| doc.is_html_element(node, "table"))
+    } else {
+        None
+    };
+    let Some(table) = table else { return Vec::new() };
+    if table_rules(doc, table) || !table_border_width(doc, table).is_some_and(|width| width > 0.0) {
+        return Vec::new();
+    }
+    let mut hints = Vec::new();
+    for side in ["top", "right", "bottom", "left"] {
+        hints.push(Declaration { name: format!("border-{side}-width"), value: vec![Token::Dimension(1.0, "px".into())], important: false });
+        hints.push(Declaration { name: format!("border-{side}-style"), value: vec![Token::Ident("inset".into())], important: false });
+    }
+    hints
 }
 
 /// The body attributes define document-level system colors.
@@ -392,7 +456,7 @@ fn digit_count(input: &str) -> usize {
 }
 
 pub(crate) fn nonnegative_integer(input: &str) -> Option<f64> {
-    let input = input.trim_start_matches(|ch: char| ch.is_ascii_whitespace());
+    let input = input.trim_start_matches(['\t', '\n', '\x0c', '\r', ' ']);
     let digits = input.strip_prefix(['+', '-']).unwrap_or(input);
     let number = digits[..digit_count(digits)].parse::<f64>().ok()?;
     (number.is_finite() && (!input.starts_with('-') || number == 0.0)).then_some(number)
@@ -481,6 +545,38 @@ fn legacy_color(input: &str) -> Option<[u8; 3]> {
 #[cfg(test)]
 mod image_hint_tests {
     use super::*;
+
+    #[test]
+    fn table_border_attributes_use_html_integer_rules_and_author_cascade() {
+        for (attribute, width, style) in [
+            ("border", "1px", Some("outset")),
+            ("border=''", "1px", Some("outset")),
+            ("border=foo", "1px", Some("outset")),
+            ("border=-1", "1px", Some("outset")),
+            ("border=1foo", "1px", Some("outset")),
+            ("border='  +5px'", "5px", Some("outset")),
+            ("border='-0foo'", "0px", None),
+            ("border='0foo'", "0px", None),
+        ] {
+            let html = format!("<!doctype html><table id=t {attribute}><tr><td id=c>x</td></tr></table>");
+            let doc = donnatella_html::parse(&html);
+            let styles = crate::compute_styles(&doc, "");
+            let table = &styles[&doc.get_element_by_id("t").unwrap()];
+            let cell = &styles[&doc.get_element_by_id("c").unwrap()];
+            assert_eq!(table.get("border-top-width"), Some(width), "{attribute}");
+            assert_eq!(table.get("border-top-style"), style, "{attribute}");
+            assert_eq!(cell.get("border-top-style"), style.map(|_| "inset"), "{attribute}");
+        }
+        let doc = donnatella_html::parse("<!doctype html><table id=t border=5 frame=above><tr><td id=c>x</td></tr></table>");
+        let styles = crate::compute_styles(&doc, "table {border-top-style:dashed} td {border-right:3px solid red}");
+        let table = &styles[&doc.get_element_by_id("t").unwrap()];
+        let cell = &styles[&doc.get_element_by_id("c").unwrap()];
+        assert_eq!(table.get("border-top-width"), Some("5px"));
+        assert_eq!(table.get("border-top-style"), Some("dashed"));
+        assert_eq!(table.get("border-right-style"), Some("hidden"));
+        assert_eq!(cell.get("border-right-width"), Some("3px"));
+        assert_eq!(cell.get("border-left-style"), Some("inset"));
+    }
 
     #[test]
     fn embedded_image_hints_are_ascii_case_insensitive_and_author_overridable() {

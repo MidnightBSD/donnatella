@@ -1722,12 +1722,13 @@ fn table_rules_all_rows_cols_and_border_attr() {
         let v = table.collapsed_borders.iter().filter(|edge| !edge.horizontal).count();
         assert_eq!((h, v), (horizontal, vertical), "{rules} internal segments");
     }
-    // border attr > 0 implies rules=all
+    // A positive border attribute supplies inset cell edges.
     let doc = donnatella_html::parse("<body><table border=\"1\"><tr><td>a</td></tr></table></body>");
     let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
     let mut cells = Vec::new();
     collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::TableCell, &mut cells);
-    assert_eq!(cells[0].props.border_width, [one; 4], "border=1 implies rules=all");
+    assert_eq!(cells[0].props.border_width, [one; 4], "border=1 supplies cell edges");
+    assert_eq!(cells[0].props.border_style, [donnatella_layout::BorderStyle::Inset; 4]);
     // Author CSS wins at an internal edge even when the rules hint is present.
     let doc = donnatella_html::parse("<table rules='all'><tr><td>a</td><td>b</td></tr></table>");
     let tree = donnatella_layout::build_and_layout(&doc, "td {border-right:3px solid}", 400.0, &donnatella_layout::MockMetrics);
@@ -1969,7 +1970,7 @@ fn table_html_attributes_without_css() {
     collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::Table, &mut table);
     let t = table[0];
     assert_eq!(t.props.border_width, [Length::Px(2.0); 4], "border attr -> 2px");
-    assert_eq!(t.props.border_style, [donnatella_layout::BorderStyle::Solid; 4], "border attr paints solid");
+    assert_eq!(t.props.border_style, [donnatella_layout::BorderStyle::Outset; 4], "border attr paints outset");
     assert_eq!(t.props.width, Some(Length::Px(400.0)), "width attr");
     assert_eq!(t.props.background.map(|c| c.r), Some(0xdd), "bgcolor attr");
     // align=center: (600 - 16 body margin - 400) / 2 + 8 = 100
@@ -2005,6 +2006,29 @@ fn table_frame_attribute_limits_outer_border() {
     assert_eq!(table[0].props.border_width[1], Length::Px(0.0));
     assert_eq!(table[0].props.border_width[2], Length::Px(0.0));
     assert_eq!(table[0].props.border_width[3], Length::Px(0.0));
+}
+
+#[test]
+fn html_and_xhtml_table_border_mutations_update_presentational_hints() {
+    let html = donnatella_html::parse("<!doctype html><table id=t border=0><tr><td id=c>x</td></tr></table>");
+    let xhtml = donnatella_xml::parse("<html xmlns='http://www.w3.org/1999/xhtml'><body><table id='t' border='0'><tr><td id='c'>x</td></tr></table></body></html>").unwrap();
+    for mut doc in [html, xhtml] {
+        let table_id = doc.get_element_by_id("t").unwrap();
+        let cell_id = doc.get_element_by_id("c").unwrap();
+        for (value, width, cell_style) in [
+            ("0", 0.0, donnatella_layout::BorderStyle::None),
+            ("invalid", 1.0, donnatella_layout::BorderStyle::Inset),
+            ("2junk", 2.0, donnatella_layout::BorderStyle::Inset),
+            ("0", 0.0, donnatella_layout::BorderStyle::None),
+        ] {
+            doc.set_attribute(table_id, "border", value);
+            let tree = build_and_layout(&doc, "", 400.0, &MockMetrics);
+            let table = find(&tree.root, &|b| b.element == Some(table_id)).unwrap();
+            let cell = find(&tree.root, &|b| b.element == Some(cell_id)).unwrap();
+            assert_eq!(table.props.border_width[0], Length::Px(width), "border={value}");
+            assert_eq!(cell.props.border_style[0], cell_style, "border={value}");
+        }
+    }
 }
 
 #[test]

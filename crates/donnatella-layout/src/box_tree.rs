@@ -4290,48 +4290,14 @@ fn build_children_with(
                             }
                         }
                     }
-                    let border_attr = doc
-                        .get_attribute(child, "border")
-                        .and_then(|v| v.trim().parse::<f64>().ok())
-                        .unwrap_or(0.0);
-                    // A positive border with no rules attribute implies rules=all.
                     let rules = doc.get_attribute(child, "rules").map(|value| value.to_ascii_lowercase());
                     b.table_rules = match rules.as_deref() {
                         Some("groups") => TableRules::Groups,
                         Some("rows") => TableRules::Rows,
                         Some("cols") => TableRules::Cols,
                         Some("all") => TableRules::All,
-                        None if border_attr > 0.0 => TableRules::All,
                         _ => TableRules::None,
                     };
-                    if ["border", "border-width", "border-style"].iter().all(|property| style.get(property).is_none()) {
-                        // `frame` picks which outer edges get the border
-                        // (default: all of them when border > 0)
-                        let mut sides = [border_attr > 0.0; 4]; // [t, r, b, l]
-                        if let Some(fr) = doc.get_attribute(child, "frame") {
-                            let f = fr.to_ascii_lowercase();
-                            sides = match f.as_str() {
-                                "void" => [false; 4],
-                                "above" => [true, false, false, false],
-                                "below" => [false, false, true, false],
-                                "lhs" => [false, false, false, true],
-                                "rhs" => [false, true, false, false],
-                                "hsides" => [true, false, true, false],
-                                "vsides" => [false, true, false, true],
-                                _ => [true; 4], // box / border
-                            };
-                        }
-                        let w = if border_attr > 0.0 { border_attr } else { 1.0 };
-                        for (i, side) in ["top", "right", "bottom", "left"].into_iter().enumerate() {
-                            if (sides[i] || matches!(rules.as_deref(), Some("none" | "groups" | "rows" | "cols" | "all")))
-                                && style.get(&format!("border-{side}-width")).is_none()
-                                && style.get(&format!("border-{side}-style")).is_none()
-                            {
-                                b.props.border_width[i] = Length::Px(w);
-                                b.props.border_style[i] = if sides[i] { BorderStyle::Solid } else { BorderStyle::Hidden };
-                            }
-                        }
-                    }
                     if style.get("width").is_none() {
                         if let Some(w) = doc.get_attribute(child, "width").and_then(|a| parse_html_length(&a)) {
                             b.props.width = Some(w);
