@@ -913,7 +913,8 @@ fn paint_box_decoration(cr: &Context, b: &BoxNode, images: &ImageResources<'_>) 
         border_px(&b.props)
     };
     let offset = b.fieldset.as_ref().map_or(0.0, |fieldset| fieldset.border_offset);
-    let (x, y, width, height) = (b.x, b.y + offset, b.width, (b.height - offset).max(0.0));
+    let bottom_offset = b.fieldset.as_ref().map_or(0.0, |fieldset| fieldset.border_bottom_offset);
+    let (x, y, width, height) = (b.x, b.y + offset, b.width, (b.height - offset - bottom_offset).max(0.0));
     let radius = radius_px(&b.props);
     let any_radius = radius.iter().any(|&r| r > 0.0);
     // background color, then background image on top (all box kinds except

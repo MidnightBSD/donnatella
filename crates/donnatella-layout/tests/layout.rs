@@ -2765,6 +2765,53 @@ fn fieldset_moves_only_the_first_eligible_direct_legend_to_the_border() {
 }
 
 #[test]
+fn legacy_bottom_legend_reserves_space_at_the_bottom_border() {
+    let markup = "<fieldset id='field'><legend id='cap' align='bottom'></legend><div id='inside'></div></fieldset>";
+    let xhtml = format!("<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Transitional//EN' 'http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd'><html xmlns='http://www.w3.org/1999/xhtml'><body>{markup}</body></html>");
+    for (doc, bottom) in [
+        (donnatella_html::parse_with_mode(markup, donnatella_html::ParserMode::Html4), true),
+        (donnatella_xml::parse(&xhtml).unwrap(), true),
+        (donnatella_html::parse(markup), false),
+    ] {
+        let tree = build_and_layout(&doc, "body, fieldset { margin: 0 } fieldset { width:100px; border:4px solid; padding:0 } legend { width:20px; height:20px; padding:0 } #inside { height:30px }", 200.0, &MockMetrics);
+        let element = |name| find(&tree.root, &|b| b.element == doc.get_element_by_id(name)).unwrap();
+        let (field, cap, inside) = (element("field"), element("cap"), element("inside"));
+        assert_eq!(field.height, 54.0);
+        let decoration = field.fieldset.as_ref().unwrap();
+        if bottom {
+            assert_eq!(inside.y - field.y, 4.0);
+            assert_eq!(cap.y - field.y, 34.0);
+            assert_eq!(decoration.border_offset, 0.0);
+            assert_eq!(decoration.border_bottom_offset, 8.0);
+            assert_eq!(decoration.legend_gap, Some([4.0, 34.0, 20.0, 20.0]));
+        } else {
+            assert_eq!(inside.y - field.y, 20.0);
+            assert_eq!(cap.y - field.y, 0.0);
+            assert_eq!(decoration.border_offset, 8.0);
+            assert_eq!(decoration.border_bottom_offset, 0.0);
+        }
+    }
+}
+
+#[test]
+fn legacy_bottom_legend_relative_offset_does_not_move_the_cutout() {
+    let doc = donnatella_html::parse_with_mode(
+        "<fieldset id=field><legend id=cap align=BOTTOM></legend><div></div></fieldset>",
+        donnatella_html::ParserMode::Html4,
+    );
+    let css = "body,fieldset { margin:0 } fieldset { width:100px; border:4px solid; border-bottom-width:8px; padding:0 } legend { width:20px; height:20px; padding:0; margin:3px 0 5px } div { height:30px }";
+    let plain = build_and_layout(&doc, css, 200.0, &MockMetrics);
+    let shifted = build_and_layout(&doc, &format!("{css} legend {{ position:relative; top:7px }}"), 200.0, &MockMetrics);
+    let elem = |tree: &donnatella_layout::BoxTree, name| {
+        find(&tree.root, &|b| b.element == doc.get_element_by_id(name)).unwrap().clone()
+    };
+    let (field, moved_field) = (elem(&plain, "field"), elem(&shifted, "field"));
+    assert_eq!(elem(&shifted, "cap").y - elem(&plain, "cap").y, 7.0);
+    assert_eq!(field.height, moved_field.height);
+    assert_eq!(field.fieldset.unwrap().legend_gap, moved_field.fieldset.unwrap().legend_gap);
+}
+
+#[test]
 fn fieldset_fits_legend_content_and_isolates_floats() {
     let doc = donnatella_html::parse(
         "<fieldset id=field dir=rtl><legend id=cap align=left>ABC</legend>

@@ -1393,6 +1393,9 @@ pub(crate) enum LegendAlignment {
 pub struct FieldsetLayout {
     /// Paint origin below the fieldset's flow position, relative to its top.
     pub border_offset: f64,
+    /// Reserve space below the bottom border for a legacy bottom legend.
+    pub border_bottom_offset: f64,
+    pub(crate) legend_at_bottom: bool,
     /// Border cutout [left, top, width, height] relative to the fieldset box.
     pub legend_gap: Option<[f64; 4]>,
     /// The first child is the rendered legend when this is present.
@@ -4013,6 +4016,11 @@ fn build_children_with(
                     let legend = take_rendered_legend(doc, child, &mut b.children);
                     b.fieldset = Some(FieldsetLayout {
                         border_offset: 0.0,
+                        border_bottom_offset: 0.0,
+                        legend_at_bottom: legend.as_ref().is_some_and(|(node, _)| {
+                            doc.legacy_html_compatibility && doc.get_attribute(*node, "align")
+                                .is_some_and(|value| value.eq_ignore_ascii_case("bottom"))
+                        }),
                         legend_gap: None,
                         legend_alignment: legend.as_ref().map(|(node, legend)| {
                             let style = styles.get(node).and_then(|style| style.get("justify-self"));

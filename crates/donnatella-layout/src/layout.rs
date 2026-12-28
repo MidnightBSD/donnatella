@@ -613,21 +613,28 @@ fn layout_block_with_child_height_context(
     let content_width = geometry.content_width();
     let mut legend = None;
     let mut legend_extra = 0.0;
+    let mut legend_at_bottom = false;
     if let Some(fieldset) = &mut b.fieldset {
         fieldset.border_offset = 0.0;
+        fieldset.border_bottom_offset = 0.0;
         fieldset.legend_gap = None;
         if let Some(align) = fieldset.legend_alignment {
             let mut child = b.children.remove(0);
+            legend_at_bottom = fieldset.legend_at_bottom;
+            if legend_at_bottom { child.props.margin.swap(0, 2); }
             let (extra, offset, gap) = layout_fieldset_legend(
-                &mut child, align, (b.x, b.y), content_x, content_width, border[0], l, cb,
+                &mut child, align, (b.x, b.y), content_x, content_width,
+                border[if legend_at_bottom { 2 } else { 0 }], l, cb,
             );
+            if legend_at_bottom { child.props.margin.swap(0, 2); }
             legend_extra = extra;
-            fieldset.border_offset = offset;
+            if legend_at_bottom { fieldset.border_bottom_offset = offset; }
+            else { fieldset.border_offset = offset; }
             fieldset.legend_gap = Some(gap);
             legend = Some(child);
         }
     }
-    let content_y = b.y + border[0] + legend_extra + padding[0];
+    let content_y = b.y + border[0] + if legend_at_bottom { 0.0 } else { legend_extra } + padding[0];
     let mut fieldset_floats = Vec::new();
     let floats = if b.fieldset.is_some() { &mut fieldset_floats } else { floats };
 
@@ -816,7 +823,18 @@ fn layout_block_with_child_height_context(
         }
         b.children.push(child);
     }
-    if let Some(legend) = legend {
+    if let Some(mut legend) = legend {
+        if legend_at_bottom {
+            let relative_y = if legend.props.position == Position::Relative {
+                relative_offset(&legend.props, l, content_width).1
+            } else { 0.0 };
+            let static_top = legend.y - b.y - relative_y;
+            let distance = b.height - 2.0 * static_top - legend.height;
+            translate(&mut legend, 0.0, distance);
+            if let Some(gap) = b.fieldset.as_mut().and_then(|fieldset| fieldset.legend_gap.as_mut()) {
+                gap[1] = b.height - gap[1] - gap[3];
+            }
+        }
         b.children.insert(0, legend);
     }
     // height of the margin box relative to y; `clear` may have pushed b.y down
