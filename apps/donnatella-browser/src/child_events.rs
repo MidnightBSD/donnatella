@@ -41,6 +41,7 @@ pub(crate) enum NestedPicker {
     Color { node: NodeId, color: donnatella_css::Color, alpha: bool },
     Files { node: NodeId, accept: Option<String>, multiple: bool },
     Temporal { node: NodeId, kind: TemporalInputKind, value: String },
+    Datalist { node: NodeId, suggestions: Vec<crate::datalist::Suggestion>, initial: Option<usize>, require_focus: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -49,6 +50,7 @@ pub(crate) enum PickerControl {
     Color { node: NodeId, alpha: bool },
     Files { node: NodeId, multiple: bool },
     Temporal { node: NodeId, kind: TemporalInputKind },
+    Datalist { node: NodeId },
 }
 
 impl NestedPicker {
@@ -58,6 +60,7 @@ impl NestedPicker {
             Self::Color { node, alpha, .. } => PickerControl::Color { node, alpha },
             Self::Files { node, multiple, .. } => PickerControl::Files { node, multiple },
             Self::Temporal { node, kind, .. } => PickerControl::Temporal { node, kind },
+            Self::Datalist { node, .. } => PickerControl::Datalist { node },
         }
     }
 }
@@ -66,7 +69,7 @@ impl PickerControl {
     pub(crate) fn is_current(self, doc: &Document) -> bool {
         let node = match self {
             Self::Select { node, .. } | Self::Color { node, .. }
-            | Self::Files { node, .. } | Self::Temporal { node, .. } => node,
+            | Self::Files { node, .. } | Self::Temporal { node, .. } | Self::Datalist { node } => node,
         };
         interactive(doc, node) && !is_disabled(doc, node) && match self {
             Self::Select { multiple, .. } => doc.is_html_element(node, "select")
@@ -77,6 +80,7 @@ impl PickerControl {
                 && doc.has_attribute(node, "multiple") == multiple,
             Self::Temporal { kind, .. } => doc.temporal_input_kind(node) == Some(kind)
                 && crate::form_state::temporal_picker_allowed(doc, node),
+            Self::Datalist { .. } => crate::datalist::is_suggestible_input(doc, node),
         }
     }
 }
@@ -128,6 +132,7 @@ pub(crate) enum Action {
         node: NodeId,
         value: String,
     },
+    ChooseDatalist { node: NodeId, choice: crate::datalist::Suggestion, require_focus: bool },
     Temporal { node: NodeId, kind: TemporalInputKind, value: String },
     Color { node: NodeId, color: donnatella_css::Color },
 }
@@ -181,6 +186,7 @@ impl State {
     pub fn interact_at(&mut self, engine: &mut JsEngine, action: Action, input_time: Instant) -> Result {
         self.sync_script_values(engine);
         let mut suggest = false;
+        let mut datalist_changed = false;
         let mut focus_update = None;
         let effect = match action {
             Action::Focus(node) => {
@@ -264,6 +270,11 @@ impl State {
                 self.sync_script_values(engine);
                 let effect = if canceled {
                     Effect::None
+                } else if !shift && !control && matches!(key, Key::Down | Key::Up)
+                    && engine.focused_node() == Some(node)
+                    && (PickerControl::Datalist { node }).is_current(&engine.host.doc.borrow())
+                {
+                    Effect::Control(ControlAction::Suggestions { node })
                 } else {
                     let text_action = crate::page_runtime::text_key_action(&engine.host.doc.borrow(), node, key, shift, control);
                     if let Some(action) = text_action {
@@ -311,6 +322,18 @@ impl State {
                 }
                 Effect::None
             }
+            Action::ChooseDatalist { node, choice, require_focus } => {
+                let doc = engine.host.doc.borrow();
+                if (!require_focus || engine.focused_node() == Some(node)) && (PickerControl::Datalist { node }).is_current(&doc) {
+                    let current = self.forms.current_value(&doc, node);
+                    if crate::datalist::suggestions(&doc, node, &current).iter()
+                        .any(|option| option.option == choice.option && option.value == choice.value)
+                    {
+                        datalist_changed = self.forms.set_value(&doc, node, choice.value);
+                    }
+                }
+                Effect::None
+            }
             Action::Temporal { node, kind, value } => {
                 let mut doc = engine.host.doc.borrow().clone();
                 if (PickerControl::Temporal { node, kind }).is_current(&doc)
@@ -345,7 +368,7 @@ impl State {
             document: engine.host.doc.borrow().clone(),
             forms: self.forms.clone(),
             effect,
-            dirty: engine.take_dirty(),
+            dirty: engine.take_dirty() || datalist_changed,
             suggest,
             focus: focus_update,
         }

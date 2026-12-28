@@ -93,17 +93,29 @@ fn interact_in_child(
 
             // Capture a native default in the leaf realm after its listeners. The
             // containing resource may have changed while those listeners ran.
-            let (mut result, request) = leaf.document.with_engine(Some(engine), |leaf_engine| {
-                let result = leaf.events.interact_at(leaf_engine, action, input_time);
-                let request = default_request(
-                    &result.effect,
-                    &leaf_engine.host,
-                    leaf_engine.navigation_initiator(),
-                    &leaf.security_url,
-                    leaf.scripts.forms_allowed,
-                );
-                (result, request)
-            })?;
+            let datalist_key = match &action {
+                Action::Key { node, key, .. } => {
+                    let initial = match *key {
+                        gtk4::gdk::Key::Down => Some(0),
+                        gtk4::gdk::Key::Up => Some(usize::MAX),
+                        _ => None,
+                    };
+                    Some((*node, initial))
+                }
+                _ => None,
+            };
+            let (mut result, request, focused) =
+                leaf.document.with_engine(Some(engine), |leaf_engine| {
+                    let result = leaf.events.interact_at(leaf_engine, action, input_time);
+                    let request = default_request(
+                        &result.effect,
+                        &leaf_engine.host,
+                        leaf_engine.navigation_initiator(),
+                        &leaf.security_url,
+                        leaf.scripts.forms_allowed,
+                    );
+                    (result, request, leaf_engine.focused_node())
+                })?;
             let mut output = leaf.take_history_output(Some(engine));
             if !route_current() {
                 return Some(InputResult {
@@ -129,7 +141,40 @@ fn interact_in_child(
                         },
                     ) => output.action = Some(action),
                     _ => {
-                        picker = take_picker(&mut effect);
+                        picker = take_picker(&mut effect).or_else(|| {
+                            let (node, initial, require_focus) = match effect {
+                                Effect::Control(ControlAction::Suggestions { node })
+                                    if scripted =>
+                                {
+                                    (node, None, false)
+                                }
+                                Effect::Control(ControlAction::Suggestions { node }) => {
+                                    (node, datalist_key.and_then(|(_, initial)| initial), true)
+                                }
+                                _ if !scripted && result.suggest => {
+                                    let (node, initial) = datalist_key?;
+                                    (node, initial, true)
+                                }
+                                _ => return None,
+                            };
+                            if require_focus && focused != Some(node) {
+                                return None;
+                            }
+                            let doc = &result.document;
+                            if !(crate::child_events::PickerControl::Datalist { node })
+                                .is_current(doc)
+                            {
+                                return None;
+                            }
+                            let current = result.forms.current_value(doc, node);
+                            let suggestions = crate::datalist::suggestions(doc, node, &current);
+                            Some(NestedPicker::Datalist {
+                                node,
+                                suggestions,
+                                initial,
+                                require_focus,
+                            })
+                        });
                         output.request = if scripted {
                             leaf.document
                                 .with_engine(Some(engine), |leaf_engine| {
@@ -297,7 +342,9 @@ mod tests {
                     r#"
                     <style>body{margin:6px}input{display:block}#slider{width:80px;direction:rtl}
                     select{position:absolute;top:36px;right:0;width:55px;height:22px}</style>
-                    <input id=entry size=5><input id=slider type=range min=0 max=10 value=5>
+                    <input id=entry size=5 list=entries><input id=slider type=range min=0 max=10 value=5>
+                    <datalist id=entries><option id=green value=green><option value=grape>
+                    <option value=ghost disabled><option value=blue></datalist>
                     <select id=picker onchange="document.body.setAttribute('data-choice',this.value)">
                     <option value=first>First</option><option id=disabled disabled>Disabled</option>
                     <option id=chosen value=chosen>Chosen</option></select>
@@ -308,6 +355,9 @@ mod tests {
                     <input id=when type=date value=2025-02-10 style="position:absolute;top:140px"
                         onchange="document.body.setAttribute('data-temporal',this.value)">
                     <script>
+                    document.getElementById('entry').addEventListener('keydown', event => {
+                        if (event.key === 'ArrowUp') event.preventDefault();
+                    });
                     const slider = document.getElementById('slider');
                     let events = '';
                     for (const type of ['input', 'change']) {
@@ -351,6 +401,7 @@ mod tests {
         let embed = middle.document.get_element_by_id("owner").unwrap();
         let leaf = &middle.nested[&embed];
         let entry = leaf.document.get_element_by_id("entry").unwrap();
+        let green = leaf.document.get_element_by_id("green").unwrap();
         let select = leaf.document.get_element_by_id("picker").unwrap();
         let swatch = leaf.document.get_element_by_id("swatch").unwrap();
         let upload = leaf.document.get_element_by_id("upload").unwrap();
@@ -407,16 +458,91 @@ mod tests {
             .interact_nested(&target, click, Instant::now(), &mut engine)
             .unwrap();
         assert_eq!(result.focus, Some(Some(entry)));
-        let key = || Action::Key {
+        let key = |key| Action::Key {
             node: entry,
-            key: gtk4::gdk::Key::g,
+            key,
             shift: false,
             control: false,
             range_start: donnatella_css::logical::PhysicalSide::Left,
         };
+        let edited = children
+            .interact_nested(&target, key(gtk4::gdk::Key::g), Instant::now(), &mut engine)
+            .unwrap();
+        assert!(edited.dirty);
+        assert!(
+            matches!(edited.picker, Some(NestedPicker::Datalist { node, suggestions, initial: None, require_focus: true })
+            if node == entry && suggestions.iter().map(|item| item.value.as_str()).eq(["green", "grape"]))
+        );
+        let canceled = children
+            .interact_nested(
+                &target,
+                key(gtk4::gdk::Key::Up),
+                Instant::now(),
+                &mut engine,
+            )
+            .unwrap();
+        assert!(canceled.picker.is_none());
+        let opened = children
+            .interact_nested(
+                &target,
+                key(gtk4::gdk::Key::Down),
+                Instant::now(),
+                &mut engine,
+            )
+            .unwrap();
+        let Some(NestedPicker::Datalist {
+            suggestions,
+            initial: Some(0),
+            ..
+        }) = opened.picker
+        else {
+            panic!("datalist did not open");
+        };
+        let change_option = children
+            .slots
+            .get_mut(&frame)
+            .unwrap()
+            .embedded_objects
+            .slots
+            .get_mut(&object)
+            .unwrap()
+            .embedded_objects
+            .slots
+            .get_mut(&embed)
+            .unwrap()
+            .document
+            .with_engine(Some(&mut engine), |engine| {
+                engine
+                    .host
+                    .doc
+                    .borrow_mut()
+                    .set_attribute(green, "value", "grass");
+            });
+        assert!(change_option.is_some());
+        let choose_suggestion = |choice| Action::ChooseDatalist {
+            node: entry,
+            choice,
+            require_focus: true,
+        };
+        assert!(
+            !children
+                .interact_nested(
+                    &target,
+                    choose_suggestion(suggestions[0].clone()),
+                    Instant::now(),
+                    &mut engine
+                )
+                .unwrap()
+                .dirty
+        );
         assert!(
             children
-                .interact_nested(&target, key(), Instant::now(), &mut engine)
+                .interact_nested(
+                    &target,
+                    choose_suggestion(suggestions[1].clone()),
+                    Instant::now(),
+                    &mut engine
+                )
                 .unwrap()
                 .dirty
         );
@@ -703,7 +829,7 @@ mod tests {
                 })
                 .flatten()
                 .as_deref(),
-            Some("g")
+            Some("grape")
         );
         let events = leaf
             .document
@@ -722,7 +848,23 @@ mod tests {
                 .set_attribute(embed, "src", "/leaf");
         });
         assert!(children
-            .interact_nested(&target, key(), Instant::now(), &mut engine)
+            .interact_nested(&target, key(gtk4::gdk::Key::g), Instant::now(), &mut engine)
+            .is_none());
+        assert!(children
+            .interact_nested(
+                &target,
+                key(gtk4::gdk::Key::Down),
+                Instant::now(),
+                &mut engine
+            )
+            .is_none());
+        assert!(children
+            .interact_nested(
+                &target,
+                choose_suggestion(suggestions[1].clone()),
+                Instant::now(),
+                &mut engine
+            )
             .is_none());
         assert!(children
             .interact_nested(&target, choose(chosen), Instant::now(), &mut engine)

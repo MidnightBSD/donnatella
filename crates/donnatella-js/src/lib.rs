@@ -1027,6 +1027,10 @@ impl JsEngine {
         self.ctx.run_jobs()
     }
 
+    pub fn focused_node(&self) -> Option<NodeId> {
+        self.host.focused.get()
+    }
+
     /// Deliver a user's action to the page's handlers. Returns whether one of
     /// them canceled the default action.
     pub fn dispatch_ui_event(&mut self, node: NodeId, event: UiEvent) -> JsResult<bool> {

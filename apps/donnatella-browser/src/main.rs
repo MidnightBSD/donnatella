@@ -3846,6 +3846,7 @@ fn show_datalist_for_target(
                 }
             }
         },
+        || true,
     ) else { return };
     if let Some(index) = initial {
         let selected = if index == usize::MAX { suggestions.len().saturating_sub(1) } else { index };
@@ -5403,6 +5404,10 @@ fn show_nested_picker(
 ) {
     use child_events::{Action, NestedPicker};
 
+    if let NestedPicker::Datalist { node, suggestions, initial, require_focus } = picker {
+        show_nested_datalist(tab, navigation, target, node, suggestions, initial, require_focus);
+        return;
+    }
     let control = picker.control();
     let Some(anchor) = with_nested_picker(&tab.page, navigation, &target, control, |frame, _| {
         match &picker {
@@ -5452,7 +5457,75 @@ fn show_nested_picker(
                 dispatch(Ok(Action::Temporal { node, kind, value }))
             });
         }
+        NestedPicker::Datalist { .. } => unreachable!("datalist uses its own popup callbacks"),
     }
+}
+
+fn show_nested_datalist(
+    tab: &Tab, navigation: u64, target: child_events::NestedTarget, node: NodeId,
+    suggestions: Vec<datalist::Suggestion>, initial: Option<usize>, require_focus: bool,
+) {
+    use child_events::{Action, PickerControl};
+
+    let valid_focus = move |page: &PageState, target: &child_events::NestedTarget| {
+        !require_focus || page.nested_focus.as_ref().is_some_and(|focus| {
+            focus.node == node && focus.target.path.last().zip(target.path.last())
+                .is_some_and(|(focus, expected)| Arc::ptr_eq(&focus.token, &expected.token))
+        })
+    };
+    let control = PickerControl::Datalist { node };
+    if !valid_focus(&tab.page.borrow(), &target) { return; }
+    let Some(anchor) = with_nested_picker(&tab.page, navigation, &target, control, |frame, _| {
+        frame.live_control_anchor(&target.path, node)
+    }) else { return; };
+    if close_datalist(&tab.page) { tab.webview.grab_focus(); }
+    let Some([x, y]) = anchor else { return; };
+    let page = Rc::downgrade(&tab.page);
+    let view = tab.webview.downgrade();
+    let click_page = page.clone();
+    let click_view = view.clone();
+    let click_target = target.clone();
+    let key_page = page.clone();
+    let key_target = target.clone();
+    let guard_page = page.clone();
+    let choices = suggestions.clone();
+    let Some(popup) = form_widgets::show_datalist(
+        &tab.webview, x, y, &suggestions,
+        move |index| {
+            let (Some(page), Some(view)) = (click_page.upgrade(), click_view.upgrade()) else { return; };
+            let Some(choice) = choices.get(index).cloned() else { return; };
+            send_nested_input(&page, click_target.clone(), Action::ChooseDatalist { node, choice, require_focus }, None);
+            close_datalist(&page);
+            view.grab_focus();
+        },
+        move |key| {
+            let (Some(page), Some(view)) = (key_page.upgrade(), view.upgrade()) else { return; };
+            if key == gtk4::gdk::Key::Escape {
+                close_datalist(&page);
+                view.grab_focus();
+            } else if require_focus {
+                send_nested_input(&page, key_target.clone(), Action::Key {
+                    node, key, shift: false, control: false, range_start: PhysicalSide::Left,
+                }, None);
+            }
+        },
+        move |popover| {
+            if let Some(page) = page.upgrade() {
+                let mut page = page.borrow_mut();
+                if page.datalist.as_ref().is_some_and(|active| active.is_popover(popover)) {
+                    page.datalist = None;
+                }
+            }
+        },
+        move || guard_page.upgrade().is_some_and(|page| {
+            valid_focus(&page.borrow(), &target)
+                && with_nested_picker(&page, navigation, &target, control, |_, _| ()).is_some()
+        }),
+    ) else { return; };
+    if let Some(index) = initial {
+        popup.select(Some(if index == usize::MAX { suggestions.len().saturating_sub(1) } else { index }));
+    }
+    tab.page.borrow_mut().datalist = Some(popup);
 }
 
 fn offer_nested_key(page: &Rc<RefCell<PageState>>, key: gtk4::gdk::Key, shift: bool, control: bool) -> bool {

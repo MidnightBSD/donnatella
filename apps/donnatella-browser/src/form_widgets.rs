@@ -39,6 +39,7 @@ pub(crate) fn show_datalist(
     callback: impl Fn(usize) + 'static,
     on_key: impl Fn(gdk::Key) + 'static,
     on_close: impl Fn(&gtk4::Popover) + 'static,
+    is_current: impl Fn() -> bool + 'static,
 ) -> Option<DatalistPopup> {
     if suggestions.is_empty() || widget.root().is_none() {
         return None;
@@ -76,8 +77,16 @@ pub(crate) fn show_datalist(
     let list_for_key = list.downgrade();
     let count = rows.len();
     let callback_for_key = Rc::clone(&callback);
+    let is_current = Rc::new(is_current);
+    let key_current = Rc::clone(&is_current);
+    let key_popover = popover.downgrade();
     let keys = gtk4::EventControllerKey::new();
+    keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
     keys.connect_key_pressed(move |_, key, _, _| {
+        if !key_current() {
+            if let Some(popover) = key_popover.upgrade() { popover.popdown(); }
+            return glib::Propagation::Stop;
+        }
         let Some(list) = list_for_key.upgrade() else { return glib::Propagation::Proceed };
         match key {
             gdk::Key::Down | gdk::Key::Up => {
@@ -114,7 +123,12 @@ pub(crate) fn show_datalist(
         }
     });
     list.add_controller(keys);
+    let click_popover = popover.downgrade();
     list.connect_row_activated(move |_, row| {
+        if !is_current() {
+            if let Some(popover) = click_popover.upgrade() { popover.popdown(); }
+            return;
+        }
         if let Ok(index) = usize::try_from(row.index()) {
             callback(index);
         }

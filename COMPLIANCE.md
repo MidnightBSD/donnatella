@@ -113,7 +113,7 @@ Supported:
 - Text selection: `selectionStart/End/Direction`, `select()`, `setSelectionRange()`, `setRangeText()` (UTF-16 offsets); caret and highlight painting, click placement, Shift+arrows/Home/End, Ctrl+A, in top-level and live child documents.
 - Numeric, range and temporal inputs: step validation, `valueAsNumber`, `valueAsDate`, `stepUp()`/`stepDown()`. Range follows writing mode and direction, with click, drag and keys. Native pickers for date, month, week, time, datetime-local and color (including Display P3 and `alpha`; the preview is sRGB).
 - Select: native chooser (single and multiple), live `options`/`selectedOptions`, `add`/`remove`/indexed writes, rich option markup and `selectedcontent` parsing and mirroring.
-- Datalist: prefix-matched popup (keyboard and pointer), `input.list`, `datalist.options`.
+- Datalist: prefix-matched popup (keyboard and pointer) in top-level and live child documents, including nested objects and embeds. `input.list` and `datalist.options` are exposed.
 - File inputs: native chooser, `FileList`, `File` reads, `C:\fakepath\` value; script-built `DataTransfer` lists.
 - Image submit buttons with click coordinates, image sizing and `alt` fallback.
 - `showPicker()` for temporal, color, file, datalist and select (needs user activation; origin checks apply).
@@ -207,7 +207,7 @@ Gaps:
 
 - No plugins (other than the audio/video path below).
 - `declare`: no activation from same-document links in static previews, `standby` text, or `param` references.
-- Nested content: no datalist suggestions, per-entry scroll restoration, network reload, or some navigation targets and non-document destinations.
+- Nested content: no per-entry scroll restoration or network reload. Some navigation targets and non-document destinations are unsupported.
 - Blob URLs are not supported.
 
 ### Applets
