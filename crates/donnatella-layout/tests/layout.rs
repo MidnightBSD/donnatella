@@ -1351,6 +1351,154 @@ fn table_caption_top_and_bottom() {
 }
 
 #[test]
+fn legacy_side_captions_share_a_wrapper_and_respect_css_override() {
+    for (side, dir) in [("left", "ltr"), ("left", "rtl"), ("right", "ltr"), ("right", "rtl")] {
+        let markup = format!("<table id='t' dir='{dir}'><caption id='cap' align='{side}'>CAP</caption><tr><td id='cell'>X</td></tr></table><p id='after'>after</p>");
+        let xhtml = format!("<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Transitional//EN' 'http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd'><html xmlns='http://www.w3.org/1999/xhtml'><body>{markup}</body></html>");
+        let frameset = xhtml.replace("XHTML 1.0 Transitional", "XHTML 1.0 Frameset");
+        for (doc, legacy) in [
+            (donnatella_html::parse_with_mode(&markup, donnatella_html::ParserMode::Html4), true),
+            (donnatella_xml::parse(&xhtml).unwrap(), true),
+            (donnatella_xml::parse(&frameset).unwrap(), true),
+            (donnatella_html::parse(&markup), false),
+        ] {
+            let css = "body,table,p { margin:0 } table { width:100px; border:2px solid; border-spacing:0 } caption { width:40px; height:30px; padding:0 } td { height:20px; padding:0 }";
+            let tree = build_and_layout(&doc, css, 400.0, &MockMetrics);
+            let element = |name| find(&tree.root, &|b| b.element == doc.get_element_by_id(name)).unwrap();
+            let (table, cap, cell, after) = (element("t"), element("cap"), element("cell"), element("after"));
+            let [gx, gy, gw, gh] = table.table_grid_rect.unwrap();
+            if legacy {
+                assert_eq!(cap.width, 40.0, "{side} {dir}");
+                if side == "left" { assert_eq!(cap.x + cap.width, table.x + gx); }
+                else { assert_eq!(cap.x, table.x + gx + gw); }
+                assert_eq!(cap.y, table.y + gy);
+                assert!(cell.x >= table.x + gx && cell.x + cell.width <= table.x + gx + gw);
+                assert!(table.width >= gw + cap.width);
+                assert!(table.height >= gh.max(cap.height));
+                assert!(after.y >= table.y + table.height);
+            } else {
+                assert!(cap.y + cap.height <= table.y + gy, "modern hint remains a top caption");
+                assert_eq!(gx, 0.0);
+            }
+            let override_tree = build_and_layout(&doc, &format!("{css} caption {{ caption-side:bottom }}"), 400.0, &MockMetrics);
+            let table = find(&override_tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+            let cap = find(&override_tree.root, &|b| b.element == doc.get_element_by_id("cap")).unwrap();
+            let [gx, gy, _, gh] = table.table_grid_rect.unwrap();
+            assert_eq!(gx, 0.0, "author caption-side overrides the hint");
+            assert!(cap.y >= table.y + gy + gh);
+        }
+    }
+}
+
+#[test]
+fn legacy_side_captions_contribute_to_inline_centered_and_empty_tables() {
+    for markup in [
+        "<table id=t><caption id=cap align=left>CAP</caption><tr><td>X</td></tr></table>",
+        "<table id=t><caption id=cap align=right>CAP</caption></table>",
+    ] {
+        let doc = donnatella_html::parse_with_mode(markup, donnatella_html::ParserMode::Html4);
+        let css = "body,table { margin:0 } table { width:100px; margin-left:auto; margin-right:auto; border:2px solid; border-spacing:0 } caption { width:40px; height:30px; padding:0 } td { padding:0 }";
+        let tree = build_and_layout(&doc, css, 400.0, &MockMetrics);
+        let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+        let caption = find(&tree.root, &|b| b.element == doc.get_element_by_id("cap")).unwrap();
+        assert!((table.x - (400.0 - table.width) / 2.0).abs() < 0.01);
+        assert!(table.width >= 140.0);
+        assert!(table.height >= caption.height);
+    }
+    let doc = donnatella_html::parse_with_mode("A<table id=t><caption align=left>CAP</caption><tr><td>X</td></tr></table><span id=after>B</span>", donnatella_html::ParserMode::Html4);
+    let tree = build_and_layout(&doc, "body { margin:0 } table { display:inline-table; width:100px; border-spacing:0 } caption { width:40px; height:20px; padding:0 } td { padding:0 }", 400.0, &MockMetrics);
+    let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+    let after = find(&tree.root, &|b| b.text == "B").unwrap();
+    assert!(table.width >= 140.0);
+    assert!(after.x >= table.x + table.width, "following inline text does not overlap the caption wrapper");
+}
+
+#[test]
+fn legacy_auto_width_inline_table_reserves_side_caption_intrinsically() {
+    let doc = donnatella_html::parse_with_mode("A<table id=t><caption align=left>CAPTION</caption><tr><td>GRID TEXT</td></tr></table>B", donnatella_html::ParserMode::Html4);
+    let tree = build_and_layout(&doc, "body { margin:0 } table { display:inline-table; width:auto; border-spacing:0 } caption,td { padding:0 }", 400.0, &MockMetrics);
+    let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+    let after = find(&tree.root, &|b| b.text == "B").unwrap();
+    let [gx, _, gw, _] = table.table_grid_rect.unwrap();
+    assert!(gx > 0.0 && gw > 0.0);
+    assert!(after.x >= table.x + table.width - 0.01, "inline allocation must include the whole side-caption wrapper");
+}
+
+#[test]
+fn legacy_side_caption_auto_width_margins_and_float_do_not_overlap_content() {
+    for extra in ["", "table { float:left }"] {
+        let markup = "<table id=t><caption id=cap align=left>Caption text</caption><tr><td>GRID</td></tr></table><span id=after>AFTER</span>";
+        let doc = donnatella_html::parse_with_mode(markup, donnatella_html::ParserMode::Html4);
+        let css = format!("body,table {{ margin:0 }} table {{ border-spacing:0 }} caption {{ margin:0 7px 0 5px; padding:0 }} td {{ padding:0 }} {extra}");
+        let tree = build_and_layout(&doc, &css, 400.0, &MockMetrics);
+        let element = |name| find(&tree.root, &|b| b.element == doc.get_element_by_id(name)).unwrap();
+        let (table, cap) = (element("t"), element("cap"));
+        let [grid_x, _, grid_width, _] = table.table_grid_rect.unwrap();
+        assert!(cap.width > 0.0);
+        assert_eq!(cap.x, table.x + 5.0);
+        assert!((cap.x + cap.width + 7.0 - (table.x + grid_x)).abs() < 0.01, "extra={extra} cap=({}, {}) table=({}, {})", cap.x, cap.width, table.x, grid_x);
+        assert!((table.width - grid_x - grid_width).abs() < 0.01);
+        if !extra.is_empty() {
+            let after = find(&tree.root, &|b| b.text == "AFTER").unwrap();
+            if after.y < table.y + table.height {
+                assert!(after.x >= table.x + table.width, "float includes its side caption");
+            }
+        }
+    }
+}
+
+#[test]
+fn legacy_side_caption_wraps_to_space_left_by_a_fixed_grid() {
+    let doc = donnatella_html::parse_with_mode("<table id=t><caption id=cap align=left>Long caption words wrap beside table</caption><tr><td>GRID</td></tr></table>", donnatella_html::ParserMode::Html4);
+    let tree = build_and_layout(&doc, "body,table { margin:0 } table { width:300px; border-spacing:0 } caption,td { padding:0 }", 400.0, &MockMetrics);
+    let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+    let cap = find(&tree.root, &|b| b.element == doc.get_element_by_id("cap")).unwrap();
+    assert!(cap.width <= 100.0);
+    assert!(table.width <= 400.0);
+    assert!(cap.height > 20.0, "caption wraps instead of overflowing a fixed grid");
+}
+
+#[test]
+fn legacy_side_caption_respects_minimum_and_maximum_width() {
+    for (rule, expected) in [("max-width:40px", 40.0), ("min-width:120px", 120.0), ("width:100px;max-width:20px", 20.0)] {
+        let doc = donnatella_html::parse_with_mode("<table id=t><caption id=cap align=left>CAPTION WORDS</caption><tr><td>X</td></tr></table>", donnatella_html::ParserMode::Html4);
+        let css = format!("body,table {{ margin:0 }} table {{ width:100px; border-spacing:0 }} caption {{ padding:0; {rule} }} td {{ padding:0 }}");
+        let tree = build_and_layout(&doc, &css, 400.0, &MockMetrics);
+        let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+        let cap = find(&tree.root, &|b| b.element == doc.get_element_by_id("cap")).unwrap();
+        let [gx, _, _, _] = table.table_grid_rect.unwrap();
+        assert!((cap.width - expected).abs() < 0.01, "{rule}: {}", cap.width);
+        assert!((gx - expected).abs() < 0.01, "{rule}: grid begins at {gx}");
+    }
+}
+
+#[test]
+fn legacy_side_caption_percentage_spacing_has_one_layout_basis() {
+    let doc = donnatella_html::parse_with_mode("<table id=t><caption id=cap align=left>CAP</caption><tr><td>X</td></tr></table>", donnatella_html::ParserMode::Html4);
+    let css = "body,table { margin:0 } table { width:100px; border-spacing:0 } caption { width:40px; padding:1% 0 0 2%; margin:0 0 0 5%; text-align:left } td { padding:0 }";
+    let tree = build_and_layout(&doc, css, 400.0, &MockMetrics);
+    let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+    let cap = find(&tree.root, &|b| b.element == doc.get_element_by_id("cap")).unwrap();
+    let text = find(cap, &|b| b.text == "CAP").unwrap();
+    let [gx, _, _, _] = table.table_grid_rect.unwrap();
+    assert!((cap.x - table.x - 20.0).abs() < 0.01);
+    assert!((cap.width - 48.0).abs() < 0.01);
+    assert!((text.x - cap.x - 8.0).abs() < 0.01, "text.x={} cap.x={} cap.width={}", text.x, cap.x, cap.width);
+    assert!((text.y - cap.y - 4.0).abs() < 0.01);
+    assert!((gx - 68.0).abs() < 0.01, "grid follows the used margin and padding");
+}
+
+#[test]
+fn legacy_side_caption_grid_overflow_is_not_hit_through_caption() {
+    let doc = donnatella_html::parse_with_mode("<table id=t><caption id=cap align=right></caption><tr><td><div id=overflow></div></td></tr></table>", donnatella_html::ParserMode::Html4);
+    let css = "body,table { margin:0 } table { width:100px; table-layout:fixed; border-spacing:0; overflow:hidden } caption { width:40px; height:30px; padding:0; visibility:hidden } td { height:30px; padding:0 } td div { width:200px; height:30px }";
+    let tree = build_and_layout(&doc, css, 300.0, &MockMetrics);
+    let cap = find(&tree.root, &|b| b.element == doc.get_element_by_id("cap")).unwrap();
+    let hit = donnatella_layout::hit_test_visible_overflow(&tree.root, cap.x + 5.0, cap.y + 10.0);
+    assert_ne!(hit, doc.get_element_by_id("overflow"), "clipped grid overflow must not receive caption-area hits");
+}
+
+#[test]
 fn table_caption_boxes_stay_outside_grid_decoration() {
     for (markup, css) in [
         ("<table id=t><caption id=c></caption><tr><td></td></tr></table>", "caption { margin-bottom:5px }"),

@@ -683,6 +683,9 @@ pub(crate) enum IntrinsicTableWidth {
 pub enum CaptionSide {
     Top,
     Bottom,
+    /// HTML4/XHTML legacy presentational hints, not CSS caption-side values.
+    Left,
+    Right,
 }
 
 /// HTML `rules` attribute on `<table>` (interior border lines in the
@@ -4079,9 +4082,16 @@ fn build_children_with(
                 if name == "caption"
                     && doc.element_namespace(child) == Some(&donnatella_dom::Namespace::Html)
                     && style.get("caption-side").is_none()
-                    && doc.get_attribute(child, "align").is_some_and(|value| value.eq_ignore_ascii_case("bottom"))
                 {
-                    b.props.caption_side = CaptionSide::Bottom;
+                    if let Some(align) = doc.get_attribute(child, "align") {
+                        let hint = match align.to_ascii_lowercase().as_str() {
+                            "bottom" => Some(CaptionSide::Bottom),
+                            "left" if doc.legacy_html_compatibility => Some(CaptionSide::Left),
+                            "right" if doc.legacy_html_compatibility => Some(CaptionSide::Right),
+                            _ => None,
+                        };
+                        if let Some(hint) = hint { b.props.caption_side = hint; }
+                    }
                 }
                 if is_table {
                     (b.col_widths, b.table_columns) = collect_table_columns(doc, child, styles, &b.props);

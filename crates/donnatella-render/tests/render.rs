@@ -603,6 +603,82 @@ fn fieldset_border_has_a_static_cutout_without_erasing_background() {
 }
 
 #[test]
+fn legacy_side_caption_keeps_table_grid_paint_in_its_wrapper() {
+    fn find(node: &donnatella_layout::BoxNode, id: donnatella_dom::NodeId) -> Option<&donnatella_layout::BoxNode> {
+        if node.element == Some(id) { return Some(node); }
+        node.children.iter().find_map(|child| find(child, id))
+    }
+    for side in ["left", "right"] {
+        for collapse in ["separate", "collapse"] {
+            let markup = format!("<table id=t><caption id=cap align={side}></caption><tr><td></td></tr></table>");
+            let doc = donnatella_html::parse_with_mode(&markup, donnatella_html::ParserMode::Html4);
+            let css = format!("body,table {{ margin:0 }} table {{ width:100px; border:4px solid red; border-spacing:0; border-collapse:{collapse}; background:lime }} caption {{ width:40px; height:30px; padding:0; background:blue }} td {{ height:30px; padding:0; background:lime }}");
+            let tree = donnatella_layout::build_and_layout(&doc, &css, 200.0, &donnatella_layout::MockMetrics);
+            let table = find(&tree.root, doc.get_element_by_id("t").unwrap()).unwrap();
+            let cap = find(&tree.root, doc.get_element_by_id("cap").unwrap()).unwrap();
+            let [gx, gy, gw, _] = table.table_grid_rect.unwrap();
+            let (grid_x, grid_y) = (table.x + gx, table.y + gy);
+            let mut surface = donnatella_render::render_to_surface(200, 100, &tree).unwrap();
+            let stride = surface.stride() as usize;
+            let data = surface.data().unwrap();
+            let rgb = |x: f64, y: f64| {
+                let i = y as usize * stride + x as usize * 4;
+                u32::from_ne_bytes(data[i..i + 4].try_into().unwrap()) & 0x00ff_ffff
+            };
+            assert_eq!(rgb(cap.x + cap.width / 2.0, cap.y + 10.0), 0x0000ff, "{side} {collapse}: caption");
+            assert_eq!(rgb(grid_x + gw / 2.0, grid_y + 1.0), 0xff0000, "{side} {collapse}: grid border");
+            assert_eq!(rgb(grid_x + gw / 2.0, grid_y + 10.0), 0x00ff00, "{side} {collapse}: grid background");
+        }
+    }
+}
+
+#[test]
+fn legacy_side_caption_does_not_receive_grid_overflow() {
+    let markup = "<table id=t><caption id=cap align=right></caption><tr><td><div></div></td></tr></table>";
+    let doc = donnatella_html::parse_with_mode(markup, donnatella_html::ParserMode::Html4);
+    let css = "body,table { margin:0 } table { width:100px; table-layout:fixed; border-spacing:0; overflow:hidden } caption { width:40px; height:30px; padding:0 } td { height:30px; padding:0 } td div { width:200px; height:30px; background:red }";
+    let tree = donnatella_layout::build_and_layout(&doc, css, 300.0, &donnatella_layout::MockMetrics);
+    fn find(node: &donnatella_layout::BoxNode, id: donnatella_dom::NodeId) -> Option<&donnatella_layout::BoxNode> {
+        if node.element == Some(id) { return Some(node); }
+        node.children.iter().find_map(|child| find(child, id))
+    }
+    let cap = find(&tree.root, doc.get_element_by_id("cap").unwrap()).unwrap();
+    let (x, y) = (cap.x as usize + 5, cap.y as usize + 10);
+    let mut surface = donnatella_render::render_to_surface(300, 80, &tree).unwrap();
+    let stride = surface.stride() as usize;
+    let data = surface.data().unwrap();
+    let i = y * stride + x * 4;
+    let pixel = u32::from_ne_bytes(data[i..i + 4].try_into().unwrap()) & 0x00ff_ffff;
+    assert_eq!(pixel, 0xffffff, "the grid's overflowing child must not paint through a transparent caption");
+}
+
+#[test]
+fn legacy_side_caption_keeps_column_gradient_origin_on_grid() {
+    let markup = "<table id=t><caption align=left></caption><col style='background:linear-gradient(to right, red, blue)'><tr><td></td></tr></table>";
+    let doc = donnatella_html::parse_with_mode(markup, donnatella_html::ParserMode::Html4);
+    let css = "body,table { margin:0 } table { width:100px; border-spacing:0 } caption { width:40px; height:30px; padding:0; background:gray } td { height:30px; padding:0 }";
+    let tree = donnatella_layout::build_and_layout(&doc, css, 200.0, &donnatella_layout::MockMetrics);
+    fn find(node: &donnatella_layout::BoxNode, id: donnatella_dom::NodeId) -> Option<&donnatella_layout::BoxNode> {
+        if node.element == Some(id) { return Some(node); }
+        node.children.iter().find_map(|child| find(child, id))
+    }
+    let table = find(&tree.root, doc.get_element_by_id("t").unwrap()).unwrap();
+    let [gx, gy, gw, _] = table.table_grid_rect.unwrap();
+    let (grid_x, grid_y) = (table.x + gx, table.y + gy);
+    let mut surface = donnatella_render::render_to_surface(200, 80, &tree).unwrap();
+    let stride = surface.stride() as usize;
+    let data = surface.data().unwrap();
+    let rgb = |x: f64, y: f64| {
+        let i = y as usize * stride + x as usize * 4;
+        u32::from_ne_bytes(data[i..i + 4].try_into().unwrap()) & 0x00ff_ffff
+    };
+    let left = rgb(grid_x + gw / 4.0, grid_y + 10.0);
+    let right = rgb(grid_x + gw * 3.0 / 4.0, grid_y + 10.0);
+    assert!((left >> 16) > (left & 255), "left grid sample is red-biased: {left:06x}");
+    assert!((right & 255) > (right >> 16), "right grid sample is blue-biased: {right:06x}");
+}
+
+#[test]
 fn table_grid_border_and_background_do_not_enclose_caption() {
     for side in ["top", "bottom"] {
         let doc = donnatella_html::parse("<table><caption></caption><tr><td></td></tr></table>");

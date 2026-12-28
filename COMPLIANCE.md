@@ -406,7 +406,7 @@ WPT static suite (`tools/wpt/run_css_lists.py`, revision `078ddfbdf50e1444e3de9f
 Supported:
 
 - CSS table display types with anonymous boxes, `inline-table`, automatic and `fixed` layout, `<col>`/`<colgroup>` widths, `colspan`, `rowspan` (bounded by row group; `0` spans to its end), header/footer group ordering. Fixed layout divides definite first-row cell widths across spanned columns, with explicit column widths taking precedence. Tables with `width: auto` or `max-content` use automatic column sizing. In fixed mode `width: min-content` uses definite first-row and column widths.
-- `border-collapse` with per-segment conflict resolution, joins and relief shading. `border-spacing`, `empty-cells` and RTL column order also work. Top and bottom captions from `caption-side` sit outside the grid border and background.
+- `border-collapse` with per-segment conflict resolution, joins and relief shading. `border-spacing`, `empty-cells` and RTL column order also work. Top and bottom captions from `caption-side` sit outside the grid border and background. HTML4 and XHTML Transitional/Frameset `caption align=left/right` reserve side space in the table wrapper.
 - `vertical-align` including baseline; percentage row, group and cell heights in definite tables.
 - Table, group, column, row and cell background layers (colors, images, gradients).
 - `visibility: collapse` on rows, columns and groups.
@@ -414,7 +414,7 @@ Supported:
 - `valign` applies to cells, rows and row groups, using ASCII case-insensitive keywords. HTML4 and legacy XHTML also use the first column and its group as fallbacks for cells without a row or cell alignment.
 - `align` on cells, rows and row groups aligns text and block descendants with a definite width and non-auto margins. Legacy column and group hints use the first column of a spanning cell. Cells support `nowrap`, including the fixed-width quirks exception.
 
-Remaining layout gaps include collapsed-border T-junctions and crossings, some collapsed gradient geometry, column-span clipping with collapsed tracks, row-group outlines, mixed row-height constraints, baseline alignment in vertical tables, and inline-table baselines. `width: fit-content` still uses the automatic width fallback. Legacy side captions and character alignment with `align=char` and `charoff` remain open.
+Remaining layout gaps include collapsed-border T-junctions and crossings, some collapsed gradient geometry, column-span clipping with collapsed tracks, row-group outlines, mixed row-height constraints, baseline alignment in vertical tables, and inline-table baselines. `width: fit-content` still uses the automatic width fallback. Legacy side-caption percentages use the available containing width. Cyclic sizing against the final wrapper remains open. Character alignment with `align=char` and `charoff` remains open.
 
 #### Table DOM
 

@@ -486,9 +486,22 @@ fn hit_test_box(b: &BoxNode, x: f64, y: f64, visible_overflow: bool) -> Option<N
     }) {
         return None;
     }
+    // A side caption is part of the wrapper, while grid overflow is clipped
+    // to the grid itself. Mirror the renderer when hit-testing row children.
+    let side_grid = b.table_grid_rect.filter(|_| b.children.iter().any(|caption| {
+        matches!(caption.props.caption_side, CaptionSide::Left | CaptionSide::Right)
+    }));
+    let [grid_clip_x, grid_clip_y] = b.overflow_clip_axes();
     // later children paint on top, so the last matching descendant wins
     let mut found = None;
     for c in paint_order(b) {
+        if c.kind == BoxKind::TableRow {
+            if let Some([gx, gy, width, height]) = side_grid {
+                let outside_x = x < b.x + gx || x > b.x + gx + width;
+                let outside_y = y < b.y + gy || y > b.y + gy + height;
+                if (grid_clip_x && outside_x) || (grid_clip_y && outside_y) { continue; }
+            }
+        }
         if let Some(n) = hit_test_box(c, x, y, visible_overflow) {
             found = Some(n);
         }

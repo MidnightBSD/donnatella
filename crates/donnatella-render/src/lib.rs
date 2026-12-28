@@ -423,6 +423,24 @@ fn clip_overflow(cr: &Context, b: &BoxNode) -> bool {
     true
 }
 
+/// A side caption belongs to the wrapper, not to the grid's overflow clip.
+fn clip_side_caption_grid(cr: &Context, table: &BoxNode, child: &BoxNode) -> bool {
+    use donnatella_layout::CaptionSide;
+    let Some([gx, gy, width, height]) = table.table_grid_rect else { return false };
+    if child.kind != BoxKind::TableRow || !table.children.iter().any(|caption| {
+        matches!(caption.props.caption_side, CaptionSide::Left | CaptionSide::Right)
+    }) { return false; }
+    let [horizontal, vertical] = table.overflow_clip_axes();
+    if !horizontal && !vertical { return false; }
+    cr.save().unwrap();
+    let (left, top, right, bottom) = cr.clip_extents().unwrap();
+    let (x, w) = if horizontal { (table.x + gx, width) } else { (left, right - left) };
+    let (y, h) = if vertical { (table.y + gy, height) } else { (top, bottom - top) };
+    cr.rectangle(x, y, w, h);
+    cr.clip();
+    true
+}
+
 /// Paint one box. Handles `visibility` (hidden boxes are skipped, but their
 /// children may override back to `visible`) and `opacity` (paints the subtree
 /// into a group, then composites with alpha).
@@ -1225,12 +1243,14 @@ fn paint_box_inner(
         table_border::paint(cr, b);
     }
     for &child in &order {
+        let grid_clip = clip_side_caption_grid(cr, b, child);
         let prepainted = (collapsed || !decorate) && table_border::is_background_child(b, child);
         if prepainted {
             paint_transformed(cr, child, || paint_box_inner(cr, child, b.width, images, metrics, false));
         } else {
             paint_box(cr, child, b.width, images, metrics);
         }
+        if grid_clip { cr.restore().unwrap(); }
     }
     if clip {
         cr.restore().unwrap();

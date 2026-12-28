@@ -3152,8 +3152,31 @@ fn flex_intrinsic_width(b: &BoxNode, l: &Layout, minimum: bool) -> f64 {
     total
 }
 
+fn side_caption_intrinsic_width(table: &BoxNode, l: &Layout, minimum: bool) -> f64 {
+    table.children.iter().filter(|child| child.props.display == Display::TableCaption
+        && matches!(child.props.caption_side, CaptionSide::Left | CaptionSide::Right))
+        .map(|child| {
+            if minimum && child.props.width.is_none_or(|width| width == Length::Auto) {
+                min_content_width(child, l) + side_caption_margins(child, None, l)
+            } else {
+                let mut measure = child.clone();
+                if measure.props.width == Some(Length::Auto) { measure.props.width = None; }
+                outer_max_content_width(&measure, l)
+            }
+        }).sum::<f64>().max(0.0)
+}
+
 /// Minimum content width: the widest unbreakable word (plus padding/border).
 fn min_content_width(b: &BoxNode, l: &Layout) -> f64 {
+    if matches!(b.props.display, Display::Table | Display::InlineTable) {
+        let side = side_caption_intrinsic_width(b, l, true);
+        if side > 0.0 {
+            let grid = b.children.iter().filter(|child| !(child.props.display == Display::TableCaption
+                && matches!(child.props.caption_side, CaptionSide::Left | CaptionSide::Right)))
+                .map(|child| min_content_width(child, l)).fold(0.0, f64::max);
+            return grid + side + inline_padding_and_border(&b.props, l);
+        }
+    }
     if let Some((_, width)) = ruby_segment_widths(b, l) {
         return width;
     }
@@ -3523,6 +3546,86 @@ impl TableTracks {
     }
 }
 
+struct SideCaption {
+    box_node: BoxNode,
+    outer_width: f64,
+    used_margin: [Length; 4],
+    used_padding: [Length; 4],
+}
+
+fn side_caption_margins(caption: &BoxNode, base: Option<f64>, l: &Layout) -> f64 {
+    [1, 3].into_iter().map(|side| l.resolve_len(&caption.props.margin[side], &caption.props, base)).sum()
+}
+
+fn side_caption_width(caption: &BoxNode, available: f64, budget: f64, l: &Layout) -> f64 {
+    let margins = side_caption_margins(caption, Some(available), l);
+    if caption.props.width.is_some_and(|width| width != Length::Auto) {
+        return (block_geometry(caption, available, l).width + margins).max(0.0);
+    }
+    // A side caption should leave room for the grid, while unbreakable text
+    // is allowed to overflow rather than be clipped.
+    let mut measure = caption.clone();
+    measure.props.width = None;
+    let edges = inline_padding_and_border(&measure.props, l);
+    let clamp_outer = |width: f64| {
+        let content_box = measure.props.box_sizing == BoxSizing::ContentBox;
+        let sized = if content_box { (width - edges).max(0.0) } else { width };
+        let clamped = l.clamp_width(sized, &measure.props, available);
+        (if content_box { clamped + edges } else { clamped.max(edges) }) + margins
+    };
+    let minimum = clamp_outer(min_content_width(&measure, l)).max(0.0);
+    let preferred = clamp_outer(max_content_width(&measure, l)).max(minimum);
+    preferred.min(budget.max(minimum))
+}
+
+fn layout_side_captions(
+    captions: Vec<SideCaption>, wrapper_x: f64, grid_x: f64, grid_width: f64,
+    y: f64, containing_width: f64, l: &Layout, cb: Cb,
+) -> (Vec<BoxNode>, f64) {
+    let mut left = wrapper_x;
+    let mut right = grid_x + grid_width;
+    let mut end = y;
+    let mut result = Vec::with_capacity(captions.len());
+    for SideCaption { mut box_node, outer_width, used_margin, used_padding } in captions {
+        let x = if box_node.props.caption_side == CaptionSide::Left {
+            let start = left;
+            left += outer_width;
+            start
+        } else {
+            let start = right;
+            right += outer_width;
+            start
+        };
+        let original_margin = box_node.props.margin;
+        let original_padding = box_node.props.padding;
+        box_node.props.margin = used_margin;
+        box_node.props.padding = used_padding;
+        let margins = side_caption_margins(&box_node, Some(containing_width), l);
+        let original_width = box_node.props.width;
+        let original_sizing = box_node.props.box_sizing;
+        let original_min = box_node.props.min_width;
+        let original_max = box_node.props.max_width;
+        box_node.props.width = Some(Length::Px((outer_width - margins).max(0.0)));
+        box_node.props.box_sizing = BoxSizing::BorderBox;
+        box_node.props.min_width = None;
+        box_node.props.max_width = None;
+        let h = layout_block_f(&mut box_node, x, y, outer_width, l, &mut Vec::new(), cb);
+        box_node.props.width = original_width;
+        box_node.props.box_sizing = original_sizing;
+        box_node.props.min_width = original_min;
+        box_node.props.max_width = original_max;
+        box_node.props.margin = original_margin;
+        box_node.props.padding = original_padding;
+        if box_node.props.position == Position::Relative {
+            let (dx, dy) = relative_offset(&box_node.props, l, outer_width);
+            translate(&mut box_node, dx, dy);
+        }
+        end = end.max(y + h);
+        result.push(box_node);
+    }
+    (result, end)
+}
+
 /// Lay out a `display: table` box (CSS 2.1 §17.5): automatic or fixed table
 /// layout, `colspan`/`rowspan`, `border-collapse` with full conflict
 /// resolution (§17.6.2.1), `border-spacing`, `caption-side`, and the HTML
@@ -3570,7 +3673,6 @@ fn layout_table_f(
         )
     };
 
-    let avail = (containing_width - margin[1] - margin[3] - padding[1] - padding[3] - border[1] - border[3]).max(0.0);
     let inline_table = props.display == Display::InlineTable;
     let intrinsic_width = props.intrinsic_table_width;
     let specified = props.width.filter(|width| *width != Length::Auto)
@@ -3580,6 +3682,39 @@ fn layout_table_f(
 
     let TableRows { mut rows, groups, captions } =
         collect_table_rows(std::mem::take(&mut b.children));
+    let mut ordinary_captions = Vec::new();
+    let mut side_captions = Vec::new();
+    let mut side_left = 0.0;
+    let mut side_right = 0.0;
+    let available_wrapper = (containing_width - margin[1] - margin[3]).max(0.0);
+    let side_budget = specified.map_or(available_wrapper / 2.0, |width| (available_wrapper - width).max(0.0));
+    for caption in captions {
+        if matches!(caption.props.caption_side, CaptionSide::Left | CaptionSide::Right) {
+            // Freeze percentage margins and padding against the available
+            // containing width for both measurement and placement. The
+            // wrapper's percentage-dependent intrinsic size is approximate.
+            let mut measure = caption.clone();
+            for side in 0..4 {
+                for is_margin in [true, false] {
+                    let value = if is_margin { measure.props.margin[side] } else { measure.props.padding[side] };
+                    if value.has_percent() {
+                        let used = Length::Px(l.resolve_len(&value, &measure.props, Some(containing_width)));
+                        if is_margin { measure.props.margin[side] = used; } else { measure.props.padding[side] = used; }
+                    }
+                }
+            }
+            let outer_width = side_caption_width(&measure, containing_width, side_budget, l);
+            if caption.props.caption_side == CaptionSide::Left { side_left += outer_width; }
+            else { side_right += outer_width; }
+            side_captions.push(SideCaption { box_node: caption, outer_width,
+                used_margin: measure.props.margin, used_padding: measure.props.padding });
+        } else {
+            ordinary_captions.push(caption);
+        }
+    }
+    let captions = ordinary_captions;
+    let avail = (containing_width - margin[1] - margin[3] - padding[1] - padding[3]
+        - border[1] - border[3] - side_left - side_right).max(0.0);
     let group_starts: Vec<_> = groups.iter().map(|group| group.start).collect();
     if collapse {
         for cell in rows.iter_mut().flat_map(|row| &mut row.children) {
@@ -3609,14 +3744,23 @@ fn layout_table_f(
     }
     let nrows = rows.len();
     if nrows == 0 {
-        b.x = x + margin[3];
         b.y = y + margin[0];
         let edge_width = border[1] + border[3] + padding[1] + padding[3];
-        b.width = match specified {
+        let grid_width = match specified {
             Some(width) if props.box_sizing == crate::box_tree::BoxSizing::BorderBox => width.max(edge_width),
             _ => specified.unwrap_or(0.0) + edge_width,
         };
-        let has_captions = !captions.is_empty();
+        b.width = grid_width + side_left + side_right;
+        b.x = x + margin[3];
+        if !side_captions.is_empty() {
+            if props.margin[3] == Length::Auto && props.margin[1] == Length::Auto {
+                b.x = x + ((containing_width - b.width) / 2.0).max(0.0);
+            } else if props.margin[3] == Length::Auto {
+                b.x = x + (containing_width - b.width - margin[1]).max(0.0);
+            }
+        }
+        let grid_x = b.x + side_left;
+        let has_captions = !captions.is_empty() || !side_captions.is_empty();
         let mut cursor_y = b.y;
         let mut top = Vec::new();
         let mut bottom = Vec::new();
@@ -3624,21 +3768,23 @@ fn layout_table_f(
             if cap.props.caption_side == CaptionSide::Bottom {
                 bottom.push(cap);
             } else {
-                cursor_y += layout_block_f(&mut cap, b.x, cursor_y, b.width, l, floats, cb);
+                cursor_y += layout_block_f(&mut cap, grid_x, cursor_y, grid_width, l, floats, cb);
                 top.push(cap);
             }
         }
         let grid_y = cursor_y;
         let edge_height = border[0] + border[2] + padding[0] + padding[2];
         let grid_height = edge_height + (table_min_height - edge_height).max(0.0);
-        cursor_y += grid_height;
+        let (side, side_end) = layout_side_captions(side_captions, b.x, grid_x, grid_width, grid_y, containing_width, l, cb);
+        cursor_y = (cursor_y + grid_height).max(side_end);
         for cap in &mut bottom {
-            cursor_y += layout_block_f(cap, b.x, cursor_y, b.width, l, floats, cb);
+            cursor_y += layout_block_f(cap, grid_x, cursor_y, grid_width, l, floats, cb);
         }
         b.children = top;
+        b.children.extend(side);
         b.children.extend(bottom);
         b.height = cursor_y - b.y;
-        if has_captions { b.table_grid_rect = Some([0.0, grid_y - b.y, b.width, grid_height]); }
+        if has_captions { b.table_grid_rect = Some([side_left, grid_y - b.y, grid_width, grid_height]); }
         return (b.y - y) + b.height + margin[2];
     }
 
@@ -4022,14 +4168,18 @@ fn layout_table_f(
     }).collect();
     let column_tracks = TableTracks::new(&cols, collapsed_columns, hs);
     let table_inner_w = column_tracks.end + column_tracks.leading_spacing();
-    b.width = table_inner_w + padding[1] + padding[3] + border[1] + border[3];
+    let grid_width = table_inner_w + padding[1] + padding[3] + border[1] + border[3];
+    b.width = grid_width + side_left + side_right;
     b.x = x + margin[3];
     if matches!(props.margin[1], Length::Auto) && matches!(props.margin[3], Length::Auto) {
         b.x = x + ((containing_width - b.width) / 2.0).max(0.0);
+    } else if !side_captions.is_empty() && props.margin[3] == Length::Auto {
+        b.x = x + (containing_width - b.width - margin[1]).max(0.0);
     }
+    let grid_x = b.x + side_left;
 
     // pass 4: lay out each cell at its final column width (at y=0), measure
-    let content_x = b.x + border[3] + padding[3] + column_tracks.leading_spacing();
+    let content_x = grid_x + border[3] + padding[3] + column_tracks.leading_spacing();
     let cell_w_of = |col: usize, cs: usize| -> f64 {
         cols[col..(col + cs).min(ncols)].iter().sum::<f64>() + (cs.saturating_sub(1)) as f64 * hs
     };
@@ -4190,9 +4340,9 @@ fn layout_table_f(
             b.y = clear_y;
         }
     }
-    let content_x = b.x + border[3] + padding[3] + column_tracks.leading_spacing();
-    // captions are laid out at the final table width, top ones above the grid
-    let has_captions = !captions.is_empty();
+    let content_x = grid_x + border[3] + padding[3] + column_tracks.leading_spacing();
+    // Captions above and below use the grid width; side captions share its row.
+    let has_captions = !captions.is_empty() || !side_captions.is_empty();
     let mut cap_top: Vec<BoxNode> = Vec::new();
     let mut cap_bottom: Vec<BoxNode> = Vec::new();
     let mut cursor_y = b.y;
@@ -4201,7 +4351,7 @@ fn layout_table_f(
         if cap.props.caption_side == CaptionSide::Bottom {
             cap_bottom.push(cap);
         } else {
-            let h = layout_block_f(&mut cap, b.x, cursor_y, b.width, l, floats, cb);
+            let h = layout_block_f(&mut cap, grid_x, cursor_y, grid_width, l, floats, cb);
             cursor_y += h;
             cap_top.push(cap);
         }
@@ -4277,9 +4427,10 @@ fn layout_table_f(
     }
     // bottom captions below the grid
     let grid_bottom = content_y + row_tracks.end + padding[2] + border[2];
-    let mut cap_end = grid_bottom;
+    let (side, side_end) = layout_side_captions(side_captions, b.x, grid_x, grid_width, grid_y, containing_width, l, cb);
+    let mut cap_end = grid_bottom.max(side_end);
     for cap in &mut cap_bottom {
-        let h = layout_block_f(cap, b.x, cap_end, b.width, l, floats, cb);
+        let h = layout_block_f(cap, grid_x, cap_end, grid_width, l, floats, cb);
         cap_end += h;
     }
     b.table_cell_backgrounds = table_cell_backgrounds(
@@ -4287,9 +4438,10 @@ fn layout_table_f(
     );
     b.children = cap_top;
     b.children.extend(rows);
+    b.children.extend(side);
     b.children.extend(cap_bottom);
     b.height = cap_end - b.y;
-    if has_captions { b.table_grid_rect = Some([0.0, grid_y - b.y, b.width, grid_bottom - grid_y]); }
+    if has_captions { b.table_grid_rect = Some([side_left, grid_y - b.y, grid_width, grid_bottom - grid_y]); }
     (b.y - y) + b.height + margin[2]
 }
 
@@ -4894,8 +5046,17 @@ fn max_content_width(b: &BoxNode, l: &Layout) -> f64 {
     if let Some((_, width)) = ruby_segment_widths(b, l) {
         return width;
     }
+    if matches!(b.props.display, Display::Table | Display::InlineTable)
+        && b.props.width == Some(Length::Auto)
+        && side_caption_intrinsic_width(b, l, false) > 0.0
+    {
+        return table_max_content_width(b, l);
+    }
     if let Some(w) = fixed_width(&b.props) {
-        return l.resolve_len(&w, &b.props, None);
+        let side = if matches!(b.props.display, Display::Table | Display::InlineTable) {
+            side_caption_intrinsic_width(b, l, false)
+        } else { 0.0 };
+        return l.resolve_len(&w, &b.props, None) + side;
     }
     if matches!(b.props.display, Display::Table | Display::InlineTable) {
         return table_max_content_width(b, l);
@@ -4971,6 +5132,7 @@ fn table_max_content_width(table: &BoxNode, l: &Layout) -> f64 {
     fn measure(b: &BoxNode, l: &Layout, columns: &mut Vec<f64>, other: &mut f64) {
         for child in &b.children {
             match child.props.display {
+                Display::TableCaption if matches!(child.props.caption_side, CaptionSide::Left | CaptionSide::Right) => {},
                 Display::TableRowGroup => measure(child, l, columns, other),
                 Display::TableRow => {
                     let mut column = 0;
@@ -5000,6 +5162,7 @@ fn table_max_content_width(table: &BoxNode, l: &Layout) -> f64 {
     };
     let cells = columns.iter().sum::<f64>() + spacing * (columns.len() + 1) as f64;
     cells.max(other) + inline_padding_and_border(&table.props, l)
+        + side_caption_intrinsic_width(table, l, false)
 }
 
 /// Max-content width of a child's margin box.
