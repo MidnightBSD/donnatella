@@ -929,6 +929,11 @@ pub struct ResolvedProps {
     pub(crate) text_align_declared: bool,
     /// Legacy HTML alignment that also positions over-constrained blocks.
     pub(crate) html_align_hint: Option<TextAlign>,
+    pub(crate) html_align_char: bool,
+    pub(crate) html_char: Option<char>,
+    pub(crate) html_charoff: Option<Length>,
+    pub(crate) html_default_char: char,
+    pub(crate) table_char_alignment: Option<TableCharAlignment>,
     /// `text-align-last` (None = auto: like start, except justify stays un-justified)
     pub text_align_last: Option<TextAlign>,
     pub direction: Direction,
@@ -1083,6 +1088,11 @@ impl Default for ResolvedProps {
             text_align: TextAlign::Start,
             text_align_declared: false,
             html_align_hint: None,
+            html_align_char: false,
+            html_char: None,
+            html_charoff: None,
+            html_default_char: '.',
+            table_char_alignment: None,
             text_align_last: None,
             direction: Direction::Ltr,
             bidi_overrides: Vec::new(),
@@ -1307,6 +1317,12 @@ impl TableRowGroupKind {
             _ => Self::Body,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TableCharAlignment {
+    pub(crate) character: char,
+    pub(crate) offset: Option<Length>,
 }
 
 /// Style of a table track or group that does not have its own paint box.
@@ -3661,6 +3677,7 @@ fn build_children_with(
                 let style = legacy_basefont_style(style, legacy_basefonts.get(&child));
                 let mut props = resolve_props_inherited(&style, parent);
                 props.html_align_hint = table_horizontal_alignment(doc, child);
+                set_table_character_hints(&mut props, doc, child);
                 if doc.is_legacy_xhtml_isindex(child) {
                     if props.display != Display::None {
                         out.extend(legacy_isindex_boxes(doc, child, &props));
@@ -4403,6 +4420,26 @@ fn legacy_table_vertical_align(doc: &Document, node: NodeId) -> Option<VAlign> {
     }
 }
 
+fn set_table_character_hints(props: &mut ResolvedProps, doc: &Document, node: NodeId) {
+    if !doc.legacy_html_compatibility || doc.element_namespace(node) != Some(&donnatella_dom::Namespace::Html) {
+        return;
+    }
+    if !matches!(doc.element_name(node), Some("table" | "col" | "colgroup" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th" | "p" | "div")) { return; }
+    props.html_align_char = doc.content_attribute(node, "align").is_some_and(|value| value.eq_ignore_ascii_case("char"));
+    props.html_char = doc.content_attribute(node, "char").and_then(|value| value.chars().next());
+    props.html_charoff = doc.content_attribute(node, "charoff").and_then(parse_html_length).filter(|length| match length {
+        Length::Px(value) | Length::Percent(value) => value.is_finite() && *value >= 0.0,
+        _ => false,
+    });
+    let language = std::iter::successors(Some(node), |&id| doc.parent(id)).find_map(|id| {
+        doc.attributes(id)?.iter().find(|attr| {
+            (attr.name == "lang" && (attr.namespace.is_none() || attr.namespace == Some(donnatella_dom::Namespace::Xml))) || attr.name == "xml:lang"
+        }).map(|attr| attr.value.as_str())
+    }).unwrap_or("");
+    let primary = language.split(['-', '_']).next().unwrap_or("").to_ascii_lowercase();
+    props.html_default_char = if matches!(primary.as_str(), "fr" | "de" | "es" | "it" | "pt" | "nl" | "ru") { ',' } else { '.' };
+}
+
 fn table_horizontal_alignment(doc: &Document, node: NodeId) -> Option<TextAlign> {
     if doc.element_namespace(node) != Some(&donnatella_dom::Namespace::Html) {
         return None;
@@ -4463,6 +4500,7 @@ fn collect_table_columns(
             None
         };
         props.html_align_hint = table_horizontal_alignment(doc, node);
+        set_table_character_hints(&mut props, doc, node);
         Arc::new(TableTrackStyle { node: Some(node), props })
     };
     let mut widths = Vec::new();

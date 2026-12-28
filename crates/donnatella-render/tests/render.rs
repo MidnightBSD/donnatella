@@ -603,6 +603,29 @@ fn fieldset_border_has_a_static_cutout_without_erasing_background() {
 }
 
 #[test]
+fn rtl_legacy_character_offset_uses_shaped_run_metrics() {
+    fn find(node: &donnatella_layout::BoxNode, id: donnatella_dom::NodeId) -> Option<&donnatella_layout::BoxNode> {
+        if node.element == Some(id) { return Some(node); }
+        node.children.iter().find_map(|child| find(child, id))
+    }
+    fn text<'a>(node: &'a donnatella_layout::BoxNode, value: &str) -> Option<&'a donnatella_layout::BoxNode> {
+        if node.kind == donnatella_layout::BoxKind::TextRun && node.text == value { return Some(node); }
+        node.children.iter().find_map(|child| text(child, value))
+    }
+    let doc = donnatella_html::parse_with_mode("<table dir=rtl><col align=char char='.' charoff=30><tr><td id=c>12.3</td></tr></table>", donnatella_html::ParserMode::Html4);
+    let metrics = PangoMetrics::new();
+    let tree = donnatella_layout::build_and_layout(&doc, "body {margin:0} table {width:160px;border-spacing:0} td {padding:0}", 300.0, &metrics);
+    let cell = find(&tree.root, doc.get_element_by_id("c").unwrap()).unwrap();
+    let run = text(cell, "12.3").unwrap();
+    let prefix = if let Some(level) = run.props.resolved_bidi_level {
+        metrics.text_width_bidi_level("12", &run.props.font, 0.0, 0.0, level)
+    } else { metrics.text_width("12", &run.props.font) };
+    let rtl_run = run.props.resolved_bidi_level.map_or(true, |level| level % 2 != 0);
+    let marker = if rtl_run { run.x + run.width - prefix } else { run.x + prefix };
+    assert!((marker - (cell.x + cell.width - 30.0)).abs() < 0.1, "RTL offset is measured from the right edge");
+}
+
+#[test]
 fn legacy_side_caption_keeps_table_grid_paint_in_its_wrapper() {
     fn find(node: &donnatella_layout::BoxNode, id: donnatella_dom::NodeId) -> Option<&donnatella_layout::BoxNode> {
         if node.element == Some(id) { return Some(node); }

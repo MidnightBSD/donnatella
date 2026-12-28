@@ -3348,6 +3348,23 @@ fn has_percentage_height(node: &BoxNode) -> bool {
         || node.children.iter().any(has_percentage_height)
 }
 
+#[derive(Clone, Copy)]
+enum HtmlTableAlignment { Text(TextAlign), Character }
+
+fn html_table_alignment(props: &ResolvedProps) -> Option<HtmlTableAlignment> {
+    if props.html_align_char { Some(HtmlTableAlignment::Character) }
+    else { props.html_align_hint.map(HtmlTableAlignment::Text) }
+}
+
+fn set_character_text_alignment(children: &mut [BoxNode], alignment: TextAlign) {
+    for child in children {
+        if child.kind == BoxKind::Table || child.props.display == Display::InlineTable
+            || child.props.text_align_declared || child.props.html_align_hint.is_some() { continue; }
+        child.props.text_align = alignment;
+        set_character_text_alignment(&mut child.children, alignment);
+    }
+}
+
 fn align_table_descendants(children: &mut [BoxNode], alignment: TextAlign, text: Option<TextAlign>) {
     for child in children {
         let own_alignment = child.props.html_align_hint;
@@ -3360,6 +3377,96 @@ fn align_table_descendants(children: &mut [BoxNode], alignment: TextAlign, text:
             child.props.text_align = text;
         }
         align_table_descendants(&mut child.children, own_alignment.unwrap_or(alignment), inherited_text);
+    }
+}
+
+/// Visit text lines participating in a cell's legacy character alignment.
+/// Nested tables and descendants with their own alignment form boundaries.
+fn character_lines(node: &BoxNode, visit: &mut impl FnMut(&BoxNode)) {
+    if node.kind == BoxKind::Table || node.props.display == Display::InlineTable
+        || (node.element.is_some() && (node.props.text_align_declared || node.props.html_align_hint.is_some())) {
+        return;
+    }
+    if node.kind == BoxKind::Line { visit(node); return; }
+    for child in &node.children { character_lines(child, visit); }
+}
+
+fn character_lines_mut(node: &mut BoxNode, visit: &mut impl FnMut(&mut BoxNode)) {
+    if node.kind == BoxKind::Table || node.props.display == Display::InlineTable
+        || (node.element.is_some() && (node.props.text_align_declared || node.props.html_align_hint.is_some())) {
+        return;
+    }
+    if node.kind == BoxKind::Line { visit(node); return; }
+    for child in &mut node.children { character_lines_mut(child, visit); }
+}
+
+fn character_line_marker(line: &BoxNode, character: char, rtl: bool, l: &Layout) -> Option<f64> {
+    let mut fallback: Option<f64> = None;
+    for run in &line.children {
+        if run.kind != BoxKind::TextRun || run.text.is_empty() { continue; }
+        let edge = if rtl { run.x } else { run.x + run.width };
+        fallback = Some(fallback.map_or(edge, |old| if rtl { old.min(edge) } else { old.max(edge) }));
+        if let Some(index) = run.text.find(character) {
+            let letter = l.resolve_len(&run.props.letter_spacing, &run.props, None);
+            let word = l.resolve_len(&run.props.word_spacing, &run.props, None);
+            let prefix = &run.text[..index];
+            let width = if let Some(level) = run.props.resolved_bidi_level {
+                l.metrics.text_width_bidi_level(prefix, &run.props.font, letter, word, level)
+            } else {
+                l.metrics.text_width_override(prefix, &run.props.font, letter, word,
+                    run.props.bidi_overrides.last().map(|scope| scope.1))
+            };
+            let run_rtl = run.props.resolved_bidi_level.map_or(rtl, |level| level % 2 != 0);
+            return Some(if run_rtl { run.x + run.width - width } else { run.x + width });
+        }
+    }
+    fallback
+}
+
+fn align_table_characters(rows: &mut [BoxNode], placements: &[Vec<(usize, usize, usize)>],
+    ncols: usize, table_rtl: bool, l: &Layout) {
+    let mut axes = vec![0.0_f64; ncols];
+    let content_edges = |cell: &BoxNode| {
+        let edge = |side| l.resolve_len(&cell.props.padding[side], &cell.props, Some(cell.width))
+            + l.resolve_len(&cell.props.border_width[side], &cell.props, None);
+        (cell.x + edge(3), cell.x + cell.width - edge(1))
+    };
+    for (row, placement) in rows.iter().zip(placements) {
+        for (cell, &(col, span, _)) in row.children.iter().zip(placement) {
+            if cell.table_cell_fully_collapsed { continue; }
+            let Some(alignment) = cell.props.table_char_alignment.filter(|alignment| alignment.offset.is_none()) else { continue };
+            let column = if table_rtl { col + span - 1 } else { col };
+            let (left, right) = content_edges(cell);
+            for child in &cell.children {
+                character_lines(child, &mut |line| {
+                    if let Some(marker) = character_line_marker(line, alignment.character, cell.props.direction_rtl, l) {
+                        let distance = if cell.props.direction_rtl { right - marker } else { marker - left };
+                        axes[column] = axes[column].max(distance);
+                    }
+                });
+            }
+        }
+    }
+    for (row, placement) in rows.iter_mut().zip(placements) {
+        for (cell, &(col, span, _)) in row.children.iter_mut().zip(placement) {
+            if cell.table_cell_fully_collapsed { continue; }
+            let Some(alignment) = cell.props.table_char_alignment else { continue };
+            let column = if table_rtl { col + span - 1 } else { col };
+            let (left, right) = content_edges(cell);
+            let distance = alignment.offset.map_or(axes[column], |offset| {
+                l.resolve_len(&offset, &cell.props, Some((right - left).max(0.0)))
+            });
+            let rtl = cell.props.direction_rtl;
+            let target = if rtl { right - distance } else { left + distance };
+            for child in &mut cell.children {
+                character_lines_mut(child, &mut |line| {
+                    if let Some(marker) = character_line_marker(line, alignment.character, rtl, l) {
+                        let dx = target - marker;
+                        for item in &mut line.children { translate(item, dx, 0.0); }
+                    }
+                });
+            }
+        }
     }
 }
 
@@ -3801,7 +3908,9 @@ fn layout_table_f(
                 .or_else(|| group_style.as_ref()?.props.table_vertical_align);
             let row_horizontal_align = rows[r].props.html_align_hint
                 .or_else(|| group_style.as_ref()?.props.html_align_hint);
+            let row_props = rows[r].props.clone();
             for cell in &mut rows[r].children {
+                cell.props.table_char_alignment = None;
                 let cs = cell.colspan.max(1);
                 let remaining = group.end - r;
                 let rs = if cell.rowspan == 0 {
@@ -3822,16 +3931,28 @@ fn layout_table_f(
                     .or_else(column_vertical_align)
                     .or(props.table_vertical_align)
                     .unwrap_or(cell.props.vertical_align);
-                let column_horizontal_align = b.table_columns.get(cursor).and_then(|column| {
-                    column.column.as_ref().and_then(|style| style.props.html_align_hint)
-                        .or_else(|| column.group.as_ref()?.props.html_align_hint)
+                let column = b.table_columns.get(cursor);
+                let column_props = column.and_then(|column| column.column.as_ref().map(|style| &style.props));
+                let column_group_props = column.and_then(|column| column.group.as_ref().map(|style| &style.props));
+                let group_props = group_style.as_ref().map(|style| &style.props);
+                let sources = [Some(&cell.props), column_props, column_group_props,
+                    Some(&row_props), group_props, Some(&props)];
+                let selected = sources.iter().flatten().find_map(|source| {
+                    html_table_alignment(source).map(|alignment| (alignment, source.text_align_declared))
                 });
-                let cell_alignment = cell.props.html_align_hint;
-                if let Some(alignment) = cell_alignment.or(column_horizontal_align)
-                    .or(row_horizontal_align).or(props.html_align_hint)
-                {
-                    // The DOM cascade already handles the row and cell
-                    // hints. Columns apply at the cell's actual grid slot.
+                let char_alignment = matches!(selected, Some((HtmlTableAlignment::Character, false)))
+                    && !cell.props.text_align_declared;
+                if char_alignment {
+                    let character = sources.iter().flatten().find_map(|source| source.html_char)
+                        .unwrap_or(cell.props.html_default_char);
+                    let offset = sources.iter().flatten().find_map(|source| source.html_charoff);
+                    cell.props.table_char_alignment = Some(crate::box_tree::TableCharAlignment { character, offset });
+                    let start = if cell.props.direction_rtl { TextAlign::Right } else { TextAlign::Left };
+                    cell.props.text_align = start;
+                    set_character_text_alignment(&mut cell.children, start);
+                } else if let Some((HtmlTableAlignment::Text(alignment), _)) = selected {
+                    let column_horizontal_align = column_props.and_then(|source| source.html_align_hint)
+                        .or_else(|| column_group_props.and_then(|source| source.html_align_hint));
                     let table_fallback = props.html_align_hint
                         .filter(|_| row_horizontal_align.is_none() && !props.text_align_declared);
                     let text_override = column_horizontal_align.or(table_fallback)
@@ -4417,6 +4538,7 @@ fn layout_table_f(
             rows[r].suppress_border_paint = true;
         }
     }
+    align_table_characters(&mut rows, &placements, ncols, props.direction_rtl, l);
     if let Some(grid) = collapsed_grid {
         b.collapsed_borders = grid.paint_compacted_segments(
             (&column_tracks.sizes, &column_tracks.removed),

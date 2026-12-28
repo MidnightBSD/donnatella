@@ -1324,6 +1324,81 @@ fn table_cell_vertical_align_top_middle_bottom() {
 }
 
 #[test]
+fn html4_character_alignment_shares_column_axis_and_handles_missing_characters() {
+    let markup = "<table><col align=char char='.'><tr><td id=a>1.2</td></tr><tr><td id=b>100.30</td></tr><tr><td id=c>9</td></tr></table>";
+    let doc = donnatella_html::parse_with_mode(markup, donnatella_html::ParserMode::Html4);
+    let tree = build_and_layout(&doc, "body {margin:0} table {width:160px;border-spacing:0} td {padding:0}", 300.0, &MockMetrics);
+    let run = |text| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == text).unwrap();
+    let a = run("1.2");
+    let b = run("100.30");
+    let c = run("9");
+    assert!((a.x + 8.0 - b.x - 24.0).abs() < 0.01, "decimal points share an axis");
+    assert!((c.x + c.width - (b.x + 24.0)).abs() < 0.01, "missing character aligns the line end");
+}
+
+#[test]
+fn html4_character_offsets_and_css_override_are_applied_per_cell() {
+    let markup = "<table><col align=char char='.'><tr><td id=a charoff='25%'>1.2</td></tr><tr><td id=b charoff='40'>12.3</td></tr><tr><td id=c style='text-align:right'>9.9</td></tr></table>";
+    let doc = donnatella_html::parse_with_mode(markup, donnatella_html::ParserMode::Html4);
+    let tree = build_and_layout(&doc, "body {margin:0} table {width:160px;border-spacing:0} td {padding:0}", 300.0, &MockMetrics);
+    let cell = |id| find(&tree.root, &|b| b.element == doc.get_element_by_id(id)).unwrap();
+    let run = |text| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == text).unwrap();
+    let (a,b,c) = (cell("a"),cell("b"),cell("c"));
+    assert!((run("1.2").x + 8.0 - (a.x + a.width * 0.25)).abs() < 0.01);
+    assert!((run("12.3").x + 16.0 - (b.x + 40.0)).abs() < 0.01);
+    assert!((run("9.9").x + run("9.9").width - (c.x + c.width)).abs() < 0.01, "author text-align wins");
+}
+
+#[test]
+fn html4_character_hints_follow_cell_column_row_and_table_precedence() {
+    let markup = "<table align=char char='?' charoff=90><colgroup align=char char=':' charoff=60><col align=char char='.' charoff=40></colgroup><tbody align=char char=';' charoff=25><tr align=char char=',' charoff=30><td id=a>1.2</td></tr><tr><td id=b char=':' charoff=20>2:3</td></tr><tr><td id=c align=right>4.5</td></tr></tbody></table>";
+    let doc = donnatella_html::parse_with_mode(markup, donnatella_html::ParserMode::Html4);
+    let tree = build_and_layout(&doc, "body {margin:0} table {width:160px;border-spacing:0} td {padding:0}", 300.0, &MockMetrics);
+    let cell = |id| find(&tree.root, &|b| b.element == doc.get_element_by_id(id)).unwrap();
+    let run = |text| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == text).unwrap();
+    assert!((run("1.2").x + 8.0 - (cell("a").x + 40.0)).abs() < 0.01, "column overrides group and row");
+    assert!((run("2:3").x + 8.0 - (cell("b").x + 20.0)).abs() < 0.01, "cell overrides column");
+    assert!((run("4.5").x + run("4.5").width - (cell("c").x + cell("c").width)).abs() < 0.01, "cell align overrides column char");
+}
+
+#[test]
+fn html4_character_alignment_uses_group_hints_and_per_line_fallback() {
+    let markup = "<table align=char char='?' charoff=90><colgroup align=char char=':' charoff=50><col></colgroup><tbody align=char char=';' charoff=30><tr align=char char=',' charoff=20><td id=a><span>12</span><b>:3</b><br>4</td></tr></tbody></table>";
+    let doc = donnatella_html::parse_with_mode(markup, donnatella_html::ParserMode::Html4);
+    let tree = build_and_layout(&doc, "body {margin:0} table {width:160px;border-spacing:0} td {padding:0}", 300.0, &MockMetrics);
+    let cell = find(&tree.root, &|b| b.element == doc.get_element_by_id("a")).unwrap();
+    let run = |text| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == text).unwrap();
+    assert!((run(":3").x - (cell.x + 50.0)).abs() < 0.01, "column group character and offset override row hints");
+    assert!((run("4").x + run("4").width - (cell.x + 50.0)).abs() < 0.01, "each line without the character ends at the axis");
+}
+
+#[test]
+fn html4_character_alignment_preserves_descendant_css_alignment() {
+    let markup = "<table align=char><tr><td><p id=p style='text-align:right'>1.2</p></td></tr><tr><td>100.3</td></tr></table>";
+    let doc = donnatella_html::parse_with_mode(markup, donnatella_html::ParserMode::Html4);
+    let tree = build_and_layout(&doc, "body,p {margin:0} table {width:160px;border-spacing:0} td {padding:0}", 300.0, &MockMetrics);
+    let p = find(&tree.root, &|b| b.element == doc.get_element_by_id("p")).unwrap();
+    let run = find(p, &|b| b.kind == BoxKind::TextRun && b.text == "1.2").unwrap();
+    assert!((run.x + run.width - (p.x + p.width)).abs() < 0.01, "descendant author CSS wins");
+}
+
+#[test]
+fn html4_character_alignment_uses_language_decimal_and_legacy_modes() {
+    let markup = "<table lang=fr align=char><tr><td>1,2</td></tr><tr><td>12,3</td></tr></table>";
+    let xhtml = "<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Transitional//EN' 'http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd'><html xmlns='http://www.w3.org/1999/xhtml'><body><table lang='fr' align='char'><tr><td>1,2</td></tr><tr><td>12,3</td></tr></table></body></html>";
+    for (doc, aligned) in [
+        (donnatella_html::parse_with_mode(markup, donnatella_html::ParserMode::Html4), true),
+        (donnatella_xml::parse(xhtml).unwrap(), true),
+        (donnatella_html::parse(markup), false),
+    ] {
+        let tree = build_and_layout(&doc, "body {margin:0} table {width:160px;border-spacing:0} td {padding:0}", 300.0, &MockMetrics);
+        let run = |text| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == text).unwrap();
+        let delta = (run("1,2").x + 8.0) - (run("12,3").x + 16.0);
+        assert_eq!(delta.abs() < 0.01, aligned);
+    }
+}
+
+#[test]
 fn table_caption_top_and_bottom() {
     let doc = donnatella_html::parse(
         "<body><table><caption>cap</caption><tr><td>a</td></tr></table></body>",
