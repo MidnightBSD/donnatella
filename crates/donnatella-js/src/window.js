@@ -492,14 +492,17 @@
   getter(document, 'firstElementChild', () => elements()[0] || null);
   getter(document, 'lastElementChild', () => elements().pop() || null);
 
-  const reflect = (property, element, attribute) => getter(document, property,
-    () => (element() && element().getAttribute(attribute)) || '',
-    (value) => { if (element()) element().setAttribute(attribute, String(value)); });
-  reflect('dir', () => document.documentElement, 'dir');
+  const reflect = (property, element, attribute, read, write) => getter(document, property,
+    () => read((element() && element().getAttribute(attribute)) || ''),
+    (value) => { if (element()) element().setAttribute(attribute, write(value)); });
+  // `dir` is one of three keywords
+  reflect('dir', () => document.documentElement, 'dir',
+    (value) => (/^(ltr|rtl|auto)$/i.test(value) ? value.toLowerCase() : ''), (value) => `${value}`);
   const body = () => document.body;
+  // the legacy colours take null as the empty string
   for (const [property, attribute] of [['bgColor', 'bgcolor'], ['fgColor', 'text'], ['linkColor', 'link'],
     ['vlinkColor', 'vlink'], ['alinkColor', 'alink']]) {
-    reflect(property, body, attribute);
+    reflect(property, body, attribute, (value) => value, (value) => (value === null ? '' : `${value}`));
   }
   getter(document, 'designMode', () => 'off', noop);
   const opened = new Date();
