@@ -69,6 +69,47 @@ fn search_and_hgroup_are_blocks_with_overridable_ua_styles() {
 }
 
 #[test]
+fn flow_element_defaults_follow_the_writing_mode() {
+    let markup = "<body><address id='address'>Address</address><p id='p'>Paragraph</p>\
+        <blockquote id='quote'>Quote</blockquote><pre id='pre'>Pre</pre><hr id='rule'/>\
+        <h1 id='h1'>One</h1><h2 id='h2'>Two</h2><h3 id='h3'>Three</h3>\
+        <h4 id='h4'>Four</h4><h5 id='h5'>Five</h5><h6 id='h6'>Six</h6></body>";
+    let xhtml = format!("<html xmlns='http://www.w3.org/1999/xhtml'>{markup}</html>");
+    for doc in [
+        donnatella_html::parse(markup),
+        donnatella_html::parse_with_mode(markup, donnatella_html::ParserMode::Html4),
+        donnatella_xml::parse(&xhtml).unwrap(),
+    ] {
+        for writing_mode in ["vertical-rl", "vertical-lr"] {
+            let css = format!("body {{ writing-mode: {writing_mode} }} #p {{ margin-left: 3px }}");
+            let reference = format!(
+                "{css}
+                 address {{ margin: 0 }}
+                 p, pre {{ margin: 0 1em }}
+                 blockquote {{ margin: 40px 1em }}
+                 hr {{ margin: auto 0.5em }}
+                 h1 {{ margin: 0 0.67em }} h2 {{ margin: 0 0.83em }}
+                 h3 {{ margin: 0 1em }} h4 {{ margin: 0 1.33em }}
+                 h5 {{ margin: 0 1.67em }} h6 {{ margin: 0 2.33em }}"
+            );
+            let actual = build_and_layout(&doc, &css, 500.0, &MockMetrics);
+            let expected = build_and_layout(&doc, &reference, 500.0, &MockMetrics);
+            for id in ["address", "p", "quote", "pre", "rule", "h1", "h2", "h3", "h4", "h5", "h6"] {
+                let node = doc.get_element_by_id(id).unwrap();
+                let actual_box = find(&actual.root, &|b| b.element == Some(node)).unwrap();
+                let expected_box = find(&expected.root, &|b| b.element == Some(node)).unwrap();
+                assert_eq!(actual_box.props.margin, expected_box.props.margin, "{writing_mode}: {id}");
+                assert_eq!(
+                    (actual_box.x, actual_box.y, actual_box.width, actual_box.height),
+                    (expected_box.x, expected_box.y, expected_box.width, expected_box.height),
+                    "{writing_mode}: {id}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn descriptions_indent_by_default_in_html4_html5_and_xhtml() {
     let markup = "<body><dl><dt id='term'>Term</dt><dd id='description'>Description</dd></dl></body>";
     let xhtml = format!("<html xmlns='http://www.w3.org/1999/xhtml'>{markup}</html>");

@@ -153,23 +153,23 @@ input[type=hidden] { display: none }
 [hidden]:not([hidden="until-found" i]) { display: none }
 [hidden="until-found" i] { content-visibility: hidden }
 body { margin: 8px }
-h1 { font-size: 2em; font-weight: bold; margin: 0.67em 0 }
-h2 { font-size: 1.5em; font-weight: bold; margin: 0.83em 0 }
-h3 { font-size: 1.17em; font-weight: bold; margin: 1em 0 }
-h4 { font-size: 1em; font-weight: bold; margin: 1.33em 0 }
-h5 { font-size: 0.83em; font-weight: bold; margin: 1.67em 0 }
-h6 { font-size: 0.67em; font-weight: bold; margin: 2.33em 0 }
-p { margin: 1em 0 }
-hr { display: block; margin: 0.5em auto; color: gray; border: 1px inset currentcolor; overflow: hidden; unicode-bidi: isolate }
+h1 { font-size: 2em; font-weight: bold; margin-block: 0.67em }
+h2 { font-size: 1.5em; font-weight: bold; margin-block: 0.83em }
+h3 { font-size: 1.17em; font-weight: bold; margin-block: 1em }
+h4 { font-size: 1em; font-weight: bold; margin-block: 1.33em }
+h5 { font-size: 0.83em; font-weight: bold; margin-block: 1.67em }
+h6 { font-size: 0.67em; font-weight: bold; margin-block: 2.33em }
+blockquote, p, pre, listing, xmp { margin-block: 1em }
+hr { display: block; margin-block: 0.5em; margin-inline: auto; color: gray; border: 1px inset currentcolor; overflow: hidden; unicode-bidi: isolate }
 ul, ol { margin: 1em 0; padding-left: 40px }
-blockquote { margin: 1em 40px }
+blockquote { margin-inline: 40px }
 q::before { content: open-quote }
 q::after { content: close-quote }
-pre, listing, xmp { font-family: monospace; white-space: pre; margin: 1em 0 }
+pre, listing, xmp { font-family: monospace; white-space: pre }
 menu, dir { margin: 1em 0; padding-left: 40px }
 dd { margin-inline-start: 40px }
 center { text-align: center }
-address { font-style: italic; margin: 1em 0 }
+address { font-style: italic }
 b, strong { font-weight: bold }
 i, em, cite, dfn, var { font-style: italic }
 code, kbd, samp, tt { font-family: monospace }
