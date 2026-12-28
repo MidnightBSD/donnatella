@@ -738,7 +738,10 @@ impl Compound {
         if c.id.is_some() {
             s.a += 1;
         }
-        s.b += c.classes.len() as u32 + c.attrs.len() as u32 + c.pseudo_classes.len() as u32;
+        // :not(), :is() and :where() count only what is inside them
+        let pseudo_classes = c.pseudo_classes.iter()
+            .filter(|pc| !matches!(pc, PseudoClass::Not(_) | PseudoClass::Is(_) | PseudoClass::Where(_)));
+        s.b += c.classes.len() as u32 + c.attrs.len() as u32 + pseudo_classes.count() as u32;
         if c.type_selector.is_some() {
             s.c += 1;
         }
@@ -1087,4 +1090,21 @@ pub fn selector_list_matches(
     state: &PseudoState<'_>,
 ) -> bool {
     sels.iter().any(|s| matches_selector(doc, el, s, state))
+}
+
+#[cfg(test)]
+mod specificity_tests {
+    use super::*;
+
+    #[test]
+    fn functional_pseudo_classes_count_only_their_arguments() {
+        let specificity = |text: &str| {
+            let list = parse_selector_list(&crate::Tokenizer::tokenize(text)).unwrap();
+            let s = list[0].specificity();
+            (s.a, s.b, s.c)
+        };
+        assert_eq!(specificity("dialog:not([open])"), (0, 1, 1));
+        assert_eq!(specificity(":is(#a, b):first-child"), (1, 1, 0));
+        assert_eq!(specificity("p:where(.a)"), (0, 0, 1));
+    }
 }
