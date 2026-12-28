@@ -2778,8 +2778,17 @@ An isolated GTK test verified hover previews, border exclusion, click and
 keyboard navigation, shaped links, and failure fallback in HTML 4.01 and
 XHTML 1.0 Transitional. The test also verified navigation inside an HTML
 document object and that a map click on an HTML5 object left the page in
-place. Map routing in embedded documents and pointer event targets for
-individual regions remain open.
+place. Live iframe, frame, and object child documents route client-side maps
+through the painted image rectangle, including retained nested object/embed
+documents. Child clicks target the actual map region and revalidate its
+association after listeners. First-level child regions participate in Tab
+navigation and link previews. GTK tests covered HTML images and HTML 4 image
+objects in direct and nested contexts, border exclusion, canceled clicks,
+association removal, and changed hrefs. A direct iframe and an HTML 4
+frameset also passed Tab and Enter, and a scrolled iframe retained correct
+map coordinates. Nested Tab traversal and hover previews, server-side
+image-map coordinates in children, and top-level region click targets
+remain open.
 
 An isolated Xvfb check verified a green SVG object, a blue HTML document object,
 and visible fallback for an invalid image. A separate video-only WebM check

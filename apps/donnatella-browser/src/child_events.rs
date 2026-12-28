@@ -91,6 +91,12 @@ pub(crate) enum Action {
         nested_fragment: Option<frames::NestedFragment>,
         caret: Option<(NodeId, u32)>,
     },
+    MapClick {
+        image: NodeId,
+        area: NodeId,
+        point: (f64, f64),
+        rect: (f64, f64, f64, f64),
+    },
     RangeMove {
         id: u64,
         position: Option<f64>,
@@ -195,6 +201,25 @@ impl State {
                     }
                 }
                 effect.unwrap_or(Effect::None)
+            }
+            Action::MapClick { image, area, point, rect } => {
+                self.range_drag = None;
+                let current = |doc: &Document| {
+                    interactive(doc, image) && interactive(doc, area)
+                        && crate::image_map::allows_focus(doc, image)
+                        && crate::image_map::allows_focus(doc, area)
+                        && crate::image_map::area_at(doc, image, point, rect) == Some(area)
+                };
+                if current(&engine.host.doc.borrow()) {
+                    engine.notify_user_activation(input_time);
+                    if !send(engine, area, "click") && current(&engine.host.doc.borrow()) {
+                        let link = crate::image_map::area_href(&engine.host.doc.borrow(), image, area).is_some();
+                        let focus = link.then_some(area);
+                        self.focus(engine, focus);
+                        focus_update = Some(focus);
+                        if link { Effect::Link(area) } else { Effect::None }
+                    } else { Effect::None }
+                } else { Effect::None }
             }
             Action::RangeMove { id, position, released } => {
                 self.move_range(engine, id, position, released)
@@ -461,10 +486,24 @@ impl State {
                 return (Effect::Control(action), false);
             }
         } else if enter && !text || key == Key::space && frames::form_control(&doc, node) && !text {
-            return (
-                self.click(engine, node, (0, 0), None, None).unwrap_or(Effect::None),
-                false,
-            );
+            let mapped_image = (doc.is_html_element(node, "area") || doc.is_html_element(node, "a"))
+                .then(|| doc.get_elements_by_tag_name("*").into_iter().find(|&image| {
+                    crate::image_map::allows_focus(&doc, image)
+                        && crate::image_map::area_href(&doc, image, node).is_some()
+                })).flatten();
+            let effect = self.click(engine, node, (0, 0), None, None).unwrap_or(Effect::None);
+            if doc.is_html_element(node, "area") && mapped_image.is_none() {
+                return (Effect::None, false);
+            }
+            if let Some(image) = mapped_image {
+                let current = engine.host.doc.borrow();
+                if !interactive(&current, image) || !crate::image_map::allows_focus(&current, image)
+                    || crate::image_map::area_href(&current, image, node).is_none()
+                {
+                    return (Effect::None, false);
+                }
+            }
+            return (effect, false);
         } else if text
             && (enter
                 || key == Key::BackSpace
@@ -594,6 +633,30 @@ mod tests {
         state.interact(&mut engine, Action::Focus(None));
         assert!(engine.host.doc.borrow().selected_files(file).is_empty());
         assert!(state.script_actions.take().is_none());
+    }
+
+    #[test]
+    fn embedded_map_click_targets_area_and_revalidates_after_listener() {
+        let doc = donnatella_html::parse(
+            "<map name=m><area id=a shape=rect coords='0,0,20,20' href='/first'></map><img id=i usemap='#m'>",
+        );
+        let image = doc.get_element_by_id("i").unwrap();
+        let area = doc.get_element_by_id("a").unwrap();
+        let mut engine = JsEngine::new(doc).unwrap();
+        let mut state = State::default();
+        engine.eval("var seen = ''; document.getElementById('a').onclick = e => { seen = e.target.id; }").unwrap();
+        let click = || Action::MapClick { image, area, point: (10.,10.), rect: (0.,0.,40.,40.) };
+        assert!(matches!(state.interact(&mut engine, click()).effect, Effect::Link(id) if id == area));
+        assert!(engine.eval("seen === 'a'").unwrap().to_boolean());
+        engine.eval("document.getElementById('a').onclick = e => e.preventDefault()").unwrap();
+        assert!(matches!(state.interact(&mut engine, click()).effect, Effect::None));
+        engine.eval("document.getElementById('a').onclick = () => document.getElementById('i').removeAttribute('usemap')").unwrap();
+        assert!(matches!(state.interact(&mut engine, click()).effect, Effect::None));
+        engine.eval("document.getElementById('i').setAttribute('usemap', '#m')").unwrap();
+        let key = Action::Key { node: area, key: Key::Return, shift: false, control: false,
+            range_start: PhysicalSide::Left };
+        assert!(matches!(state.interact(&mut engine, key).effect, Effect::None),
+            "keyboard activation must revalidate a removed map association");
     }
 
     #[test]

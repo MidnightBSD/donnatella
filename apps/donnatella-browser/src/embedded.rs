@@ -1557,7 +1557,7 @@ pub(crate) fn document_base_url(doc: &Document) -> String {
 pub(crate) fn link_for_hit(doc: &Document, hit: NodeId) -> Option<(String, Option<String>)> {
     let mut node = hit;
     loop {
-        if doc.is_html_element(node, "a") {
+        if crate::link_focus::is_link(doc, node) {
             let href = doc.get_attribute(node, "href")?;
             let base = document_base_url(doc);
             let url = donnatella_net::Url::parse(&base)

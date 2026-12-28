@@ -5511,12 +5511,22 @@ fn offer_nested_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f
             .map(|(position, thumb_radius)| child_events::RangePress { id: pointer, position, thumb_radius });
         let previous = state.nested_focus.as_ref().and_then(|focus| focus.target.path.last())
             .zip(hit.path.last()).is_some_and(|(old, new)| !Arc::ptr_eq(&old.token, &new.token));
+        let map = image_map::image_box(doc, &leaf.tree.root, hit.node).and_then(|image_box| {
+            let rect = image_rect(image_box);
+            let point = (hit.point[0], hit.point[1]);
+            image_map::area_at(doc, hit.node, point, rect).map(|area| child_events::Action::MapClick {
+                image: hit.node, area, point, rect,
+            })
+        });
+        let is_map = map.is_some();
+        let action = map.unwrap_or(child_events::Action::Click {
+            hit: hit.node, focus, coordinates, range, nested_fragment: None, caret,
+        });
         (child_events::NestedTarget {
             outer: child_events::Target { source, host, token: frame.document_token.clone() },
             outer_resource,
             path: hit.path,
-        }, child_events::Action::Click { hit: hit.node, focus, coordinates, range, nested_fragment: None, caret },
-            previous, range.map(|_| hit.node))
+        }, action, previous, if is_map { None } else { range.map(|_| hit.node) })
     };
     if previous {
         clear_nested_focus(page);
@@ -5548,6 +5558,9 @@ fn offer_child_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f6
             return None;
         }
         let hit = frame.hit_at(x, y)?;
+        if let Some((image, area, point, rect)) = frame.map_at(x, y) {
+            return Some(child_events::Action::MapClick { image, area, point, rect });
+        }
         let control = frame.control_at(x, y);
         let focus = control.map(|(node, _)| node).or_else(|| frame.link_node(hit));
         let coordinates = control.map_or((0, 0), |(_, coordinates)| coordinates);

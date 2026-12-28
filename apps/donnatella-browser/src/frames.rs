@@ -590,6 +590,17 @@ fn control_boxes(doc: &Document, root: &donnatella_layout::BoxNode, bounds: &mut
 pub(crate) fn child_focus_targets(doc: &Document, tree: &donnatella_layout::BoxTree) -> Vec<ChildFocusTarget> {
     let mut bounds = crate::link_focus::fragments(doc, &tree.root);
     control_boxes(doc, &tree.root, &mut bounds);
+    for image in doc.get_elements_by_tag_name("*") {
+        if !crate::image_map::has_map(doc, image) || !crate::image_map::allows_focus(doc, image) { continue; }
+        let Some(image_box) = crate::image_map::image_box(doc, &tree.root, image) else { continue };
+        let rect = crate::image_rect(image_box);
+        for area in crate::image_map::links(doc, image) {
+            if !crate::image_map::allows_focus(doc, area) { continue; }
+            if let Some(bounds_rect) = crate::image_map::focus_bounds(doc, area, rect) {
+                bounds.entry(area).or_insert_with(|| vec![bounds_rect]);
+            }
+        }
+    }
     let mut links: Vec<_> = doc.get_elements_by_tag_name("*").into_iter().filter_map(|node| {
         let rects = bounds.remove(&node)?;
         if !crate::form_state::disclosure_visible(doc, node) {
@@ -1211,6 +1222,16 @@ impl FrameContent {
         donnatella_layout::hit_test_visible_overflow(&self.tree.root, cx, cy)
     }
 
+    pub(crate) fn map_at(&self, x: f64, y: f64) -> Option<(NodeId, NodeId, (f64, f64), (f64, f64, f64, f64))> {
+        let [cx, cy] = self.child_position(x, y)?;
+        let image = donnatella_layout::hit_test_visible_overflow(&self.tree.root, cx, cy)?;
+        if !crate::image_map::allows_focus(&self.document, image) { return None; }
+        let rect = crate::image_rect(crate::image_map::image_box(&self.document, &self.tree.root, image)?);
+        let area = crate::image_map::area_at(&self.document, image, (cx, cy), rect)?;
+        if !crate::image_map::allows_focus(&self.document, area) { return None; }
+        Some((image, area, (cx, cy), rect))
+    }
+
     pub(crate) fn live_hit_at(&self, x: f64, y: f64) -> Option<crate::embedded::LiveHit<'_>> {
         let point = self.child_position(x, y)?;
         let hit = donnatella_layout::hit_test_visible_overflow(&self.tree.root, point[0], point[1])?;
@@ -1429,6 +1450,10 @@ impl FrameContent {
     }
 
     fn link_at(&self, slots: &[FrameSlot], x: f64, y: f64) -> Option<FrameLink> {
+        if let Some((image, area, _, _)) = self.map_at(x, y) {
+            crate::image_map::area_href(&self.document, image, area)?;
+            return self.resolve_link(slots, area);
+        }
         self.link_from_hit(slots, self.hit_at(x, y)?)
     }
 
@@ -1466,6 +1491,27 @@ impl FrameContent {
 #[cfg(test)]
 mod navigation_tests {
     use super::*;
+
+    #[test]
+    fn child_image_map_uses_viewport_coordinates_and_exposes_focus() {
+        let slot = FrameSlot { node: 9, name: None, src: None, bounds: [100., 50., 160., 120.] };
+        let source = "<!doctype html><style>html,body{margin:0}img{display:block;border:5px solid black}</style>
+            <map name=m><area id=a shape=rect coords='0,0,20,20' href='/next'></map>
+            <img id=i width=60 height=40 usemap='#m'>";
+        let frame = crate::embedded::render_embedded_document(
+            source, "https://example.test/child", "text/html", 80, 60, &|_| None,
+        ).unwrap().into_frame(slot.clone());
+        let area = frame.document.get_element_by_id("a").unwrap();
+        let image = frame.document.get_element_by_id("i").unwrap();
+        let geometry = crate::image_map::image_box(&frame.document, &frame.tree.root, image).unwrap();
+        let (x,y,_,_) = crate::image_rect(geometry);
+        let point = (100. + (x + 10.) * 2., 50. + (y + 10.) * 2.);
+        assert_eq!(frame.map_at(point.0, point.1).map(|value| value.1), Some(area));
+        assert_eq!(frame.link_at(&[slot.clone()], point.0, point.1).unwrap().url, "https://example.test/next");
+        assert_eq!(frame.link_from_hit(&[slot], area).unwrap().url, "https://example.test/next");
+        assert!(frame.targets.iter().any(|target| target.node == area));
+        assert!(frame.map_at(102., 52.).is_none(), "border is outside the image content");
+    }
 
     #[test]
     fn nested_fragment_activation_is_bound_to_the_presented_child_token() {

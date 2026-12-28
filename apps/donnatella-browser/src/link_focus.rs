@@ -9,6 +9,10 @@ pub(crate) type Rect = (f64, f64, f64, f64);
 
 pub(crate) fn is_link(doc: &Document, node: NodeId) -> bool {
     doc.is_html_element(node, "a") && doc.has_attribute(node, "href")
+        || doc.is_html_element(node, "area")
+            && doc.get_elements_by_tag_name("*").into_iter().any(|image| {
+                crate::image_map::area_href(doc, image, node).is_some()
+            })
 }
 
 pub(crate) fn fragments(doc: &Document, root: &BoxNode) -> HashMap<NodeId, Vec<Rect>> {
@@ -43,7 +47,7 @@ fn collect(doc: &Document, node: &BoxNode, links: &mut HashMap<NodeId, Vec<Rect>
     if node.props.visibility == Visibility::Visible && node.width > 0.0 && node.height > 0.0 {
         if let Some(element) = node.element {
             let link = std::iter::successors(Some(element), |&node| doc.parent(node))
-                .find(|&node| is_link(doc, node));
+                .find(|&node| doc.is_html_element(node, "a") && is_link(doc, node));
             if let Some(link) = link {
                 let own_box = element == link
                     && matches!(
@@ -70,6 +74,17 @@ fn collect(doc: &Document, node: &BoxNode, links: &mut HashMap<NodeId, Vec<Rect>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn area_box_does_not_create_an_unassociated_link_fragment() {
+        let doc = donnatella_html::parse("<map><area id=area href='/next'></map>");
+        let tree = donnatella_layout::build_and_layout(
+            &doc, "area { display: block; width: 30px; height: 30px }", 125.0,
+            &donnatella_layout::MockMetrics,
+        );
+        let area = doc.get_element_by_id("area").unwrap();
+        assert!(!fragments(&doc, &tree.root).contains_key(&area));
+    }
 
     #[test]
     fn link_bounds_join_inline_fragments_and_skip_hidden_links() {

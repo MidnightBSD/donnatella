@@ -15,20 +15,26 @@ pub(crate) fn hit<'a>(
     point: (f64, f64),
     rect: (f64, f64, f64, f64),
 ) -> Option<MapHit<'a>> {
+    let area = area_at(doc, image, point, rect)?;
+    Some(match region_href(doc, area) {
+        Some(href) => MapHit::Link { area, href },
+        None => MapHit::NoLink,
+    })
+}
+
+/// Return the region even if it has no hyperlink, for correct click targeting.
+pub(crate) fn area_at(
+    doc: &Document,
+    image: NodeId,
+    point: (f64, f64),
+    rect: (f64, f64, f64, f64),
+) -> Option<NodeId> {
     let map = image_map(doc, image)?;
     let (x, y) = (point.0 - rect.0, point.1 - rect.1);
     if rect.2 <= 0.0 || rect.3 <= 0.0 || x < 0.0 || y < 0.0 || x >= rect.2 || y >= rect.3 {
         return None;
     }
-    for area in map_regions(doc, map) {
-        if area_shape(doc, area).is_some_and(|shape| shape.contains(x, y)) {
-            return Some(match region_href(doc, area) {
-                Some(href) => MapHit::Link { area, href },
-                None => MapHit::NoLink,
-            });
-        }
-    }
-    None
+    map_regions(doc, map).find(|&area| area_shape(doc, area).is_some_and(|shape| shape.contains(x, y)))
 }
 
 fn legacy_map(doc: &Document) -> bool {
