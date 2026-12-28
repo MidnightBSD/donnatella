@@ -175,6 +175,9 @@ i, em, cite, dfn, var { font-style: italic }
 code, kbd, samp, tt { font-family: monospace }
 small { font-size: smaller }
 big { font-size: larger }
+sub, sup { line-height: normal; font-size: smaller }
+sub { vertical-align: sub }
+sup { vertical-align: super }
 u, ins { text-decoration: underline }
 s, strike, del { text-decoration: line-through }
 a:link, area:link { color: LinkText }

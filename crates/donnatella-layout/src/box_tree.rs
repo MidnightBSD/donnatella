@@ -677,6 +677,8 @@ impl BorderStyle {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VAlign {
     Baseline,
+    Sub,
+    Super,
     Top,
     Middle,
     Bottom,
@@ -1505,6 +1507,8 @@ pub struct BoxNode {
     pub props: ResolvedProps,
     /// Text content for TextRun boxes.
     pub text: String,
+    /// Baseline displacement accumulated from inline ancestor boxes.
+    pub inline_baseline_shift: f64,
     /// This text-run placeholder represents an HTML line break.
     pub(crate) forced_break: bool,
     /// A zero-width wrapping opportunity from HTML's wbr element.
@@ -1676,6 +1680,7 @@ impl BoxNode {
             height: 0.0,
             props,
             text: String::new(),
+            inline_baseline_shift: 0.0,
             forced_break: false,
             soft_break: false,
             outside_marker: None,
@@ -2483,6 +2488,8 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
     p.min_height = offset_len("min-height");
     p.max_height = offset_len("max-height");
     p.vertical_align = match get("vertical-align").unwrap_or("baseline") {
+        "sub" => VAlign::Sub,
+        "super" => VAlign::Super,
         "top" => VAlign::Top,
         "text-top" => VAlign::TextTop,
         "middle" => VAlign::Middle,

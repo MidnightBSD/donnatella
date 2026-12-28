@@ -4855,7 +4855,7 @@ fn layout_table_f(
             let extra = (spanned - cell.height).max(0.0);
             let dy = match cell.props.vertical_align {
                 VAlign::Top => 0.0,
-                VAlign::Baseline | VAlign::TextTop | VAlign::BaselineMiddle => baseline_offset(r, i),
+                VAlign::Baseline | VAlign::Sub | VAlign::Super | VAlign::TextTop | VAlign::BaselineMiddle => baseline_offset(r, i),
                 VAlign::Middle => extra / 2.0,
                 VAlign::Bottom => extra,
             };
@@ -6096,6 +6096,7 @@ struct InlineControl {
 /// One inline item: a text run or a replaced box.
 struct InlineItem {
     text: Option<String>,
+    baseline_shift: f64,
     replaced: Option<(f64, f64)>, // (w, h)
     natural_size: Option<(f64, f64)>,
     image_object_style: Option<std::sync::Arc<crate::box_tree::ImageObjectStyle>>,
@@ -6135,6 +6136,7 @@ impl InlineItem {
     fn text_piece(&self, text: String) -> Self {
         Self {
             text: Some(text),
+            baseline_shift: self.baseline_shift,
             replaced: None,
             natural_size: None,
             image_object_style: None,
@@ -6216,6 +6218,12 @@ fn inline_table_size(
 /// inline width (used for inline-block shrink-to-fit). Consumes the boxes so
 /// inline-block boxes can be carried into the line for layout.
 fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut Vec<InlineItem>) {
+    flatten_inline_with_shift(boxes, l, avail, cb, 0.0, out);
+}
+
+fn flatten_inline_with_shift(
+    boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, parent_shift: f64, out: &mut Vec<InlineItem>,
+) {
     for mut b in boxes {
         match b.kind {
             BoxKind::TextRun | BoxKind::Marker => {
@@ -6228,6 +6236,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                 if let Some((w, h)) = b.natural_size.filter(|_| inside_marker) {
                     out.push(InlineItem {
                         text: None,
+                        baseline_shift: parent_shift,
                         replaced: Some((w, h)),
                         natural_size: Some((w, h)),
                         image_object_style: None,
@@ -6262,6 +6271,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                 }
                 let mut item = InlineItem {
                     text: None,
+                    baseline_shift: parent_shift,
                     replaced: None,
                     natural_size: None,
                     image_object_style: None,
@@ -6330,6 +6340,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                 b.props.margin[1] = Length::Px(margin[1]);
                 out.push(InlineItem {
                     text: None,
+                    baseline_shift: parent_shift,
                     replaced: Some((w, h)),
                     natural_size: b.natural_size,
                     image_object_style: b.image_object_style,
@@ -6403,6 +6414,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                 let w = w + margin[1] + margin[3];
                 out.push(InlineItem {
                     text: None,
+                    baseline_shift: parent_shift,
                     replaced: None,
                     natural_size: None,
                     image_object_style: None,
@@ -6436,7 +6448,12 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
             BoxKind::Inline | BoxKind::AnonymousBlock => {
                 // inline elements wrap their text runs in an anonymous block;
                 // flatten through both
-                flatten_inline(b.children, l, avail, cb, out);
+                let own_shift = match b.props.vertical_align {
+                    VAlign::Sub => b.props.font.size_px * 0.2,
+                    VAlign::Super => -b.props.font.size_px * 0.35,
+                    _ => 0.0,
+                };
+                flatten_inline_with_shift(b.children, l, avail, cb, parent_shift + own_shift, out);
             }
             _ => {}
         }
@@ -7233,6 +7250,7 @@ impl<'f> LineBuilder<'f> {
                 b.width = w;
                 b.height = h0;
                 b.text = item.text.unwrap_or_default();
+                b.inline_baseline_shift = item.baseline_shift;
                 b.alt_text = item.alt_text;
                 if let Some(control) = item.control {
                     b.control_label = Some(control.label);
@@ -7303,6 +7321,31 @@ impl<'f> LineBuilder<'f> {
                 h = h.max(height);
             } else {
                 h = align_inline_embedded(&mut placed, self.line_y, h, other_strut, &run_heights, l);
+            }
+        }
+        for item in &mut placed {
+            if item.kind == BoxKind::TextRun && item.inline_baseline_shift != 0.0 {
+                translate(item, 0.0, item.inline_baseline_shift);
+            }
+        }
+        if placed.iter().any(|item| item.kind == BoxKind::TextRun && item.inline_baseline_shift != 0.0) {
+            let mut line_top = 0.0f64;
+            let mut line_bottom = h;
+            for (item, &run_height) in placed.iter().zip(&run_heights)
+                .filter(|(item, _)| item.kind == BoxKind::TextRun && !item.text.is_empty() && item.inline_baseline_shift != 0.0)
+            {
+                let natural = l.metrics.natural_line_height(&item.props.font);
+                let run_height = run_height.max(natural);
+                let leading = (run_height - natural) / 2.0;
+                let top = item.y - self.line_y - leading;
+                line_top = line_top.min(top);
+                line_bottom = line_bottom.max(top + run_height);
+            }
+            if line_top < 0.0 || line_bottom > h {
+                for item in &mut placed {
+                    translate(item, 0.0, -line_top);
+                }
+                h = line_bottom - line_top;
             }
         }
         let mut line = BoxNode::new(BoxKind::Line, None, ResolvedProps::default());
