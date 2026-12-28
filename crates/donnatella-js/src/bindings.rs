@@ -146,6 +146,7 @@ pub(crate) fn schedule_dom_updates(host: &Rc<DomHost>, ctx: &mut Context) {
     }
     crate::document_realm::prune_initial_frames(host);
     shadow::schedule_slot_changes(host, ctx);
+    crate::mutation::schedule(host, ctx);
     schedule_selectedcontent_update(host, ctx);
     text_tracks::list_events::collect(host, None, ctx);
 }
@@ -1300,7 +1301,6 @@ fn el_get_elements_by_tag_name(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx:
     let nodes = {
         let doc = cap.host.doc.borrow();
         descendants(&doc, cap.node)
-            .into_iter()
             .filter(|&n| {
                 doc.element_name(n).is_some_and(|tag| {
                     name == "*" || tag.eq_ignore_ascii_case(&name)
@@ -1329,22 +1329,33 @@ fn is_descendant(doc: &Document, node: NodeId, ancestor: NodeId) -> bool {
     false
 }
 
-fn descendants(doc: &Document, root: NodeId) -> Vec<NodeId> {
-    let mut out = Vec::new();
-    let mut stack = doc.children(root).iter().rev().copied().collect::<Vec<_>>();
-    while let Some(node) = stack.pop() {
-        out.push(node);
-        stack.extend(doc.children(node).iter().rev().copied());
-    }
-    out
+/// The nodes below `root` in tree order.
+fn descendants(doc: &Document, root: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+    let mut stack = vec![doc.children(root).iter()];
+    std::iter::from_fn(move || loop {
+        match stack.last_mut()?.next() {
+            Some(&node) => {
+                let children = doc.children(node);
+                if !children.is_empty() {
+                    stack.push(children.iter());
+                }
+                return Some(node);
+            }
+            None => {
+                stack.pop();
+            }
+        }
+    })
 }
 
 fn select(doc: &Document, root: NodeId, text: &str) -> Vec<NodeId> {
     let selectors = dom_selectors(text);
-    descendants(doc, root)
-        .into_iter()
-        .filter(|&node| matches_any_selector(doc, node, &selectors))
-        .collect()
+    descendants(doc, root).filter(|&node| matches_any_selector(doc, node, &selectors)).collect()
+}
+
+fn select_first(doc: &Document, root: NodeId, text: &str) -> Option<NodeId> {
+    let selectors = dom_selectors(text);
+    descendants(doc, root).find(|&node| matches_any_selector(doc, node, &selectors))
 }
 
 fn dom_selectors(text: &str) -> Vec<donnatella_css::Selector> {
@@ -1784,9 +1795,8 @@ fn el_remove(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> Js
 
 fn el_query_selector(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let sel = arg_string(args, 0, ctx)?;
-    let doc = cap.host.doc.borrow();
-    let nodes = select(&doc, cap.node, &sel);
-    match nodes.into_iter().next() {
+    let found = select_first(&cap.host.doc.borrow(), cap.node, &sel);
+    match found {
         Some(n) => node_to_js(&cap.host, n, ctx),
         None => Ok(JsValue::null()),
     }
@@ -2516,7 +2526,7 @@ fn image_dimension(cap: &ElCap, attr: &str) -> u32 {
     drop(doc);
 
     let width = attr == "width";
-    if let Some(rect) = cap.host.element_boxes().get(&cap.node) {
+    if let Some(rect) = cap.host.element_box(cap.node) {
         return (if width { rect.content_width() } else { rect.content_height() }) as u32;
     }
     let from_attr = raw.as_deref().and_then(|value| {
@@ -2625,83 +2635,9 @@ fn el_set_type(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -
     el_set_attr_string("type", args, cap, ctx)
 }
 
-/// `el.classList`: add/remove/toggle/contains backed by the `class` attribute.
+/// `el.classList`, backed by the `class` attribute.
 fn el_get_class_list(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let list = JsObject::with_null_proto();
-    let cap2 = cap.clone();
-    let mut add = |name: &str,
-                   f: fn(&JsValue, &[JsValue], &ElCap, &mut Context) -> JsResult2<JsValue>| {
-        list.create_data_property_or_throw(
-            js_string!(name),
-            nf(element_native(f, &cap2), ctx),
-            ctx,
-        )
-    };
-    add("add", class_list_add)?;
-    add("remove", class_list_remove)?;
-    add("toggle", class_list_toggle)?;
-    add("contains", class_list_contains)?;
-    Ok(JsValue::from(list))
-}
-
-fn class_list_tokens(doc: &Document, node: NodeId) -> Vec<String> {
-    doc.get_attribute(node, "class")
-        .map(|c| c.split_whitespace().map(|s| s.to_string()).collect())
-        .unwrap_or_default()
-}
-
-fn class_list_set(doc: &mut Document, node: NodeId, tokens: Vec<String>) {
-    doc.set_attribute(node, "class", &tokens.join(" "));
-}
-
-fn class_list_add(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let mut doc = cap.host.doc.borrow_mut();
-    let mut tokens = class_list_tokens(&doc, cap.node);
-    for i in 0..args.len() {
-        let c = arg_string(args, i, ctx)?;
-        if !tokens.iter().any(|t| *t == c) {
-            tokens.push(c);
-        }
-    }
-    class_list_set(&mut doc, cap.node, tokens);
-    drop(doc);
-    cap.host.mark_dirty();
-    Ok(JsValue::undefined())
-}
-
-fn class_list_remove(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let mut doc = cap.host.doc.borrow_mut();
-    let mut tokens = class_list_tokens(&doc, cap.node);
-    for i in 0..args.len() {
-        let c = arg_string(args, i, ctx)?;
-        tokens.retain(|t| *t != c);
-    }
-    class_list_set(&mut doc, cap.node, tokens);
-    drop(doc);
-    cap.host.mark_dirty();
-    Ok(JsValue::undefined())
-}
-
-fn class_list_toggle(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let c = arg_string(args, 0, ctx)?;
-    let mut doc = cap.host.doc.borrow_mut();
-    let mut tokens = class_list_tokens(&doc, cap.node);
-    let had = tokens.iter().any(|t| *t == c);
-    if had {
-        tokens.retain(|t| *t != c);
-    } else {
-        tokens.push(c);
-    }
-    class_list_set(&mut doc, cap.node, tokens);
-    drop(doc);
-    cap.host.mark_dirty();
-    Ok(JsValue::from(!had))
-}
-
-fn class_list_contains(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let c = arg_string(args, 0, ctx)?;
-    let doc = cap.host.doc.borrow();
-    Ok(JsValue::from(class_list_tokens(&doc, cap.node).iter().any(|t| *t == c)))
+    Ok(token_list::object(cap, token_list::CLASS, ctx)?.into())
 }
 
 // ---- document / window ------------------------------------------------------
@@ -4365,11 +4301,8 @@ fn doc_create_document_fragment(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &m
 
 fn doc_query_selector(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     let sel = arg_string(args, 0, ctx)?;
-    let nodes = {
-        let doc = cap.host.doc.borrow();
-        select(&doc, DOCUMENT_NODE, &sel)
-    };
-    match nodes.into_iter().next() {
+    let found = select_first(&cap.host.doc.borrow(), DOCUMENT_NODE, &sel);
+    match found {
         Some(n) => node_to_js(&cap.host, n, ctx),
         None => Ok(JsValue::null()),
     }

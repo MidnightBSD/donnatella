@@ -12,7 +12,7 @@ use boa_engine::{Context, JsResult, JsValue, js_string};
 use donnatella_dom::{DOCUMENT_NODE, NodeId};
 
 fn measured(cap: &ElCap) -> Option<ElementBox> {
-    cap.host.element_boxes().get(&cap.node).copied()
+    cap.host.element_box(cap.node)
 }
 
 fn is_named(cap: &ElCap, name: &str) -> bool {

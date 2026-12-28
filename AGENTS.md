@@ -216,6 +216,12 @@ instead of reading the environment. The paths below are the defaults.
 - Style matching: `RuleIndex` in `crates/donnatella-css/src/cascade.rs` buckets
   rules by the rightmost compound's id/class/type. A new selector feature that
   can match without those must land in `universal`.
+- Styling a page again: `donnatella_layout::PageStyler` keeps the parsed
+  stylesheets and container sizes. `style_alone` styles one element and its
+  ancestors, for script measurements (`measure_alone` in
+  `donnatella-js/src/geometry.rs`) on pages over their layout budget.
+- Trial layouts are cached by `measure_trial` in `layout.rs`. A property that
+  layout changes on a box before measuring it must be part of `TrialKey`.
 - Page lifetime: `render_page` in the browser's `main.rs` starts one thread per
   page that owns the `JsEngine` (boa is not `Send`) and receives `PageCmd`s.
   Rendering paints a clone of the live document. User actions go to the page

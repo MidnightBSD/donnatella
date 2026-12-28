@@ -14,12 +14,23 @@ fn random(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue>
     Ok(JsUint8Array::from_iter(bytes, ctx)?.into())
 }
 
+fn supports(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let mut text = args.first().cloned().unwrap_or_default().to_string(ctx)?.to_std_string_lossy();
+    if let Some(value) = args.get(1) {
+        text = format!("{text}: {}", value.to_string(ctx)?.to_std_string_lossy());
+    }
+    Ok(donnatella_css::supports_condition(&text).into())
+}
+
 /// Runs after every binding the script builds on, events and XHR included.
-pub(crate) fn install(ctx: &mut Context) -> JsResult<()> {
+pub(crate) fn install(host: &std::rc::Rc<crate::host::DomHost>, ctx: &mut Context) -> JsResult<()> {
     let random = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(random)).build();
+    let supports = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(supports))
+        .name(boa_engine::js_string!("supports")).length(1).build();
+    let mutations = crate::mutation::source(host, ctx)?;
     let define = ctx.eval(Source::from_bytes(include_str!("web.js")))?;
     if let Some(define) = define.as_callable() {
-        define.call(&JsValue::undefined(), &[random.into()], ctx)?;
+        define.call(&JsValue::undefined(), &[random.into(), supports.into(), mutations.into()], ctx)?;
     }
     Ok(())
 }

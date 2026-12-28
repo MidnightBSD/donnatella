@@ -1,6 +1,7 @@
 // Common web platform objects that need nothing from the engine beyond the DOM
-// bindings already installed. `random(n)` returns n random bytes.
-(function (random) {
+// bindings already installed. `random(n)` returns n random bytes; `supports` is
+// `CSS.supports`; `mutations` is the log of DOM changes (see mutation.rs).
+(function (random, supports, mutations) {
   'use strict';
   const global = globalThis;
   const define = (target, name, value) => {
@@ -282,6 +283,10 @@
       }
       return child;
     },
+    contains(other) {
+      for (let node = other; node; node = node.parentNode) if (node === this) return true;
+      return false;
+    },
     isSameNode(other) { return this === other; },
     isEqualNode(other) {
       if (!other || this.nodeType !== other.nodeType || this.nodeName !== other.nodeName) return false;
@@ -360,6 +365,196 @@
       this.insertAdjacentElement(position, fragment);
     },
   });
+
+  // ---- MutationObserver ----
+  const observers = new Set();
+  const collect = () => {
+    const wanted = [];
+    for (const observer of observers) observer._list(wanted);
+    for (const [record, inside] of mutations.take(wanted.map(([node]) => node))) {
+      const offers = new Map();
+      for (const index of inside) {
+        const [, options, observer] = wanted[index < 0 ? -1 - index : index];
+        if (index >= 0 && !options.subtree) continue;
+        if (!offers.has(observer)) offers.set(observer, []);
+        offers.get(observer).push(options);
+      }
+      for (const [observer, options] of offers) observer._offer(record, options);
+    }
+  };
+  const notify = () => {
+    collect();
+    for (const observer of [...observers]) observer._deliver();
+  };
+  class MutationObserver {
+    #callback; #targets = new Map(); #records = [];
+    constructor(callback) {
+      if (typeof callback !== 'function') throw new TypeError('MutationObserver needs a callback');
+      this.#callback = callback;
+      Object.defineProperties(this, {
+        _list: { value: (list) => { for (const [node, options] of this.#targets) list.push([node, options, this]); } },
+        _offer: { value: (record, options) => this.#offer(record, options) },
+        _deliver: { value: () => this.#deliver() },
+      });
+    }
+    observe(target, options) {
+      if (!target || typeof target.nodeType !== 'number') throw new TypeError('observe needs a node');
+      const wanted = { ...options };
+      if (wanted.attributes === undefined && (wanted.attributeFilter || wanted.attributeOldValue)) wanted.attributes = true;
+      if (wanted.characterData === undefined && wanted.characterDataOldValue) wanted.characterData = true;
+      if (!wanted.childList && !wanted.attributes && !wanted.characterData) {
+        throw new TypeError('observe needs childList, attributes or characterData');
+      }
+      if (wanted.attributeFilter) wanted.attributeFilter = Array.from(wanted.attributeFilter, String);
+      // changes made before this call are not for this observer
+      if (observers.size) collect();
+      this.#targets.set(target, wanted);
+      observers.add(this);
+      mutations.watch(notify);
+    }
+    disconnect() {
+      this.#targets.clear();
+      this.#records = [];
+      observers.delete(this);
+      if (!observers.size) mutations.watch(null);
+    }
+    takeRecords() {
+      collect();
+      return this.#records.splice(0);
+    }
+    #offer(record, matching) {
+      let wanted = false;
+      let old = false;
+      for (const options of matching) {
+        if (!options[record.type]) continue;
+        if (record.type === 'attributes' && options.attributeFilter
+          && (record.attributeNamespace !== null || !options.attributeFilter.includes(record.attributeName))) continue;
+        wanted = true;
+        old ||= !!(record.type === 'attributes' ? options.attributeOldValue : options.characterDataOldValue);
+      }
+      if (wanted) this.#records.push(old ? record : { ...record, oldValue: null });
+    }
+    #deliver() {
+      if (!this.#records.length) return;
+      try {
+        this.#callback.call(this, this.#records.splice(0), this);
+      } catch (error) {
+        global.reportError(error);
+      }
+    }
+  }
+  define(global, 'MutationObserver', MutationObserver);
+
+  // ---- animations ----
+  // Nothing is drawn while an animation runs. It takes its real time, then
+  // `finish` fires and a forwards fill leaves the last keyframe in place.
+  const running = new Set();
+  const finalStyles = (keyframes, reversed) => {
+    const frames = Array.isArray(keyframes) ? keyframes : [];
+    const styles = {};
+    if (frames.length) {
+      Object.assign(styles, frames[reversed ? 0 : frames.length - 1]);
+    } else {
+      for (const [name, values] of Object.entries(keyframes || {})) {
+        styles[name] = Array.isArray(values) ? values[reversed ? 0 : values.length - 1] : values;
+      }
+    }
+    for (const name of ['offset', 'easing', 'composite']) delete styles[name];
+    return styles;
+  };
+  class Animation extends global.EventTarget {
+    #timer; #left; #started; #resolve; #reject; #saved = null; #target; #styles; #fills;
+    constructor(target, keyframes, options) {
+      super();
+      const timing = typeof options === 'object' && options ? options : { duration: options };
+      const duration = Number(timing.duration) || 0;
+      const iterations = timing.iterations === undefined ? 1 : Number(timing.iterations);
+      this.#target = target;
+      this.#styles = finalStyles(keyframes, timing.direction === 'reverse');
+      this.#fills = timing.fill === 'forwards' || timing.fill === 'both';
+      this.#left = Math.max(0, (Number(timing.delay) || 0) + (duration ? duration * iterations : 0) + (Number(timing.endDelay) || 0));
+      this.id = timing.id || '';
+      this.playState = 'idle';
+      this.playbackRate = 1;
+      this.onfinish = null;
+      this.oncancel = null;
+      this.effect = { target, getKeyframes: () => Array.from(Array.isArray(keyframes) ? keyframes : []), getTiming: () => ({ ...timing }) };
+      this.ready = Promise.resolve(this);
+      this.#renew();
+      this.play();
+    }
+    #renew() {
+      this.finished = new Promise((resolve, reject) => { this.#resolve = resolve; this.#reject = reject; });
+      this.finished.catch(() => {});
+    }
+    #notify(type) {
+      const event = new global.Event(type);
+      if (typeof this['on' + type] === 'function') this['on' + type].call(this, event);
+      this.dispatchEvent(event);
+    }
+    get currentTime() { return this.#started === undefined ? null : performance.now() - this.#started; }
+    set currentTime(value) {}
+    play() {
+      if (this.playState === 'running') return;
+      if (this.playState === 'finished') this.#renew();
+      this.playState = 'running';
+      this.#started = performance.now();
+      running.add(this);
+      if (Number.isFinite(this.#left)) this.#timer = setTimeout(() => this.finish(), this.#left);
+    }
+    pause() {
+      if (this.playState !== 'running') return;
+      clearTimeout(this.#timer);
+      this.#left = Math.max(0, this.#left - (performance.now() - this.#started));
+      this.playState = 'paused';
+    }
+    finish() {
+      if (this.playState === 'finished') return;
+      clearTimeout(this.#timer);
+      this.#left = 0;
+      this.playState = 'finished';
+      running.delete(this);
+      if (this.#fills && !this.#saved) this.#saved = this.#apply(this.#styles);
+      this.#resolve(this);
+      this.#notify('finish');
+    }
+    cancel() {
+      if (this.playState === 'idle') return;
+      const pending = this.playState !== 'finished';
+      clearTimeout(this.#timer);
+      this.playState = 'idle';
+      running.delete(this);
+      if (this.#saved) this.#apply(this.#saved);
+      this.#saved = null;
+      if (pending) {
+        this.#reject(new Error('AbortError'));
+        this.#notify('cancel');
+      }
+    }
+    // Sets the given inline styles and returns the ones they replace.
+    #apply(styles) {
+      const old = {};
+      for (const [name, value] of Object.entries(styles)) {
+        old[name] = this.#target.style[name] || '';
+        this.#target.style[name] = String(value);
+      }
+      return old;
+    }
+    commitStyles() { this.#apply(this.#styles); }
+    persist() {}
+    reverse() { this.play(); }
+    updatePlaybackRate(rate) { this.playbackRate = rate; }
+  }
+  define(global, 'Animation', Animation);
+  install(element, {
+    animate(keyframes, options) { return new Animation(this, keyframes, options); },
+    getAnimations(options) {
+      const inside = !!(options && options.subtree);
+      return [...running].filter(({ effect: { target } }) => target === this || (inside && this.contains(target)));
+    },
+  });
+  define(document, 'getAnimations', () => [...running]);
+
   const reflectString = (target, property, attribute) =>
     getter(target, property, function () { return this.getAttribute(attribute) || ''; },
       function (value) { this.setAttribute(attribute, String(value)); });
@@ -407,6 +602,7 @@
   }
 
   if (!global.CSS) define(global, 'CSS', {});
+  define(global.CSS, 'supports', supports);
   define(global.CSS, 'escape', (value) => Array.from(String(value), (c, i) => {
     const code = c.codePointAt(0);
     if (code === 0) return '\ufffd';

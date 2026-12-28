@@ -2228,12 +2228,13 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         };
         // Rebuilt only when the page's fonts change: it caches measurements.
         let mut page_metrics = None;
+        let mut page_styler = donnatella_layout::PageStyler::default();
         if !use_frameset && icon_navigation.is_some() && early_paint::is_useful(&doc) {
             let viewport = donnatella_render::ImageViewport {
                 width, height: (vh > 0.0).then_some(vh), device_pixel_ratio: dpr,
             };
             let metrics = &*page_metrics.get_or_insert_with(donnatella_render::PangoMetrics::new);
-            let snapshot = early_paint::Snapshot::new(&doc, viewport, &|url| {
+            let snapshot = early_paint::Snapshot::new(&doc, viewport, metrics, &|url| {
                 early_sheets.borrow_mut().entry(url.to_owned()).or_insert_with(|| load_stylesheet(url))
                     .as_ref().map(|sheet: &donnatella_render::StylesheetResource| sheet.text.clone())
             });
@@ -2733,7 +2734,10 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         // paint copy, mirroring what page scripts do on scroll-enter.
         donnatella_render::hydrate_lazy_pictures(&mut doc);
         let css = engine.author_stylesheets(&doc, viewport);
-        let page_styles = donnatella_layout::style_page(&doc, &css, Some(width), viewport.height);
+        let page_styles = page_styler.style(
+            &doc, &css, width, viewport.height,
+            page_metrics.get_or_insert_with(donnatella_render::PangoMetrics::new),
+        );
         #[cfg(feature = "media")]
         {
             let changed = *css_cache.lock().unwrap() != css;

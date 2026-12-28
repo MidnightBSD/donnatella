@@ -18,7 +18,9 @@ use crate::box_tree::{
 use crate::table_border::{CollapsedGrid, Origin as BorderOrigin};
 use donnatella_css::{FontSpec, Length};
 use donnatella_dom::NodeId;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// A placed float rectangle (absolute coords).
@@ -110,6 +112,34 @@ pub struct Layout<'a> {
     inside_table_cell: bool,
     inside_fieldset: bool,
     inside_absolute: bool,
+    measured: Rc<RefCell<HashMap<TrialKey, Trial>>>,
+}
+
+/// What the outcome of a trial layout depends on: the box, the lengths that
+/// a parent may have overridden, the space it gets and its context.
+type TrialKey = (usize, [u64; 10], [bool; 4]);
+
+/// The size given to a flex item for a trial. Its margins do not count, and
+/// a missing width is `auto`.
+#[derive(Clone, Copy)]
+struct TrialSize {
+    width: Option<f64>,
+    height: Option<f64>,
+}
+
+#[derive(Clone, Copy)]
+struct Trial {
+    width: f64,
+    height: f64,
+    outer_height: f64,
+}
+
+fn number_boxes(node: &mut BoxNode, count: &mut usize) {
+    *count += 1;
+    node.measure_id = *count;
+    for child in &mut node.children {
+        number_boxes(child, count);
+    }
 }
 
 impl<'a> Layout<'a> {
@@ -124,7 +154,43 @@ impl<'a> Layout<'a> {
             inside_table_cell: false,
             inside_fieldset: false,
             inside_absolute: false,
+            measured: Rc::default(),
         }
+    }
+
+    /// Lay out a copy of `item` to measure it. Containers measure their items
+    /// before placing them, so without a memory the work doubles with each
+    /// level of nesting.
+    fn measure_trial(&self, item: &BoxNode, width: f64, cb: Cb, size: Option<TrialSize>) -> Trial {
+        let length = |length: Option<Length>| length.map_or(u64::MAX, |length| {
+            self.resolve_len(&length, &item.props, Some(1.0)).to_bits()
+        });
+        let pixels = |pixels: Option<f64>| pixels.map_or(u64::MAX, f64::to_bits);
+        let key = (item.measure_id, [
+            width.to_bits(), length(item.props.width), length(item.props.height),
+            length(item.props.min_height), length(item.props.max_height),
+            pixels(self.containing_height), pixels(self.containing_width), pixels(self.viewport_height.get()),
+            pixels(size.and_then(|size| size.width)), pixels(size.and_then(|size| size.height)),
+        ], [size.is_some(), self.inside_table_cell, self.inside_fieldset, self.inside_absolute]);
+        if let Some(&trial) = self.measured.borrow().get(&key).filter(|_| item.measure_id != 0) {
+            return trial;
+        }
+        // On a copy: layout turns inline children into line boxes, which a
+        // second pass over the same box would lose.
+        let mut copy = item.clone();
+        if let Some(size) = size {
+            copy.props.margin = [Length::Px(0.0); 4];
+            copy.props.width = size.width.map(Length::Px);
+            if let Some(height) = size.height {
+                copy.props.height = Some(Length::Px(height));
+            }
+        }
+        let outer_height = layout_block_f(&mut copy, 0.0, 0.0, width, self, &mut Vec::new(), cb);
+        let trial = Trial { width: copy.width, height: copy.height, outer_height };
+        if item.measure_id != 0 {
+            self.measured.borrow_mut().insert(key, trial);
+        }
+        trial
     }
 
     pub fn run(&self, tree: &mut BoxTree, viewport_width: f64) {
@@ -136,6 +202,8 @@ impl<'a> Layout<'a> {
     pub fn run_with_viewport(&self, tree: &mut BoxTree, viewport_width: f64, viewport_height: Option<f64>) {
         self.viewport_width.set(viewport_width);
         self.viewport_height.set(viewport_height);
+        self.measured.borrow_mut().clear();
+        number_boxes(&mut tree.root, &mut 0);
         let top_layer_start = tree.root.children.iter()
             .position(|child| matches!(child.dialog_box, Some(DialogBox::Modal | DialogBox::Backdrop)))
             .unwrap_or(tree.root.children.len());
@@ -183,11 +251,12 @@ impl<'a> Layout<'a> {
             inside_table_cell: self.inside_table_cell,
             inside_fieldset: self.inside_fieldset,
             inside_absolute: self.inside_absolute,
+            measured: self.measured.clone(),
         }
     }
 
     fn percentage_height(&self) -> Option<f64> {
-        if self.inside_table_cell || self.inside_fieldset || self.inside_absolute { self.containing_height } else { self.viewport_height.get() }
+        self.containing_height
     }
 
     fn em_base(&self, props: &ResolvedProps) -> f64 {
@@ -203,7 +272,7 @@ impl<'a> Layout<'a> {
     /// CSS 2.1 §10.5 says treat the percentage as `auto`, so we return None.
     fn resolve_height(&self, l: &Length, props: &ResolvedProps, containing_width: f64) -> Option<f64> {
         match l {
-            Length::Percent(_) => self
+            l if l.has_percent() => self
                 .percentage_height()
                 .map(|vh| l.to_px(self.em_base(props), self.root_font_size, Some(vh))),
             _ => Some(self.resolve_len(l, props, Some(containing_width))),
@@ -233,10 +302,10 @@ impl<'a> Layout<'a> {
 
     fn clamp_height(&self, h: f64, props: &ResolvedProps, pct_base: Option<f64>) -> f64 {
         let mut h = h;
-        if let Some(mx) = props.max_height.filter(|v| pct_base.is_some() || !matches!(v, Length::Percent(_))) {
+        if let Some(mx) = props.max_height.filter(|v| pct_base.is_some() || !v.has_percent()) {
             h = h.min(self.resolve_len(&mx, props, pct_base));
         }
-        if let Some(mn) = props.min_height.filter(|v| pct_base.is_some() || !matches!(v, Length::Percent(_))) {
+        if let Some(mn) = props.min_height.filter(|v| pct_base.is_some() || !v.has_percent()) {
             h = h.max(self.resolve_len(&mn, props, pct_base));
         }
         h
@@ -326,9 +395,9 @@ fn block_geometry(b: &BoxNode, containing_width: f64, l: &Layout) -> BlockGeomet
             let bw = bw.max(width_floor.unwrap_or(bw));
             let total = containing_width - bw;
             let (ml, mr) = if matches!(props.margin[3], Length::Auto) && matches!(props.margin[1], Length::Auto) {
-                (total / 2.0, total / 2.0)
+                ((total / 2.0).max(0.0), (total / 2.0).max(0.0))
             } else if matches!(props.margin[3], Length::Auto) {
-                (total - margin[1], margin[1])
+                ((total - margin[1]).max(0.0), margin[1])
             } else if matches!(props.margin[1], Length::Auto) {
                 (margin[3], total - margin[3])
             } else {
@@ -483,6 +552,15 @@ fn layout_block_with_child_height_context(
     subgrid: Option<SubgridContext>,
 ) -> f64 {
     set_replaced_image_insets(b, Some(containing_width), l);
+    if b.button && b.props.width.is_none_or(|width| width == Length::Auto) {
+        let available = (containing_width - horizontal_margins(b, l)).max(0.0);
+        let width = max_content_width(b, l).min(available.max(min_content_width(b, l)));
+        b.props.width = Some(Length::Px(width));
+        if b.props.box_sizing == BoxSizing::ContentBox {
+            let geometry = block_geometry(b, containing_width, l);
+            b.props.width = Some(Length::Px((2.0 * width - geometry.width).max(0.0)));
+        }
+    }
     let props = b.props.clone();
     if matches!(props.display, Display::Table | Display::InlineTable) {
         return layout_table_f(b, x, y, containing_width, l, floats, cb);
@@ -559,7 +637,14 @@ fn layout_block_with_child_height_context(
             height
         }
     };
-    let child_height = child_height.unwrap_or_else(|| {
+    // A preferred aspect ratio gives an automatic height a definite size.
+    let ratio_height = props.aspect_ratio
+        .filter(|_| b.kind == BoxKind::Block && props.height.is_none_or(|height| {
+            height == Length::Auto || (height.has_percent() && l.percentage_height().is_none())
+        }))
+        .and_then(|ratio| ratio.height_over_width())
+        .map(|ratio| content_box_height(ratio * if props.box_sizing == BoxSizing::BorderBox { width } else { content_width }));
+    let child_height = child_height.or(ratio_height.map(Some)).unwrap_or_else(|| {
         if b.kind == BoxKind::AnonymousBlock {
             return l.containing_height;
         }
@@ -697,7 +782,11 @@ fn layout_block_with_child_height_context(
         .height
         .filter(|height| b.fieldset.is_none() || *height != Length::Auto)
         .and_then(|h| l.resolve_height(&h, &props, containing_width))
-        .map(content_box_height);
+        .map(content_box_height)
+        .or_else(|| ratio_height.map(|height| {
+            // The automatic minimum height keeps visible content inside.
+            if props.overflow[1] == crate::box_tree::Overflow::Visible { height.max(content_height) } else { height }
+        }));
     let used_height = l.clamp_content_height(
         specified_height.unwrap_or(content_height + legend_extra),
         &props,
@@ -705,6 +794,12 @@ fn layout_block_with_child_height_context(
         padding[0] + padding[2] + border[0] + border[2],
     ).max(legend_extra);
     b.height = used_height + padding[0] + padding[2] + border[0] + border[2];
+    if b.button {
+        let offset = (used_height - content_height).max(0.0) / 2.0;
+        for child in &mut b.children {
+            translate(child, 0.0, offset);
+        }
+    }
 
     // Keep out-of-flow boxes unlaid until all ancestor geometry is final.
     // Table cells also remember the flow position for auto insets; later cell
@@ -819,20 +914,22 @@ fn flex_border_base_main(
             + l.resolve_len(&p.border_width[0], p, None)
             + l.resolve_len(&p.border_width[2], p, None)
     };
+    // What a specified size already includes.
+    let inside = if p.box_sizing == BoxSizing::BorderBox { pb_main } else { 0.0 };
     // A percentage basis is resolved against the main size. If that size is
     // indefinite (notably an auto-height column), CSS uses the content-based
     // automatic basis instead of resolving the percentage to zero.
     let indefinite_percentage = main_size.is_none()
-        && matches!(p.flex_basis, FlexBasis::Length(Length::Percent(_)));
+        && matches!(p.flex_basis, FlexBasis::Length(basis) if basis.has_percent());
     match p.flex_basis {
         FlexBasis::Length(len) if !indefinite_percentage => {
             let basis = if row { content_width } else { main_size.unwrap_or(containing_width) };
-            l.resolve_len(&len, p, Some(basis)) + pb_main
+            l.resolve_len(&len, p, Some(basis)).max(inside) + pb_main - inside
         }
         _ => {
             if row {
                 match p.width {
-                    Some(w) => l.clamp_width(l.resolve_len(&w, p, Some(containing_width)), p, containing_width) + pb_main,
+                    Some(w) => l.clamp_width(l.resolve_len(&w, p, Some(containing_width)), p, containing_width).max(inside) + pb_main - inside,
                     None => {
                         if it.kind == BoxKind::Replaced {
                             let (w, _) = replaced_size(it, l);
@@ -844,19 +941,15 @@ fn flex_border_base_main(
                 }
             } else {
                 match p.height.and_then(|h| l.resolve_height(&h, p, containing_width)) {
-                    Some(h) => h + pb_main,
+                    Some(h) => h.max(inside) + pb_main - inside,
                     None => {
                         if it.kind == BoxKind::Replaced {
                             let (_, h) = replaced_size(it, l);
                             h + pb_main
                         } else {
                             // dry-run at the available cross width to measure content height
-                            let mut c = it.clone();
-                            c.props.margin = [Length::Px(0.0); 4];
-                            c.props.width = Some(Length::Px(content_width));
-                            let mut f2 = Vec::new();
-                            layout_block_f(&mut c, 0.0, 0.0, content_width, l, &mut f2, cb);
-                            c.height
+                            let size = TrialSize { width: Some(content_width), height: None };
+                            l.measure_trial(it, content_width, cb, Some(size)).height
                         }
                     }
                 }
@@ -921,9 +1014,9 @@ fn layout_flex_f(
             };
             let total = containing_width - bw;
             let (ml, mr) = if matches!(props.margin[3], Length::Auto) && matches!(props.margin[1], Length::Auto) {
-                (total / 2.0, total / 2.0)
+                ((total / 2.0).max(0.0), (total / 2.0).max(0.0))
             } else if matches!(props.margin[3], Length::Auto) {
-                (total - margin[1], margin[1])
+                ((total - margin[1]).max(0.0), margin[1])
             } else if matches!(props.margin[1], Length::Auto) {
                 (margin[3], total - margin[3])
             } else {
@@ -963,6 +1056,10 @@ fn layout_flex_f(
             } else {
                 h
             }
+        })
+        .map(|h| {
+            let edges = padding[0] + padding[2] + border[0] + border[2];
+            l.clamp_content_height(h, &props, l.viewport_height.get(), edges)
         });
 
     // out-of-flow children
@@ -989,6 +1086,17 @@ fn layout_flex_f(
             };
             item.kind = if display == Display::Table { BoxKind::Table } else { BoxKind::Block };
             item.props.display = display;
+        }
+    }
+    // Percentage heights of items resolve against a definite height, and have
+    // no effect without one.
+    for item in items.iter_mut().filter(|item| item.kind != BoxKind::Replaced) {
+        let props = item.props.clone();
+        for height in [&mut item.props.height, &mut item.props.min_height, &mut item.props.max_height] {
+            if let Some(length) = height.filter(Length::has_percent) {
+                *height = specified_content_height
+                    .map(|base| Length::Px(l.resolve_len(&length, &props, Some(base))));
+            }
         }
     }
     // stable sort keeps DOM order within an `order` key
@@ -1131,7 +1239,9 @@ fn layout_flex_f(
         // clamp to min/max main size (border-box targets → content for clamps)
         for &i in line {
             let p = &items[i].props;
-            let mut v = info[i].target_main - info[i].m_pb;
+            // Clamp in the box that the limits apply to.
+            let outside = if p.box_sizing == BoxSizing::BorderBox { 0.0 } else { info[i].m_pb };
+            let mut v = info[i].target_main - outside;
             if row {
                 if let Some(mn) = p.min_width {
                     v = v.max(l.resolve_len(&mn, p, Some(containing_width)));
@@ -1147,7 +1257,7 @@ fn layout_flex_f(
                     v = v.min(l.resolve_len(&mx, p, Some(containing_width)));
                 }
             }
-            info[i].target_main = v.max(0.0) + info[i].m_pb;
+            info[i].target_main = (v.max(0.0) + outside).max(info[i].m_pb);
         }
     }
 
@@ -1167,6 +1277,7 @@ fn layout_flex_f(
                 p.width.map(|w| l.resolve_len(&w, &it.props, Some(containing_width)))
             };
             let border_cross = match spec_cross {
+                Some(v) if p.box_sizing == BoxSizing::BorderBox && it.kind != BoxKind::Replaced => (v - info[i].c_pb).max(0.0),
                 Some(v) => v,
                 None => {
                     if it.kind == BoxKind::Replaced {
@@ -1174,25 +1285,20 @@ fn layout_flex_f(
                         if row { h } else { w }
                     } else {
                         // dry-run at the resolved main size to measure content cross
-                        let mut c = it.clone();
-                        c.props.margin = [Length::Px(0.0); 4];
-                        if row {
-                            c.props.width = Some(Length::Px((info[i].target_main - info[i].m_pb).max(0.0)));
+                        let target = (info[i].target_main - info[i].m_pb).max(0.0);
+                        let trial = if row {
+                            l.measure_trial(it, target, cb, Some(TrialSize { width: Some(target), height: None }))
                         } else {
                             // An auto cross size is content-based. Do not
                             // pre-fill it to the container width before the
                             // line's cross size and stretch are resolved.
-                            c.props.width = None;
-                            c.props.height = Some(Length::Px((info[i].target_main - info[i].m_pb).max(0.0)));
-                        }
-                        let cross_width = if row {
-                            (info[i].target_main - info[i].m_pb).max(0.0)
-                        } else {
-                            max_content_width(it, l)
+                            let size = TrialSize { width: None, height: Some(target) };
+                            let available = (content_width - info[i].c_margin).max(0.0);
+                            let widest = max_content_width(it, l);
+                            let width = if widest > available { min_content_width(it, l).max(available) } else { widest };
+                            l.measure_trial(it, width, cb, Some(size))
                         };
-                        let mut f2 = Vec::new();
-                        layout_block_f(&mut c, 0.0, 0.0, cross_width, l, &mut f2, cb);
-                        if row { c.height } else { (c.width - info[i].c_pb).max(0.0) }
+                        if row { trial.height } else { (trial.width - info[i].c_pb).max(0.0) }
                     }
                 }
             };
@@ -1200,6 +1306,12 @@ fn layout_flex_f(
             lc = lc.max(info[i].outer_cross);
         }
         line_cross.push(lc);
+    }
+    // The line of a single-line container fills a definite cross size.
+    if props.flex_wrap == FlexWrap::Nowrap {
+        if let Some(size) = if row { specified_content_height } else { Some(content_width) } {
+            line_cross[0] = size;
+        }
     }
 
     // container cross size: definite for row when height specified, else sum of
@@ -1298,7 +1410,14 @@ fn layout_flex_f(
                 AlignSelf::Auto => props.align_items,
                 AlignSelf::Items(a) => a,
             };
+            // Only an automatic size is stretched.
+            let cross_size = if row { p.height } else { p.width };
+            let automatic = match cross_size {
+                None | Some(Length::Auto) => true,
+                Some(size) => row && size.has_percent() && specified_content_height.is_none() && l.percentage_height().is_none(),
+            };
             let (cross_off, stretch_cross) = match align {
+                AlignItems::Stretch if !automatic => (0.0, None),
                 AlignItems::Stretch => (0.0, Some((line_c - inf.c_pb - inf.c_margin).max(0.0))),
                 AlignItems::FlexEnd => (line_c - inf.outer_cross, None),
                 AlignItems::Center => ((line_c - inf.outer_cross) / 2.0, None),
@@ -1338,11 +1457,15 @@ fn layout_flex_f(
                 it.props.width = Some(Length::Px(content_main));
                 if let Some(ch) = stretch_cross {
                     it.props.height = Some(Length::Px(ch));
+                } else if !automatic || it.kind == BoxKind::Replaced {
+                    it.props.height = Some(Length::Px((inf.outer_cross - inf.c_margin - inf.c_pb).max(0.0)));
                 }
             } else {
                 it.props.height = Some(Length::Px(content_main));
                 if let Some(cw) = stretch_cross {
                     it.props.width = Some(Length::Px(cw));
+                } else {
+                    it.props.width = Some(Length::Px((inf.outer_cross - inf.c_margin - inf.c_pb).max(0.0)));
                 }
             }
             if row {
@@ -1808,9 +1931,9 @@ fn layout_grid_f(
             };
             let total = containing_width - bw;
             let (ml, mr) = if matches!(props.margin[3], Length::Auto) && matches!(props.margin[1], Length::Auto) {
-                (total / 2.0, total / 2.0)
+                ((total / 2.0).max(0.0), (total / 2.0).max(0.0))
             } else if matches!(props.margin[3], Length::Auto) {
-                (total - margin[1], margin[1])
+                ((total - margin[1]).max(0.0), margin[1])
             } else if matches!(props.margin[1], Length::Auto) {
                 (margin[3], total - margin[3])
             } else {
@@ -2154,6 +2277,7 @@ fn layout_grid_f(
         |axis| axis.offsets.clone(),
     );
 
+    let justify_items = props.justify_items;
     // Rows on a standalone axis are measured at their final area widths.
     let (row_sizes, row_offsets) = if let Some(axis) = &inherited_row {
         (axis.sizes.clone(), axis.offsets.clone())
@@ -2162,10 +2286,10 @@ fn layout_grid_f(
         let mut measured_h: Vec<f64> = Vec::with_capacity(items.len());
         for it in items.iter() {
             let area_w = area_size(&col_sizes, &col_offsets, it.col, it.col_span, gap_c);
-            // On a copy: layout turns inline children into line boxes, which a
-            // second pass over the same box would lose. No parent context leaks
-            // into this measuring pass.
-            let h = layout_block_f(&mut it.b.clone(), 0.0, 0.0, area_w, l, &mut Vec::new(), cb);
+            let width = grid_item_width(&it.b, area_w, justify_items, l);
+            // No parent context leaks into this measuring pass. The row has
+            // no height yet that percentages could refer to.
+            let h = l.with_containing_height(None).measure_trial(&it.b, width, cb, None).outer_height;
             measured_h.push(h);
         }
         for (i, it) in items.iter().enumerate() {
@@ -2197,7 +2321,6 @@ fn layout_grid_f(
     };
 
     // ---- final placement of items ----
-    let justify_items = props.justify_items;
     let align_items = props.align_items;
     let mut context_col_template = col_template.clone();
     context_col_template.tracks = col_tracks.clone();
@@ -2242,12 +2365,38 @@ fn layout_grid_f(
         );
         let item_subgrid_column = item_context.column.is_some();
         let item_subgrid_row = item_context.row.is_some();
+        let width = grid_item_width(&it.b, area_w, justify_items, l);
         // Lay out at the area origin; then apply justify/align offsets.
+        // Percentage heights refer to the area, and those of an item's
+        // children to the height the item is stretched to.
+        let item_layout = l.with_containing_height(Some(area_h));
+        let l = &item_layout;
+        let stretches = match it.b.props.align_self {
+            crate::box_tree::AlignSelf::Auto => align_items,
+            crate::box_tree::AlignSelf::Items(align) => align,
+        } == AlignItems::Stretch;
+        let auto_height = it.b.props.height;
+        if stretches
+            && auto_height.is_none()
+            && it.b.props.aspect_ratio.is_none()
+            && !item_subgrid_row
+            && it.b.kind == BoxKind::Block
+            && it.b.children.iter().any(|child| child.props.height.is_some_and(|height| height.has_percent()))
+        {
+            let p = &it.b.props;
+            let side = |length: &Length| l.resolve_len(length, p, Some(area_w));
+            let mut outside = side(&p.margin[0]) + side(&p.margin[2]);
+            if p.box_sizing == BoxSizing::ContentBox {
+                outside += [&p.padding[0], &p.padding[2], &p.border_width[0], &p.border_width[2]].map(side).iter().sum::<f64>();
+            }
+            it.b.props.height = Some(Length::Px((area_h - outside).max(0.0)));
+        }
         if item_subgrid_column || item_subgrid_row {
             layout_block_f_with_subgrid(&mut it.b, ax, ay, area_w, l, floats, cb, item_context);
         } else {
-            layout_block_f(&mut it.b, ax, ay, area_w, l, floats, cb);
+            layout_block_f(&mut it.b, ax, ay, width, l, floats, cb);
         }
+        it.b.props.height = auto_height;
         let p = it.b.props.clone();
         let ml = l.resolve_len(&p.margin[3], &p, Some(area_w));
         let mr = l.resolve_len(&p.margin[1], &p, Some(area_w));
@@ -2255,9 +2404,20 @@ fn layout_grid_f(
         let mb = l.resolve_len(&p.margin[2], &p, Some(area_w));
         let outer_w = it.b.width + ml + mr;
         let outer_h = it.b.height + mt + mb;
-        let self_justify = justify_items;
-        let dx = if item_subgrid_column {
+        let self_justify = p.justify_self.unwrap_or(justify_items);
+        // Auto margins take the free space before any alignment does.
+        let auto = p.margin.map(|margin| margin == Length::Auto);
+        let sized = p.width.is_some_and(|width| width != Length::Auto);
+        let share = |free: f64, start: bool, end: bool| match (start, end) {
+            (true, true) => free.max(0.0) / 2.0,
+            (true, false) => free.max(0.0),
+            _ => 0.0,
+        };
+        let dx = if item_subgrid_column || (sized && (auto[1] || auto[3])) {
+            // block layout has placed an item with a width of its own
             0.0
+        } else if auto[1] || auto[3] {
+            share(area_w - outer_w, auto[3], auto[1])
         } else {
             match self_justify {
                 JustifyItems::Start => 0.0,
@@ -2272,6 +2432,8 @@ fn layout_grid_f(
         };
         let (dy, stretch_h) = if item_subgrid_row {
             (0.0, None)
+        } else if auto[0] || auto[2] {
+            (share(area_h - outer_h, auto[0], auto[2]), None)
         } else {
             match self_align {
                 AlignItems::Stretch => {
@@ -2320,6 +2482,29 @@ fn layout_grid_f(
     };
     b.height = used_height + padding[0] + padding[2] + border[0] + border[2];
     (b.y - y) + b.height + margin[2]
+}
+
+/// Horizontal padding and borders.
+fn horizontal_edges(b: &BoxNode, base: Option<f64>, l: &Layout) -> f64 {
+    [1, 3].iter().map(|&side| {
+        l.resolve_len(&b.props.padding[side], &b.props, base) + l.resolve_len(&b.props.border_width[side], &b.props, None)
+    }).sum()
+}
+
+/// The width a grid item is laid out in: its area, unless it has an automatic
+/// width and is not stretched. It then shrinks to fit.
+fn grid_item_width(item: &BoxNode, area: f64, justify_items: JustifyItems, l: &Layout) -> f64 {
+    let props = &item.props;
+    let auto_margin = props.margin[1] == Length::Auto || props.margin[3] == Length::Auto;
+    if (props.justify_self.unwrap_or(justify_items) == JustifyItems::Stretch && !auto_margin)
+        || item.kind == BoxKind::Replaced
+        || props.width.is_some_and(|width| width != Length::Auto)
+    {
+        return area;
+    }
+    let margins: f64 = [1, 3].iter().map(|&side| l.resolve_len(&props.margin[side], props, Some(area))).sum();
+    let widest = max_content_width(item, l) + margins;
+    if widest > area { area.max(min_content_width(item, l) + margins) } else { widest }
 }
 
 /// Wrap consecutive inline-level children into an anonymous grid item.
@@ -2834,7 +3019,7 @@ fn min_content_width(b: &BoxNode, l: &Layout) -> f64 {
     if let Some((_, width)) = ruby_segment_widths(b, l) {
         return width;
     }
-    if flex_row_container(b) {
+    if flex_row_container(b) && !b.props.inline_size_containment {
         return flex_intrinsic_width(b, l, true) + inline_padding_and_border(&b.props, l);
     }
     match b.kind {
@@ -2855,7 +3040,9 @@ fn min_content_width(b: &BoxNode, l: &Layout) -> f64 {
             w + inline_padding_and_border(&b.props, l)
         }
         _ => {
-            let inner = if has_only_inline_children(b) {
+            let inner = if b.props.inline_size_containment {
+                0.0
+            } else if has_only_inline_children(b) {
                 measure_inline_width(&b.children, l, true)
             } else {
                 b.children.iter().map(|c| min_content_width(c, l)).fold(0.0, f64::max)
@@ -2958,7 +3145,7 @@ fn table_height_value(
 ) -> Option<f64> {
     match value? {
         Length::Auto => None,
-        Length::Percent(_) if percentage_base.is_none() => None,
+        value if value.has_percent() && percentage_base.is_none() => None,
         value => Some(l.resolve_len(&value, props, percentage_base).max(0.0)),
     }
 }
@@ -2973,7 +3160,7 @@ fn cell_vertical_edges(cell: &BoxNode, l: &Layout) -> f64 {
 fn has_percentage_height(node: &BoxNode) -> bool {
     [node.props.height, node.props.min_height, node.props.max_height]
         .into_iter()
-        .any(|height| matches!(height, Some(Length::Percent(_))))
+        .any(|height| height.is_some_and(|height| height.has_percent()))
         || node.children.iter().any(has_percentage_height)
 }
 
@@ -3438,7 +3625,7 @@ fn layout_table_f(
             for (row, placement) in rows.iter().zip(&placements) {
                 for (cell, &(col, span, _)) in row.children.iter().zip(placement) {
                     if span < 2 || !cell.props.width.is_some_and(|width| {
-                        !matches!(width, Length::Auto | Length::Percent(_))
+                        width != Length::Auto && !width.has_percent()
                     }) {
                         continue;
                     }
@@ -3995,7 +4182,7 @@ fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
     // leave a dimension unspecified.
     let definite = |length: Length, base: Option<f64>| match length {
         Length::Auto => None,
-        Length::Percent(_) if base.is_none() => None,
+        length if length.has_percent() && base.is_none() => None,
         length => Some(l.resolve_len(&length, &b.props, base)),
     };
     // table cells are sized from their content, so a percentage is cyclic there
@@ -4086,8 +4273,11 @@ fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
         None => natural_aspect.or_else(|| Some(attr_h? / attr_w?)),
     };
     // The attributes of replaced elements still using attr_size are hints.
-    let spec_w = css_w.or(attr_w.filter(|_| !b.props.width_auto));
-    let spec_h = css_h.or(attr_h.filter(|_| !b.props.height_auto));
+    // A CSS percentage that behaves as `auto` replaces them too, if the other
+    // side and the aspect ratio say what the size is.
+    let hinted = |css: Option<Length>, other: Option<f64>| css.is_none() || other.is_none() || aspect.is_none();
+    let spec_w = css_w.or(attr_w.filter(|_| !b.props.width_auto && hinted(b.props.width, css_h)));
+    let spec_h = css_h.or(attr_h.filter(|_| !b.props.height_auto && hinted(b.props.height, css_w)));
     let fallback = if b.props.size_containment {
         let [width, height] = b.props.contain_intrinsic_size.map(|size| {
             size.map_or(0.0, |length| l.resolve_len(&length, &b.props, None).max(0.0))
@@ -4445,7 +4635,7 @@ fn measure_inline_width(boxes: &[BoxNode], l: &Layout, minimum: bool) -> f64 {
 /// The specified width, unless it is a percentage. A percentage depends on the
 /// width being measured, so measurement treats it as `auto`.
 fn fixed_width(props: &ResolvedProps) -> Option<Length> {
-    props.width.filter(|width| !matches!(width, Length::Percent(_)))
+    props.width.filter(|width| !width.has_percent())
 }
 
 /// Approximate max-content (preferred) width of a box, used for
@@ -4461,7 +4651,7 @@ fn max_content_width(b: &BoxNode, l: &Layout) -> f64 {
     if matches!(b.props.display, Display::Table | Display::InlineTable) {
         return table_max_content_width(b, l);
     }
-    if flex_row_container(b) {
+    if flex_row_container(b) && !b.props.inline_size_containment {
         return flex_intrinsic_width(b, l, false) + inline_padding_and_border(&b.props, l);
     }
     let inner = match b.kind {
@@ -4477,7 +4667,9 @@ fn max_content_width(b: &BoxNode, l: &Layout) -> f64 {
         }
         BoxKind::Replaced => replaced_size(b, l).0,
         _ => {
-            if has_only_inline_children(b) {
+            if b.props.inline_size_containment {
+                0.0
+            } else if has_only_inline_children(b) {
                 measure_inline_width(&b.children, l, false)
             } else {
                 block_max_content_width(b, l)
@@ -5138,7 +5330,13 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                     let width = match b.props.width {
                         Some(width) if width != Length::Auto => {
                             // A specified width can overflow the line.
-                            l.resolve_len(&width, &b.props, Some(available)).max(min_content)
+                            let width = l.resolve_len(&width, &b.props, Some(available));
+                            let edges = if b.props.box_sizing == BoxSizing::ContentBox && !b.button {
+                                horizontal_edges(&b, Some(available), l)
+                            } else {
+                                0.0
+                            };
+                            (width + edges).max(min_content)
                         }
                         _ => max_content_width(&b, l).clamp(min_content, available),
                     };
@@ -5796,6 +5994,7 @@ impl<'f> LineBuilder<'f> {
         let mut cx = line_x + offset.max(0.0);
         let mut h = h0;
         let mut placed: Vec<BoxNode> = Vec::new();
+        let run_heights: Vec<f64> = self.cur.iter().map(|(item, _)| item.line_height).collect();
         let other_strut = self.cur.iter()
             .filter(|(item, _)| item.style.as_ref().is_none_or(|props| props.image_insets.is_none()))
             .map(|(item, _)| item.line_height)
@@ -5830,7 +6029,11 @@ impl<'f> LineBuilder<'f> {
                         + l.resolve_len(&p.border_width[3], &p, None)
                         + l.resolve_len(&p.border_width[1], &p, None);
                     ib.props.margin = [Length::Px(0.0); 4];
-                    ib.props.width = Some(Length::Px((inner - hpb).max(0.0)));
+                    let border_box = p.box_sizing == BoxSizing::BorderBox;
+                    ib.props.width = Some(Length::Px((if border_box { inner } else { inner - hpb }).max(0.0)));
+                    if let Some(height) = p.height.filter(Length::has_percent).filter(|_| l.containing_height.is_some()) {
+                        ib.props.height = Some(Length::Px(l.resolve_len(&height, &p, l.containing_height)));
+                    }
                     let mut tmp_floats = Vec::new();
                     layout_block_f(&mut ib, cx + left, self.line_y + top, inner, l, &mut tmp_floats, cb);
                 }
@@ -5902,16 +6105,19 @@ impl<'f> LineBuilder<'f> {
             // CSS font properties match (for example a fallback Hebrew font).
             // Align them to the largest content or font-strut baseline.
             let (target, baselines) = {
-                let mut target: f64 = 0.0;
+                let mut target = f64::NEG_INFINITY;
                 let mut struts: Vec<(&FontSpec, f64)> = Vec::new();
                 let mut baselines = Vec::with_capacity(placed.len());
-                for item in &placed {
+                for (item, line_height) in placed.iter().zip(&run_heights) {
                     if item.text.is_empty() {
                         baselines.push(None);
                         continue;
                     }
                     let font = &item.props.font;
-                    let strut = if let Some((_, baseline)) = struts.iter().find(|(known, _)| *known == font) {
+                    // Half of what the line height adds to the font's own
+                    // height goes above the text.
+                    let leading = (line_height - l.metrics.natural_line_height(font)) / 2.0;
+                    let strut = leading + if let Some((_, baseline)) = struts.iter().find(|(known, _)| *known == font) {
                         *baseline
                     } else {
                         let baseline = l.metrics.text_baseline("", font);
@@ -5919,14 +6125,14 @@ impl<'f> LineBuilder<'f> {
                         baseline
                     };
                     let baseline = l.metrics.text_baseline(&item.text, font);
-                    target = target.max(baseline).max(strut);
+                    target = target.max(baseline + leading).max(strut);
                     baselines.push(Some(baseline));
                 }
                 (target, baselines)
             };
             for (item, baseline) in placed.iter_mut().zip(baselines) {
                 if let Some(baseline) = baseline {
-                    item.y += (target - baseline).max(0.0);
+                    item.y += target - baseline;
                 }
             }
         }

@@ -200,6 +200,10 @@ pub(super) fn install(ctx: &mut Context) -> JsResult2<()> {
     }
     super::text_tracks::add_method(&prototype, "play", 0, play, ctx)?;
     super::text_tracks::add_method(&prototype, "pause", 0, pause, ctx)?;
+    // The front end picks up a changed source by itself; `load` only has to
+    // stop what is playing.
+    super::text_tracks::add_method(&prototype, "load", 0, pause, ctx)?;
+    super::text_tracks::add_method(&prototype, "canPlayType", 1, can_play_type, ctx)?;
     for (name, getter) in [
         ("paused", NativeFunction::from_fn_ptr(paused)),
         ("readyState", NativeFunction::from_fn_ptr(ready_state)),
@@ -396,6 +400,14 @@ fn play(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> 
     Ok(promise.into())
 }
 
+fn can_play_type(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    let cap = receiver(this, ctx)?;
+    let mime = args.first().cloned().unwrap_or_default().to_string(ctx)?.to_std_string_lossy();
+    let mime = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let playable = cap.host.playback.enabled.get()
+        && matches!(mime.as_str(), "video/mp4" | "video/webm" | "video/ogg" | "audio/mpeg" | "audio/mp4" | "audio/ogg" | "audio/wav");
+    Ok(boa_engine::js_string!(if playable { "maybe" } else { "" }).into())
+}
 fn pause(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
     let cap = receiver(this, ctx)?;
     let playback = &cap.host.playback;

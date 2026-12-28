@@ -257,6 +257,10 @@ pub struct DomHost {
     pub(crate) media_query_lists: GcRefCell<Vec<MediaQueryListEntry>>,
     pub(crate) intersection_observers: GcRefCell<Vec<IntersectionObserverEntry>>,
     pub(crate) resize_observers: GcRefCell<Vec<ResizeObserverEntry>>,
+    /// Called about logged DOM changes while a MutationObserver is active.
+    pub(crate) mutation_callback: GcRefCell<Option<JsValue>>,
+    #[unsafe_ignore_trace]
+    pub(crate) mutation_job_pending: Cell<bool>,
 }
 
 impl DomHost {
@@ -432,6 +436,8 @@ impl DomHost {
             media_query_lists: GcRefCell::new(Vec::new()),
             intersection_observers: GcRefCell::new(Vec::new()),
             resize_observers: GcRefCell::new(Vec::new()),
+            mutation_callback: GcRefCell::new(None),
+            mutation_job_pending: Cell::new(false),
         })
     }
 

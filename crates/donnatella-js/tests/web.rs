@@ -75,3 +75,58 @@ fn per_tag_interfaces_answer_instanceof() {
         "#,
     );
 }
+
+#[test]
+fn mutation_observers_report_wanted_changes() {
+    let mut engine = JsEngine::new(donnatella_html::parse("<div id=d class=a><b>x</b></div><p id=p></p>")).unwrap();
+    engine.eval(
+        r#"
+        var log = [];
+        const d = document.getElementById('d');
+        const seen = new MutationObserver((records, observer) => {
+            log.push(records.map(r => [r.type, r.target.localName || r.target.data, r.attributeName, r.oldValue,
+                r.addedNodes.length, r.removedNodes.length].join(':')).join(' ') + (observer === seen));
+        });
+        d.title = 'before';
+        seen.observe(d, { childList: true, subtree: true, attributeFilter: ['class'], attributeOldValue: true, characterData: true });
+        d.classList.add('b');
+        d.title = 'not wanted';
+        d.firstChild.firstChild.data = 'y';
+        document.getElementById('p').className = 'outside';
+        d.firstChild.appendChild(document.createElement('i'));
+        d.removeChild(d.firstChild);
+        var early = log.length;
+        "#,
+    ).unwrap();
+    engine.pump_timers().unwrap();
+    let mut text = |script: &str| engine.eval(script).unwrap().to_string(&mut engine.ctx).unwrap().to_std_string_lossy();
+    assert_eq!(text("early + '|' + log.join('|')"),
+        "0|attributes:div:class:a:0:0 characterData:y:::0:0 childList:b:::1:0 childList:div:::0:1true");
+    assert_eq!(text("d.className = 'c'; const left = seen.takeRecords(); seen.disconnect(); d.className = 'd'; left.length + ':' + seen.takeRecords().length"), "1:0");
+}
+
+#[test]
+fn class_lists_animations_and_supports() {
+    holds(
+        r#"
+        d.className = 'a b';
+        check('replace', d.classList.replace('a', 'c') && d.className === 'c b' && !d.classList.replace('x', 'y'));
+        const names = [];
+        d.classList.forEach((name, i) => names.push(name + i));
+        check('list', names.join() === 'c0,b1' && [...d.classList].join() === 'c,b' && d.classList.length === 2 && d.classList.value === 'c b');
+        check('contains', document.contains(d) && !d.contains(document));
+        check('supports', CSS.supports('display', 'grid') && CSS.supports('(display: grid)')
+            && !CSS.supports('selector(::nothing)') && !CSS.supports('-webkit-touch-callout', 'none'));
+        let ended = 0;
+        const fade = d.animate([{ opacity: 0 }, { opacity: 0.5 }], { duration: 1e6, fill: 'forwards' });
+        fade.onfinish = () => ended++;
+        check('running', fade.playState === 'running' && d.getAnimations()[0] === fade && d.style.opacity === '');
+        fade.finish();
+        check('finished', ended === 1 && d.style.opacity === '0.5' && d.getAnimations().length === 0);
+        fade.cancel();
+        check('canceled', d.style.opacity === '' && fade.playState === 'idle');
+        const video = document.createElement('video');
+        check('video', video.load() === undefined && video.canPlayType('video/mp4') === '');
+        "#,
+    );
+}

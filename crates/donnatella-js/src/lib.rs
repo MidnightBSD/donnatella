@@ -39,6 +39,7 @@ mod hashchange;
 mod history_state;
 mod popstate;
 pub mod module_loader;
+mod mutation;
 mod matrix;
 mod observers;
 mod xhr;
@@ -265,7 +266,7 @@ impl JsEngine {
         xhr::install(&host, ctx)?;
         observers::install(&host, ctx)?;
         matrix::install(ctx)?;
-        web::install(ctx)?;
+        web::install(&host, ctx)?;
         bindings::window_named::install(&host, origin, ctx)?;
         bindings::schedule_dom_updates(&host, ctx);
         Ok(host)
@@ -376,6 +377,7 @@ impl JsEngine {
     }
 
     pub fn pump_timers(&mut self) -> JsResult<usize> {
+        mutation::schedule(&self.host, &mut self.ctx);
         self.ctx.run_jobs()?;
         let scripts = script::pump_dynamic_scripts(&self.host, &mut self.ctx)?;
         self.pump_scroll_events()?;

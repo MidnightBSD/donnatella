@@ -260,6 +260,13 @@ fn main() -> ExitCode {
         let _ = engine.pump_animation_frame();
         let _ = engine.pump_image_tasks(viewport, &load_image);
         let _ = engine.pump_stylesheet_tasks();
+        // Observers see the final layout, and may adjust the page to it in
+        // the next animation frame.
+        for _ in 0..3 {
+            engine.allow_layout();
+            let _ = engine.pump_animation_frame();
+            let _ = engine.pump_timers_until_quiet(50);
+        }
         for (level, text) in engine.host.take_console() {
             eprintln!("[console.{}] {}", level, text);
         }
@@ -313,7 +320,7 @@ fn main() -> ExitCode {
                 width: bitmap.width, height: bitmap.height, rgba: bitmap.rgba.into(),
             })
         }));
-        let page_styles = donnatella_layout::style_page(&doc, &css, Some(width), viewport.height);
+        let page_styles = donnatella_layout::style_page_for_layout(&doc, &css, width, viewport.height, &metrics);
         for (el, img) in donnatella_render::collect_styled_background_images(&doc, &page_styles.elements, &|u| {
             fetch_for_page(&page_url, u).map(|r| r.body)
         }) {

@@ -3845,3 +3845,38 @@ element before inheritance; percentages previously laid text out with no height.
   Raw totals include accidental matches in unsupported absolute, vertical,
   implicit-track, collaborative-sizing, baseline, and grid-lanes cases, so they
   are not treated as proof of full conformance.
+
+## Update: content missing on cnn.com and other script-heavy pages
+
+- CSS: media query range syntax, `@supports`, `@container` size queries
+  (style, layout, restyle until sizes settle), `calc()`/`min()`/`max()`/
+  `clamp()`, `place-*`, `justify-self`, `clip-path: inset()` and
+  `aspect-ratio` on ordinary boxes. `@supports` still reports `subgrid` as
+  unsupported, because only fixed parent tracks are inherited so far and pages
+  use the query to choose a fallback.
+- Percentage heights resolve against the containing block (for grid items the
+  grid area, for flex items a definite container height), no longer against
+  the viewport. Without a definite height they are `auto`.
+- Flex and grid: stretched containers clamp to their min/max height; automatic
+  margins of grid items take the free space; items that are not stretched
+  shrink to fit; `justify-content: start/end` ignore reversed directions.
+- `<button>` lays out element children. Backgrounds are painted once and keep
+  their rounded corners; a second, square pass used to double transparency.
+- Scripts: `MutationObserver`, `CSS.supports`, `Element.animate` (finishes at
+  once), `classList.replace`/`forEach`, `document.contains`, media `load` and
+  `canPlayType`.
+- Script measurements: a page that has used up its layout time gets elements
+  added since the last layout measured on their own, with only their ancestors
+  around them. Sizes are right for dialogs; positions of in-flow elements are
+  approximate.
+- WPT at 800px, before (`33fb947`) and after:
+
+  | WPT directory | Before | After |
+  |---|---:|---:|
+  | `css/css-grid/subgrid` | 24/70 | 24/70 |
+  | `css/css-grid` | 295/1465 | 296/1465 |
+  | `css/css-flexbox` | 329/629 | 356/629 |
+
+- Known gaps on cnn.com: container query units, baselines of lines that mix
+  text and inline blocks, cross-origin XHR (weather box), and a few empty lead
+  images.

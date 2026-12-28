@@ -14,8 +14,15 @@ type StylesheetLoader = Rc<dyn Fn(&str) -> Option<StylesheetResource>>;
 use std::time::{Duration, Instant};
 
 /// Once a page has spent this long on script-driven layouts, scripts keep
-/// seeing the last result, so a read/write loop cannot stall the page.
+/// seeing the last result for a while, so a read/write loop cannot stall the
+/// page.
 const LAYOUT_BUDGET: Duration = Duration::from_secs(2);
+/// How long that is, as a multiple of what the last layout took.
+const LAYOUT_PAUSE: u32 = 4;
+/// Elements created since the last layout are not in its result, and a script
+/// that adds a dialog and centers it would see a size of 0x0. For this long
+/// they are laid out on their own instead.
+const NEW_ELEMENT_BUDGET: Duration = Duration::from_secs(2);
 
 /// One element's border box in document coordinates. Edges are ordered top,
 /// right, bottom, left.
@@ -59,6 +66,7 @@ pub(crate) struct Geometry {
     pub width: f64,
     pub height: f64,
     metrics: Option<donnatella_render::PangoMetrics>,
+    styler: donnatella_layout::PageStyler,
     stylesheet_loader: Option<StylesheetLoader>,
     /// Original stylesheet responses, reused when viewport or sheet state changes.
     sheets: RefCell<HashMap<String, Option<StylesheetResource>>>,
@@ -66,6 +74,11 @@ pub(crate) struct Geometry {
     embed_sizes: HashMap<NodeId, (u64, (u32, u32))>,
     styles: BTreeMap<NodeId, donnatella_css::ComputedStyle>,
     spent: Duration,
+    /// When a page over budget may be laid out again.
+    next_layout: Option<Instant>,
+    /// Nodes in the document at the last layout. Later ones have higher IDs.
+    known_nodes: usize,
+    spent_on_new: Duration,
     pub(crate) element_scroll: HashMap<NodeId, [f64; 2]>,
     pub(crate) scrollports: HashMap<NodeId, donnatella_layout::Scrollport>,
     pub(crate) viewport_scroll: [f64; 2],
@@ -81,12 +94,16 @@ impl Default for Geometry {
             width: 800.0,
             height: 600.0,
             metrics: None,
+            styler: Default::default(),
             stylesheet_loader: None,
             sheets: RefCell::default(),
             cache: None,
             embed_sizes: HashMap::new(),
             styles: BTreeMap::new(),
             spent: Duration::ZERO,
+            next_layout: None,
+            known_nodes: 0,
+            spent_on_new: Duration::ZERO,
             element_scroll: HashMap::new(),
             scrollports: HashMap::new(),
             viewport_scroll: [0.0; 2],
@@ -99,6 +116,13 @@ impl Default for Geometry {
 }
 
 impl Geometry {
+    /// Whether scripts have to do with the last layout for now.
+    fn paused(&self) -> bool {
+        self.cache.is_some()
+            && self.spent >= LAYOUT_BUDGET
+            && self.next_layout.is_some_and(|next| Instant::now() < next)
+    }
+
     /// Scrolling changes visual coordinates without invalidating style or
     /// the unscrolled layout used by offset geometry.
     pub(crate) fn move_cached_descendants(&mut self, doc: &Document, node: NodeId, delta: [f64; 2]) {
@@ -116,6 +140,12 @@ impl Geometry {
 }
 
 impl crate::JsEngine {
+    /// Let scripts measure the current page once more, even if they have used
+    /// up their time for layouts. For front ends about to take a snapshot.
+    pub fn allow_layout(&self) {
+        self.host.geometry.borrow_mut().next_layout = None;
+    }
+
     /// Install intrinsic sizes from the browser's current embed responses.
     pub fn set_embed_intrinsic_sizes(&self, sizes: HashMap<NodeId, (u64, (u32, u32))>) {
         let mut geometry = self.host.geometry.borrow_mut();
@@ -211,17 +241,34 @@ impl DomHost {
         (geometry.width, geometry.height)
     }
 
+    pub(crate) fn element_box(&self, node: NodeId) -> Option<ElementBox> {
+        let mut geometry = self.geometry.borrow_mut();
+        let new = node as usize >= geometry.known_nodes;
+        if new && self.layout_stale.get() && geometry.paused() && geometry.spent_on_new < NEW_ELEMENT_BUDGET {
+            let started = Instant::now();
+            let found = self.measure_alone(&mut geometry, node);
+            geometry.spent_on_new += started.elapsed();
+            return found;
+        }
+        drop(geometry);
+        self.element_boxes().get(&node).copied()
+    }
+
     pub(crate) fn element_boxes(&self) -> Boxes {
         let mut geometry = self.geometry.borrow_mut();
         let stale = self.layout_stale.replace(false);
         if let Some(cache) = &geometry.cache {
-            if !stale || geometry.spent >= LAYOUT_BUDGET {
+            if !stale || geometry.paused() {
+                self.layout_stale.set(stale);
                 return cache.clone();
             }
         }
         let started = Instant::now();
         let boxes = Rc::new(self.measure(&mut geometry));
-        geometry.spent += started.elapsed();
+        let took = started.elapsed();
+        geometry.spent += took;
+        geometry.known_nodes = self.doc.borrow().node_count();
+        geometry.next_layout = Some(Instant::now() + took * LAYOUT_PAUSE);
         geometry.cache = Some(boxes.clone());
         boxes
     }
@@ -256,7 +303,7 @@ impl DomHost {
         let initial = if name.starts_with("min-") { "0px" } else { "none" };
         let value = style.get(name).unwrap_or(initial);
         if let Some(length) = donnatella_css::parse_length_raw(&donnatella_css::Tokenizer::tokenize(value)) {
-            if !matches!(length, donnatella_css::Length::Auto | donnatella_css::Length::Percent(_)) {
+            if !matches!(length, donnatella_css::Length::Auto) && !length.has_percent() {
                 let font_size = |style: &donnatella_css::ComputedStyle| {
                     style.get("font-size").and_then(|size| size.strip_suffix("px"))
                         .and_then(|size| size.parse().ok()).unwrap_or(16.0)
@@ -323,15 +370,11 @@ impl DomHost {
         }
     }
 
-    fn measure(&self, geometry: &mut Geometry) -> HashMap<NodeId, ElementBox> {
-        let doc = self.doc.borrow();
-        let viewport = ImageViewport {
-            width: geometry.width,
-            height: Some(geometry.height),
-            device_pixel_ratio: 1.0,
-        };
-        let css = self.stylesheets(&doc, geometry, viewport);
-        let selected = donnatella_render::select_image_sources(&doc, viewport);
+    /// The natural sizes of the images, and the images that have none.
+    fn image_sizes(
+        &self, doc: &Document, geometry: &Geometry, viewport: ImageViewport,
+    ) -> (HashMap<NodeId, (u32, u32)>, HashSet<NodeId>) {
+        let selected = donnatella_render::select_image_sources(doc, viewport);
         let requests = self.image_requests.borrow();
         let mut sizes: HashMap<_, _> = requests.iter()
             .filter_map(|(&node, request)| Some((node, request.natural_size?)))
@@ -350,10 +393,55 @@ impl DomHost {
             (doc.is_live_node(node) && doc.is_html_element(node, "embed")
                 && doc.embed_resource_revision(node) == revision).then_some((node, size))
         }));
+        (sizes, unavailable)
+    }
+
+    /// Lay out one element as if the page had nothing else in it. Its size is
+    /// mostly the same as in the page; its position is taken from its parent
+    /// in the last layout.
+    fn measure_alone(&self, geometry: &mut Geometry, node: NodeId) -> Option<ElementBox> {
+        let doc = self.doc.borrow();
+        let above = |node: NodeId| doc.flat_parent(node).or_else(|| doc.parent(node));
+        if std::iter::successors(Some(node), |&node| above(node)).last() != Some(donnatella_dom::DOCUMENT_NODE) {
+            return None;
+        }
+        let (width, height) = (geometry.width, geometry.height);
+        let viewport = ImageViewport { width, height: Some(height), device_pixel_ratio: 1.0 };
+        let css = self.stylesheets(&doc, geometry, viewport);
+        let page = geometry.styler.style_alone(&doc, node, &css, width, Some(height));
+        let (sizes, unavailable) = self.image_sizes(&doc, geometry, viewport);
+        let metrics = geometry.metrics.get_or_insert_with(donnatella_render::PangoMetrics::new);
+        let (tree, _) = donnatella_render::layout_styled_page(
+            &doc, &page, width, Some(height), metrics, &sizes, &unavailable,
+            &HashSet::new(), &HashSet::new(), &|_| None,
+        );
+        let boxes = element_boxes(&doc, &tree);
+        let mut found = *boxes.get(&node)?;
+        let fixed = std::iter::successors(Some(node), |&node| above(node)).any(|node| {
+            page.elements.get(&node).and_then(|style| style.get("position"))
+                .is_some_and(|position| position.eq_ignore_ascii_case("fixed"))
+        });
+        let known = |boxes: &HashMap<NodeId, ElementBox>| above(node).and_then(|parent| boxes.get(&parent).copied());
+        if let (false, Some(then), Some(now)) = (fixed, geometry.cache.as_deref().and_then(known), known(&boxes)) {
+            found.x += then.x - now.x;
+            found.y += then.y - now.y;
+        }
+        Some(found)
+    }
+
+    fn measure(&self, geometry: &mut Geometry) -> HashMap<NodeId, ElementBox> {
+        let doc = self.doc.borrow();
+        let viewport = ImageViewport {
+            width: geometry.width,
+            height: Some(geometry.height),
+            device_pixel_ratio: 1.0,
+        };
+        let css = self.stylesheets(&doc, geometry, viewport);
+        let (sizes, unavailable) = self.image_sizes(&doc, geometry, viewport);
         let width = geometry.width;
         let height = geometry.height;
         let metrics = geometry.metrics.get_or_insert_with(donnatella_render::PangoMetrics::new);
-        let page = donnatella_layout::style_page(&doc, &css, Some(width), Some(height));
+        let page = geometry.styler.style(&doc, &css, width, Some(height), metrics);
         let (mut tree, _) = donnatella_render::layout_styled_page(
             &doc,
             &page,

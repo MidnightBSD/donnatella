@@ -255,7 +255,7 @@ fn computed_value(cap: &ElCap, name: &str) -> String {
         return cap.host.computed_cascaded_value(cap.node, name, initial)
             .unwrap_or_else(|| initial.into());
     }
-    let Some(rect) = cap.host.element_boxes().get(&cap.node).copied() else {
+    let Some(rect) = cap.host.element_box(cap.node) else {
         if name == "display" {
             if let Some(value) = cap.host.computed_cascaded_value(cap.node, name, "inline") {
                 return value;

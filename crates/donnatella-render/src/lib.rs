@@ -436,7 +436,16 @@ fn paint_box(
     if b.table_cell_fully_collapsed {
         return;
     }
-    paint_transformed(cr, b, || paint_box_content(cr, b, containing, images, metrics));
+    paint_transformed(cr, b, || match b.clip_path_rect() {
+        Some([x, y, width, height]) => {
+            cr.save().unwrap();
+            cr.rectangle(x, y, width, height);
+            cr.clip();
+            paint_box_content(cr, b, containing, images, metrics);
+            cr.restore().unwrap();
+        }
+        None => paint_box_content(cr, b, containing, images, metrics),
+    });
 }
 
 /// Paint a box's content through its CSS `transform`, if any. Transforms are
@@ -731,7 +740,8 @@ fn paint_form_control(
         _ => {}
     }
 
-    let styled = control.props.background.is_some_and(|color| color.a > 0.0);
+    let styled = control.props.background.is_some_and(|color| color.a > 0.0)
+        || (control.props.background_declared && appearance.kind.paints_button_face());
     if styled && focused {
         cr.rectangle(x, y, w, h);
         cr.set_source_rgb(accent.0, accent.1, accent.2);
@@ -928,24 +938,6 @@ fn paint_box_decoration(cr: &Context, b: &BoxNode, images: &ImageResources<'_>) 
                 if let Some(antialias) = antialias {
                     cr.set_antialias(antialias);
                 }
-            }
-        }
-    }
-    // Table background layers must each composite only once. Keep the
-    // existing second background pass outside the table paint path.
-    if !b.is_dialog_backdrop() && !matches!(b.props.display,
-        donnatella_layout::Display::Table
-        | donnatella_layout::Display::InlineTable
-        | donnatella_layout::Display::TableRow
-        | donnatella_layout::Display::TableRowGroup
-        | donnatella_layout::Display::TableCell
-        | donnatella_layout::Display::TableCaption
-    ) {
-        if let Some(bg) = background_color {
-            if bg.a > 0.0 {
-                set_color(cr, bg);
-                cr.rectangle(x, y, width, height);
-                cr.fill().unwrap();
             }
         }
     }
@@ -1441,7 +1433,7 @@ pub fn layout_with_embedded_objects(
     object_images: &std::collections::HashSet<donnatella_dom::NodeId>,
     loader: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> (BoxTree, MarkerImages) {
-    let page = donnatella_layout::style_page(doc, css, Some(width), viewport_height);
+    let page = donnatella_layout::style_page_for_layout(doc, css, width, viewport_height, metrics);
     layout_styled_page(doc, &page, width, viewport_height, metrics, element_sizes, unavailable, objects, object_images, loader)
 }
 

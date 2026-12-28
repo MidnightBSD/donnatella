@@ -6,7 +6,7 @@
 //! inheritance for inherited properties.
 
 use crate::lists::LONGHANDS;
-use crate::{borders, lists, logical};
+use crate::{borders, condition, lists, logical};
 use crate::parse::{
     expand_box, font_size_keyword, parse_font_shorthand, parse_length, split_shorthand,
 };
@@ -16,7 +16,7 @@ use crate::tokenizer::{Token, Tokenizer};
 use crate::values::{tokens_to_string, AtRuleBlock, ComponentValue, Declaration, Rule, Stylesheet};
 use donnatella_dom::{Document, Namespace, NodeId};
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::ops::Bound;
@@ -155,10 +155,64 @@ struct OwnedRule {
     selectors: Vec<Selector>,
     user_agent: bool,
     declarations: Vec<Declaration>,
-    /// enclosing `@media` preludes (AND-ed); empty = always applies
-    media: Vec<Vec<ComponentValue>>,
+    /// Enclosing conditions, all of which must hold.
+    conditions: Vec<Condition>,
     /// The pseudo-element styled by this rule, if any.
     pseudo: Option<crate::selector::PseudoElement>,
+}
+
+/// The prelude of an enclosing conditional rule.
+#[derive(Clone)]
+enum Condition {
+    Media(Arc<[ComponentValue]>),
+    Container(Arc<[ComponentValue]>),
+}
+
+/// A Bloom filter of ids and classes. It can tell that a name is absent.
+#[derive(Clone, Copy, Default)]
+struct NameFilter([u64; 4]);
+
+impl NameFilter {
+    fn add(&mut self, kind: u8, name: &str) {
+        // FNV-1a
+        let hash = name.bytes().fold(0xcbf29ce484222325 ^ u64::from(kind), |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+        });
+        for bits in [hash >> 48, hash >> 32] {
+            self.0[(bits >> 6 & 3) as usize] |= 1 << (bits & 63);
+        }
+    }
+
+    fn add_element(&mut self, doc: &Document, el: NodeId) {
+        if let Some(id) = doc.get_attribute(el, "id") {
+            self.add(0, id);
+        }
+        for class in doc.get_attribute(el, "class").unwrap_or_default().split_ascii_whitespace() {
+            self.add(1, class);
+        }
+    }
+
+    fn may_contain(&self, names: &NameFilter) -> bool {
+        self.0.iter().zip(names.0).all(|(own, names)| own & names == names)
+    }
+}
+
+/// The names that a selector requires of ancestors. Everything to the left
+/// of a child or descendant combinator is an ancestor of the element, also
+/// when it is reached through siblings.
+fn required_ancestors(selector: &Selector) -> NameFilter {
+    let mut names = NameFilter::default();
+    for (compound, combinator) in selector.compounds.iter().zip(&selector.combinators) {
+        if matches!(combinator, selector::Combinator::Child | selector::Combinator::Descendant) {
+            for id in &compound.id {
+                names.add(0, id);
+            }
+            for class in &compound.classes {
+                names.add(1, class);
+            }
+        }
+    }
+    names
 }
 
 /// The rules that apply at the current viewport, keyed by the most selective
@@ -167,6 +221,9 @@ struct OwnedRule {
 /// the ones that no key can rule out.
 struct RuleIndex<'a> {
     rules: &'a [OwnedRule],
+    /// For each rule, what the ancestors of a match have in common: one
+    /// filter per selector.
+    ancestors: Vec<Vec<NameFilter>>,
     by_id: HashMap<&'a str, Vec<usize>>,
     by_class: HashMap<&'a str, Vec<usize>>,
     by_type: HashMap<&'a str, Vec<usize>>,
@@ -177,13 +234,14 @@ impl<'a> RuleIndex<'a> {
     fn new(rules: &'a [OwnedRule], vw: Option<f64>, vh: Option<f64>) -> Self {
         let mut index = RuleIndex {
             rules,
+            ancestors: rules.iter().map(|rule| rule.selectors.iter().map(required_ancestors).collect()).collect(),
             by_id: HashMap::new(),
             by_class: HashMap::new(),
             by_type: HashMap::new(),
             universal: Vec::new(),
         };
         for (position, rule) in rules.iter().enumerate() {
-            if !media_all_match(&rule.media, vw, vh) {
+            if !media_all_match(&rule.conditions, vw, vh) {
                 continue;
             }
             for selector in &rule.selectors {
@@ -209,7 +267,7 @@ impl<'a> RuleIndex<'a> {
     /// space reused between elements.
     fn candidates<'s>(
         &'s self, doc: &Document, el: NodeId, positions: &'s mut Vec<usize>,
-    ) -> impl Iterator<Item = &'a OwnedRule> + 's {
+    ) -> impl Iterator<Item = (usize, &'a OwnedRule)> + 's {
         positions.clear();
         positions.extend_from_slice(&self.universal);
         if let Some(found) = doc.get_attribute(el, "id").and_then(|id| self.by_id.get(id)) {
@@ -233,7 +291,7 @@ impl<'a> RuleIndex<'a> {
         // Declaration order numbers depend on visiting rules once, in order.
         positions.sort_unstable();
         positions.dedup();
-        positions.iter().map(|&position| &self.rules[position])
+        positions.iter().map(|&position| (position, &self.rules[position]))
     }
 }
 
@@ -315,6 +373,11 @@ pub fn is_inherited_property(name: &str) -> bool {
 pub struct StyleEngine {
     pub sheets: Vec<Stylesheet>,
     flat_rules: Vec<OwnedRule>,
+    /// The content sizes that container queries are evaluated against.
+    containers: RefCell<HashMap<NodeId, [f64; 2]>>,
+    /// The rules that match each element, from the first computation, if they
+    /// are to be used again.
+    matches: RefCell<Option<HashMap<NodeId, Vec<(usize, Specificity)>>>>,
     user_agent_sheet: Option<Stylesheet>,
     /// viewport width used to evaluate `@media` min/max-width; `None`
     /// (the default) applies all media rules unconditionally
@@ -328,6 +391,8 @@ impl StyleEngine {
         StyleEngine {
             sheets: Vec::new(),
             flat_rules: Vec::new(),
+            containers: RefCell::default(),
+            matches: RefCell::default(),
             user_agent_sheet: None,
             viewport_width: Cell::new(None),
             viewport_height: Cell::new(None),
@@ -369,7 +434,12 @@ impl StyleEngine {
                     if at.name.eq_ignore_ascii_case("counter-style") {
                         out.push(rule);
                     } else if let AtRuleBlock::Rules(children) = &at.block {
-                        if !at.name.eq_ignore_ascii_case("media") || media_prelude_matches(&at.prelude, vw, vh) {
+                        let applies = match at.name.to_ascii_lowercase().as_str() {
+                            "media" => media_prelude_matches(&at.prelude, vw, vh),
+                            "supports" => condition::supports(&at.prelude),
+                            _ => true,
+                        };
+                        if applies {
                             collect(children, vw, vh, out);
                         }
                     }
@@ -385,12 +455,66 @@ impl StyleEngine {
 
     fn rebuild_rules(&mut self) {
         self.flat_rules.clear();
+        self.containers.borrow_mut().clear();
+        if let Some(matches) = self.matches.get_mut() {
+            matches.clear();
+        }
         if let Some(sheet) = &self.user_agent_sheet {
             collect_rules(&sheet.rules, &mut self.flat_rules, &mut Vec::new(), true);
         }
         for sheet in &self.sheets {
             collect_rules(&sheet.rules, &mut self.flat_rules, &mut Vec::new(), false);
         }
+    }
+
+    /// Whether styles depend on [`StyleEngine::set_container_sizes`].
+    /// Stylesheets in shadow roots are not considered.
+    pub fn has_container_queries(&self) -> bool {
+        self.flat_rules.iter().any(|rule| {
+            rule.conditions.iter().any(|condition| matches!(condition, Condition::Container(_)))
+        })
+    }
+
+    /// Remember which selectors match, to compute styles again for other
+    /// container sizes. The document must not change in between.
+    pub fn reuse_matches(&self) {
+        self.matches.replace(Some(HashMap::new()));
+    }
+
+    /// Match every selector again from now on.
+    pub fn forget_matches(&self) {
+        self.matches.replace(None);
+    }
+
+    /// Set the content width and height of the elements that are query
+    /// containers. Conditions on any other element do not hold.
+    pub fn set_container_sizes(&self, sizes: HashMap<NodeId, [f64; 2]>) {
+        self.containers.replace(sizes);
+    }
+
+    /// Whether the `@container` rules around a rule apply inside `nearest`,
+    /// the closest possible container.
+    fn containers_match(
+        &self, doc: &Document, rule: &OwnedRule, nearest: Option<NodeId>, styles: &BTreeMap<NodeId, ComputedStyle>,
+    ) -> bool {
+        rule.conditions.iter().all(|condition| {
+            let Condition::Container(prelude) = condition else { return true };
+            let (name, query) = condition::split_container_prelude(prelude);
+            let container = std::iter::successors(nearest, |&node| doc.flat_parent(node).or_else(|| doc.parent(node)))
+                .filter_map(|node| Some((node, styles.get(&node)?)))
+                .find(|(_, style)| is_size_container(style) && name.is_none_or(|name| {
+                    style.get("container-name").is_some_and(|names| names.split_ascii_whitespace().any(|own| own == name))
+                }));
+            let Some((container, style)) = container else { return false };
+            let Some([width, height]) = self.containers.borrow().get(&container).copied() else { return false };
+            let height = container_type(style).eq_ignore_ascii_case("size").then_some(height);
+            condition::evaluate(query, &|feature| condition::size_feature(feature, &|name| match name {
+                "width" | "inline-size" => Some(width),
+                "height" | "block-size" => height,
+                "aspect-ratio" => height.map(|height| width / height),
+                _ => None,
+            })) == Some(true)
+        })
     }
 
     fn shadow_rules(&self, doc: &Document, elements: &[NodeId]) -> BTreeMap<NodeId, Vec<OwnedRule>> {
@@ -458,12 +582,24 @@ impl StyleEngine {
         BTreeMap<NodeId, ComputedStyle>,
         BTreeMap<(NodeId, selector::PseudoElement), ComputedStyle>,
     ) {
+        self.compute_elements(doc, doc.style_order())
+    }
+
+    /// Like [`compute_all_pseudo`](Self::compute_all_pseudo) for some of the
+    /// elements, given in document order. All ancestors have to be included.
+    pub fn compute_elements(
+        &self,
+        doc: &Document,
+        order: Vec<NodeId>,
+    ) -> (
+        BTreeMap<NodeId, ComputedStyle>,
+        BTreeMap<(NodeId, selector::PseudoElement), ComputedStyle>,
+    ) {
         let mut out: BTreeMap<NodeId, ComputedStyle> = BTreeMap::new();
         let mut ruby_inline_flows = BTreeSet::new();
         let mut pseudo_out: BTreeMap<(NodeId, selector::PseudoElement), ComputedStyle> = BTreeMap::new();
         let state = PseudoState::default();
         let shadow_dom = doc.has_shadow_roots();
-        let order = doc.style_order();
         let shadow_rules = if shadow_dom {
             self.shadow_rules(doc, &doc.shadow_including_elements())
         } else {
@@ -471,6 +607,9 @@ impl StyleEngine {
         };
         let index = RuleIndex::new(&self.flat_rules, self.viewport_width.get(), self.viewport_height.get());
         let mut positions = Vec::new();
+        // The ids and classes of each element and its ancestors. Selectors
+        // can reach across shadow boundaries, so shadow trees do without.
+        let mut filters = HashMap::<NodeId, NameFilter>::new();
         for el in order {
             let scope = shadow_dom.then(|| doc.tree_root(el));
             let depth = scope.map(|root| doc.shadow_depth(root));
@@ -490,7 +629,8 @@ impl StyleEngine {
             let scoped_cascade = shadow_scopes.iter().any(|root| doc.shadow_host(*root).is_some());
             let depth = depth.filter(|_| scoped_cascade);
             let mut matched: Vec<MatchedDeclaration> = Vec::new();
-            let mut pseudo_matched: Vec<(selector::PseudoElement, MatchedDeclaration)> = Vec::new();
+            let mut pseudo_matched: Vec<(selector::PseudoElement, MatchedDeclaration, &OwnedRule)> = Vec::new();
+            let flat_parent = if shadow_dom { doc.flat_parent(el).or_else(|| doc.parent(el)) } else { doc.parent(el) };
             let hints = crate::presentational::for_element(
                 doc, el, self.viewport_width.get().unwrap_or(800.0), self.viewport_height.get(),
             );
@@ -520,29 +660,54 @@ impl StyleEngine {
                 }
             }));
             let mut order: u64 = 1;
+            let ancestors = (!shadow_dom).then(|| {
+                let above = doc.parent(el).and_then(|parent| filters.get(&parent)).copied().unwrap_or_default();
+                let mut own = above;
+                own.add_element(doc, el);
+                filters.insert(el, own);
+                above
+            });
+            let known = self.matches.borrow().as_ref().and_then(|matches| matches.get(&el).cloned());
+            let mut found = Vec::new();
             let rules = index.candidates(doc, el, &mut positions)
-                .filter(|rule| rule.user_agent || depth.unwrap_or(0) == 0)
-                .map(|rule| (None, rule));
+                .filter(|(_, rule)| rule.user_agent || depth.unwrap_or(0) == 0)
+                .map(|(position, rule)| (None, Some(position), rule));
             let scoped_rules = shadow_scopes.iter().filter_map(|root| {
                 shadow_rules.get(root).map(|rules| (*root, rules))
-            }).flat_map(|(root, rules)| rules.iter().map(move |rule| (Some(root), rule)));
-            for (root, rule) in rules.chain(scoped_rules) {
+            }).flat_map(|(root, rules)| rules.iter().map(move |rule| (Some(root), None, rule)));
+            for (root, position, rule) in rules.chain(scoped_rules) {
                 // The index has already dropped rules for other viewports.
                 if root.is_some()
-                    && !media_all_match(&rule.media, self.viewport_width.get(), self.viewport_height.get())
+                    && !media_all_match(&rule.conditions, self.viewport_width.get(), self.viewport_height.get())
                 {
                     continue;
                 }
                 // A selector list ranks by the most specific selector that
                 // matches this element, not by the most specific one listed.
-                let specificity = rule.selectors.iter()
-                    .filter(|s| match root {
-                        Some(root) => selector::matches_scoped_selector(doc, el, s, &state, root),
-                        None => selector::matches_selector(doc, el, s, &state),
+                let known = position.and_then(|position| {
+                    let known = known.as_ref()?;
+                    Some(known.binary_search_by_key(&position, |entry| entry.0).ok().map(|found| known[found].1))
+                });
+                let specificity = known.unwrap_or_else(|| rule.selectors.iter().enumerate()
+                    .filter(|(number, s)| match (root, &ancestors, position) {
+                        (Some(root), ..) => selector::matches_scoped_selector(doc, el, s, &state, root),
+                        (None, Some(ancestors), Some(position)) => {
+                            ancestors.may_contain(&index.ancestors[position][*number])
+                                && selector::matches_selector(doc, el, s, &state)
+                        }
+                        _ => selector::matches_selector(doc, el, s, &state),
                     })
-                    .map(Selector::specificity)
-                    .max();
+                    .map(|(_, s)| s.specificity())
+                    .max());
+                if let (Some(position), Some(specificity), None) = (position, specificity, known) {
+                    found.push((position, specificity));
+                }
                 if let Some(specificity) = specificity {
+                    // The element itself can be the container of its
+                    // pseudo-elements; those are checked once it has a style.
+                    if rule.pseudo.is_none() && !self.containers_match(doc, rule, flat_parent, &out) {
+                        continue;
+                    }
                     let encapsulation_depth = root.map(|root| doc.shadow_depth(root)).or(scoped_cascade.then_some(0));
                     for d in &rule.declarations {
                         let m = MatchedDeclaration {
@@ -555,11 +720,16 @@ impl StyleEngine {
                             encapsulation_depth,
                         };
                         match &rule.pseudo {
-                            Some(pe) => pseudo_matched.push((pe.clone(), m)),
+                            Some(pe) => pseudo_matched.push((pe.clone(), m, rule)),
                             None => matched.push(m),
                         }
                         order += 1;
                     }
+                }
+            }
+            if known.is_none() {
+                if let Some(matches) = self.matches.borrow_mut().as_mut() {
+                    matches.insert(el, found);
                 }
             }
             // inline style attribute beats any selector (unless !important
@@ -598,7 +768,7 @@ impl StyleEngine {
                     cs.props.insert("direction".into(), direction.as_str().into());
                 }
             }
-            let parent = if shadow_dom { doc.flat_parent(el).or_else(|| doc.parent(el)) } else { doc.parent(el) };
+            let parent = flat_parent;
             let parent_style = parent.and_then(|parent| {
                 pseudo_out.get(&(parent, PseudoElement::DetailsContent))
                     .filter(|_| doc.details_summary(parent) != Some(el))
@@ -641,8 +811,8 @@ impl StyleEngine {
                 }
                 let ms: Vec<MatchedDeclaration> = pseudo_matched
                     .iter()
-                    .filter(|(p, _)| *p == pe)
-                    .map(|(_, m)| m.clone())
+                    .filter(|(p, _, rule)| *p == pe && self.containers_match(doc, rule, Some(el), &out))
+                    .map(|(_, m, _)| m.clone())
                     .collect();
                 if ms.is_empty() {
                     continue;
@@ -781,8 +951,19 @@ fn substitute_vars(value: &str, lookup: &mut dyn FnMut(&str) -> Option<String>) 
                 None => return None,
             },
         };
+        // The replacement is a token sequence of its own: `var(--a)solid`
+        // must not turn into `1pxsolid`.
+        let separate = |c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | '/' | ':' | '"' | '\'');
+        if out.chars().next_back().is_some_and(|c| !separate(c)) && !replacement.is_empty() {
+            out.push(' ');
+        }
         out.push_str(&replacement);
         rest = &after[i + 1..];
+        if out.chars().next_back().is_some_and(|c| !c.is_whitespace())
+            && rest.chars().next().is_some_and(|c| !separate(c) || c == '(')
+        {
+            out.push(' ');
+        }
     }
 }
 
@@ -1105,11 +1286,37 @@ fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
     if declaration.name == "font" {
         return font_declarations(declaration);
     }
+    if let Some(property) = declaration.name.strip_prefix("place-") {
+        let parts = split_shorthand(&declaration.value);
+        if !matches!(property, "content" | "items" | "self") || !(1..=2).contains(&parts.len()) {
+            return Vec::new();
+        }
+        return ["align", "justify"].into_iter().zip([&parts[0], &parts[parts.len() - 1]])
+            .map(|(axis, value)| Declaration {
+                name: format!("{axis}-{property}"), value: value.clone(), important: declaration.important,
+            })
+            .collect();
+    }
+    if declaration.name == "container" {
+        return container_declarations(declaration);
+    }
     if declaration.name.starts_with("border") {
         borders::cascade_declarations(declaration)
     } else {
         lists::cascade_declarations(declaration)
     }
+}
+
+/// Split `container: name / type`.
+fn container_declarations(declaration: Declaration) -> Vec<Declaration> {
+    let slash = declaration.value.iter().position(|token| *token == Token::Delim('/'));
+    let (names, kind) = match slash {
+        Some(slash) => (&declaration.value[..slash], declaration.value[slash + 1..].to_vec()),
+        None => (declaration.value.as_slice(), vec![Token::Ident("normal".into())]),
+    };
+    [("container-name", names.to_vec()), ("container-type", kind)].into_iter()
+        .map(|(name, value)| Declaration { name: name.into(), value, important: declaration.important })
+        .collect()
 }
 
 fn grid_single_ident(tokens: &[Token]) -> Option<&str> {
@@ -1502,6 +1709,20 @@ fn resolve_inherited_keywords(style: &mut ComputedStyle, parent: Option<&Compute
         };
         style.props.insert(name.into(), resolved.into());
     }
+    // The rest have no table of initial values: without a value the property
+    // has its initial one, or is inherited in the next step.
+    style.props.retain(|name, value| {
+        if !value.eq_ignore_ascii_case("inherit") || borders::initial(name).is_some() || name == "font" {
+            return true;
+        }
+        match parent.and_then(|parent| parent.get(name)) {
+            Some(inherited) if !is_inherited_property(name) => {
+                *value = inherited.into();
+                true
+            }
+            _ => false,
+        }
+    });
     // Invalid values substituted by var() unset this inherited property.
     if let Some(value) = style.get("ruby-align") {
         let resolved = parse_ruby_align(value)
@@ -1521,7 +1742,7 @@ fn resolve_inherited_keywords(style: &mut ComputedStyle, parent: Option<&Compute
 }
 
 fn collect_rules(
-    rules: &[Rule], out: &mut Vec<OwnedRule>, media: &mut Vec<Vec<ComponentValue>>, user_agent: bool,
+    rules: &[Rule], out: &mut Vec<OwnedRule>, conditions: &mut Vec<Condition>, user_agent: bool,
 ) {
     for rule in rules {
         match rule {
@@ -1538,7 +1759,7 @@ fn collect_rules(
                             selectors: el_sels,
                             declarations: declarations.clone(),
                             user_agent,
-                            media: media.clone(),
+                            conditions: conditions.clone(),
                             pseudo: None,
                         });
                     }
@@ -1553,7 +1774,7 @@ fn collect_rules(
                                 selectors: subset,
                                 declarations: declarations.clone(),
                             user_agent,
-                                media: media.clone(),
+                                conditions: conditions.clone(),
                                 pseudo: Some(pe),
                             });
                         }
@@ -1563,11 +1784,15 @@ fn collect_rules(
             Rule::At(a) => {
                 if let AtRuleBlock::Rules(rs) = &a.block {
                     if a.name.eq_ignore_ascii_case("media") {
-                        media.push(a.prelude.clone());
-                        collect_rules(rs, out, media, user_agent);
-                        media.pop();
-                    } else {
-                        collect_rules(rs, out, media, user_agent);
+                        conditions.push(Condition::Media(a.prelude.as_slice().into()));
+                        collect_rules(rs, out, conditions, user_agent);
+                        conditions.pop();
+                    } else if a.name.eq_ignore_ascii_case("container") {
+                        conditions.push(Condition::Container(a.prelude.as_slice().into()));
+                        collect_rules(rs, out, conditions, user_agent);
+                        conditions.pop();
+                    } else if !a.name.eq_ignore_ascii_case("supports") || condition::supports(&a.prelude) {
+                        collect_rules(rs, out, conditions, user_agent);
                     }
                 }
             }
@@ -1576,8 +1801,20 @@ fn collect_rules(
 }
 
 /// Do all enclosing `@media` preludes match the current viewport?
-fn media_all_match(preludes: &[Vec<ComponentValue>], vw: Option<f64>, vh: Option<f64>) -> bool {
-    preludes.iter().all(|p| media_prelude_matches(p, vw, vh))
+fn media_all_match(conditions: &[Condition], vw: Option<f64>, vh: Option<f64>) -> bool {
+    conditions.iter().all(|condition| match condition {
+        Condition::Media(prelude) => media_prelude_matches(prelude, vw, vh),
+        Condition::Container(_) => true,
+    })
+}
+
+fn container_type(style: &ComputedStyle) -> &str {
+    style.get("container-type").unwrap_or("normal")
+}
+
+fn is_size_container(style: &ComputedStyle) -> bool {
+    container_type(style).split_ascii_whitespace()
+        .any(|word| word.eq_ignore_ascii_case("size") || word.eq_ignore_ascii_case("inline-size"))
 }
 
 /// Whether a media query list matches the screen viewport.
@@ -1627,7 +1864,6 @@ fn media_query_matches(tokens: &[ComponentValue], vw: f64, vh: Option<f64>) -> b
             skip_ws(&mut i);
         }
     }
-    let mut result = true;
     // optional media type
     if let Some(Token::Ident(id)) = toks.get(i) {
         match id.to_ascii_lowercase().as_str() {
@@ -1637,113 +1873,50 @@ fn media_query_matches(tokens: &[ComponentValue], vw: f64, vh: Option<f64>) -> b
             }
             // print, speech, tv, projection, handheld, ... never match a screen
             // renderer; unknown identifiers don't match either
-            _ => return if negate { true } else { false },
+            _ => return negate,
+        }
+        if matches!(toks.get(i), Some(Token::Ident(id)) if id.eq_ignore_ascii_case("and")) {
+            i += 1;
         }
     }
-    // remaining: (and feature)* — bare features without a type imply `all`
-    while i < toks.len() {
-        match &toks[i] {
-            Token::WhiteSpace => i += 1,
-            Token::Ident(id) if id.eq_ignore_ascii_case("and") => {
-                i += 1;
-                skip_ws(&mut i);
-            }
-            Token::Delim('(') => {
-                let mut depth = 1;
-                let mut inner: Vec<Token> = Vec::new();
-                i += 1;
-                while i < toks.len() && depth > 0 {
-                    match &toks[i] {
-                        Token::Delim('(') => depth += 1,
-                        Token::Delim(')') => {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        t => inner.push(t.clone()),
-                    }
-                    i += 1;
-                }
-                i += 1; // past ')'
-                if !media_feature_matches(&inner, vw, vh) {
-                    result = false;
-                    break;
-                }
-            }
-            _ => {
-                result = false;
-                break;
-            }
-        }
+    if toks[i..].iter().all(|token| matches!(token, Token::WhiteSpace)) {
+        return !negate;
     }
-    if negate {
-        !result
-    } else {
-        result
-    }
+    // A condition that cannot be evaluated never matches, even when negated.
+    condition::evaluate(&toks[i..], &|feature| media_feature_matches(feature, vw, vh))
+        .is_some_and(|result| result != negate)
 }
 
-fn media_feature_matches(inner: &[Token], vw: f64, vh: Option<f64>) -> bool {
-    let colon = inner.iter().position(|t| matches!(t, Token::Delim(':')));
-    let name = inner.iter().find_map(|t| match t {
-        Token::Ident(id) => Some(id.to_ascii_lowercase()),
+fn media_feature_matches(feature: &[Token], vw: f64, vh: Option<f64>) -> Option<bool> {
+    let words: Vec<&Token> = feature.iter().filter(|token| !matches!(token, Token::WhiteSpace)).collect();
+    // Features with keyword values, for a desktop screen.
+    if let [Token::Ident(name), Token::Delim(':'), Token::Ident(value)] = words.as_slice() {
+        let value = value.to_ascii_lowercase();
+        let actual = match name.to_ascii_lowercase().as_str() {
+            "orientation" => if vw >= vh? { "landscape" } else { "portrait" },
+            "hover" | "any-hover" => "hover",
+            "pointer" | "any-pointer" => "fine",
+            "prefers-color-scheme" => "light",
+            "prefers-reduced-motion" | "prefers-contrast" | "prefers-reduced-transparency" => "no-preference",
+            "forced-colors" => "none",
+            "scripting" => "enabled",
+            _ => return None,
+        };
+        return Some(value == actual);
+    }
+    if let [Token::Ident(name)] = words.as_slice() {
+        match name.to_ascii_lowercase().as_str() {
+            "hover" | "any-hover" | "pointer" | "any-pointer" | "color" => return Some(true),
+            "prefers-reduced-motion" | "monochrome" => return Some(false),
+            _ => {}
+        }
+    }
+    condition::size_feature(feature, &|name| match name {
+        "width" | "device-width" => Some(vw),
+        "height" | "device-height" => vh,
+        "aspect-ratio" | "device-aspect-ratio" => vh.map(|height| vw / height),
         _ => None,
-    });
-    let value: String = match colon {
-        Some(c) => inner[c + 1..]
-            .iter()
-            .filter(|t| !matches!(t, Token::WhiteSpace))
-            .map(|t| match t {
-                Token::Ident(s) | Token::Function(s) => s.clone(),
-                Token::Number(n) => n.to_string(),
-                Token::Percentage(p) => format!("{}%", p),
-                Token::Dimension(v, u) => format!("{}{}", v, u),
-                Token::Str(s) => s.clone(),
-                Token::Delim(c) => c.to_string(),
-                _ => String::new(),
-            })
-            .collect(),
-        None => String::new(),
-    };
-    let len = parse_media_length(&value);
-    match name.as_deref() {
-        Some("min-width") | Some("min-device-width") => len.map(|l| vw >= l).unwrap_or(false),
-        Some("max-width") | Some("max-device-width") => len.map(|l| vw <= l).unwrap_or(false),
-        Some("width") | Some("device-width") => len.map(|l| (vw - l).abs() < 0.5).unwrap_or(false),
-        Some("min-height") | Some("min-device-height") => {
-            vh.and_then(|h| len.map(|l| h >= l)).unwrap_or(false)
-        }
-        Some("max-height") | Some("max-device-height") => {
-            vh.and_then(|h| len.map(|l| h <= l)).unwrap_or(false)
-        }
-        Some("height") | Some("device-height") => {
-            vh.and_then(|h| len.map(|l| (h - l).abs() < 0.5)).unwrap_or(false)
-        }
-        Some("orientation") => match vh {
-            Some(h) => match value.to_ascii_lowercase().as_str() {
-                "landscape" => vw >= h,
-                "portrait" => vw < h,
-                _ => false,
-            },
-            None => false,
-        },
-        _ => false,
-    }
-}
-
-fn parse_media_length(v: &str) -> Option<f64> {
-    let v = v.trim();
-    if let Some(px) = v.strip_suffix("px") {
-        return px.parse().ok();
-    }
-    if let Some(em) = v.strip_suffix("em") {
-        return em.parse::<f64>().ok().map(|e| e * 16.0);
-    }
-    if let Some(pct) = v.strip_suffix('%') {
-        return pct.parse::<f64>().ok().map(|p| p / 100.0 * 1024.0);
-    }
-    v.parse().ok()
+    })
 }
 
 /// Convenience: parse `css`, style `doc`, return computed styles.

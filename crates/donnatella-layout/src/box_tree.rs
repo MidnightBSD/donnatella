@@ -47,6 +47,12 @@ pub enum FlexDirection {
     ColumnReverse,
 }
 
+impl FlexDirection {
+    fn is_reverse(self) -> bool {
+        matches!(self, FlexDirection::RowReverse | FlexDirection::ColumnReverse)
+    }
+}
+
 /// CSS `flex-wrap`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlexWrap {
@@ -212,7 +218,7 @@ fn collect_fn_args(toks: &[donnatella_css::Token], i: usize) -> (Vec<donnatella_
     let mut args = Vec::new();
     while j < toks.len() {
         match &toks[j] {
-            Token::Function(_) => {
+            Token::Function(_) | Token::Delim('(') => {
                 depth += 1;
                 args.push(toks[j].clone());
             }
@@ -238,7 +244,7 @@ fn split_commas(toks: &[donnatella_css::Token]) -> Vec<Vec<donnatella_css::Token
     let mut depth = 0usize;
     for t in toks {
         match t {
-            Token::Function(_) => {
+            Token::Function(_) | Token::Delim('(') => {
                 depth += 1;
                 cur.push(t.clone());
             }
@@ -359,6 +365,11 @@ fn parse_tracks(toks: &[donnatella_css::Token]) -> Vec<GridTrack> {
             Token::Ident(word) if word.eq_ignore_ascii_case("subgrid") => {
                 out.push(GridTrack::Subgrid);
                 i += 1;
+            }
+            Token::Function(_) => {
+                let (_, next) = collect_fn_args(toks, i);
+                out.push(parse_single_track(&toks[i..next]));
+                i = next;
             }
             t => {
                 out.push(parse_single_track(std::slice::from_ref(t)));
@@ -887,6 +898,8 @@ pub struct ResolvedProps {
     /// Physical content insets for an HTML image or image-backed object.
     pub image_insets: Option<[f64; 4]>,
     pub size_containment: bool,
+    /// The contents do not contribute to the intrinsic width.
+    pub inline_size_containment: bool,
     pub contain_intrinsic_size: [Option<Length>; 2],
     pub margin: [Length; 4],      // top right bottom left
     pub padding: [Length; 4],
@@ -894,6 +907,8 @@ pub struct ResolvedProps {
     /// The style sheets say something about the border, so a control must not
     /// add its default outline to a zero-width one.
     pub border_declared: bool,
+    /// Any background was declared, which also turns off a control's own face.
+    pub background_declared: bool,
     pub background: Option<Color>,
     pub color: Color,
     pub font: FontSpec,
@@ -979,6 +994,9 @@ pub struct ResolvedProps {
     pub border_radius: [Length; 4],
     /// `opacity` (0..1)
     pub opacity: f64,
+    /// `clip-path: inset(...)`: distances from the edges of the border box.
+    /// Other shapes are not supported and do not clip.
+    pub clip_inset: Option<[Length; 4]>,
     /// `transform` function list (empty = `none`). Applied at paint time;
     /// layout positions are unaffected.
     pub transform: Vec<TransformFn>,
@@ -1007,6 +1025,8 @@ pub struct ResolvedProps {
     pub grid_auto_flow: GridAutoFlow,
     /// `gap` split: [row-gap, column-gap]
     pub gap: [Length; 2],
+    /// `None` follows the container's `justify-items`.
+    pub justify_self: Option<JustifyItems>,
     pub justify_items: JustifyItems,
     // ---- grid item placement ----
     pub grid_column_start: GridLine,
@@ -1027,11 +1047,14 @@ impl Default for ResolvedProps {
             aspect_ratio: None,
             image_insets: None,
             size_containment: false,
+            inline_size_containment: false,
             contain_intrinsic_size: [None; 2],
             margin: [Length::Px(0.0); 4],
             padding: [Length::Px(0.0); 4],
             border_width: [Length::Px(0.0); 4],
             border_declared: false,
+            background_declared: false,
+            clip_inset: None,
             background: None,
             color: Color::BLACK,
             font: FontSpec::default(),
@@ -1104,6 +1127,7 @@ impl Default for ResolvedProps {
             grid_auto_rows: vec![GridTrack::Auto],
             grid_auto_flow: GridAutoFlow::Row,
             gap: [Length::Px(0.0); 2],
+            justify_self: None,
             justify_items: JustifyItems::Stretch,
             grid_column_start: GridLine::Auto,
             grid_column_end: GridLine::Auto,
@@ -1366,6 +1390,9 @@ pub struct FieldsetLayout {
 #[derive(Clone, Debug)]
 pub struct BoxNode {
     pub kind: BoxKind,
+    /// Identifies this box and its copies during layout; 0 for boxes that
+    /// layout itself creates.
+    pub(crate) measure_id: usize,
     pub(crate) dialog_box: Option<DialogBox>,
     pub fieldset: Option<FieldsetLayout>,
     /// The base row of an inline ruby column, used for baseline alignment.
@@ -1435,6 +1462,9 @@ pub struct BoxNode {
     pub collapsed_borders: Vec<CollapsedBorderSegment>,
     pub suppress_border_paint: bool,
     pub(crate) table_cell_empty: bool,
+    /// A `<button>` with markup inside: it shrinks to fit, and its content is
+    /// centered vertically.
+    pub(crate) button: bool,
     /// Unlaid content needed again when percentage heights are remeasured.
     pub(crate) table_cell_percentage_content: Option<std::sync::Arc<[BoxNode]>>,
     pub suppress_empty_cell_paint: bool,
@@ -1446,6 +1476,21 @@ pub struct BoxNode {
 }
 
 impl BoxNode {
+    /// The `[x, y, width, height]` left visible by `clip-path: inset(...)`.
+    pub fn clip_path_rect(&self) -> Option<[f64; 4]> {
+        let inset = self.props.clip_inset?;
+        let em = self.props.font.size_px;
+        let px = |side: usize, base: f64| inset[side].to_px(em, 16.0, Some(base));
+        let (top, right) = (px(0, self.height), px(1, self.width));
+        let (bottom, left) = (px(2, self.height), px(3, self.width));
+        Some([
+            self.x + left,
+            self.y + top,
+            (self.width - left - right).max(0.0),
+            (self.height - top - bottom).max(0.0),
+        ])
+    }
+
     /// Axes on which descendants are clipped by this box.
     pub fn overflow_clip_axes(&self) -> [bool; 2] {
         if self.table_cell_clip {
@@ -1510,6 +1555,7 @@ impl BoxNode {
 
     pub fn new(kind: BoxKind, element: Option<NodeId>, props: ResolvedProps) -> Self {
         BoxNode {
+            measure_id: 0,
             kind,
             dialog_box: None,
             fieldset: None,
@@ -1551,6 +1597,7 @@ impl BoxNode {
             table_rules: TableRules::None,
             collapsed_borders: Vec::new(),
             suppress_border_paint: false,
+            button: false,
             table_cell_empty: false,
             table_cell_percentage_content: None,
             suppress_empty_cell_paint: false,
@@ -1715,6 +1762,19 @@ fn ident4_opt(style: &ComputedStyle, prop: &str) -> Option<[String; 4]> {
     } else {
         None
     }
+}
+
+/// `inset(<length-percentage>{1,4} [round <border-radius>]?)`. The rounding is
+/// ignored.
+fn parse_clip_inset(value: &str) -> Option<[Length; 4]> {
+    let value = value.trim();
+    let inner = value.get(..6).filter(|name| name.eq_ignore_ascii_case("inset("))
+        .and_then(|_| value[6..].strip_suffix(')'))?;
+    let edges = inner.split(" round ").next()?;
+    let lengths: Option<Vec<Length>> = donnatella_css::split_shorthand(&Tokenizer::tokenize(edges))
+        .iter().map(|part| parse_length_raw(part)).collect();
+    let lengths = lengths.filter(|lengths| (1..=4).contains(&lengths.len()))?;
+    Some(donnatella_css::expand_box(&lengths))
 }
 
 /// Parse the `border` shorthand (`<width> <style> <color>` in any order).
@@ -2126,13 +2186,16 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
     p.height = height.filter(|height| *height != Length::Auto);
     p.aspect_ratio = get("aspect-ratio")
         .and_then(|value| donnatella_css::parse_aspect_ratio(&Tokenizer::tokenize(value)));
+    p.inline_size_containment = ["contain", "container-type"].into_iter().filter_map(&get)
+        .flat_map(str::split_ascii_whitespace)
+        .any(|keyword| ["size", "inline-size", "strict"].iter().any(|known| keyword.eq_ignore_ascii_case(known)));
     p.size_containment = get("contain").is_some_and(|value| value.split_ascii_whitespace()
         .any(|keyword| keyword.eq_ignore_ascii_case("size") || keyword.eq_ignore_ascii_case("strict")));
     if let Some(value) = get("contain-intrinsic-size") {
         let tokens = Tokenizer::tokenize(value);
         let mut dimensions = tokens.iter().filter(|token| !matches!(token, Token::WhiteSpace));
         let intrinsic = |token: &Token| parse_length_raw(std::slice::from_ref(token))
-            .filter(|length| !matches!(length, Length::Auto | Length::Percent(_)));
+            .filter(|length| *length != Length::Auto && !length.has_percent());
         if let Some(first) = dimensions.next() {
             let width = intrinsic(first);
             let height = dimensions.next().map_or(width, intrinsic);
@@ -2172,6 +2235,7 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
     p.background = get("background-color")
         .and_then(|value| parse_color(&Tokenizer::tokenize(value)))
         .or_else(|| background.iter().find_map(|component| parse_color(component)));
+    p.background_declared = get("background").is_some() || get("background-color").is_some();
     resolve_background_image(&mut p, style, &background);
     p.border_collapse = matches!(get("border-collapse"), Some("collapse"));
     p.empty_cells_hide = get("empty-cells").is_some_and(|value| value.eq_ignore_ascii_case("hide"));
@@ -2339,10 +2403,8 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
         if v.eq_ignore_ascii_case("auto") {
             None
         } else {
-            v.parse::<i32>().ok().or_else(|| match parse_length_raw(&Tokenizer::tokenize(v)) {
-                // `calc(100 + 1)`, which the length parser reads as pixels
-                Some(Length::Px(z)) if v.starts_with("calc(") => Some(z.round() as i32),
-                _ => None,
+            v.parse::<i32>().ok().or_else(|| {
+                donnatella_css::math::parse_number(&Tokenizer::tokenize(v)).map(|z| z.round() as i32)
             })
         }
     });
@@ -2397,6 +2459,7 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
         .and_then(|v| v.trim().parse::<f64>().ok())
         .map(|o| o.clamp(0.0, 1.0))
         .unwrap_or(1.0);
+    p.clip_inset = get("clip-path").and_then(parse_clip_inset);
     p.transform = get("transform").and_then(parse_transform).unwrap_or_default();
     p.transform_origin = get("transform-origin")
         .map(parse_transform_origin)
@@ -2414,6 +2477,9 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
         _ => FlexWrap::Nowrap,
     };
     p.justify_content = match get("justify-content").unwrap_or("flex-start") {
+        // `start` and `end` follow the writing direction, not the flex one
+        "end" | "right" if !p.flex_direction.is_reverse() => JustifyContent::FlexEnd,
+        "start" | "left" if p.flex_direction.is_reverse() => JustifyContent::FlexEnd,
         "flex-end" => JustifyContent::FlexEnd,
         "center" => JustifyContent::Center,
         "space-between" => JustifyContent::SpaceBetween,
@@ -2423,7 +2489,7 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
     };
     let parse_align_items = |v: &str| -> AlignItems {
         match v {
-            "flex-end" => AlignItems::FlexEnd,
+            "flex-end" | "end" | "self-end" => AlignItems::FlexEnd,
             "center" => AlignItems::Center,
             "baseline" => AlignItems::Baseline,
             "stretch" => AlignItems::Stretch,
@@ -2436,7 +2502,7 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
         other => AlignSelf::Items(parse_align_items(other)),
     };
     p.align_content = match get("align-content").unwrap_or("stretch") {
-        "flex-end" => AlignContent::FlexEnd,
+        "flex-end" | "end" => AlignContent::FlexEnd,
         "center" => AlignContent::Center,
         "space-between" => AlignContent::SpaceBetween,
         "space-around" => AlignContent::SpaceAround,
@@ -2591,12 +2657,14 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
             p.gap[side] = gap;
         }
     }
-    p.justify_items = match get("justify-items").unwrap_or("stretch") {
-        "start" | "left" => JustifyItems::Start,
-        "end" | "right" => JustifyItems::End,
+    let parse_justify = |value: &str| match value {
+        "start" | "left" | "flex-start" | "self-start" | "baseline" | "first baseline" | "last baseline" => JustifyItems::Start,
+        "end" | "right" | "flex-end" | "self-end" => JustifyItems::End,
         "center" => JustifyItems::Center,
         _ => JustifyItems::Stretch,
     };
+    p.justify_items = parse_justify(get("justify-items").unwrap_or("stretch"));
+    p.justify_self = get("justify-self").filter(|value| !value.eq_ignore_ascii_case("auto")).map(parse_justify);
     // Item placement: shorthands first, then longhands override. This also
     // applies to var() shorthands, which are substituted without being
     // expanded into longhands during cascade processing.
@@ -3178,6 +3246,29 @@ fn select_label(doc: &Document, select: NodeId) -> String {
         .map(|option| option.label).collect::<Vec<_>>().join("\n")
 }
 
+/// The parts of a button's native look that the author left alone.
+fn button_defaults(props: &mut ResolvedProps, style: &ComputedStyle) {
+    let native = style.get("appearance") != Some("none") && !props.background_declared;
+    if native {
+        props.background = Some(Color { r: 232, g: 232, b: 232, a: 1.0 });
+    }
+    if !props.border_declared {
+        props.border_width = [Length::Px(1.0); 4];
+        if native {
+            props.border_style = [BorderStyle::Solid; 4];
+            props.border_color = [Color { r: 117, g: 117, b: 117, a: 1.0 }; 4];
+        } else {
+            props.border_color = [Color { r: 0, g: 0, b: 0, a: 0.0 }; 4];
+        }
+    }
+    if style.get("text-align").is_none_or(|value| value == "start") {
+        props.text_align = TextAlign::Center;
+    }
+    if style.get("box-sizing").is_none() {
+        props.box_sizing = BoxSizing::BorderBox;
+    }
+}
+
 fn apply_control_appearance(doc: &Document, node: NodeId, name: &str, b: &mut BoxNode) {
     let mut placeholder = false;
     let (mut kind, mut label) = match name {
@@ -3599,7 +3690,12 @@ fn build_children_with(
                 let inline_svg = name == "svg"
                     && doc.element_namespace(child) == Some(&donnatella_dom::Namespace::Svg)
                     && doc.document_element() != Some(child);
-                let kind = if inline_svg || loaded_object || (REPLACED.contains(&name.as_str())
+                // Only text goes into a control's label.
+                let rich_button = doc.is_html_element(child, "button")
+                    && doc.children(child).iter().any(|node| {
+                        styles.get(node).is_some_and(|style| style.get("display") != Some("none"))
+                    });
+                let kind = if inline_svg || loaded_object || (!rich_button && REPLACED.contains(&name.as_str())
                     && (!canvas || doc.scripting_enabled) && text_fallback.is_none())
                 {
                     BoxKind::Replaced
@@ -3628,6 +3724,10 @@ fn build_children_with(
                 let is_table = matches!(props.display, Display::Table | Display::InlineTable);
                 let is_row = kind == BoxKind::TableRow;
                 let mut b = BoxNode::new(kind, Some(child), props.clone());
+                if rich_button {
+                    b.button = true;
+                    button_defaults(&mut b.props, &style);
+                }
                 if doc.is_html_element(child, "body") || doc.is_html_element(child, "html") {
                     b.props.overflow = b.props.overflow.map(|mode| {
                         if mode.user_scrollable() { Overflow::Visible } else { mode }

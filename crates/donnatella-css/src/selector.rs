@@ -886,6 +886,13 @@ fn type_index(doc: &Document, el: NodeId) -> (i32, i32) {
     }
 }
 
+/// Whether a whitespace-separated list contains `word`. Matching spends much
+/// of its time here, so this compares bytes instead of decoding characters.
+fn has_word(list: &str, word: &str) -> bool {
+    !word.is_empty() && list.len() >= word.len()
+        && list.as_bytes().split(|byte| byte.is_ascii_whitespace()).any(|own| own == word.as_bytes())
+}
+
 fn match_compound(doc: &Document, el: NodeId, c: &Compound, state: &PseudoState<'_>, scope: Option<ShadowScope>) -> bool {
     if c.pseudo_element.as_ref().is_some_and(PseudoElement::is_webvtt) {
         return false;
@@ -910,7 +917,7 @@ fn match_compound(doc: &Document, el: NodeId, c: &Compound, state: &PseudoState<
     for class in &c.classes {
         let have = doc
             .get_attribute(el, "class")
-            .map(|v| v.split_whitespace().any(|w| w == class))
+            .map(|v| has_word(v, class))
             .unwrap_or(false);
         if !have {
             return false;
@@ -942,7 +949,7 @@ fn match_attr(doc: &Document, el: NodeId, a: &AttrSelector) -> bool {
     match a.op {
         AttrOp::Exists => true,
         AttrOp::Equals => v == want,
-        AttrOp::Includes => v.split_whitespace().any(|w| w == want),
+        AttrOp::Includes => has_word(&v, &want),
         AttrOp::DashMatch => v == want || v.strip_prefix(&*want).is_some_and(|rest| rest.starts_with('-')),
         AttrOp::StartsWith => !want.is_empty() && v.starts_with(&*want),
         AttrOp::EndsWith => !want.is_empty() && v.ends_with(&*want),

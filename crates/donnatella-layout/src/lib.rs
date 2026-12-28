@@ -219,6 +219,141 @@ pub fn style_page(
     PageStyles { elements, pseudo, counter_styles }
 }
 
+/// Like [`style_page`], for stylesheets that may have container queries.
+/// Those depend on the layout that the styles lead to, so the page is laid
+/// out until the containers keep their sizes. Containers rarely depend on
+/// images, which are taken to be empty here.
+pub fn style_page_for_layout(
+    doc: &Document,
+    author_css: &str,
+    viewport_width: f64,
+    viewport_height: Option<f64>,
+    metrics: &dyn FontMetrics,
+) -> PageStyles {
+    PageStyler::default().style(doc, author_css, viewport_width, viewport_height, metrics)
+}
+
+/// [`style_page_for_layout`] for a page that is styled again and again. It
+/// keeps the parsed stylesheets, and tries the last container sizes first.
+#[derive(Default)]
+pub struct PageStyler {
+    engine: Option<(String, [Option<f64>; 2], StyleEngine)>,
+    sizes: std::collections::HashMap<NodeId, [f64; 2]>,
+}
+
+impl PageStyler {
+    fn prepare(&mut self, author_css: &str, viewport_width: f64, viewport_height: Option<f64>) {
+        let viewport = [Some(viewport_width), viewport_height];
+        if self.engine.as_ref().is_none_or(|(css, size, _)| css != author_css || *size != viewport) {
+            let engine = document_style_engine(author_css, Some(viewport_width), viewport_height);
+            self.engine = Some((author_css.to_owned(), viewport, engine));
+        }
+    }
+
+    /// Styles that render `element` and its ancestors, but nothing else in
+    /// them. This takes a fraction of the time of the whole page. Size
+    /// containers have the sizes of the last [`style`](Self::style) call.
+    pub fn style_alone(
+        &mut self,
+        doc: &Document,
+        element: NodeId,
+        author_css: &str,
+        viewport_width: f64,
+        viewport_height: Option<f64>,
+    ) -> PageStyles {
+        self.prepare(author_css, viewport_width, viewport_height);
+        let engine = &self.engine.as_ref().unwrap().2;
+        // Those are for the document as it was then.
+        engine.forget_matches();
+        let above = |node: NodeId| doc.flat_parent(node).or_else(|| doc.parent(node));
+        let ancestors: Vec<NodeId> = std::iter::successors(above(element), |&node| above(node)).collect();
+        let mut wanted: std::collections::HashSet<NodeId> = ancestors.iter().copied().collect();
+        let mut pending = vec![element];
+        while let Some(node) = pending.pop() {
+            wanted.insert(node);
+            pending.extend_from_slice(&doc.flat_children(node));
+        }
+        let order = doc.style_order().into_iter().filter(|node| wanted.contains(node)).collect();
+        let (mut elements, mut pseudo) = engine.compute_elements(doc, order);
+        pseudo.retain(|(node, _), _| !ancestors.contains(node));
+        let hidden = donnatella_css::ComputedStyle {
+            props: [("display".to_owned(), "none".to_owned())].into(),
+            ..Default::default()
+        };
+        for &ancestor in &ancestors {
+            for &child in doc.flat_children(ancestor).iter().filter(|child| !wanted.contains(child)) {
+                elements.insert(child, hidden.clone());
+            }
+        }
+        let counter_styles = counter_style::CounterStyles::from_rules(engine.active_counter_style_rules());
+        PageStyles { elements, pseudo, counter_styles }
+    }
+
+    pub fn style(
+        &mut self,
+        doc: &Document,
+        author_css: &str,
+        viewport_width: f64,
+        viewport_height: Option<f64>,
+        metrics: &dyn FontMetrics,
+    ) -> PageStyles {
+        // Sizes settle from the outermost container inwards.
+        const PASSES: usize = 4;
+        self.prepare(author_css, viewport_width, viewport_height);
+        let engine = &self.engine.as_ref().unwrap().2;
+        let counter_styles = counter_style::CounterStyles::from_rules(engine.active_counter_style_rules());
+        let queries = engine.has_container_queries();
+        if queries {
+            engine.reuse_matches();
+            engine.set_container_sizes(self.sizes.clone());
+        }
+        let (elements, pseudo) = engine.compute_all_pseudo(doc);
+        let mut page = PageStyles { elements, pseudo, counter_styles };
+        if !queries {
+            return page;
+        }
+        for _ in 0..PASSES {
+            let mut tree = page.build_box_tree(doc, box_tree::ImageSizes {
+                replaced: &Default::default(),
+                unavailable: &Default::default(),
+                markers: &Default::default(),
+                objects: &Default::default(),
+                object_images: &Default::default(),
+            });
+            Layout::new(metrics).run_with_viewport(&mut tree, viewport_width, viewport_height);
+            let mut sizes = std::collections::HashMap::new();
+            collect_container_sizes(&tree.root, viewport_width, &mut sizes);
+            if sizes == self.sizes {
+                break;
+            }
+            engine.set_container_sizes(sizes.clone());
+            self.sizes = sizes;
+            (page.elements, page.pseudo) = engine.compute_all_pseudo(doc);
+        }
+        page
+    }
+}
+
+fn collect_container_sizes(
+    node: &BoxNode, containing_width: f64, sizes: &mut std::collections::HashMap<NodeId, [f64; 2]>,
+) {
+    let props = &node.props;
+    let edges = |start: usize, end: usize| [start, end].into_iter().map(|side| {
+        props.padding[side].to_px(props.font.size_px, 16.0, Some(containing_width))
+            + props.border_width[side].to_px(props.font.size_px, 16.0, None)
+    }).sum::<f64>();
+    let width = (node.width - edges(1, 3)).max(0.0);
+    if let Some(element) = node.element.filter(|_| props.inline_size_containment
+        && !matches!(node.kind, BoxKind::TextRun | BoxKind::Line | BoxKind::AnonymousBlock | BoxKind::Marker))
+    {
+        // Rounded so that tiny differences between passes do not matter.
+        sizes.insert(element, [width, (node.height - edges(0, 2)).max(0.0)].map(|size| (size * 64.0).round() / 64.0));
+    }
+    for child in &node.children {
+        collect_container_sizes(child, width, sizes);
+    }
+}
+
 /// Build and layout a document in one call. `viewport_width` is the initial
 /// containing block width.
 pub fn build_and_layout(
@@ -264,7 +399,7 @@ pub fn build_and_layout_with_images_vh(
     metrics: &dyn FontMetrics,
     natural: &std::collections::HashMap<NodeId, (u32, u32)>,
 ) -> BoxTree {
-    let page = style_page(doc, author_css, Some(viewport_width), viewport_height);
+    let page = style_page_for_layout(doc, author_css, viewport_width, viewport_height, metrics);
     let mut tree = page.build_box_tree(doc, box_tree::ImageSizes {
         replaced: natural,
         unavailable: &std::collections::HashSet::new(),
@@ -324,6 +459,11 @@ fn hit_test_box(b: &BoxNode, x: f64, y: f64, visible_overflow: bool) -> Option<N
         return None;
     }
     if b.table_cell_fully_collapsed {
+        return None;
+    }
+    if b.clip_path_rect().is_some_and(|[left, top, width, height]| {
+        x < left || y < top || x >= left + width || y >= top + height
+    }) {
         return None;
     }
     // later children paint on top, so the last matching descendant wins

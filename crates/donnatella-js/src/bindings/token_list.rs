@@ -19,6 +19,11 @@ pub(super) struct Metadata {
     supported: Option<&'static [&'static str]>,
 }
 
+pub(super) const CLASS: Metadata = Metadata {
+    name: "class",
+    supported: None,
+};
+
 pub(super) const OUTPUT_FOR: Metadata = Metadata {
     name: "for",
     supported: None,
@@ -158,6 +163,7 @@ pub(super) fn object(cap: &ElCap, attribute: Metadata, ctx: &mut Context) -> JsR
         ("toggle", toggle as Method),
         ("replace", replace as Method),
         ("toString", value as Method),
+        ("forEach", for_each as Method),
     ] {
         let method = function(&data, method, ctx);
         target.create_data_property_or_throw(js_string!(name), method, ctx)?;
@@ -169,6 +175,17 @@ pub(super) fn object(cap: &ElCap, attribute: Metadata, ctx: &mut Context) -> JsR
         .has(index_has)
         .build(ctx)?
         .into())
+}
+
+fn for_each(this: &JsValue, args: &[JsValue], data: &TokenData, ctx: &mut Context) -> JsResult2<JsValue> {
+    let callback = args.first().and_then(JsValue::as_callable)
+        .ok_or_else(|| JsNativeError::typ().with_message("forEach requires a callback"))?;
+    let this_arg = args.get(1).cloned().unwrap_or_default();
+    for (index, entry) in entries(data).into_iter().enumerate() {
+        let entry = JsValue::from(JsString::from(entry.as_str()));
+        callback.call(&this_arg, &[entry, JsValue::from(index as u32), this.clone()], ctx)?;
+    }
+    Ok(JsValue::undefined())
 }
 
 fn index_get(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {

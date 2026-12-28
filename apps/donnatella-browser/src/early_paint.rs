@@ -59,12 +59,13 @@ impl Snapshot {
     pub(crate) fn new(
         doc: &Document,
         viewport: ImageViewport,
+        metrics: &PangoMetrics,
         load_stylesheet: &dyn Fn(&str) -> Option<String>,
     ) -> Snapshot {
         let mut doc = doc.clone();
         donnatella_render::hydrate_lazy_pictures(&mut doc);
         let css = donnatella_render::collect_author_css(&doc, viewport, load_stylesheet);
-        let styles = donnatella_layout::style_page(&doc, &css, Some(viewport.width), viewport.height);
+        let styles = donnatella_layout::style_page_for_layout(&doc, &css, viewport.width, viewport.height, metrics);
         let sources = donnatella_render::select_image_sources(&doc, viewport);
         Snapshot { doc, styles, viewport, sources }
     }
@@ -246,7 +247,7 @@ mod tests {
              <noscript><div style='height:500px'></div></noscript><script>document.title='x'</script>",
         );
         assert!(is_useful(&doc));
-        let snapshot = Snapshot::new(&doc, VIEWPORT, &|url| {
+        let snapshot = Snapshot::new(&doc, VIEWPORT, &PangoMetrics::new(), &|url| {
             assert_eq!(url, "http://example.test/a.css");
             Some("body{margin:0} img{display:block} p{margin:0;height:20px;background:#f00}".into())
         });
@@ -260,7 +261,7 @@ mod tests {
     #[test]
     fn images_are_added_as_they_arrive() {
         let doc = donnatella_html::parse_document("<img src=http://example.test/a.png>");
-        let snapshot = Snapshot::new(&doc, VIEWPORT, &|_| None);
+        let snapshot = Snapshot::new(&doc, VIEWPORT, &PangoMetrics::new(), &|_| None);
         let (sender, receiver) = channel();
         let (painter, reports) = Painter::new(move |paint| sender.send(paint).unwrap());
         // It may finish before the page is ready to be painted.
@@ -278,7 +279,7 @@ mod tests {
     #[test]
     fn css_backgrounds_are_requested_and_painted() {
         let doc = donnatella_html::parse_document("<style>body{margin:0} p{margin:0;height:20px;background:url(http://example.test/b.gif)}</style><p></p>");
-        let snapshot = Snapshot::new(&doc, VIEWPORT, &|_| None);
+        let snapshot = Snapshot::new(&doc, VIEWPORT, &PangoMetrics::new(), &|_| None);
         assert_eq!(snapshot.background_urls(), ["http://example.test/b.gif"]);
         // one opaque red pixel
         let gif = b"GIF89a\x01\0\x01\0\x80\0\0\xff\0\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";

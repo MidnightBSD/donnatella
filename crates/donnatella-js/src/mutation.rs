@@ -1,0 +1,153 @@
+//! What `MutationObserver` in `web.js` needs from the engine: the document's
+//! log of changes, and a microtask once there is something in it.
+
+use std::rc::Rc;
+
+use boa_engine::job::PromiseJob;
+use boa_engine::object::builtins::JsArray;
+use boa_engine::object::{FunctionObjectBuilder, JsObject};
+use boa_engine::{js_string, Context, JsNativeError, JsResult, JsString, JsValue, NativeFunction};
+use donnatella_dom::{MutationKind, Namespace, NodeId};
+
+use crate::bindings::{element_obj, js_to_node_in, Cap};
+use crate::host::DomHost;
+
+/// `watch(callback)`: record changes and call back about them, or stop with
+/// `null`.
+fn watch(_: &JsValue, args: &[JsValue], cap: &Cap, _: &mut Context) -> JsResult<JsValue> {
+    let callback = args.first().filter(|callback| callback.as_callable().is_some()).cloned();
+    let was_on = cap.host.mutation_callback.borrow().is_some();
+    if callback.is_some() != was_on {
+        cap.host.doc.borrow_mut().record_mutations(callback.is_some());
+    }
+    *cap.host.mutation_callback.borrow_mut() = callback;
+    Ok(JsValue::undefined())
+}
+
+/// `take(nodes)`: the changes since the last call, as `[record, inside]`. The
+/// second item lists which of the given nodes contained the change when it
+/// was made, as indexes; negative ones (`-1 - index`) are the target itself.
+fn take(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult<JsValue> {
+    let host = &cap.host;
+    let changes = host.doc.try_borrow_mut()
+        .map_err(|_| JsNativeError::error().with_message("The document is busy"))?
+        .take_mutations();
+    let mut observed = Vec::new();
+    if let Some(nodes) = args.first().and_then(JsValue::as_object) {
+        for index in 0..nodes.get(js_string!("length"), ctx)?.to_length(ctx)? {
+            let node = nodes.get(index, ctx)?;
+            observed.push(js_to_node_in(&node, host, ctx));
+        }
+    }
+    let records = JsArray::new(ctx)?;
+    for change in changes {
+        // A node adopted by another document no longer has an object here.
+        let live = |node: NodeId| host.doc.borrow().is_live_node(node);
+        if !live(change.target) {
+            continue;
+        }
+        let inside: Vec<JsValue> = observed.iter().enumerate().filter_map(|(index, node)| {
+            let node = (*node)?;
+            if node == change.target {
+                Some(JsValue::from(-1 - index as i32))
+            } else {
+                change.ancestors.contains(&node).then(|| JsValue::from(index as i32))
+            }
+        }).collect();
+        if inside.is_empty() {
+            continue;
+        }
+        let record = JsObject::with_object_proto(ctx.intrinsics());
+        let mut set = |name: &str, value: JsValue, ctx: &mut Context| {
+            record.create_data_property_or_throw(js_string!(name), value, ctx)
+        };
+        let text = |value: Option<String>| value.map_or_else(JsValue::null, |value| JsString::from(value.as_str()).into());
+        let target = element_obj(host, change.target, ctx)?;
+        set("target", target.into(), ctx)?;
+        let (mut added, mut removed) = (Vec::new(), Vec::new());
+        let (mut siblings, mut attribute, mut old) = ([None; 2], [None, None], None);
+        let kind = match change.kind {
+            MutationKind::ChildList { child, added: is_added, previous, next } => {
+                if !live(child) {
+                    continue;
+                }
+                let child = JsValue::from(element_obj(host, child, ctx)?);
+                if is_added { added.push(child) } else { removed.push(child) }
+                siblings = [previous, next];
+                "childList"
+            }
+            MutationKind::Attribute { name, namespace, old: value } => {
+                let uri = namespace.map(|namespace| match namespace {
+                    Namespace::Html => "http://www.w3.org/1999/xhtml".into(),
+                    Namespace::MathMl => "http://www.w3.org/1998/Math/MathML".into(),
+                    Namespace::Svg => "http://www.w3.org/2000/svg".into(),
+                    Namespace::Xml => "http://www.w3.org/XML/1998/namespace".into(),
+                    Namespace::Xmlns => "http://www.w3.org/2000/xmlns/".into(),
+                    Namespace::Xlink => "http://www.w3.org/1999/xlink".into(),
+                    Namespace::Other(uri) => uri,
+                });
+                attribute = [Some(name), uri];
+                old = value;
+                "attributes"
+            }
+            MutationKind::CharacterData { old: value } => {
+                old = Some(value);
+                "characterData"
+            }
+        };
+        set("type", js_string!(kind).into(), ctx)?;
+        for (name, nodes) in [("addedNodes", added), ("removedNodes", removed)] {
+            let nodes = JsArray::from_iter(nodes, ctx);
+            set(name, nodes.into(), ctx)?;
+        }
+        for (name, node) in ["previousSibling", "nextSibling"].into_iter().zip(siblings) {
+            let node = match node.filter(|&node| live(node)) {
+                Some(node) => element_obj(host, node, ctx)?.into(),
+                None => JsValue::null(),
+            };
+            set(name, node, ctx)?;
+        }
+        let [name, namespace] = attribute;
+        set("attributeName", text(name), ctx)?;
+        set("attributeNamespace", text(namespace), ctx)?;
+        set("oldValue", text(old), ctx)?;
+        let inside = JsArray::from_iter(inside, ctx);
+        records.push(JsArray::from_iter([record.into(), inside.into()], ctx), ctx)?;
+    }
+    Ok(records.into())
+}
+
+/// The object handed to `web.js`.
+pub(crate) fn source(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult<JsObject> {
+    let object = JsObject::with_null_proto();
+    let cap = Cap { host: host.clone() };
+    for (name, method) in [("watch", watch as fn(&JsValue, &[JsValue], &Cap, &mut Context) -> JsResult<JsValue>), ("take", take)] {
+        let native = NativeFunction::from_copy_closure_with_captures(method, cap.clone());
+        let function = FunctionObjectBuilder::new(ctx.realm(), native).name(js_string!(name)).build();
+        object.create_data_property_or_throw(js_string!(name), function, ctx)?;
+    }
+    Ok(object)
+}
+
+/// Queue the delivery of logged changes, unless it is queued already.
+pub(crate) fn schedule(host: &Rc<DomHost>, ctx: &mut Context) {
+    if host.mutation_job_pending.get()
+        || !host.doc.try_borrow().is_ok_and(|doc| doc.has_mutations())
+    {
+        return;
+    }
+    host.mutation_job_pending.set(true);
+    let host = host.clone();
+    ctx.enqueue_job(PromiseJob::with_realm(move |ctx| {
+        host.mutation_job_pending.set(false);
+        let callback = host.mutation_callback.borrow().clone();
+        if let Some(callback) = callback.as_ref().and_then(JsValue::as_callable) {
+            if !host.retired.get() {
+                if let Err(error) = callback.call(&JsValue::undefined(), &[], ctx) {
+                    crate::report_error(&host, ctx, &error);
+                }
+            }
+        }
+        Ok(JsValue::undefined())
+    }, ctx.realm().clone()).into());
+}

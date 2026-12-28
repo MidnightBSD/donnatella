@@ -868,7 +868,7 @@ impl ChildPaint {
 
     pub(crate) fn layout(&self, doc: &Document, metrics: &PangoMetrics) -> BoxTree {
         let [width, height] = self.viewport.map(f64::from);
-        let styles = donnatella_layout::style_page(doc, &self.css, Some(width), Some(height));
+        let styles = donnatella_layout::style_page_for_layout(doc, &self.css, width, Some(height), metrics);
         let markers = self.markers.iter().map(|(&id, image)| (id, image.intrinsic_size())).collect();
         let mut tree = styles.build_box_tree(doc, donnatella_layout::box_tree::ImageSizes {
             replaced: &self.natural,

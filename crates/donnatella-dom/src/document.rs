@@ -73,6 +73,7 @@ pub struct Document {
     commandfor_revisions: BTreeMap<NodeId, u64>,
     pub(crate) text_track_nodes: BTreeSet<NodeId>,
     pub(crate) text_track_changes: Option<Vec<(NodeId, NodeId, bool)>>,
+    pub(crate) mutations: Option<Vec<crate::Mutation>>,
     pub(crate) text_track_modes: BTreeMap<NodeId, crate::TextTrackMode>,
     /// HTML template elements keep their contents in detached fragments.
     template_contents: BTreeMap<NodeId, NodeId>,
@@ -160,6 +161,7 @@ impl Document {
             commandfor_revisions: BTreeMap::new(),
             text_track_nodes: BTreeSet::new(),
             text_track_changes: None,
+            mutations: None,
             text_track_modes: BTreeMap::new(),
             template_contents: BTreeMap::new(),
             pending_slot_changes: Vec::new(),
@@ -655,6 +657,7 @@ impl Document {
             self.record_text_track_change(p, child, false);
             let slots = self.snapshot_slot_tree_change(child, [p]);
             self.reset_split_parser_form_owners(child);
+            self.log_child(p, child, false);
             if let Some(pos) = self.arena[p as usize].children.iter().rposition(|&c| c == child) {
                 self.arena[p as usize].children.remove(pos);
                 self.textarea_children_changed(p);
@@ -696,6 +699,7 @@ impl Document {
                     let option = self.create_element("option", Namespace::Html);
                     self.arena[option as usize].parent = Some(select);
                     self.arena[select as usize].children.push(option);
+                    self.log_child(select, option, true);
                 }
             }
             std::cmp::Ordering::Less => {
@@ -809,6 +813,7 @@ impl Document {
         } else {
             children.push(child);
         }
+        self.log_child(parent, child, true);
     }
 
     /// Reparent an existing node within one tree without running removal or insertion steps.
@@ -849,6 +854,7 @@ impl Document {
         let selectedcontent = self.selectedcontent_move_owners(child);
         let slots = self.snapshot_slot_tree_change(child, [old_parent, parent]);
         self.reset_split_parser_form_owners(child);
+        self.log_child(old_parent, child, false);
         let siblings = &mut self.arena[old_parent as usize].children;
         let index = siblings.iter().position(|&node| node == child).expect("the old parent owns the node");
         siblings.remove(index);
@@ -1326,6 +1332,9 @@ impl Document {
     pub fn set_attribute(&mut self, id: NodeId, name: &str, value: &str) -> bool {
         let name_lc = name.to_ascii_lowercase();
         let slots = self.snapshot_slot_attribute_change(id, &name_lc);
+        if self.is_element(id) {
+            self.log_attribute(id, &name_lc, None);
+        }
         let NodeKind::Element { attributes, .. } = &mut self.arena[id as usize].kind else {
             return false;
         };
@@ -1354,6 +1363,9 @@ impl Document {
     pub fn set_attribute_ns(&mut self, id: NodeId, attribute: Attribute) {
         let name = attribute.name.clone();
         let slots = attribute.namespace.is_none().then(|| self.snapshot_slot_attribute_change(id, &name));
+        if self.is_element(id) {
+            self.log_attribute(id, &name, attribute.namespace.clone());
+        }
         let NodeKind::Element { attributes, .. } = &mut self.arena[id as usize].kind else {
             return;
         };
@@ -1473,6 +1485,9 @@ impl Document {
     pub fn remove_attribute(&mut self, id: NodeId, name: &str) -> bool {
         let name_lc = name.to_ascii_lowercase();
         let slots = self.snapshot_slot_attribute_change(id, &name_lc);
+        if self.has_attribute(id, name) {
+            self.log_attribute(id, &name_lc, None);
+        }
         if let NodeKind::Element { attributes, .. } = &mut self.arena[id as usize].kind {
             if let Some(pos) = attributes.iter().position(|a| attribute_matches_qualified_name(a, name, &name_lc)) {
                 let removed = attributes.remove(pos);
@@ -1611,7 +1626,8 @@ impl Document {
     pub fn set_text_content(&mut self, id: NodeId, text: &str) {
         match &mut self.arena[id as usize].kind {
             NodeKind::Text { data } | NodeKind::Cdata { data } | NodeKind::Comment { data } | NodeKind::ProcessingInstruction { data, .. } => {
-                *data = text.to_owned();
+                let old = std::mem::replace(data, text.to_owned());
+                self.log_mutation(id, |_| crate::MutationKind::CharacterData { old });
                 if let Some(parent) = self.parent(id) {
                     self.stylesheet_text_changed(parent, id);
                 }

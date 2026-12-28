@@ -83,6 +83,10 @@ pub enum Length {
     Percent(f64),
     /// `auto` / `0` without unit
     Auto,
+    /// A `calc()` with more than one unit.
+    Linear(crate::math::Linear),
+    /// A `min()`, `max()` or `clamp()` that depends on layout.
+    Math(&'static crate::math::Math),
 }
 
 pub fn parse_gap_component(tokens: &[Token]) -> Option<Length> {
@@ -110,6 +114,18 @@ impl Length {
             Length::Mm(v) => v * 96.0 / 25.4,
             Length::Percent(v) => percent_base.unwrap_or(0.0) * v / 100.0,
             Length::Auto => 0.0,
+            Length::Linear(linear) => linear.to_px(em_base, rem_base, percent_base.unwrap_or(0.0)),
+            Length::Math(math) => math.to_px(em_base, rem_base, percent_base.unwrap_or(0.0)),
+        }
+    }
+
+    /// Whether the length depends on a percentage base.
+    pub fn has_percent(&self) -> bool {
+        match self {
+            Length::Percent(_) => true,
+            Length::Linear(linear) => linear.percent != 0.0,
+            Length::Math(math) => math.has_percent(),
+            _ => false,
         }
     }
 }
@@ -153,16 +169,7 @@ pub fn parse_length_raw(tokens: &[Token]) -> Option<Length> {
             _ => return None,
         }),
         [Token::Ident(id)] if id.eq_ignore_ascii_case("auto") => Some(Length::Auto),
-        [Token::Function(name), terms @ .., Token::Delim(')')] if name.eq_ignore_ascii_case("calc") => {
-            additive_length(terms, |token| {
-                let length = parse_length_raw(std::slice::from_ref(token))?;
-                match length {
-                    Length::Px(_) | Length::Pt(_) | Length::Pc(_) | Length::In(_)
-                    | Length::Cm(_) | Length::Mm(_) => Some(length.to_px(0.0, 0.0, None)),
-                    _ => None,
-                }
-            }).map(Length::Px)
-        }
+        [Token::Function(name), .., Token::Delim(')')] if crate::math::is_math_function(name) => crate::math::parse(tokens),
         _ => None,
     }
 }
@@ -276,12 +283,22 @@ fn parse_hex_color(h: &str) -> Option<Color> {
 
 /// Split a shorthand (margin/padding/border-width) into 1-4 raw token runs.
 pub fn split_shorthand(tokens: &[Token]) -> Vec<Vec<Token>> {
-    // split on whitespace runs
+    // Split on whitespace outside functions, and after a function that is
+    // directly followed by another value: `calc(1px + 2px)3px`.
     let mut parts: Vec<Vec<Token>> = Vec::new();
-    let mut cur = Vec::new();
+    let mut cur: Vec<Token> = Vec::new();
+    let mut depth = 0usize;
     for t in tokens {
+        if depth == 0 && matches!(cur.last(), Some(Token::Delim(')'))) && !matches!(t, Token::Delim(_) | Token::WhiteSpace) {
+            parts.push(std::mem::take(&mut cur));
+        }
         match t {
-            Token::WhiteSpace => {
+            Token::Function(_) | Token::Delim('(') => depth += 1,
+            Token::Delim(')') => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        match t {
+            Token::WhiteSpace if depth == 0 => {
                 if !cur.is_empty() {
                     parts.push(std::mem::take(&mut cur));
                 }
