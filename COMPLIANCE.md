@@ -31,7 +31,7 @@ or test-run logs; git history and commit messages hold those.
 - `document.title`, `HTMLTitleElement.text` and `HTMLMetaElement` reflection; standalone SVG titles.
 - `base` `href`/`target` drive `baseURI`, links, images and navigation.
 - `q`/`blockquote` `cite`, `ins`/`del` `cite`/`dateTime`, `time`, `data`; anchor/area URL properties and `relList`; `map.areas`; `div align`, `pre width`.
-- `DocumentFragment`, `importNode` (documents rejected). Open: Attr-node imports, scoped custom element registries, custom elements.
+- `DocumentFragment`, `importNode` (documents rejected). Open: Attr-node imports, scoped custom element registries.
 - URL parsing gaps (anchor/area setters): special vs non-special URLs, IPv4 normalization, IDNA, percent-encoding.
 - `createElementNS`, `adoptNode` and `importNode` keep wrapper identity (listeners are not copied). Open: separate template content documents, `Attr` node wrappers, cross-realm iframe adoption.
 
@@ -159,7 +159,6 @@ Gaps:
 
 - Shadow styling: no linked stylesheets or `@import` in shadow trees, `:host-context()` or `::part()`. Many `css-shadow` and `shadow-dom` reftests still fail.
 - No popover API or popover commands. Commands are inert in embedded documents with scripting disabled.
-- No `customElements`.
 - Native focus and wheel events lack typed `relatedTarget`; legacy UI event initializers are missing.
 - `XMLSerializer`: no Attr nodes or legacy namespace/prefix output; quoting of attribute values follows the draft rule, which some XHTML WPT cases reject.
 
@@ -291,7 +290,9 @@ The browser keeps each page's script engine and live document until navigation. 
 | `document` | Node members, `compareDocumentPosition`, `children`, `anchors`, `embeds`, body color and `dir` reflection, `lastModified`, `fonts` | `fonts` always reports loaded; `execCommand` and full screen refuse; no `elementFromPoint`, `createRange`, `createAttribute` or `evaluate` (XPath) |
 | Traversal and files | `TreeWalker`, `NodeIterator`, `NodeFilter`, `FileReader`, `DOMRect`, `DOMPoint` | |
 
-Not implemented: `customElements`, `Range`, text `Selection`, streams, `indexedDB`, `caches`, `cookieStore`, `crypto.subtle`, Media Source Extensions (so YouTube embeds do not play).
+`customElements` supports autonomous elements: `define`, `get`, `getName`, `upgrade`, `whenDefined`, the connected, disconnected and attribute-changed callbacks (run before the DOM call returns) and `:defined`. Missing: customized built-ins (`extends`/`is`), `adoptedCallback`, `attachInternals` and form association; elements in a detached tree (including `innerHTML` there) upgrade only when connected or passed to `upgrade`; closed shadow roots declared in markup are not reached.
+
+Not implemented: `Range`, text `Selection`, streams, `indexedDB`, `caches`, `cookieStore`, `crypto.subtle`, Media Source Extensions (so YouTube embeds do not play).
 
 Layout measurements (`offset*`, `client*`, `getBoundingClientRect`, `getClientRects`, scroll properties, `window.innerWidth`/`Height`) lay the page out on demand:
 

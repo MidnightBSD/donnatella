@@ -7,7 +7,7 @@ use boa_engine::job::PromiseJob;
 use boa_engine::object::builtins::JsArray;
 use boa_engine::object::{FunctionObjectBuilder, JsObject};
 use boa_engine::{js_string, Context, JsNativeError, JsResult, JsString, JsValue, NativeFunction};
-use donnatella_dom::{MutationKind, Namespace, NodeId};
+use donnatella_dom::{MutationKind, Namespace, NodeId, DOCUMENT_NODE};
 
 use crate::bindings::{element_obj, js_to_node_in, Cap};
 use crate::host::DomHost;
@@ -24,6 +24,33 @@ fn watch(_: &JsValue, args: &[JsValue], cap: &Cap, _: &mut Context) -> JsResult<
     Ok(JsValue::undefined())
 }
 
+/// `sync(callback)`: call back before a changing operation returns, which
+/// custom element reactions need.
+fn sync(_: &JsValue, args: &[JsValue], cap: &Cap, _: &mut Context) -> JsResult<JsValue> {
+    *cap.host.reaction_callback.borrow_mut() = args.first().filter(|f| f.as_callable().is_some()).cloned();
+    Ok(JsValue::undefined())
+}
+
+/// `defined(element)`: the element was upgraded, so `:defined` matches it.
+fn defined(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult<JsValue> {
+    if let Some(node) = args.first().and_then(|value| js_to_node_in(value, &cap.host, ctx)) {
+        cap.host.doc.borrow_mut().set_custom_element_defined(node);
+        cap.host.mark_dirty();
+    }
+    Ok(JsValue::undefined())
+}
+
+pub(crate) fn react(host: &Rc<DomHost>, ctx: &mut Context) {
+    let callback = host.reaction_callback.borrow().clone();
+    let Some(callback) = callback.as_ref().and_then(JsValue::as_callable) else { return };
+    if !host.doc.try_borrow_mut().is_ok_and(|doc| doc.has_mutations()) {
+        return;
+    }
+    if let Err(error) = callback.call(&JsValue::undefined(), &[], ctx) {
+        crate::report_error(host, ctx, &error);
+    }
+}
+
 /// `take(nodes)`: the changes since the last call, as `[record, inside]`. The
 /// second item lists which of the given nodes contained the change when it
 /// was made, as indexes; negative ones (`-1 - index`) are the target itself.
@@ -36,9 +63,14 @@ fn take(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult
     if let Some(nodes) = args.first().and_then(JsValue::as_object) {
         for index in 0..nodes.get(js_string!("length"), ctx)?.to_length(ctx)? {
             let node = nodes.get(index, ctx)?;
-            observed.push(js_to_node_in(&node, host, ctx));
+            // the document has its own object, not an element wrapper
+            let is_document = node.as_object().is_some_and(|object| {
+                host.document_obj.borrow().as_ref().is_some_and(|document| JsObject::equals(document, &object))
+            });
+            observed.push(if is_document { Some(DOCUMENT_NODE) } else { js_to_node_in(&node, host, ctx) });
         }
     }
+    let all = args.get(1).is_some_and(JsValue::to_boolean);
     let records = JsArray::new(ctx)?;
     for change in changes {
         // A node adopted by another document no longer has an object here.
@@ -54,7 +86,7 @@ fn take(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult
                 change.ancestors.contains(&node).then(|| JsValue::from(index as i32))
             }
         }).collect();
-        if inside.is_empty() {
+        if inside.is_empty() && !all {
             continue;
         }
         let record = JsObject::with_object_proto(ctx.intrinsics());
@@ -62,7 +94,11 @@ fn take(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult
             record.create_data_property_or_throw(js_string!(name), value, ctx)
         };
         let text = |value: Option<String>| value.map_or_else(JsValue::null, |value| JsString::from(value.as_str()).into());
-        let target = element_obj(host, change.target, ctx)?;
+        let document = host.document_obj.borrow().clone();
+        let target = match document.filter(|_| change.target == DOCUMENT_NODE) {
+            Some(document) => document,
+            None => element_obj(host, change.target, ctx)?,
+        };
         set("target", target.into(), ctx)?;
         let (mut added, mut removed) = (Vec::new(), Vec::new());
         let (mut siblings, mut attribute, mut old) = ([None; 2], [None, None], None);
@@ -96,6 +132,12 @@ fn take(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult
             }
         };
         set("type", js_string!(kind).into(), ctx)?;
+        if all {
+            // whether the change was in the document when it was made, which
+            // later moves in the same operation do not alter
+            let root = change.ancestors.last().copied().unwrap_or(change.target);
+            set("connected", host.doc.borrow().is_connected(root).into(), ctx)?;
+        }
         for (name, nodes) in [("addedNodes", added), ("removedNodes", removed)] {
             let nodes = JsArray::from_iter(nodes, ctx);
             set(name, nodes.into(), ctx)?;
@@ -121,7 +163,7 @@ fn take(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult
 pub(crate) fn source(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult<JsObject> {
     let object = JsObject::with_null_proto();
     let cap = Cap { host: host.clone() };
-    for (name, method) in [("watch", watch as fn(&JsValue, &[JsValue], &Cap, &mut Context) -> JsResult<JsValue>), ("take", take)] {
+    for (name, method) in [("watch", watch as fn(&JsValue, &[JsValue], &Cap, &mut Context) -> JsResult<JsValue>), ("take", take), ("sync", sync), ("defined", defined)] {
         let native = NativeFunction::from_copy_closure_with_captures(method, cap.clone());
         let function = FunctionObjectBuilder::new(ctx.realm(), native).name(js_string!(name)).build();
         object.create_data_property_or_throw(js_string!(name), function, ctx)?;

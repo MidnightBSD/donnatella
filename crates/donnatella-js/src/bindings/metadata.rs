@@ -329,7 +329,9 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
         let cap = super::element_cap(this, ctx)
             .filter(|cap| cap.host.doc.borrow().is_element(cap.node))
             .ok_or_else(|| JsNativeError::typ().with_message("Invalid Element receiver"))?;
-        super::el_remove(this, args, &cap, ctx)
+        let result = super::el_remove(this, args, &cap, ctx);
+        super::finish_dom_operation(&cap.host, ctx);
+        result
     })).name(js_string!("remove")).build();
     element_proto.define_property_or_throw(js_string!("remove"),
         PropertyDescriptor::builder().value(remove).writable(true).enumerable(true).configurable(true).build(), ctx)?;
@@ -1000,7 +1002,7 @@ pub(super) fn bound_method(interface: Interface, method: super::ElementGetter) -
         let (host, node) = receiver(this, interface, ctx)?;
         let cap = ElCap::new(host, node);
         let result = method(this, args, &cap, ctx);
-        super::schedule_dom_updates(&cap.current().host, ctx);
+        super::finish_dom_operation(&cap.current().host, ctx);
         result
     })
 }

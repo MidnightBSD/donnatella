@@ -240,7 +240,7 @@ fn set_html_unsafe(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRes
     }
     let cap = cap.current();
     super::replace_inner_html(&cap, &html, true);
-    super::schedule_dom_updates(&cap.host, ctx);
+    super::finish_dom_operation(&cap.host, ctx);
     Ok(JsValue::undefined())
 }
 

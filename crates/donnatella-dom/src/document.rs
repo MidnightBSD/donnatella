@@ -63,6 +63,7 @@ pub struct Document {
     legacy_isindex_inputs: std::collections::BTreeSet<NodeId>,
     legacy_xhtml_transitional: bool,
     activated_object_declarations: BTreeSet<NodeId>,
+    defined_custom_elements: BTreeSet<NodeId>,
     embedded_resource_revisions: BTreeMap<NodeId, u64>,
     stylesheet_revisions: BTreeMap<NodeId, u64>,
     stylesheet_rule_overrides: BTreeMap<NodeId, String>,
@@ -140,6 +141,17 @@ impl Default for Document {
 }
 
 impl Document {
+    /// Record that a custom element was upgraded by its definition.
+    pub fn set_custom_element_defined(&mut self, node: NodeId) {
+        self.defined_custom_elements.insert(node);
+    }
+
+    /// What `:defined` matches: built-in elements, and upgraded custom ones.
+    pub fn is_defined_element(&self, node: NodeId) -> bool {
+        let custom = self.element_name(node).is_some_and(|name| name.contains('-'));
+        !custom || self.defined_custom_elements.contains(&node)
+    }
+
     /// Create a document with a single document node at index 0.
     pub fn new() -> Self {
         Document {
@@ -151,6 +163,7 @@ impl Document {
             legacy_isindex_inputs: std::collections::BTreeSet::new(),
             legacy_xhtml_transitional: false,
             activated_object_declarations: BTreeSet::new(),
+            defined_custom_elements: BTreeSet::new(),
             embedded_resource_revisions: BTreeMap::new(),
             stylesheet_revisions: BTreeMap::new(),
             stylesheet_rule_overrides: BTreeMap::new(),

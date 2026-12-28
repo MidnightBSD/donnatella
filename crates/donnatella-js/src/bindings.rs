@@ -133,7 +133,7 @@ pub(crate) fn element_native(method: ElementGetter, cap: &ElCap) -> NativeFuncti
         move |this, args, cap: &ElementCapture, ctx| {
             let cap = cap.resolved();
             let result = method(this, args, &cap, ctx);
-            schedule_dom_updates(&cap.current().host, ctx);
+            finish_dom_operation(&cap.current().host, ctx);
             result
         },
         cap.capture(),
@@ -147,13 +147,24 @@ fn node_native(method: ElementGetter, cap: &ElCap) -> NativeFunction {
         move |this, args, cap: &ElementCapture, ctx| {
             let cap = element_cap(this, ctx).unwrap_or_else(|| cap.resolved());
             let result = method(this, args, &cap, ctx);
-            schedule_dom_updates(&cap.current().host, ctx);
+            finish_dom_operation(&cap.current().host, ctx);
             result
         },
         cap.capture(),
     )
 }
 
+/// The end of a method a script called: queue the follow-up work and run
+/// custom element reactions. Reactions are page script, so they must never run
+/// while an operation still holds nodes it has checked but not yet used.
+pub(crate) fn finish_dom_operation(host: &Rc<DomHost>, ctx: &mut Context) {
+    schedule_dom_updates(host, ctx);
+    if !host.retired.get() {
+        crate::mutation::react(host, ctx);
+    }
+}
+
+/// Queue the work that follows a change. Runs no page script.
 pub(crate) fn schedule_dom_updates(host: &Rc<DomHost>, ctx: &mut Context) {
     if host.retired.get() {
         return;
@@ -189,7 +200,7 @@ fn install_form_prototype(prototype: &JsObject, ctx: &mut Context) -> JsResult2<
         let (host, node) = metadata::receiver(this, metadata::Interface::Form, ctx)?;
         let cap = ElCap::new(host, node);
         let result = method(this, args, &cap, ctx);
-        schedule_dom_updates(&cap.host, ctx);
+        finish_dom_operation(&cap.host, ctx);
         result
     });
     for (name, method) in [
@@ -382,7 +393,7 @@ fn move_before(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2
     match result {
         Ok(()) => {
             parent.host.mark_dirty();
-            schedule_dom_updates(&parent.host, ctx);
+            finish_dom_operation(&parent.host, ctx);
             Ok(JsValue::undefined())
         }
         Err(donnatella_dom::MoveError::HierarchyRequest) => Err(crate::dom_exception::new_error(
@@ -395,6 +406,15 @@ fn move_before(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2
 }
 
 fn append_nodes(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    let result = append_all(this, args, ctx);
+    // the receiver may have been adopted elsewhere while arguments converted
+    if let Some(parent) = node_location(this, ctx) {
+        finish_dom_operation(&parent.host, ctx);
+    }
+    result
+}
+
+fn append_all(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
     let receiver = |ctx: &mut Context| {
         node_location(this, ctx)
             .filter(|parent| parent.node == DOCUMENT_NODE || parent.host.doc.borrow().is_element(parent.node))
@@ -2703,7 +2723,7 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
                 nf(NativeFunction::from_copy_closure_with_captures(
                     move |this, args, cap: &Cap, ctx| {
                         let result = f(this, args, cap, ctx);
-                        schedule_dom_updates(&cap.host, ctx);
+                        finish_dom_operation(&cap.host, ctx);
                         result
                     },
                     cap.clone(),

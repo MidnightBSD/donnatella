@@ -79,6 +79,7 @@ pub enum PseudoClass {
     Empty,
     Dir(donnatella_dom::Directionality),
     Root,
+    Defined,
     Modal,
     Open,
     Not(Vec<Selector>),
@@ -567,6 +568,7 @@ fn parse_pseudo_class(p: &mut SelParser) -> Result<PseudoClass, SelectorError> {
         "only-of-type" => PseudoClass::OnlyOfType,
         "empty" => PseudoClass::Empty,
         "root" => PseudoClass::Root,
+        "defined" => PseudoClass::Defined,
         "host" => PseudoClass::Host(None),
         "modal" => PseudoClass::Modal,
         "open" => PseudoClass::Open,
@@ -985,6 +987,7 @@ fn match_pseudo(doc: &Document, el: NodeId, pc: &PseudoClass, state: &PseudoStat
         }
         PseudoClass::Dir(direction) => doc.directionality(el) == *direction,
         PseudoClass::Root => doc.parent(el) == Some(donnatella_dom::DOCUMENT_NODE),
+        PseudoClass::Defined => doc.is_defined_element(el),
         PseudoClass::Host(argument) => scope.is_some_and(|scope| scope.host == el)
             && argument.as_ref().is_none_or(|argument| match_compound(doc, el, argument, state, None)),
         PseudoClass::Modal => doc.is_modal_dialog(el),

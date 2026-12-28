@@ -371,7 +371,9 @@
   const collect = () => {
     const wanted = [];
     for (const observer of observers) observer._list(wanted);
-    for (const [record, inside] of mutations.take(wanted.map(([node]) => node))) {
+    const reactions = mutations.reactions;
+    for (const [record, inside] of mutations.take(wanted.map(([node]) => node), !!reactions)) {
+      if (reactions) reactions(record);
       const offers = new Map();
       for (const index of inside) {
         const [, options, observer] = wanted[index < 0 ? -1 - index : index];
@@ -384,6 +386,7 @@
   };
   const notify = () => {
     collect();
+    if (mutations.react) mutations.react();
     for (const observer of [...observers]) observer._deliver();
   };
   class MutationObserver {
@@ -416,7 +419,7 @@
       this.#targets.clear();
       this.#records = [];
       observers.delete(this);
-      if (!observers.size) mutations.watch(null);
+      if (!observers.size && !mutations.reactions) mutations.watch(null);
     }
     takeRecords() {
       collect();
@@ -444,6 +447,9 @@
     }
   }
   define(global, 'MutationObserver', MutationObserver);
+  // for custom_elements.js, which reads the same log of changes
+  mutations.collect = collect;
+  mutations.start = () => mutations.watch(notify);
 
   // ---- animations ----
   // Nothing is drawn while an animation runs. It takes its real time, then

@@ -259,6 +259,7 @@ pub struct DomHost {
     pub(crate) resize_observers: GcRefCell<Vec<ResizeObserverEntry>>,
     /// Called about logged DOM changes while a MutationObserver is active.
     pub(crate) mutation_callback: GcRefCell<Option<JsValue>>,
+    pub(crate) reaction_callback: GcRefCell<Option<JsValue>>,
     #[unsafe_ignore_trace]
     pub(crate) mutation_job_pending: Cell<bool>,
 }
@@ -437,6 +438,7 @@ impl DomHost {
             intersection_observers: GcRefCell::new(Vec::new()),
             resize_observers: GcRefCell::new(Vec::new()),
             mutation_callback: GcRefCell::new(None),
+            reaction_callback: GcRefCell::new(None),
             mutation_job_pending: Cell::new(false),
         })
     }
