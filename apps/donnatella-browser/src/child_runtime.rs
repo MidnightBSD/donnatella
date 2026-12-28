@@ -771,6 +771,34 @@ impl ChildDocuments {
             .collect()
     }
 
+    pub(crate) fn activate_static_declaration(
+        &mut self, node: NodeId, token: &Arc<()>, fragment: &crate::frames::NestedFragment,
+        agent: Option<&mut JsEngine>,
+    ) -> bool {
+        let Some(route) = fragment.declaration_route.as_deref() else { return false };
+        let Some(&iframe) = fragment.path.first() else { return false };
+        let Some(first_source) = fragment.sources.first() else { return false };
+        let Some(child) = self.slots.get_mut(&node)
+            .filter(|child| Arc::ptr_eq(&child.token, token)) else { return false };
+        let current = |document: &Document| {
+            document.is_live_node(iframe) && document.is_connected(iframe)
+                && document.is_html_element(iframe, "iframe")
+                && document.dialog_allows_interaction(iframe)
+                && crate::form_state::disclosure_visible(document, iframe)
+                && embedded::NestedSource::for_element(document, iframe, &embedded::document_base_url(document))
+                    .same_attributes(first_source)
+        };
+        let current = match &mut child.document {
+            ChildDocument::Static(document) => current(document),
+            ChildDocument::Scripted(runtime) => runtime.with_engine(agent, |engine| {
+                current(&engine.host.doc.borrow())
+            }),
+        };
+        current && child.nested_iframes.activate_declaration(
+            &fragment.path, route, &fragment.sources, &fragment.url,
+        )
+    }
+
     pub(crate) fn commit_fragment(
         &mut self,
         node: NodeId,
@@ -1429,6 +1457,81 @@ mod tests {
         let after = render(&mut children);
         assert!(after.document.get_element_by_id("target").is_none());
         assert_eq!(fetches.get(), 0);
+    }
+
+    #[test]
+    fn static_iframe_fragment_activates_legacy_declarations_and_retains_them() {
+        let outer = "https://example.test/outer";
+        let preview = "https://example.test/preview";
+        let markup = r##"<body>
+            <a href="#first">First</a><a href="#second">Second</a>
+            <object id="first" declare="declare" data="/first"><p>Fallback</p></object>
+            <object id="second" declare="declare" data="/second"><p>Fallback</p></object>
+            <object id="unused" declare="declare" data="/unused"><p>Fallback</p></object>
+            </body>"##;
+        for xhtml in [false, true] {
+            let requests = std::cell::RefCell::new(Vec::new());
+            let docs = if xhtml {
+                format!(r#"<html xmlns="http://www.w3.org/1999/xhtml">{markup}</html>"#)
+            } else {
+                format!(r#"<!doctype html public "-//W3C//DTD HTML 4.01 Transitional//EN">{markup}"#)
+            };
+            let fetch = |url: &str| {
+                requests.borrow_mut().push(url.to_owned());
+                let (content_type, text) = match url {
+                    url if url == outer => ("text/html", r#"<iframe id=preview src=/wrapper></iframe>"#),
+                    "https://example.test/wrapper" => ("text/html", "<iframe id=inner src=/preview></iframe>"),
+                    url if url == preview => (if xhtml { "application/xhtml+xml" } else { "text/html" }, docs.as_str()),
+                    "https://example.test/first" => ("text/html", "<p id=resolved>First loaded</p>"),
+                    "https://example.test/second" => ("text/html", "<p id=resolved>Second loaded</p>"),
+                    _ => panic!("unexpected request {url}"),
+                };
+                Some(EmbeddedResponse {
+                    url: url.to_owned(), content_type: content_type.into(),
+                    body: text.as_bytes().to_vec(), refresh_header: None, default_style: None,
+                })
+            };
+            let render = |children: &mut ChildDocuments| {
+                children.render(1, 0, Source::Url(outer), outer, None,
+                    ScriptSettings::for_frame(true, None), [320, 200], (None, None), &fetch, &|_| None,
+                ).unwrap()
+            };
+            let mut children = ChildDocuments::default();
+            let first = render(&mut children);
+            let wrapper_id = first.document.get_element_by_id("preview").unwrap();
+            let inner_id = first.nested[&wrapper_id].document.get_element_by_id("inner").unwrap();
+            let path = vec![wrapper_id, inner_id];
+            let make_fragment = |snapshot: &EmbeddedDocument, name: &str| {
+                let url = format!("{preview}#{name}");
+                let declaration_route = EmbeddedDocument::nested_declaration_route(&snapshot.nested, &path, &url);
+                let sources = EmbeddedDocument::nested_source_chain_from(&snapshot.document, &snapshot.nested, &path).unwrap();
+                crate::frames::NestedFragment { path: path.clone(), url, sources, declaration_route }
+            };
+            let reference = make_fragment(&first, "first");
+            assert!(reference.declaration_route.is_some());
+            assert!(!children.activate_static_declaration(1, &Arc::new(()), &reference, None));
+            let mut stale = reference.clone();
+            stale.declaration_route.as_mut().unwrap()[1] += 1;
+            assert!(!children.activate_static_declaration(1, &first.document_token, &stale, None));
+            assert!(first.nested[&wrapper_id].nested[&inner_id].nested.is_empty());
+            assert!(children.activate_static_declaration(1, &first.document_token, &reference, None));
+            let second = render(&mut children);
+            let leaf = &second.nested[&wrapper_id].nested[&inner_id];
+            let first_object = leaf.document.get_element_by_id("first").unwrap();
+            assert_eq!(leaf.url, format!("{preview}#first"));
+            assert!(leaf.nested[&first_object].document.get_element_by_id("resolved").is_some());
+            let reference = make_fragment(&second, "second");
+            assert!(children.activate_static_declaration(1, &second.document_token, &reference, None));
+            let third = render(&mut children);
+            let leaf = &third.nested[&wrapper_id].nested[&inner_id];
+            let second_object = leaf.document.get_element_by_id("second").unwrap();
+            assert_eq!(leaf.url, format!("{preview}#second"));
+            assert_eq!(leaf.nested.len(), 2);
+            assert!(leaf.nested[&first_object].document.get_element_by_id("resolved").is_some());
+            assert!(leaf.nested[&second_object].document.get_element_by_id("resolved").is_some());
+            assert_eq!(requests.borrow().iter().filter(|url| url.ends_with("/first")).count(), 1);
+            assert_eq!(requests.borrow().iter().filter(|url| url.ends_with("/second")).count(), 1);
+        }
     }
 
     #[test]

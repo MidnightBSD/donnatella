@@ -547,6 +547,7 @@ pub(crate) struct NestedFragment {
     pub(crate) path: Vec<NodeId>,
     pub(crate) url: String,
     pub(crate) sources: Vec<crate::embedded::NestedSource>,
+    pub(crate) declaration_route: Option<Vec<u64>>,
 }
 
 /// Visible fragments of a sequentially focusable child element.
@@ -1168,7 +1169,28 @@ impl FrameState {
         if self.presented != self.generation { return None; }
         let frame = self.child(hit)?;
         let (path, url, sources) = frame.nested_fragment_at(x, y)?;
-        Some((NestedFragment { path, url, sources }, frame.document_token.clone()))
+        let declaration_route = crate::embedded::EmbeddedDocument::nested_declaration_route(&frame.nested, &path, &url);
+        Some((NestedFragment { path, url, sources, declaration_route }, frame.document_token.clone()))
+    }
+
+    pub(crate) fn prepare_static_declaration(
+        &mut self, node: NodeId, token: &Arc<()>, fragment: &NestedFragment,
+    ) -> bool {
+        if !self.child_document_is_current(node, token) {
+            return false;
+        }
+        self.child_mut(node).is_some_and(|frame| {
+            let route = crate::embedded::EmbeddedDocument::nested_declaration_route(
+                &frame.nested, &fragment.path, &fragment.url,
+            );
+            if route.is_none() || route != fragment.declaration_route {
+                return false;
+            }
+            // The worker supplies the new fragment on the next render.
+            // Do not replay the previous UI scroll over that render.
+            frame.nested_fragments.remove(&fragment.path);
+            true
+        })
     }
 
     pub(crate) fn activate_nested_fragment(

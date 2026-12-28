@@ -15,9 +15,15 @@ pub(crate) fn same_document(current: &str, destination: &str) -> bool {
     without_fragment(current).is_some_and(|url| without_fragment(destination) == Some(url))
 }
 
-pub(crate) fn activate_declared_object(doc: &mut Document, url: &str) -> Option<NodeId> {
+pub(crate) fn declared_object(doc: &Document, url: &str) -> Option<NodeId> {
     let (_, fragment) = url.split_once('#')?;
     let IndicatedPart::Element(node) = doc.indicated_part(fragment)? else { return None };
+    (doc.is_legacy_object_declaration(node) && doc.is_connected(node)
+        && doc.content_attribute(node, "id").is_some_and(|id| !id.is_empty())).then_some(node)
+}
+
+pub(crate) fn activate_declared_object(doc: &mut Document, url: &str) -> Option<NodeId> {
+    let node = declared_object(doc, url)?;
     doc.activate_object_declaration(node).then_some(node)
 }
 

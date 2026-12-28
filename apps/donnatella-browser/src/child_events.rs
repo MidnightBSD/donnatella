@@ -882,6 +882,7 @@ mod tests {
         let fragment = frames::NestedFragment {
             path: vec![iframe],
             url: "https://example.test/child#target".into(),
+            declaration_route: None,
             sources: vec![crate::embedded::NestedSource {
                 src: None,
                 srcdoc: Some("<a href='#target'>jump</a>".into()),

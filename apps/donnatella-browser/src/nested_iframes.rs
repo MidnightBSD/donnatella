@@ -27,6 +27,12 @@ struct Navigation {
     requested: Request,
     current: Option<Request>,
     reported: Option<u64>,
+    declarations: Option<Declarations>,
+}
+
+pub(crate) struct Declarations {
+    pub(crate) active: HashSet<String>,
+    pub(crate) latest: String,
 }
 
 pub(crate) struct Selection {
@@ -62,6 +68,7 @@ impl NestedIframes {
                 },
                 current: None,
                 reported: None,
+                declarations: None,
             }
         });
         // Changing the base does not retarget a navigation that was already
@@ -84,11 +91,57 @@ impl NestedIframes {
                 deferred: Some(requested.id),
             };
         }
+        if !already_current {
+            navigation.declarations = None;
+        }
         navigation.current = Some(requested.clone());
         Selection {
             render: navigation.current.clone(),
             deferred: None,
         }
+    }
+
+    pub(crate) fn activate_declaration(
+        &mut self,
+        nodes: &[NodeId],
+        ids: &[u64],
+        sources: &[NestedSource],
+        url: &str,
+    ) -> bool {
+        if nodes.is_empty() || nodes.len() != ids.len() || nodes.len() != sources.len() {
+            return false;
+        }
+        let mut owner = None;
+        let mut selected = None;
+        for ((&node, &id), source) in nodes.iter().zip(ids).zip(sources) {
+            let slot = (owner, node);
+            let current = self.slots.get(&slot).and_then(|nav| nav.current.as_ref());
+            if !current.is_some_and(|request| request.id == id && &request.source == source) {
+                return false;
+            }
+            owner = Some(id);
+            selected = Some(slot);
+        }
+        let Some(navigation) = selected.and_then(|slot| self.slots.get_mut(&slot)) else {
+            return false;
+        };
+        let declarations = navigation.declarations.get_or_insert_with(|| Declarations {
+            active: HashSet::new(),
+            latest: String::new(),
+        });
+        declarations.active.insert(url.to_owned());
+        url.clone_into(&mut declarations.latest);
+        true
+    }
+
+    pub(crate) fn declarations(
+        &self,
+        owner: Option<u64>,
+        node: NodeId,
+        id: u64,
+    ) -> Option<&Declarations> {
+        let navigation = self.slots.get(&(owner, node))?;
+        (navigation.current.as_ref()?.id == id).then_some(navigation.declarations.as_ref()?)
     }
 
     pub(crate) fn complete(&mut self, owner: Option<u64>, node: NodeId, id: u64) {
@@ -143,12 +196,10 @@ mod tests {
         let valid = replaced.deferred.unwrap();
         assert_ne!(valid, old);
         frames.begin_paint(HashSet::from([valid]));
-        assert!(
-            frames
-                .select(Some(3), 2, source("new.html", "/second/"), true)
-                .render
-                .is_none()
-        );
+        assert!(frames
+            .select(Some(3), 2, source("new.html", "/second/"), true)
+            .render
+            .is_none());
         let opened = frames
             .select(Some(1), 2, source("new.html", "/changed/"), true)
             .render

@@ -2028,6 +2028,7 @@ enum PageCmd {
     SeekMediaControl(media::ControlSeek),
     FragmentUrl { url: String, activate_declaration: bool },
     ChildFragmentUrl(NodeId, Arc<()>, child_history::Commit),
+    StaticDeclaration(NodeId, Arc<()>, frames::NestedFragment),
     ViewportScroll([f64; 2], Option<u64>),
     ChildViewportScroll(frame_scroll::Offsets),
     /// Run the page's handlers, then let the UI do what was not canceled.
@@ -2393,6 +2394,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                             dirty = commit_child_fragment(tab_id, navigation, &mut engine, &frame_state, &mut children,
                                 focus(node), token, change);
                         }
+                        Ok(PageCmd::StaticDeclaration(node, token, fragment)) => {
+                            dirty = activate_static_declaration(&mut engine, &frame_state, &mut children, node, &token, &fragment);
+                        }
                         Ok(PageCmd::Activate(..) | PageCmd::PlaceCaret(..) | PageCmd::RequestDialogClose(..)) => {}
                         Ok(PageCmd::ViewportScroll(..)) => {}
                         Ok(PageCmd::ChildViewportScroll(offsets)) => children.sync_viewport_offsets(offsets, Some(&mut engine)),
@@ -2555,6 +2559,10 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         repaint |= commit_child_fragment(tab_id, navigation, &mut engine, &iframe_state,
                             &mut children, frames::Focus::Inline(node), token, change);
                         repaint |= engine.host.dirty.get();
+                        continue;
+                    }
+                    Ok(PageCmd::StaticDeclaration(node, token, fragment)) => {
+                        repaint |= activate_static_declaration(&mut engine, &iframe_state, &mut children, node, &token, &fragment);
                         continue;
                     }
                     Ok(PageCmd::Activate(forms, activation, input_time)) => {
@@ -3123,6 +3131,27 @@ fn dispatch_nested_interaction(
         inbox().lock().unwrap().push(InboxMsg::NestedPicker { tab_id, navigation, pointer, target, picker });
     }
     result.dirty
+}
+
+fn activate_static_declaration(
+    engine: &mut donnatella_js::JsEngine,
+    state: &Mutex<frames::FrameState>,
+    children: &mut child_runtime::ChildDocuments,
+    node: NodeId,
+    token: &Arc<()>,
+    fragment: &frames::NestedFragment,
+) -> bool {
+    {
+        let state = state.lock().unwrap();
+        let doc = engine.host.doc.borrow();
+        if !state.has_child_document(node, token)
+            || !state.inline_posts.target(node).is_some_and(|host| host.resolve(&doc) == Some(node))
+            || !doc.dialog_allows_interaction(node) || !disclosure_visible(&doc, node)
+        {
+            return false;
+        }
+    }
+    children.activate_static_declaration(node, token, fragment, Some(engine))
 }
 
 fn commit_child_fragment(
@@ -4839,6 +4868,13 @@ fn activate_nested_fragment_target(
     token: &Arc<()>,
     fragment: &frames::NestedFragment,
 ) -> bool {
+    if fragment.declaration_route.is_some() {
+        let page = page.borrow();
+        let mut state = page.child_frames(source).lock().unwrap();
+        let Some(live) = page.live.as_ref().filter(|live| live.navigation == page.navigation_seq) else { return false };
+        return state.prepare_static_declaration(source.node(), token, fragment)
+            && live.sender.send(PageCmd::StaticDeclaration(source.node(), token.clone(), fragment.clone())).is_ok();
+    }
     let surfaces = {
         let page = page.borrow();
         let mut state = page.child_frames(source).lock().unwrap();

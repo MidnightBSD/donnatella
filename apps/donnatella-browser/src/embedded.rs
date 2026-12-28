@@ -24,6 +24,7 @@ pub(crate) struct EmbeddedDocument {
     pub(crate) image: Image,
     pub(crate) nested: HashMap<NodeId, EmbeddedDocument>,
     embedding_source: Option<NestedSource>,
+    static_iframe_id: Option<u64>,
     owner_resource: Option<(EmbeddedKind, u64)>,
     offset: [f64; 2],
     pub(crate) paint: ChildPaint,
@@ -300,6 +301,22 @@ impl EmbeddedDocument {
         self.image = image;
         self.offset = offset;
         true
+    }
+
+    pub(crate) fn nested_declaration_route(
+        mut children: &HashMap<NodeId, EmbeddedDocument>, path: &[NodeId], url: &str,
+    ) -> Option<Vec<u64>> {
+        let mut route = Vec::with_capacity(path.len());
+        let mut leaf = None;
+        for node in path {
+            let child = children.get(node)?;
+            route.push(child.static_iframe_id?);
+            children = &child.nested;
+            leaf = Some(child);
+        }
+        let leaf = leaf?;
+        (crate::fragment::same_document(&leaf.url, url)
+            && crate::fragment::declared_object(&leaf.document, url).is_some()).then_some(route)
     }
 
     pub(crate) fn nested_source_chain_from(
@@ -848,6 +865,7 @@ fn paint_embedded_document_bounded(
         image,
         nested,
         embedding_source: None,
+        static_iframe_id: None,
         owner_resource: None,
         paint,
         offset,
@@ -893,7 +911,7 @@ fn load_nested_iframes(
         let Some(request) = selection.render else { continue };
         nested_paint.iframes.complete(owner, node, request.id);
         let source_identity = request.source;
-        let (child, child_source, child_security_url) = if let Some(markup) = source_identity.srcdoc.as_deref() {
+        let (mut child, child_source, child_security_url) = if let Some(markup) = source_identity.srcdoc.as_deref() {
             (parse_embedded_document(markup, parent.url.as_deref().unwrap_or("about:blank"), &source_identity.base_url, "text/html", false, (None, None)), Arc::<str>::from(markup), security_url.to_owned())
         } else {
             let Some(src) = source_identity.src.as_deref() else { continue };
@@ -918,6 +936,18 @@ fn load_nested_iframes(
             (document, Arc::<str>::from(decoded.text), response.url.clone())
         };
 
+        if let Some(declarations) = nested_paint.iframes.declarations(owner, node, request.id) {
+            let original_url = child.url.clone().unwrap_or_default();
+            for url in &declarations.active {
+                if crate::fragment::same_document(&original_url, url) {
+                    crate::fragment::activate_declared_object(&mut child, url);
+                }
+            }
+            if crate::fragment::same_document(&original_url, &declarations.latest) {
+                child.set_url(Some(declarations.latest.clone()));
+            }
+        }
+
         nested_paint.budget.remaining -= 1;
         nested_paint.budget.pixels -= pixels;
         let child_scroll_url = child.url.clone().unwrap_or_default();
@@ -928,6 +958,7 @@ fn load_nested_iframes(
         ) else { continue };
         let mut child = child;
         child.embedding_source = Some(source_identity);
+        child.static_iframe_id = Some(request.id);
         images.insert(node, child.image.clone());
         nested.insert(node, child);
     }
