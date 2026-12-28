@@ -39,6 +39,7 @@ pub use scroll::ViewportScroll;
 mod checkable_activation;
 mod events;
 mod focus;
+mod access_keys;
 mod select_picker;
 mod image_loading;
 mod hashchange;

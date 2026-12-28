@@ -3849,6 +3849,77 @@ fn closing_a_dialog_without_a_previous_focus_waits_for_rendering_fixup() {
 }
 
 #[test]
+fn access_keys_pick_and_toggle_options_and_mark_them_dirty() {
+    let mut engine = engine_with(r#"
+        <select id=single><option>A</option><option id=b accesskey="word B" selected>B</option></select>
+        <select id=multiple multiple><option id=c accesskey=c selected>C</option><option id=d accesskey=d>D</option>
+        <optgroup disabled><option accesskey=e>E</option></optgroup></select>
+    "#);
+    engine.eval(r#"
+        const byId = id => document.getElementById(id);
+        const events = [];
+        for (const kind of ["input", "change"]) {
+            document.addEventListener(kind, e => events.push(kind + ":" + e.target.id + ":" + e.isTrusted));
+        }
+        if (byId("b").accessKeyLabel !== "Alt+Shift+B") throw Error("Wrong access key label");
+    "#).unwrap();
+    let now = std::time::Instant::now();
+    assert!(engine.activate_access_key('b', now));
+    assert!(engine.activate_access_key('d', now));
+    assert!(engine.activate_access_key('c', now));
+    assert!(!engine.activate_access_key('e', now));
+    engine.eval(r#"
+        byId("b").removeAttribute("selected");
+        byId("c").removeAttribute("selected");
+        byId("c").setAttribute("selected", "");
+        byId("d").setAttribute("selected", "");
+        byId("d").removeAttribute("selected");
+        if (byId("single").value !== "B" || byId("multiple").value !== "D" ||
+            events.join(",") !== "input:multiple:true,change:multiple:true,input:multiple:true,change:multiple:true") {
+            throw Error("Incorrect option selection or event sequence");
+        }
+    "#).unwrap();
+}
+
+#[test]
+fn access_keys_use_trusted_activation_for_labels_forms_and_links() {
+    let mut engine = engine_with(r##"
+        <form id=form><label accesskey=n for=name>Name</label><input id=name value=old>
+        <input type=checkbox id=checked accesskey=c><input type=submit id=send accesskey=s></form>
+        <a id=link accesskey=g href="#next">Go</a>
+        <div inert><input type=checkbox id=inert accesskey=i></div>
+        <div hidden><input type=checkbox id=hidden accesskey=h></div>
+    "##);
+    let link = Rc::new(std::cell::Cell::new(None));
+    let result = link.clone();
+    engine.set_link_activation_handler(Rc::new(move |_, node, active, _| result.set(Some((node, active)))));
+    engine.eval(r#"
+        var activation = [];
+        for (const id of ["name", "checked", "send", "link"]) {
+            document.getElementById(id).addEventListener("click", e => activation.push(id + ":" + e.isTrusted));
+        }
+        document.getElementById("form").addEventListener("submit", e => {
+            activation.push(e.submitter.id + ":submit");
+            e.preventDefault();
+        });
+    "#).unwrap();
+    let now = std::time::Instant::now();
+    for key in ['n', 'c', 's', 'g'] {
+        assert!(engine.activate_access_key(key, now));
+    }
+    for key in ['i', 'h'] {
+        assert!(!engine.activate_access_key(key, now));
+    }
+    engine.eval(r#"
+        if (document.activeElement.id !== "name" || !document.getElementById("checked").checked ||
+            activation.join(",") !== "name:true,checked:true,send:true,send:submit,link:true") {
+            throw Error("Incorrect command activation");
+        }
+    "#).unwrap();
+    assert_eq!(link.get(), engine.host.doc.borrow().get_element_by_id("link").map(|node| (node, true)));
+}
+
+#[test]
 fn document_applets_is_an_empty_html_collection_per_document() {
     let mut engine = engine_with("<applet id=old></applet><object type=application/x-java-applet></object>");
     engine.eval(r#"

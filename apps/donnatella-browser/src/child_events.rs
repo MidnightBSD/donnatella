@@ -100,6 +100,7 @@ impl PickerControl {
 
 pub(crate) enum Action {
     Focus(Option<NodeId>),
+    AccessKey(char),
     PointerRelease,
     FocusReveal { node: NodeId, offsets: Vec<[f64; 2]> },
     Click {
@@ -215,6 +216,16 @@ impl State {
             }
             Action::Focus(node) => {
                 self.focus(engine, node);
+                Effect::None
+            }
+            Action::AccessKey(key) => {
+                let before = engine.focused_node();
+                engine.activate_access_key(key, input_time);
+                let focus = engine.focused_node();
+                if focus != before {
+                    self.focus(engine, focus);
+                    focus_update = Some(focus);
+                }
                 Effect::None
             }
             Action::Click {

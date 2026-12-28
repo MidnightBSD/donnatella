@@ -3,6 +3,31 @@
 use crate::{Document, NodeId, Namespace, DOCUMENT_NODE};
 
 impl Document {
+    /// Get the first usable key token in the element's preference order.
+    pub fn access_key(&self, node: NodeId) -> Option<char> {
+        self.is_live_node(node).then_some(())?;
+        if self.element_namespace(node) != Some(&Namespace::Html) {
+            return None;
+        }
+        self.content_attribute(node, "accesskey")?.split_ascii_whitespace().find_map(|token| {
+            let mut chars = token.chars();
+            let key = chars.next()?;
+            (!key.is_control() && chars.next().is_none()).then_some(key)
+        })
+    }
+
+    /// Find an enabled command in tree order for the current keyboard input.
+    pub fn access_key_target(&self, key: char) -> Option<NodeId> {
+        self.shadow_including_elements().into_iter().find(|&node| {
+            self.access_key(node).is_some_and(|assigned| assigned.to_lowercase().eq(key.to_lowercase()))
+                && self.focus_allowed(node)
+                && !self.is_input_type(node, "hidden")
+                && !self.form_control_disabled(node)
+                && (!self.is_html_element(node, "option")
+                    || !self.option_select(node).is_some_and(|select| self.form_control_disabled(select)))
+        })
+    }
+
     /// Retarget a node for an observer in a different DOM tree.
     pub fn retarget_node(&self, mut node: NodeId, against: Option<NodeId>) -> NodeId {
         loop {

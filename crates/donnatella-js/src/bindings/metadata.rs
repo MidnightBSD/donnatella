@@ -233,6 +233,17 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
         ctx,
     )?;
     let html_element_proto = JsObject::from_proto_and_data(element_proto.clone(), OrdinaryObject);
+    let access_key_label = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(
+        |this, _, ctx| {
+            let cap = super::element_cap(this, ctx).filter(|cap| {
+                cap.host.doc.borrow().element_namespace(cap.node) == Some(&donnatella_dom::Namespace::Html)
+            }).ok_or_else(|| JsNativeError::typ().with_message("Invalid HTMLElement receiver"))?;
+            let label = cap.host.doc.borrow().access_key(cap.node)
+                .map_or_else(String::new, |key| format!("Alt+Shift+{key}"));
+            Ok(boa_engine::JsString::from(label).into())
+        },
+    )).name(js_string!("get accessKeyLabel")).build();
+    super::define_accessor(&html_element_proto, "accessKeyLabel", access_key_label.into(), None, ctx)?;
     super::popover::install(&html_element_proto, ctx)?;
     let character_data = JsObject::from_proto_and_data(node_proto.clone(), OrdinaryObject);
     let text = JsObject::from_proto_and_data(character_data.clone(), OrdinaryObject);

@@ -231,6 +231,7 @@ enum InboxMsg {
         text_key: Option<bool>,
         submission: Option<(Option<NodeId>, ControlAction)>,
     },
+    AccessKeyFocus { tab_id: usize, navigation: u64, node: Option<NodeId> },
     ChildInteraction { tab_id: usize, navigation: u64, target: child_events::Target, result: child_events::Result, output: child_runtime::HistoryOutput },
     NestedFocus { tab_id: usize, navigation: u64, pointer: u64, target: child_events::NestedTarget, focus: Option<NodeId> },
     NestedPicker { tab_id: usize, navigation: u64, pointer: Option<u64>, target: child_events::NestedTarget, picker: child_events::NestedPicker },
@@ -464,9 +465,16 @@ fn build_ui(app: &Application) {
         let status = status.clone();
         let keys = gtk4::EventControllerKey::new();
         keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
-        keys.connect_key_pressed(move |_, key, _, mods| {
+        keys.connect_key_pressed(move |controller, key, _, mods| {
             let control = mods.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
             let shift = mods.contains(gtk4::gdk::ModifierType::SHIFT_MASK);
+            if let Some(tab) = current_tab(&tabs, &notebook).filter(|tab| tab.webview.has_focus()) {
+                if access_key_characters(controller, key, mods).into_iter().flatten()
+                    .any(|key| offer_access_key(&tab.page, key))
+                {
+                    return glib::Propagation::Stop;
+                }
+            }
             if mods.intersects(
                 gtk4::gdk::ModifierType::ALT_MASK
                     | gtk4::gdk::ModifierType::META_MASK,
@@ -1061,6 +1069,22 @@ fn build_ui(app: &Application) {
                             .cloned();
                         if let Some(tab) = tab {
                             repaint_page(&tab.page);
+                        }
+                    }
+                    InboxMsg::AccessKeyFocus { tab_id, navigation, node } => {
+                        let tab = tabs.borrow().iter()
+                            .find(|t| t.id == tab_id && t.page.borrow().navigation_seq == navigation)
+                            .cloned();
+                        if let Some(tab) = tab {
+                            with_document(&tab.page, |doc| {
+                                let mut page = tab.page.borrow_mut();
+                                if let Some(node) = node.filter(|&node| doc.focus_allowed(node)) {
+                                    page.forms.focus_control(doc, node);
+                                } else {
+                                    page.forms.focus = None;
+                                    page.forms.map_image = None;
+                                }
+                            });
                         }
                     }
                     InboxMsg::Activated { tab_id, navigation, activation, canceled, label_control, checkable_default, base_listbox, picker_focus, text_key, submission } => {
@@ -2335,6 +2359,7 @@ enum PageCmd {
     ChildViewportScroll(frame_scroll::Offsets),
     /// Run the page's handlers, then let the UI do what was not canceled.
     Activate(FormState, Activation, Instant),
+    AccessKey(FormState, char, Instant),
     SelectKey(NodeId, gtk4::gdk::Key, bool, bool, Instant),
     PlaceCaret(FormState, NodeId, u32),
     RequestDialogClose(NodeId, dialog_input::CloseRequest),
@@ -2781,7 +2806,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         Ok(PageCmd::StaticDeclaration(node, token, fragment)) => {
                             dirty = activate_static_declaration(&mut engine, &frame_state, &mut children, node, &token, &fragment);
                         }
-                        Ok(PageCmd::Activate(..) | PageCmd::SelectKey(..) | PageCmd::PlaceCaret(..) | PageCmd::RequestDialogClose(..) | PageCmd::DismissPopovers { .. } | PageCmd::ClosePopover(..)) => {}
+                        Ok(PageCmd::Activate(..) | PageCmd::AccessKey(..) | PageCmd::SelectKey(..) | PageCmd::PlaceCaret(..) | PageCmd::RequestDialogClose(..) | PageCmd::DismissPopovers { .. } | PageCmd::ClosePopover(..)) => {}
                         Ok(PageCmd::ViewportScroll(..)) => {}
                         Ok(PageCmd::ChildViewportScroll(offsets)) => children.sync_viewport_offsets(offsets, Some(&mut engine)),
                         #[cfg(feature = "media")]
@@ -2999,6 +3024,22 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     }
                     Ok(PageCmd::StaticDeclaration(node, token, fragment)) => {
                         repaint |= activate_static_declaration(&mut engine, &iframe_state, &mut children, node, &token, &fragment);
+                        continue;
+                    }
+                    Ok(PageCmd::AccessKey(forms, key, time)) => {
+                        live.apply(&mut engine, &forms);
+                        let previous_focus = engine.focused_node();
+                        engine.activate_access_key(key, time);
+                        let _ = engine.pump_timers();
+                        *dom_slot.lock().unwrap() = (shown, Some(engine.host.doc.borrow().clone()));
+                        let node = engine.focused_node();
+                        if node != previous_focus {
+                            inbox().lock().unwrap().push(InboxMsg::AccessKeyFocus { tab_id, navigation, node });
+                        }
+                        report(&mut engine, tab_id, navigation);
+                        report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
+                        repaint_interval = REPAINT_INTERVAL;
+                        repaint |= engine.take_dirty();
                         continue;
                     }
                     Ok(PageCmd::SelectKey(select, key, shift, control, time)) => {
@@ -4192,6 +4233,54 @@ fn offer_to_page(page: &Rc<RefCell<PageState>>, activation: Activation) -> bool 
         live.navigation == p.navigation_seq
             && live.sender.send(PageCmd::Activate(p.forms.clone(), activation, Instant::now())).is_ok()
     })
+}
+
+fn access_key_characters(controller: &gtk4::EventControllerKey, key: gtk4::gdk::Key,
+    mods: gtk4::gdk::ModifierType) -> [Option<char>; 2]
+{
+    use gtk4::gdk::{KeyEvent, ModifierType, prelude::DisplayExtManual};
+    let access = ModifierType::ALT_MASK | ModifierType::SHIFT_MASK;
+    let other = ModifierType::CONTROL_MASK | ModifierType::META_MASK
+        | ModifierType::SUPER_MASK | ModifierType::HYPER_MASK;
+    if !mods.contains(access) || mods.intersects(other) {
+        return [None, None];
+    }
+    // Shift is part of the shortcut. Also try the unshifted key so digits
+    // can be used on keyboards where Shift turns them into punctuation.
+    let unshifted = controller.current_event().and_then(|event| event.downcast::<KeyEvent>().ok())
+        .and_then(|event| event.display()?.translate_key(event.keycode(), mods - access, event.layout() as i32))
+        .and_then(|(key, _, _, _)| key.to_unicode());
+    [unshifted, key.to_unicode().filter(|&key| Some(key) != unshifted)]
+}
+
+fn offer_access_key(page: &Rc<RefCell<PageState>>, key: char) -> bool {
+    let nested = {
+        let page = page.borrow();
+        page.nested_focus.as_ref().map(|focus| (focus.target.clone(), page.pointer_sequence))
+    };
+    if let Some((target, pointer)) = nested {
+        let matches = {
+            let page = page.borrow();
+            let state = page.child_frames(target.outer.source).lock().unwrap();
+            state.child(target.outer.source.node()).filter(|frame| state.child_was_presented(frame)
+                && Arc::ptr_eq(&frame.document_token, &target.outer.token))
+                .and_then(|frame| frame.live_leaf_at(&target.path, None))
+                .is_some_and(|(leaf, _)| leaf.document.access_key_target(key).is_some())
+        };
+        return matches && send_nested_input(page, target, child_events::Action::AccessKey(key), Some(pointer));
+    }
+    if let Some(source) = focused_frame(page) {
+        return offer_child_interaction(page, source, |state, frame| {
+            (state.child_was_presented(frame) && frame.document.access_key_target(key).is_some())
+                .then_some(child_events::Action::AccessKey(key))
+        });
+    }
+    if !with_document(page, |doc| doc.access_key_target(key).is_some()).unwrap_or(false) {
+        return false;
+    }
+    let page = page.borrow();
+    page.live.as_ref().is_some_and(|live| live.navigation == page.navigation_seq
+        && live.sender.send(PageCmd::AccessKey(page.forms.clone(), key, Instant::now())).is_ok())
 }
 
 /// Whether [`apply_key`] may act on `key`.
