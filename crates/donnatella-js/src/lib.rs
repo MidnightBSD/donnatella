@@ -158,7 +158,7 @@ pub struct JsEngine {
     agent: Rc<document_realm::RealmAgent>,
     origin: Origin,
     lazy_images: Option<image_loading::LazyImages>,
-    auto_image_widths: std::collections::HashMap<NodeId, f64>,
+    auto_image_sizes: std::collections::HashMap<NodeId, donnatella_render::ImageSourceSize>,
     completed_stylesheets: std::collections::HashMap<NodeId, donnatella_render::AuthorSheet>,
 }
 
@@ -227,7 +227,7 @@ impl JsEngine {
             agent,
             origin,
             lazy_images: None,
-            auto_image_widths: Default::default(),
+            auto_image_sizes: Default::default(),
             completed_stylesheets: Default::default(),
         })
     }
@@ -815,7 +815,7 @@ impl JsEngine {
                 let doc = self.host.doc.borrow();
                 let nodes: Vec<_> = self.host.script_images.borrow().iter().copied().collect();
                 let requests = self.host.image_requests.borrow();
-                self.auto_image_widths.retain(|&node, _| {
+                self.auto_image_sizes.retain(|&node, _| {
                     doc.is_connected(node)
                         && donnatella_css::allows_auto_sizes(&doc, node)
                 });
@@ -825,12 +825,12 @@ impl JsEngine {
                         Some((id, request.natural_size?))
                     }).collect();
                     let metrics = metrics.get_or_insert_with(donnatella_render::PangoMetrics::new);
-                    self.auto_image_widths.extend(donnatella_render::auto_image_widths(
+                    self.auto_image_sizes.extend(donnatella_render::auto_image_sizes(
                         &doc, &css, viewport, metrics, &sizes,
                     ));
                 }
                 let mut selected = donnatella_render::select_sized_image_requests(
-                    &doc, viewport, &nodes, &self.auto_image_widths,
+                    &doc, viewport, &nodes, &self.auto_image_sizes,
                 );
                 if let Some(lazy) = &mut self.lazy_images {
                     lazy.preserve_auto_selections(&doc, viewport, &mut selected, &requests);
@@ -871,7 +871,7 @@ impl JsEngine {
         doc: &Document,
         viewport: donnatella_render::ImageViewport,
     ) -> std::collections::HashMap<NodeId, donnatella_render::SelectedImage> {
-        let mut sources = donnatella_render::select_sized_image_requests(doc, viewport, &[], &self.auto_image_widths);
+        let mut sources = donnatella_render::select_sized_image_requests(doc, viewport, &[], &self.auto_image_sizes);
         if let Some(lazy) = &self.lazy_images {
             lazy.apply_held_selections(doc, &mut sources);
         }

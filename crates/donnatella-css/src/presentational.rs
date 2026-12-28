@@ -386,7 +386,7 @@ fn digit_count(input: &str) -> usize {
     input.bytes().take_while(u8::is_ascii_digit).count()
 }
 
-fn nonnegative_integer(input: &str) -> Option<f64> {
+pub(crate) fn nonnegative_integer(input: &str) -> Option<f64> {
     let input = input.trim_start_matches(|ch: char| ch.is_ascii_whitespace());
     let digits = input.strip_prefix(['+', '-']).unwrap_or(input);
     let number = digits[..digit_count(digits)].parse::<f64>().ok()?;

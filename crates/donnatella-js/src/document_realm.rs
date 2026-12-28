@@ -37,7 +37,7 @@ pub struct DocumentRealm {
     is_svg: bool,
     window: Option<(WindowProxy, JsObject)>,
     lazy_images: Option<LazyImages>,
-    auto_image_widths: HashMap<NodeId, f64>,
+    auto_image_sizes: HashMap<NodeId, donnatella_render::ImageSourceSize>,
     completed_stylesheets: HashMap<NodeId, AuthorSheet>,
 }
 
@@ -59,7 +59,7 @@ impl DocumentRealm {
         mem::swap(&mut self.host, &mut engine.host);
         mem::swap(&mut self.origin, &mut engine.origin);
         mem::swap(&mut self.lazy_images, &mut engine.lazy_images);
-        mem::swap(&mut self.auto_image_widths, &mut engine.auto_image_widths);
+        mem::swap(&mut self.auto_image_sizes, &mut engine.auto_image_sizes);
         mem::swap(
             &mut self.completed_stylesheets,
             &mut engine.completed_stylesheets,
@@ -351,7 +351,7 @@ impl RealmAgent {
             is_svg,
             window: Some((window, global)),
             lazy_images: None,
-            auto_image_widths: HashMap::new(),
+            auto_image_sizes: HashMap::new(),
             completed_stylesheets: HashMap::new(),
         })
     }

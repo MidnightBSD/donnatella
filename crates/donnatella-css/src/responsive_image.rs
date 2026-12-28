@@ -15,8 +15,49 @@ pub struct ImageViewport {
 
 #[derive(Clone, Copy)]
 enum Descriptor {
-    Width(u32),
+    Width { width: u32, height: Option<u32> },
     Density(f64),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SourceFit {
+    Fill,
+    Contain,
+    Cover,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ImageSourceSize {
+    width: f64,
+    height: f64,
+    fit: SourceFit,
+}
+
+impl ImageSourceSize {
+    pub fn from_content_box(width: f64, height: f64, object_fit: Option<&str>) -> Self {
+        let fit = match object_fit {
+            Some(value) if value.eq_ignore_ascii_case("cover") => SourceFit::Cover,
+            Some(value) if value.eq_ignore_ascii_case("contain") || value.eq_ignore_ascii_case("scale-down") => SourceFit::Contain,
+            _ => SourceFit::Fill,
+        };
+        Self { width, height, fit }
+    }
+
+    fn width_only(width: f64) -> Self {
+        Self { width, height: 0.0, fit: SourceFit::Fill }
+    }
+
+    fn concrete_width(self, ratio: Option<(f64, f64)>) -> f64 {
+        let Some((ratio_width, ratio_height)) = ratio else {
+            return self.width;
+        };
+        let fitted_width = self.height * ratio_width / ratio_height;
+        match self.fit {
+            SourceFit::Fill => self.width,
+            SourceFit::Contain => self.width.min(fitted_width),
+            SourceFit::Cover => self.width.max(fitted_width),
+        }
+    }
 }
 
 struct Candidate<'a> {
@@ -54,7 +95,7 @@ fn descriptors(value: &str) -> Option<Descriptor> {
         }
     }
     if let Some(width) = width {
-        Some(Descriptor::Width(width))
+        Some(Descriptor::Width { width, height })
     } else if height.is_none() {
         Some(Descriptor::Density(density.unwrap_or(1.0)))
     } else {
@@ -126,7 +167,11 @@ fn source_length(tokens: &[Token], viewport: ImageViewport) -> Option<f64> {
     length.is_finite().then_some(length)
 }
 
-fn source_size(sizes: Option<&str>, viewport: ImageViewport, auto_width: Option<f64>) -> f64 {
+fn source_size(
+    sizes: Option<&str>,
+    viewport: ImageViewport,
+    auto_size: Option<ImageSourceSize>,
+) -> ImageSourceSize {
     let tokens = Tokenizer::tokenize(sizes.unwrap_or(""));
     let mut start = 0;
     let mut depth = 0usize;
@@ -141,28 +186,55 @@ fn source_size(sizes: Option<&str>, viewport: ImageViewport, auto_width: Option<
             Token::Delim(',') if depth == 0 => {
                 let group = &tokens[start..index];
                 start = index + 1;
-                if let Some(size) = matching_size(group, viewport, auto_width) {
+                if let Some(size) = matching_size(group, viewport, auto_size) {
                     return size;
                 }
             }
             _ => {}
         }
     }
-    viewport.width
+    ImageSourceSize::width_only(viewport.width)
 }
 
-fn matching_size(group: &[Token], viewport: ImageViewport, auto_width: Option<f64>) -> Option<f64> {
-    let end = group
-        .iter()
-        .rposition(|t| !matches!(t, Token::WhiteSpace))?
-        + 1;
-    let group = &group[..end];
-    if matches!(group.last(), Some(Token::Ident(name)) if name.eq_ignore_ascii_case("auto"))
-        && group[..end - 1].iter().all(|token| matches!(token, Token::WhiteSpace))
-    {
-        return auto_width;
+fn trim_size_end(tokens: &[Token]) -> &[Token] {
+    match tokens.iter().rposition(|token| !matches!(token, Token::WhiteSpace)) {
+        Some(last) => &tokens[..=last],
+        None => &[],
     }
-    let (condition, value) = match group.last()? {
+}
+
+fn matching_size(
+    group: &[Token],
+    viewport: ImageViewport,
+    auto_size: Option<ImageSourceSize>,
+) -> Option<ImageSourceSize> {
+    let group = trim_size_end(group);
+    if matches!(group.last(), Some(Token::Ident(name)) if name.eq_ignore_ascii_case("auto"))
+        && trim_size_end(&group[..group.len() - 1]).is_empty()
+    {
+        return auto_size;
+    }
+    let (prefix, last_length) = take_source_length(group, viewport)?;
+    let mut condition = prefix;
+    let mut size = ImageSourceSize::width_only(last_length);
+    if let Some((prefix, width)) = take_source_length(prefix, viewport) {
+        let [before_fit @ .., Token::Ident(fit)] = prefix else { return None };
+        let fit = if fit.eq_ignore_ascii_case("contain") {
+            SourceFit::Contain
+        } else if fit.eq_ignore_ascii_case("cover") {
+            SourceFit::Cover
+        } else {
+            return None;
+        };
+        condition = before_fit;
+        size = ImageSourceSize { width, height: last_length, fit };
+    }
+    matches_screen_media(condition, viewport.width, viewport.height).then_some(size)
+}
+
+fn take_source_length(group: &[Token], viewport: ImageViewport) -> Option<(&[Token], f64)> {
+    let end = group.len();
+    let (prefix, value) = match group.last()? {
         Token::Delim(')') => {
             let mut depth = 1;
             let start = group[..end - 1].iter().rposition(|token| match token {
@@ -194,10 +266,7 @@ fn matching_size(group: &[Token], viewport: ImageViewport, auto_width: Option<f6
             source_length(&group[end - 1..], viewport)?,
         ),
     };
-    if value < 0.0 || !value.is_finite() {
-        return None;
-    }
-    matches_screen_media(condition, viewport.width, viewport.height).then_some(value)
+    (value >= 0.0 && value.is_finite()).then(|| (trim_size_end(prefix), value))
 }
 
 fn is_html(doc: &Document, node: NodeId, tag: &str) -> bool {
@@ -276,10 +345,22 @@ pub(crate) fn image_dimension_source(
     viewport_width: f64,
     viewport_height: Option<f64>,
 ) -> NodeId {
-    picture_source(doc, img, viewport_width, viewport_height)
-        .map(|source| source.node)
+    let source = picture_source(doc, img, viewport_width, viewport_height);
+    dimension_source(doc, img, source.as_ref())
+}
+
+fn dimension_source(doc: &Document, img: NodeId, source: Option<&PictureSource<'_>>) -> NodeId {
+    source.map(|source| source.node)
         .filter(|&node| doc.has_attribute(node, "width") || doc.has_attribute(node, "height"))
         .unwrap_or(img)
+}
+
+fn dimension_attribute_ratio(doc: &Document, node: NodeId) -> Option<(f64, f64)> {
+    let parse_dimension = |attribute| {
+        crate::presentational::nonnegative_integer(doc.get_attribute(node, attribute)?)
+            .filter(|&value| value > 0.0)
+    };
+    Some((parse_dimension("width")?, parse_dimension("height")?))
 }
 
 /// Pick an HTML image URL and its effective pixel density. URL resolution and
@@ -289,7 +370,7 @@ pub fn select_image_candidate(
     node: NodeId,
     viewport: ImageViewport,
 ) -> Option<(&str, f64)> {
-    select_image_candidate_with_width(doc, node, viewport, None)
+    select_image_candidate_with_size(doc, node, viewport, None)
 }
 
 /// The image's own attributes determine eligibility, even when a picture
@@ -302,21 +383,23 @@ pub fn allows_auto_sizes(doc: &Document, node: NodeId) -> bool {
         })
 }
 
-/// Select a candidate using the last measured content width for bare auto.
-pub fn select_image_candidate_with_width(
+/// Select a candidate using the last measured content box and fit for bare auto.
+pub fn select_image_candidate_with_size(
     doc: &Document,
     node: NodeId,
     viewport: ImageViewport,
-    auto_width: Option<f64>,
+    auto_size: Option<ImageSourceSize>,
 ) -> Option<(&str, f64)> {
-    let (candidates, sizes) = picture_source(doc, node, viewport.width, viewport.height)
+    let picture = picture_source(doc, node, viewport.width, viewport.height);
+    let dimension_node = dimension_source(doc, node, picture.as_ref());
+    let (candidates, sizes) = picture
         .map(|source| (source.candidates, source.sizes))
         .unwrap_or_else(|| {
             let mut candidates = parse_srcset(doc.get_attribute(node, "srcset").unwrap_or(""));
             if !candidates.iter().any(|source| {
                 matches!(
                     source.descriptor,
-                    Descriptor::Width(_) | Descriptor::Density(1.0)
+                    Descriptor::Width { .. } | Descriptor::Density(1.0)
                 )
             }) {
                 // The HTML parser aliases legacy <image> to <img>. Keep the
@@ -334,8 +417,9 @@ pub fn select_image_candidate_with_width(
             }
             (candidates, doc.get_attribute(node, "sizes"))
         });
-    let auto_width = auto_width.filter(|_| allows_auto_sizes(doc, node));
-    let size = source_size(sizes, viewport, auto_width);
+    let auto_size = auto_size.filter(|_| allows_auto_sizes(doc, node));
+    let size = source_size(sizes, viewport, auto_size);
+    let attribute_ratio = dimension_attribute_ratio(doc, dimension_node);
     let target = viewport.device_pixel_ratio;
     let compare = |a: f64, b: f64| match (a >= target, b >= target) {
         (true, true) => a.total_cmp(&b),
@@ -348,9 +432,63 @@ pub fn select_image_candidate_with_width(
         .map(|candidate| {
             let density = match candidate.descriptor {
                 Descriptor::Density(density) => density,
-                Descriptor::Width(width) => f64::from(width) / size,
+                Descriptor::Width { width, height } => {
+                    let width = f64::from(width);
+                    let ratio = height.map(|height| (width, f64::from(height))).or(attribute_ratio);
+                    width / size.concrete_width(ratio)
+                }
             };
             (candidate.url, density)
         })
         .min_by(|a, b| compare(a.1, b.1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VIEWPORT: ImageViewport = ImageViewport {
+        width: 800.0,
+        height: Some(600.0),
+        device_pixel_ratio: 1.0,
+    };
+
+    #[test]
+    fn fit_normalizes_each_candidates_density_before_selection() {
+        let doc = donnatella_html::parse(
+            "<img id=mixed sizes='cover 100px 100px' srcset='wide 150w 75h, square 100w 100h'>
+             <img id=equal sizes='cover 100px 100px' srcset='first 200w 100h, second 100w 100h'>
+             <img id=empty sizes='contain 100px 0px' srcset='first 200w 100h, second 100w 100h'>
+             <img id=precise sizes='cover 100px 100px' srcset='exact 120w 100h, large 240w 200h'>",
+        );
+        for (id, expected) in [
+            ("mixed", ("square", 1.0)),
+            ("equal", ("first", 1.0)),
+            ("empty", ("first", f64::INFINITY)),
+            ("precise", ("exact", 1.0)),
+        ] {
+            let node = doc.get_element_by_id(id).unwrap();
+            assert_eq!(select_image_candidate(&doc, node, VIEWPORT), Some(expected), "{id}");
+        }
+    }
+
+    #[test]
+    fn picture_fit_uses_the_chosen_source_dimensions_and_skips_invalid_sizes() {
+        let doc = donnatella_html::parse(
+            "<picture><source width=1 srcset='small 50w, large 100w' sizes='cover 10px 100px'>
+                       <img id=source-width width=1 height=1></picture>
+             <picture><source srcset='small 50w, large 100w'
+                      sizes='contain -10px 100px, (width >= 800px) CoVeR 10px calc(50px + 50px), 10px'>
+                      <img id=img-ratio width=1 height=1></picture>
+             <img id=invalid-height src=fallback srcset='zero 10w 0h, height-only 10h, duplicate 10w 10h 20h'>",
+        );
+        for (id, expected) in [
+            ("source-width", ("small", 5.0)),
+            ("img-ratio", ("large", 1.0)),
+            ("invalid-height", ("fallback", 1.0)),
+        ] {
+            let node = doc.get_element_by_id(id).unwrap();
+            assert_eq!(select_image_candidate(&doc, node, VIEWPORT), Some(expected), "{id}");
+        }
+    }
 }

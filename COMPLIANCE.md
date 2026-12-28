@@ -90,7 +90,8 @@ or test-run logs; git history and commit messages hold those.
 ### Images
 
 - `picture`, `srcset`, `sizes` (including `auto`), density, `currentSrc`, `decode()`, legacy `align`/`hspace`/`vspace`/`border`, `loading=lazy` (tabs, live frames and live nested object/embed documents).
-- Open: `decoding`/`fetchPriority` do not affect scheduling; lazy loading in static embedded previews; full asynchronous request lifecycle; two-dimensional `sizes` selection with `object-fit`/height descriptors.
+- Image and picture source selection supports the tentative two-dimensional `contain`/`cover` sizes syntax and paired width and height descriptors. Lazy `sizes=auto` selection uses the CSS content box and computed `object-fit`.
+- Open: responsive image preload selection, iframe CSS zoom in source selection, `object-fit` painting, `decoding` and `fetchPriority` scheduling, lazy loading in static embedded previews, and the full asynchronous request lifecycle.
 - The headless dump loads images eagerly.
 
 ### Scrolling
