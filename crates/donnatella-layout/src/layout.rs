@@ -4969,15 +4969,15 @@ fn vertical_simple_intrinsic(cell: &BoxNode) -> Option<[f64; 2]> {
 #[derive(Clone, Copy)]
 struct VerticalIntrinsic {
     size: [f64; 2],
-    block_image: Option<NodeId>,
+    image_node: Option<NodeId>,
 }
 
-/// A single loaded block image has a physical intrinsic size without needing
-/// vertical inline text layout. Inline images and broken images need their
-/// respective strut or fallback formatting and remain on the ordinary path.
+/// A loaded block image, or a sole baseline inline image with zero line
+/// height, has a physical intrinsic size without a vertical text strut.
+/// Other inline or unavailable images remain on the ordinary path.
 fn vertical_cell_intrinsic(cell: &BoxNode, l: &Layout) -> Option<VerticalIntrinsic> {
     if let Some(size) = vertical_simple_intrinsic(cell) {
-        return Some(VerticalIntrinsic { size, block_image: None });
+        return Some(VerticalIntrinsic { size, image_node: None });
     }
     if cell.props.vertical_align != VAlign::Middle { return None; }
     let children = cell.table_cell_source_content.as_deref().unwrap_or(&cell.children);
@@ -4989,7 +4989,11 @@ fn vertical_cell_intrinsic(cell: &BoxNode, l: &Layout) -> Option<VerticalIntrins
     let simple_dimension = |value: Option<Length>| {
         value.is_none_or(|v| v == Length::Auto || matches!(v, Length::Px(_)))
     };
-    if image.kind != BoxKind::Replaced || !p.is_html_image || p.display != Display::Block
+    let zero_strut_inline = p.display == Display::Inline
+        && p.vertical_align == VAlign::Baseline && p.table_vertical_align.is_none()
+        && l.line_height_px(&cell.props) == 0.0 && l.line_height_px(p) == 0.0;
+    if image.kind != BoxKind::Replaced || !p.is_html_image
+        || !(p.display == Display::Block || zero_strut_inline)
         || image.natural_size.is_none_or(|(width, height)| width <= 0.0 || height <= 0.0)
         || image.outside_marker.is_some() || !image.children.is_empty()
         || p.position != Position::Static || p.float != FloatSide::None || !p.transform.is_empty()
@@ -4998,7 +5002,7 @@ fn vertical_cell_intrinsic(cell: &BoxNode, l: &Layout) -> Option<VerticalIntrins
         || !zero(&p.margin) || !zero(&p.padding) || !zero(&p.border_width)
     { return None; }
     let (width, height) = replaced_border_size(image, l);
-    Some(VerticalIntrinsic { size: [width, height], block_image: Some(image.element?) })
+    Some(VerticalIntrinsic { size: [width, height], image_node: Some(image.element?) })
 }
 
 fn vertical_find_image(node: &BoxNode, id: NodeId) -> Option<&BoxNode> {
@@ -5178,7 +5182,7 @@ fn layout_vertical_measured_grid(
             let intrinsic = if has_intrinsic { vertical_cell_intrinsic(cell, l) } else { None };
             if let Some(source) = &cell.table_cell_source_content {
                 cell.children = source.to_vec();
-            } else if intrinsic.is_some_and(|content| content.block_image.is_some()) {
+            } else if intrinsic.is_some_and(|content| content.image_node.is_some()) {
                 cell.table_cell_source_content = Some(cell.children.clone().into());
             }
             let width = row_widths[r..r + rs].iter().sum::<f64>() + hs * (rs - 1) as f64;
@@ -5190,9 +5194,9 @@ fn layout_vertical_measured_grid(
                     if cell.props.box_sizing == BoxSizing::BorderBox { height.max(edges) } else { height + edges }
                 });
             let natural = intrinsic.map_or(0.0, |content| content.size[1] + edges);
-            // A block image has no inline text strut. Its temporary anonymous
-            // line may include horizontal line metrics, so use its real size.
-            let height = if intrinsic.is_some_and(|content| content.block_image.is_some()) {
+            // A block image or zero-strut inline image has no inline text
+            // strut. Ignore the temporary horizontal line metrics.
+            let height = if intrinsic.is_some_and(|content| content.image_node.is_some()) {
                 specified.max(natural)
             } else {
                 specified.max(natural).max(cell.height)
@@ -5264,7 +5268,7 @@ fn layout_vertical_measured_grid(
                 let block_extra = (cw - horizontal_edges(cell, None, l) - content_width).max(0.0);
                 let inline_extra = (ch - cell_vertical_edges(cell, l) - content_height).max(0.0);
                 let dy = if cell.props.direction_rtl { inline_extra } else { 0.0 };
-                if let Some(id) = content.block_image {
+                if let Some(id) = content.image_node {
                     let left = l.resolve_len(&cell.props.padding[3], &cell.props, Some(cw))
                         + l.resolve_len(&cell.props.border_width[3], &cell.props, None);
                     let top = l.resolve_len(&cell.props.padding[0], &cell.props, Some(cw))
@@ -7970,7 +7974,7 @@ mod vertical_intrinsic_tests {
     use super::*;
 
     #[test]
-    fn image_intrinsic_requires_a_loaded_unstyled_block_image() {
+    fn image_intrinsic_requires_a_loaded_unstyled_image_without_a_strut() {
         let metrics = crate::MockMetrics;
         let l = Layout::new(&metrics);
         let mut cell = BoxNode::new(BoxKind::TableCell, None, ResolvedProps::default());
@@ -7985,6 +7989,12 @@ mod vertical_intrinsic_tests {
         assert_eq!(vertical_cell_intrinsic(&cell, &l).map(|value| value.size), Some([20.0, 30.0]));
         cell.children[0].children[0].props.display = Display::Inline;
         assert!(vertical_cell_intrinsic(&cell, &l).is_none(), "inline image needs its strut");
+        cell.props.line_height = LineHeight::Number(0.0);
+        cell.children[0].children[0].props.line_height = LineHeight::Number(0.0);
+        assert_eq!(vertical_cell_intrinsic(&cell, &l).map(|value| value.size), Some([20.0, 30.0]));
+        cell.children[0].children[0].props.table_vertical_align = Some(VAlign::Baseline);
+        assert!(vertical_cell_intrinsic(&cell, &l).is_none(), "authored image alignment needs layout");
+        cell.children[0].children[0].props.table_vertical_align = None;
         cell.children[0].children[0].props.display = Display::Block;
         cell.children[0].children[0].natural_size = None;
         assert!(vertical_cell_intrinsic(&cell, &l).is_none(), "missing image needs fallback layout");

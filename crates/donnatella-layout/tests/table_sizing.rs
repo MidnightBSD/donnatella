@@ -837,3 +837,37 @@ fn vertical_intrinsic_block_image_span_grows_tracks() {
         }
     }
 }
+
+#[test]
+fn vertical_auto_cells_use_zero_line_height_inline_images() {
+    let html = "<table id=t><tr><td id=a><img id=ia src=a.png></td><td id=b><img id=ib src=b.png></td></tr><tr><td id=c><img id=ic src=c.png></td><td id=d><img id=id src=d.png></td></tr></table>";
+    for (mode, direction) in [("vertical-rl", "ltr"), ("vertical-lr", "rtl")] {
+        for collapse in ["separate", "collapse"] {
+            let css = format!("table {{ writing-mode:{mode}; direction:{direction}; border-collapse:{collapse}; border-spacing:0 }} td {{ padding:0; line-height:0 }} img {{ display:inline }}");
+            let doc = donnatella_html::parse(html);
+            let sizes = [("ia", (20, 30)), ("ib", (40, 50)), ("ic", (30, 40)), ("id", (10, 5))].into_iter().map(|(id, size)| (doc.get_element_by_id(id).unwrap(), size)).collect();
+            let mut tree = donnatella_layout::build_and_layout_with_images_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics, &sizes);
+            let table = element_box(&tree.root, &doc, "t");
+            let (a, b, c, d) = (element_box(&tree.root, &doc, "a"), element_box(&tree.root, &doc, "b"), element_box(&tree.root, &doc, "c"), element_box(&tree.root, &doc, "d"));
+            let (ia, ib, ic, id) = (element_box(&tree.root, &doc, "ia"), element_box(&tree.root, &doc, "ib"), element_box(&tree.root, &doc, "ic"), element_box(&tree.root, &doc, "id"));
+            assert_eq!((table.width, table.height), (70.0, 90.0), "{mode} {direction} {collapse}");
+            assert_eq!((a.width, a.height, b.width, b.height), (40.0, 40.0, 40.0, 50.0));
+            assert_eq!((c.width, c.height, d.width, d.height), (30.0, 40.0, 30.0, 50.0));
+            assert_eq!((ia.x - a.x, ib.x - b.x, ic.x - c.x, id.x - d.x), (10.0, 0.0, 0.0, 10.0));
+            assert_eq!(ia.y - a.y, if direction == "rtl" { 10.0 } else { 0.0 });
+            assert_eq!(id.y - d.y, if direction == "rtl" { 45.0 } else { 0.0 });
+            for image_id in ["ia", "ib", "ic", "id"] {
+                let image = element_box(&tree.root, &doc, image_id);
+                assert_eq!(donnatella_layout::hit_test(&tree.root, image.x + image.width / 2.0, image.y + image.height / 2.0), doc.get_element_by_id(image_id));
+            }
+            let before: Vec<_> = ["a", "b", "c", "d", "ia", "ib", "ic", "id"].into_iter().map(|name| {
+                let node = element_box(&tree.root, &doc, name); (node.x, node.y, node.width, node.height)
+            }).collect();
+            donnatella_layout::Layout::new(&MockMetrics).run_with_viewport(&mut tree, 320.0, Some(480.0));
+            let after: Vec<_> = ["a", "b", "c", "d", "ia", "ib", "ic", "id"].into_iter().map(|name| {
+                let node = element_box(&tree.root, &doc, name); (node.x, node.y, node.width, node.height)
+            }).collect();
+            assert_eq!(after, before, "{mode} {direction} {collapse}: relayout");
+        }
+    }
+}
