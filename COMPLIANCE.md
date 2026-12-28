@@ -44,7 +44,7 @@ or test-run logs; git history and commit messages hold those.
 ### Meta refresh and `Refresh` header
 
 - Works for tabs and live child documents (first valid directive; replaces the history entry). Ignored in shadow roots and script-blocking sandboxes (header still applies).
-- Gaps: parser-time ordering against scripts, legacy non-ASCII header URL bytes, reloading inline `srcdoc`, embedded-refresh referrer behavior; static nested iframe previews have no refresh timer.
+- Gaps: parser-time ordering against scripts, legacy non-ASCII header URL bytes, embedded-refresh referrer behavior; static nested iframe previews have no refresh timer.
 
 ### Stylesheet elements
 

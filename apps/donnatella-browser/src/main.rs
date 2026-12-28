@@ -4941,6 +4941,12 @@ fn navigate_scripted_child(
     }
     match request {
         donnatella_js::NavigationRequest::Load { url, replace, initiator } => {
+            if replace && page.borrow().child_frames(target.source).lock().unwrap()
+                .reload_srcdoc(target.source.node(), &target.token, &url)
+            {
+                rerender_page(page);
+                return ChildGet::Document;
+            }
             let update = if replace { child_history::Update::Replace } else { child_history::Update::Push };
             navigate_child_get(page, target.source, url, Some(&target.token), update, initiator)
         }

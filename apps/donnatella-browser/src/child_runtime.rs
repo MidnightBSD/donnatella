@@ -2423,6 +2423,65 @@ mod tests {
     }
 
     #[test]
+    fn srcdoc_refresh_reloads_retained_source_and_respects_sandbox() {
+        let parent = "https://example.test/parent";
+        for (content, sandbox, expected) in [
+            ("0", None, true),
+            ("0;url=about:srcdoc", None, true),
+            ("0", Some("allow-same-origin"), false),
+            ("0", Some("allow-scripts"), true),
+        ] {
+            let markup = format!("<meta http-equiv=refresh content='{content}'><p>original</p>");
+            let mut children = ChildDocuments::default();
+            let first = children.render(1, 0, Source::Inline { markup: &markup, inherited_base: parent },
+                parent, None, ScriptSettings::for_frame(true, sandbox), [120, 80], (None, None),
+                &|_| panic!("srcdoc refresh must not fetch"), &|_| None).unwrap();
+            let token = first.document_token;
+            assert!(children.take_navigations(|_, _| false, None).is_empty(), "stale target");
+            let pending = children.take_navigations(|node, current| node == 1 && Arc::ptr_eq(current, &token), None);
+            assert_eq!(pending.len(), usize::from(expected), "{content} {sandbox:?}");
+            if expected { assert!(matches!(&pending[0].output.request, Some(NavigationRequest::Load { url, replace: true, .. }) if url == "about:srcdoc")); }
+        }
+    }
+
+    #[test]
+    fn srcdoc_reload_reuses_response_and_preserves_history() {
+        let parent_url = "https://example.test/parent";
+        let parent = donnatella_html::parse("<iframe id=frame srcdoc='original'></iframe>");
+        let node = parent.get_element_by_id("frame").unwrap();
+        let host = crate::frames::InlineTarget::from_document(&parent, node).unwrap();
+        let markup = "<p id=value>original</p><script>document.getElementById('value').textContent='boot';</script>";
+        let mut children = ChildDocuments::default();
+        let render = |children: &mut ChildDocuments, epoch| children.render(node, epoch,
+            Source::Inline { markup, inherited_base: parent_url }, parent_url, None,
+            ScriptSettings::for_frame(true, None), [120, 80], (None, None),
+            &|_| panic!("inline reload must not fetch"), &|_| None).unwrap();
+        let first = render(&mut children, 0);
+        let token = first.document_token.clone();
+        let entry = first.history_entry.clone().unwrap();
+        let mut state = crate::frames::FrameState::default();
+        state.history.publish_entry(node, host, &entry);
+        let engine = children.slots.get_mut(&node).unwrap().document.engine_mut().unwrap();
+        engine.eval("history.replaceState({value: 1}, '')").unwrap();
+        for edit in engine.take_history_edits() { state.history.edit(node, edit); }
+        assert!(state.history.position(node).state.is_some());
+        state.content.push(first.into_frame(crate::frames::FrameSlot {
+            node, name: None, src: None, bounds: [0., 0., 120., 80.],
+        }));
+        assert!(!state.reload_srcdoc(node, &Arc::new(()), "about:srcdoc"), "stale token");
+        assert!(state.reload_srcdoc(node, &token, "about:srcdoc"));
+        assert!(!state.reload_srcdoc(node, &token, "about:srcdoc"), "old document invalidated");
+        let history = state.history.render_snapshot();
+        assert_eq!(history[&node].position.length, 1);
+        assert!(history[&node].position.state.is_none(), "refresh replaces the history entry");
+        assert_eq!(history[&node].restored.as_ref().unwrap().response.markup.as_ref(), markup);
+        children.set_history(history, &parent);
+        let second = render(&mut children, state.child_epochs[&node]);
+        assert!(!Arc::ptr_eq(&token, &second.document_token));
+        assert_eq!(second.document.text_content(second.document.get_element_by_id("value").unwrap()), "boot");
+    }
+
+    #[test]
     fn sandboxed_child_accepts_header_refresh_with_its_document_token() {
         let mut children = ChildDocuments::default();
         let snapshot = children.render(

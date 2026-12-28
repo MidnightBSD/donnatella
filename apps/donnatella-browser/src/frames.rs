@@ -1013,6 +1013,21 @@ impl FrameState {
         self.child_epochs[&node]
     }
 
+    /// Reload a retained inline document without treating about:srcdoc as a fetch.
+    pub(crate) fn reload_srcdoc(&mut self, node: NodeId, token: &Arc<()>, url: &str) -> bool {
+        if !self.has_child_document(node, token) { return false; }
+        let Some((_, entry, _)) = self.history.traversal(node, 0) else { return false };
+        if !entry.response.inherited_origin || entry.response.network_get
+            || entry.response.document.url.as_deref() != Some("about:srcdoc")
+            || entry.url != url || !crate::fragment::same_document(&entry.url, "about:srcdoc")
+        { return false; }
+        self.inline_posts.clear_frame(node);
+        self.history.begin_document(node, crate::child_history::Update::Replace, Some(entry), None);
+        self.reset_scroll(node);
+        self.urls.remove(&node);
+        true
+    }
+
     pub(crate) fn restore_history(&mut self, node: NodeId, entry: crate::child_history::Entry, position: usize) {
         self.inline_posts.clear_frame(node);
         self.history.begin_document(node, crate::child_history::Update::Traverse(position), Some(entry), None);
