@@ -669,10 +669,8 @@ impl TreeBuilder {
 
     pub fn insert_node(&mut self, id: NodeId) {
         let (parent, before) = self.insertion_location();
-        self.doc.insert_before(parent, id, before);
-        if let Some(form) = self.form.filter(|_| !self.fragment && self.template_modes.is_empty()) {
-            self.doc.associate_parser_form(id, form);
-        }
+        let form = self.form.filter(|_| !self.fragment && self.template_modes.is_empty());
+        self.doc.insert_before_with_form(parent, id, before, form);
     }
 
     pub fn insert_text(&mut self, s: &str) {

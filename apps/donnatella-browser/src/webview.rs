@@ -2,12 +2,15 @@
 //! (fetch -> parse -> CSS -> JS -> layout -> cairo/pango render) and paints
 //! the resulting surface.
 
+use crate::embedded_gauge_accessibility::{GaugeDocument, GaugeDocumentWidget, reconcile_documents};
+use crate::gauge_accessibility::{Gauge, GaugeWidget, reconcile_gauges};
 use crate::table_accessibility::{Table, TableWidget};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Instant;
 
-use gtk4::glib;
+use donnatella_js::PointerClick;
+use gtk4::{gdk, glib};
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 
@@ -17,16 +20,21 @@ pub struct PageState {
     pub(crate) live: Option<crate::LivePage>,
     pub url: String,
     pub title: String,
-    pub history: Vec<String>,
-    pub history_pos: usize,
+    pub(crate) history: crate::tab_history::TabHistory,
     pub(crate) loading_document: bool,
     pub(crate) download_pending: bool,
-    pub(crate) pending_fragment_scroll: Option<crate::FragmentScroll>,
+    pub(crate) pending_navigation_scroll: Option<crate::NavigationScroll>,
+    pub(crate) navigation_scroll_revision: u64,
+    pub(crate) navigation_scroll_waiting: bool,
+    pub(crate) viewport: glib::WeakRef<gtk4::ScrolledWindow>,
     pub html: String,
     pub character_encoding: &'static str,
     pub content_type: String,
     pub(crate) refresh_header: Option<String>,
     pub(crate) default_style: Option<String>,
+    pub(crate) referrer_policy: Option<String>,
+    pub(crate) image_preloads: donnatella_render::ResponseImagePreloads,
+    pub(crate) style_sets: crate::page_styles::StyleSets,
     pub last_width: std::cell::Cell<f64>,
     /// Visible viewport height (scrolled-window allocation); used to
     /// resolve percentage heights. 0 = unknown.
@@ -45,6 +53,7 @@ pub struct PageState {
     pub resize_scheduled: Cell<bool>,
     pub(crate) lazy_images: crate::lazy_images::LazyImages,
     pub(crate) lazy_iframes: crate::lazy_images::LazyLoads<u64>,
+    pub(crate) restore_element_scroll: Option<std::sync::Arc<crate::history_regions::ScrollRegions>>,
     pub(crate) element_scroll: std::collections::HashMap<donnatella_dom::NodeId, [f64; 2]>,
     pub(crate) element_scroll_updates: std::collections::HashMap<donnatella_dom::NodeId, [f64; 2]>,
     pub(crate) scrollports: std::collections::HashMap<donnatella_dom::NodeId, donnatella_layout::Scrollport>,
@@ -69,8 +78,10 @@ pub struct PageState {
     pub(crate) scrollbar_drag: Option<crate::frame_scroll::ScrollbarDrag>,
     pub(crate) divider_drag: Option<crate::frames::DividerDrag>,
     pub(crate) range_pointer: Option<crate::RangePointer>,
+    pub(crate) link_press: Option<crate::LinkPress>,
     pub(crate) pointer_sequence: u64,
     pub(crate) dialog_pointer_down: Option<crate::dialog_input::PointerDown>,
+    pub(crate) popover_pointer_down: Option<crate::dialog_input::PopoverPointerDown>,
 
 }
 
@@ -100,6 +111,8 @@ pub struct WebViewImp {
     pub(crate) media: RefCell<crate::media::MediaView>,
     table_models: RefCell<Vec<Table>>,
     table_widgets: RefCell<Vec<TableWidget>>,
+    gauge_widgets: RefCell<Vec<GaugeWidget>>,
+    embedded_gauge_widgets: RefCell<Vec<GaugeDocumentWidget>>,
     pub content_height: Cell<i32>,
     /// natural content width (may exceed the visible viewport → horizontal
     /// scrollbar)
@@ -107,7 +120,7 @@ pub struct WebViewImp {
     pub page: RefCell<Option<Rc<RefCell<PageState>>>>,
     pub url: Cell<String>,
     /// Click handler (widget coordinates), set by the app for link/form nav.
-    pub click_handler: RefCell<Option<Box<dyn Fn(f64, f64)>>>,
+    pub click_handler: RefCell<Option<Box<dyn Fn(f64, f64, PointerClick)>>>,
     /// Pointer-release handler in widget coordinates.
     pub release_handler: RefCell<Option<Box<dyn Fn(f64, f64)>>>,
     /// Pointer-motion handler (widget coordinates), set for hover previews.
@@ -123,6 +136,8 @@ impl Default for WebViewImp {
             media: RefCell::default(),
             table_models: RefCell::default(),
             table_widgets: RefCell::default(),
+            gauge_widgets: RefCell::default(),
+            embedded_gauge_widgets: RefCell::default(),
             content_height: Cell::new(0),
             content_width: Cell::new(0),
             page: RefCell::new(None),
@@ -151,6 +166,12 @@ mod imp {
             for table in self.table_widgets.take() {
                 table.unparent();
             }
+            for gauge in self.gauge_widgets.take() {
+                gauge.widget.unparent();
+            }
+            for document in self.embedded_gauge_widgets.take() {
+                document.unparent();
+            }
         }
     }
 
@@ -175,6 +196,12 @@ mod imp {
             self.parent_size_allocate(width, height, baseline);
             for table in self.table_widgets.borrow().iter() {
                 table.allocate();
+            }
+            for gauge in self.gauge_widgets.borrow().iter() {
+                gauge.allocate([0.0; 2]);
+            }
+            for document in self.embedded_gauge_widgets.borrow().iter() {
+                document.allocate([0.0; 2]);
             }
             let mut child = self.obj().first_child();
             while let Some(widget) = child {
@@ -213,16 +240,24 @@ mod imp {
             #[cfg(feature = "media")]
             self.media.borrow().snapshot(snapshot, &*obj);
             if obj.has_focus() {
-                let focus = obj.page().and_then(|page| crate::focused_frame_rects(&page));
-                if let Some((bounds, rects)) = focus {
+                let focus = obj.page().and_then(|page| crate::focused_frame_outline(&page));
+                if let Some((bounds, outline)) = focus {
                     let rect = |[x, y, width, height]: [f64; 4]| {
                         gtk4::graphene::Rect::new(x as f32, y as f32, width as f32, height as f32)
                     };
                     let color = gtk4::gdk::RGBA::new(0.15, 0.45, 1.0, 1.0);
                     snapshot.push_clip(&rect(bounds));
-                    for bounds in rects {
-                        let outline = gtk4::gsk::RoundedRect::from_rect(rect(bounds), 0.0);
-                        snapshot.append_border(&outline, &[2.0; 4], &[color; 4]);
+                    match outline {
+                        crate::FrameFocusOutline::Rectangles(rects) => {
+                            for bounds in rects {
+                                let outline = gtk4::gsk::RoundedRect::from_rect(rect(bounds), 0.0);
+                                snapshot.append_border(&outline, &[2.0; 4], &[color; 4]);
+                            }
+                        }
+                        crate::FrameFocusOutline::MapArea(outline) => {
+                            let cr = snapshot.append_cairo(&rect(bounds));
+                            let _ = outline.paint(&cr);
+                        }
                     }
                     snapshot.pop();
                 }
@@ -248,11 +283,23 @@ impl WebView {
         {
             let weak = obj.downgrade();
             let click = gtk4::GestureClick::new();
-            click.connect_pressed(move |_, _, x, y| {
+            click.connect_pressed(move |gesture, detail, x, y| {
                 if let Some(w) = weak.upgrade() {
                     w.grab_focus();
                     if let Some(h) = &*w.imp().click_handler.borrow() {
-                        h(x, y);
+                        let (pointer_type, pointer_id) = match gesture.current_event_device().map(|device| device.source()) {
+                            Some(gdk::InputSource::Pen) => ("pen", 2),
+                            Some(gdk::InputSource::Touchscreen) => ("touch", 3),
+                            _ => ("mouse", 1),
+                        };
+                        let state = gesture.current_event_state();
+                        h(x, y, PointerClick {
+                            pointer_type, pointer_id, detail, client: [0; 2],
+                            shift: state.contains(gdk::ModifierType::SHIFT_MASK),
+                            control: state.contains(gdk::ModifierType::CONTROL_MASK),
+                            alt: state.contains(gdk::ModifierType::ALT_MASK),
+                            meta: state.intersects(gdk::ModifierType::META_MASK | gdk::ModifierType::SUPER_MASK),
+                        });
                     }
                 }
             });
@@ -264,15 +311,16 @@ impl WebView {
                     }
                 }
             });
-            #[cfg(feature = "media")]
-            {
-                let weak = obj.downgrade();
-                click.connect_cancel(move |_, _| {
-                    if let Some(w) = weak.upgrade() {
-                        w.clear_media_control();
+            let weak = obj.downgrade();
+            click.connect_cancel(move |_, _| {
+                if let Some(w) = weak.upgrade() {
+                    #[cfg(feature = "media")]
+                    w.clear_media_control();
+                    if let Some(page) = w.page() {
+                        crate::clear_active_pointer(&page);
                     }
-                });
-            }
+                }
+            });
             obj.add_controller(click);
         }
         #[cfg(feature = "media")]
@@ -302,7 +350,7 @@ impl WebView {
     }
 
     /// Called when the user clicks at widget coordinates `(x, y)`.
-    pub fn set_click_handler(&self, f: Box<dyn Fn(f64, f64)>) {
+    pub fn set_click_handler(&self, f: Box<dyn Fn(f64, f64, PointerClick)>) {
         *self.imp().click_handler.borrow_mut() = Some(f);
     }
 
@@ -331,6 +379,18 @@ impl WebView {
         }
         imp.table_models.replace(tables);
         self.queue_allocate();
+    }
+
+    pub(crate) fn set_accessible_gauges(&self, gauges: Vec<Gauge>) {
+        if reconcile_gauges(self, &mut self.imp().gauge_widgets.borrow_mut(), gauges) {
+            self.queue_allocate();
+        }
+    }
+
+    pub(crate) fn set_accessible_gauge_documents(&self, documents: Vec<GaugeDocument>) {
+        if reconcile_documents(self, &mut self.imp().embedded_gauge_widgets.borrow_mut(), documents) {
+            self.queue_allocate();
+        }
     }
 
     /// Store a freshly rendered page: upload premultiplied-BGRA pixels to a

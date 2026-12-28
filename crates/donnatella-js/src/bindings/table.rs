@@ -3,31 +3,14 @@
 use std::rc::Rc;
 
 use crate::DomHost;
-use super::{arg_string, element_native, element_obj, nf, node_to_js, ElCap, ElementCapture, ElementData, JsResult2};
+use super::metadata::{self, Interface};
+use super::{arg_string, element_obj, node_to_js, ElCap, ElementCapture, ElementData, ElementGetter, JsResult2};
 use boa_engine::gc::{Finalize, Trace};
 use boa_engine::object::{builtins::{JsArray, JsProxy, JsWeakMap}, FunctionObjectBuilder, JsObject};
 use boa_engine::property::{PropertyDescriptor, PropertyKey};
 use boa_engine::symbol::JsSymbol;
-use boa_engine::{js_string, Context, JsData, JsError, JsNativeError, JsString, JsValue, NativeFunction};
+use boa_engine::{js_string, Context, JsData, JsNativeError, JsString, JsValue, NativeFunction};
 use donnatella_dom::{Document, Namespace, NodeId, DOCUMENT_NODE};
-
-#[derive(Clone, Copy)]
-pub(super) enum TablePart {
-    Table,
-    Section,
-    Row,
-    Cell,
-}
-
-pub(super) fn part(doc: &Document, node: NodeId) -> Option<TablePart> {
-    match html_name(doc, node)? {
-        "table" => Some(TablePart::Table),
-        "thead" | "tbody" | "tfoot" => Some(TablePart::Section),
-        "tr" => Some(TablePart::Row),
-        "td" | "th" => Some(TablePart::Cell),
-        _ => None,
-    }
-}
 
 fn html_name(doc: &Document, node: NodeId) -> Option<&str> {
     if doc.element_namespace(node) == Some(&Namespace::Html) {
@@ -37,76 +20,76 @@ fn html_name(doc: &Document, node: NodeId) -> Option<&str> {
     }
 }
 
-type Binding = fn(&JsValue, &[JsValue], &ElCap, &mut Context) -> JsResult2<JsValue>;
-
-pub(super) fn install(
-    object: &JsObject,
-    cap: &ElCap,
-    part: TablePart,
+pub(super) fn install_prototype(
+    prototype: &JsObject,
+    interface: Interface,
     ctx: &mut Context,
 ) -> JsResult2<()> {
-    let function = |binding: Binding, ctx: &mut Context| {
-        nf(
-            element_native(binding, cap),
-            ctx,
-        )
-    };
-    let accessor = |name, binding, ctx: &mut Context| {
-        let descriptor = PropertyDescriptor::builder()
-            .get(function(binding, ctx))
-            .configurable(true)
-            .build();
-        object.define_property_or_throw(js_string!(name), descriptor, ctx)
-    };
-    let writable_accessor = |name, get, set, ctx: &mut Context| {
-        let descriptor = PropertyDescriptor::builder()
-            .get(function(get, ctx)).set(function(set, ctx)).configurable(true).build();
-        object.define_property_or_throw(js_string!(name), descriptor, ctx)
-    };
-    let method = |name, binding, ctx: &mut Context| {
-        object.create_data_property_or_throw(js_string!(name), function(binding, ctx), ctx)
-    };
-    let collection = |name, kind, ctx: &mut Context| {
-        let descriptor = PropertyDescriptor::builder()
-            .value(new_collection(cap, kind, ctx)?)
-            .configurable(true)
-            .build();
-        object.define_property_or_throw(js_string!(name), descriptor, ctx)
-    };
-
-    match part {
-        TablePart::Table | TablePart::Section => {
-            let kind = if matches!(part, TablePart::Table) {
-                collection("tBodies", Collection::Bodies, ctx)?;
-                writable_accessor("caption", get_caption, set_caption, ctx)?;
-                writable_accessor("tHead", get_head, set_head, ctx)?;
-                writable_accessor("tFoot", get_foot, set_foot, ctx)?;
-                for (name, binding) in [
-                    ("createCaption", create_caption as Binding), ("deleteCaption", delete_caption),
-                    ("createTHead", create_head), ("deleteTHead", delete_head),
-                    ("createTFoot", create_foot), ("deleteTFoot", delete_foot),
-                    ("createTBody", create_body),
-                ] { method(name, binding, ctx)?; }
-                Collection::TableRows
-            } else {
-                Collection::SectionRows
-            };
-            collection("rows", kind, ctx)?;
-            method("insertRow", insert_row, ctx)?;
-            method("deleteRow", delete_row, ctx)?;
+    let methods: &[(&str, usize, ElementGetter)] = match interface {
+        Interface::Table => {
+            metadata::install_accessors(prototype, interface, &[
+                ("caption", get_caption, Some(set_caption)),
+                ("tHead", get_head, Some(set_head)),
+                ("tFoot", get_foot, Some(set_foot)),
+                ("tBodies", bodies, None),
+                ("rows", rows, None),
+            ], ctx)?;
+            &[
+                ("createCaption", 0, create_caption),
+                ("deleteCaption", 0, delete_caption),
+                ("createTHead", 0, create_head),
+                ("deleteTHead", 0, delete_head),
+                ("createTFoot", 0, create_foot),
+                ("deleteTFoot", 0, delete_foot),
+                ("createTBody", 0, create_body),
+                ("insertRow", 0, insert_row),
+                ("deleteRow", 1, delete_row),
+            ]
         }
-        TablePart::Row => {
-            collection("cells", Collection::Cells, ctx)?;
-            accessor("rowIndex", row_index, ctx)?;
-            accessor("sectionRowIndex", section_row_index, ctx)?;
-            method("insertCell", insert_cell, ctx)?;
-            method("deleteCell", delete_cell, ctx)?;
+        Interface::TableSection => {
+            metadata::install_accessors(prototype, interface, &[("rows", rows, None)], ctx)?;
+            &[("insertRow", 0, insert_row), ("deleteRow", 1, delete_row)]
         }
-        TablePart::Cell => {
-            accessor("cellIndex", cell_index, ctx)?;
+        Interface::TableRow => {
+            metadata::install_accessors(prototype, interface, &[
+                ("cells", cells, None),
+                ("rowIndex", row_index, None),
+                ("sectionRowIndex", section_row_index, None),
+            ], ctx)?;
+            &[("insertCell", 0, insert_cell), ("deleteCell", 1, delete_cell)]
         }
+        Interface::TableCell => {
+            return metadata::install_accessors(prototype, interface, &[("cellIndex", cell_index, None)], ctx);
+        }
+        _ => unreachable!("table interface"),
+    };
+    for &(name, length, method) in methods {
+        let function = FunctionObjectBuilder::new(ctx.realm(), metadata::bound_method(interface, method))
+            .name(js_string!(name)).length(length).build();
+        prototype.define_property_or_throw(js_string!(name), PropertyDescriptor::builder()
+            .value(function).writable(true).enumerable(true).configurable(true).build(), ctx)?;
     }
     Ok(())
+}
+
+fn row_collection(cap: &ElCap) -> Collection {
+    if html_name(&cap.host.doc.borrow(), cap.node) == Some("table") {
+        Collection::TableRows
+    } else {
+        Collection::SectionRows
+    }
+}
+
+fn rows(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    element_collection(cap, "rows", row_collection(cap), ctx)
+}
+
+fn bodies(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    element_collection(cap, "tBodies", Collection::Bodies, ctx)
+}
+
+fn cells(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    element_collection(cap, "cells", Collection::Cells, ctx)
 }
 
 fn table_child(doc: &Document, table: NodeId, tag: &str) -> Option<NodeId> {
@@ -114,10 +97,7 @@ fn table_child(doc: &Document, table: NodeId, tag: &str) -> Option<NodeId> {
 }
 
 fn hierarchy_error(ctx: &mut Context) -> JsResult2<JsValue> {
-    let error = JsNativeError::typ().with_message("invalid table child").into_opaque(ctx);
-    error.set(js_string!("name"), js_string!("HierarchyRequestError"), true, ctx)?;
-    error.set(js_string!("code"), 3, true, ctx)?;
-    Err(JsError::from_opaque(error.into()))
+    Err(crate::dom_exception::new_error("HierarchyRequestError", "Invalid table child", ctx))
 }
 
 fn get_table_child(cap: &ElCap, ctx: &mut Context, tag: &str) -> JsResult2<JsValue> {
@@ -217,13 +197,11 @@ fn create_body(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> Js
 }
 
 pub(super) fn map_areas(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let element = element_obj(&cap.host, cap.node, ctx)?;
-    associated_collection(&element, cap, Collection::MapAreas, ctx)
+    element_collection(cap, "areas", Collection::MapAreas, ctx)
 }
 
 pub(super) fn datalist_options(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let element = element_obj(&cap.host, cap.node, ctx)?;
-    associated_collection(&element, cap, Collection::DatalistOptions, ctx)
+    element_collection(cap, "options", Collection::DatalistOptions, ctx)
 }
 
 pub(super) fn install_select_collections(object: &JsObject, cap: &ElCap, ctx: &mut Context) -> JsResult2<()> {
@@ -532,7 +510,6 @@ struct CollectionInterface {
     node_list_prototype: JsObject,
     form_collection_prototype: JsObject,
     radio_list_prototype: JsObject,
-    associated_collections: JsWeakMap,
     form_named_lists: JsWeakMap,
     form_builtin_properties: JsWeakMap,
     reflect: JsObject,
@@ -568,7 +545,6 @@ pub(super) fn install_collection_interface(ctx: &mut Context) -> JsResult2<()> {
         let targets = JsWeakMap::new(ctx);
         ctx.insert_data(ProxyTargets(targets));
     }
-    let associated_collections = JsWeakMap::new(ctx);
     let form_named_lists = JsWeakMap::new(ctx);
     let form_builtin_properties = JsWeakMap::new(ctx);
     let reflect = JsObject::with_null_proto();
@@ -579,7 +555,7 @@ pub(super) fn install_collection_interface(ctx: &mut Context) -> JsResult2<()> {
         reflect.create_data_property_or_throw(key, function, ctx)?;
     }
     ctx.realm().host_defined_mut().insert(CollectionInterface { prototype, options_prototype, node_list_prototype, form_collection_prototype,
-        radio_list_prototype, associated_collections, form_named_lists, form_builtin_properties, reflect });
+        radio_list_prototype, form_named_lists, form_builtin_properties, reflect });
     Ok(())
 }
 
@@ -758,7 +734,7 @@ fn radio_list_value(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResul
     let cap = data.cap.resolved();
     let doc = cap.host.doc.borrow();
     let value = data.kind.members(&doc, cap.node).into_iter()
-        .find(|&node| doc.is_input_type(node, "radio") && doc.has_attribute(node, "checked"))
+        .find(|&node| doc.is_input_type(node, "radio") && doc.input_checked(node))
         .map(|node| doc.get_attribute(node, "value").unwrap_or("on"))
         .unwrap_or("");
     Ok(JsString::from(value).into())
@@ -821,14 +797,13 @@ pub(crate) fn labels(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context)
     if !cap.host.doc.borrow().is_labelable(cap.node) {
         return Ok(JsValue::null());
     }
-    let element = element_obj(&cap.host, cap.node, ctx)?;
-    associated_collection(&element, cap, Collection::Labels, ctx)
+    element_collection(cap, "labels", Collection::Labels, ctx)
 }
 
 pub(super) fn document_forms(host: &std::rc::Rc<crate::DomHost>, ctx: &mut Context) -> JsResult2<JsValue> {
     let Some(document) = host.document_obj.borrow().clone() else { return Ok(JsValue::null()) };
     let cap = ElCap::new(host.clone(), donnatella_dom::DOCUMENT_NODE);
-    associated_collection(&document, &cap, Collection::Forms, ctx)
+    associated_collection(&document, &cap, "forms", Collection::Forms, ctx)
 }
 
 pub(super) fn form_elements(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
@@ -837,8 +812,7 @@ pub(super) fn form_elements(_: &JsValue, _: &[JsValue], cap: &ElCap, ctx: &mut C
     } else {
         Collection::FieldsetControls
     };
-    let element = element_obj(&cap.host, cap.node, ctx)?;
-    associated_collection(&element, cap, kind, ctx)
+    element_collection(cap, "elements", kind, ctx)
 }
 
 pub(super) fn form_length(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
@@ -846,15 +820,38 @@ pub(super) fn form_length(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Conte
     Ok((length as u32).into())
 }
 
-fn associated_collection(element: &JsObject, cap: &ElCap, kind: Collection, ctx: &mut Context) -> JsResult2<JsValue> {
-    let collections = ctx.realm().host_defined().get::<CollectionInterface>()
-        .expect("collection interface").associated_collections.clone();
-    let cached = collections.get(element, ctx)?;
+/// Each member keeps its identity even if its element is adopted into another
+/// document realm. One wrapper can expose multiple independent collections.
+#[derive(Trace, Finalize, JsData)]
+struct AssociatedCollections(JsWeakMap);
+
+fn element_collection(cap: &ElCap, name: &str, kind: Collection, ctx: &mut Context) -> JsResult2<JsValue> {
+    let element = element_obj(&cap.host, cap.node, ctx)?;
+    associated_collection(&element, cap, name, kind, ctx)
+}
+
+fn associated_collection(
+    element: &JsObject, cap: &ElCap, name: &str, kind: Collection, ctx: &mut Context,
+) -> JsResult2<JsValue> {
+    if !ctx.has_data::<AssociatedCollections>() {
+        let collection_map = JsWeakMap::new(ctx);
+        ctx.insert_data(AssociatedCollections(collection_map));
+    }
+    let collections = ctx.get_data::<AssociatedCollections>().expect("associated collection cache").0.clone();
+    let entries = if let Some(entries) = collections.get(element, ctx)?.as_object() {
+        entries
+    } else {
+        let entries = JsObject::with_null_proto();
+        collections.set(element, entries.clone().into(), ctx)?;
+        entries
+    };
+    let key = JsString::from(name);
+    let cached = entries.get(key.clone(), ctx)?;
     if !cached.is_undefined() {
         return Ok(cached);
     }
-    let list = new_collection(cap, kind, ctx)?;
-    collections.set(element, list.clone(), ctx)?;
+    let list = super::in_document_realm(&cap.host, ctx, |ctx| new_collection(cap, kind, ctx))?;
+    entries.create_data_property_or_throw(key, list.clone(), ctx)?;
     Ok(list)
 }
 
@@ -1145,9 +1142,9 @@ fn row_index(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResu
     let doc = cap.host.doc.borrow();
     let table = doc
         .parent(cap.node)
-        .and_then(|parent| match part(&doc, parent) {
-            Some(TablePart::Table) => Some(parent),
-            Some(TablePart::Section) => doc
+        .and_then(|parent| match html_name(&doc, parent) {
+            Some("table") => Some(parent),
+            Some("thead" | "tbody" | "tfoot") => doc
                 .parent(parent)
                 .filter(|&grandparent| html_name(&doc, grandparent) == Some("table")),
             _ => None,
@@ -1167,9 +1164,9 @@ fn section_row_index(
     let doc = cap.host.doc.borrow();
     Ok(doc.parent(cap.node).map_or_else(
         || (-1).into(),
-        |parent| match part(&doc, parent) {
-            Some(TablePart::Table) => index_in(&doc, parent, cap.node, Collection::TableRows),
-            Some(TablePart::Section) => index_in(&doc, parent, cap.node, Collection::SectionRows),
+        |parent| match html_name(&doc, parent) {
+            Some("table") => index_in(&doc, parent, cap.node, Collection::TableRows),
+            Some("thead" | "tbody" | "tfoot") => index_in(&doc, parent, cap.node, Collection::SectionRows),
             _ => (-1).into(),
         },
     ))
@@ -1192,21 +1189,11 @@ pub(super) fn required_argument(args: &[JsValue]) -> JsResult2<&JsValue> {
 }
 
 fn index_error(ctx: &mut Context) -> JsResult2<JsValue> {
-    let error = JsNativeError::range()
-        .with_message("table index is out of bounds")
-        .into_opaque(ctx);
-    error.set(js_string!("name"), js_string!("IndexSizeError"), true, ctx)?;
-    error.set(js_string!("code"), 1, true, ctx)?;
-    Err(JsError::from_opaque(error.into()))
+    Err(crate::dom_exception::new_error("IndexSizeError", "Table index is out of bounds", ctx))
 }
 
 fn insert_row(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let kind = if html_name(&cap.host.doc.borrow(), cap.node) == Some("table") {
-        Collection::TableRows
-    } else {
-        Collection::SectionRows
-    };
-    insert_item(args, cap, ctx, kind, "tr")
+    insert_item(args, cap, ctx, row_collection(cap), "tr")
 }
 
 fn insert_cell(
@@ -1229,6 +1216,7 @@ fn insert_item(
         Some(value) => value.to_i32(ctx)?,
         None => -1,
     };
+    let cap = &cap.current();
     let mut doc = cap.host.doc.borrow_mut();
     let members = kind.members(&doc, cap.node);
     if index < -1 || (index >= 0 && index as usize > members.len()) {
@@ -1259,12 +1247,7 @@ fn insert_item(
 }
 
 fn delete_row(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let kind = if html_name(&cap.host.doc.borrow(), cap.node) == Some("table") {
-        Collection::TableRows
-    } else {
-        Collection::SectionRows
-    };
-    delete_item(args, cap, ctx, kind)
+    delete_item(args, cap, ctx, row_collection(cap))
 }
 
 fn delete_cell(
@@ -1283,6 +1266,7 @@ fn delete_item(
     kind: Collection,
 ) -> JsResult2<JsValue> {
     let index = required_argument(args)?.to_i32(ctx)?;
+    let cap = &cap.current();
     let mut doc = cap.host.doc.borrow_mut();
     let members = kind.members(&doc, cap.node);
     let element = if index == -1 {

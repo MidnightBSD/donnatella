@@ -1,4 +1,4 @@
-//! Viewport eligibility for lazy HTML image requests.
+//! HTML image requests, including lazy eligibility and preload links.
 
 use std::collections::{HashMap, HashSet};
 
@@ -225,6 +225,41 @@ impl LazyImages {
 }
 
 impl JsEngine {
+    pub(crate) fn pump_image_preloads(
+        &mut self,
+        viewport: ImageViewport,
+        load: &dyn Fn(&str) -> Option<donnatella_render::DecodedImageResource>,
+    ) -> crate::JsResult<usize> {
+        if !self.host.has_browsing_context.get() || self.host.retired.get() {
+            return Ok(0);
+        }
+        let candidates = donnatella_render::image_preloads(&self.host.doc.borrow(), viewport);
+        let allow_file = self.host.allow_local_files.get();
+        let active: HashSet<_> = candidates.iter().map(|&(node, _)| node).collect();
+        self.host.completed_image_preloads.borrow_mut().retain(|node, _| active.contains(node));
+
+        let mut completed = 0;
+        for (node, url) in candidates {
+            if !allow_file && crate::is_file_url(&url) {
+                continue;
+            }
+            if self.host.completed_image_preloads.borrow().get(&node) == Some(&url)
+                || donnatella_render::image_preload_url(&self.host.doc.borrow(), node, viewport).as_ref() != Some(&url)
+            {
+                continue;
+            }
+            let success = load(&url).is_some();
+            self.host.completed_image_preloads.borrow_mut().insert(node, url);
+            self.dispatch_ui_event(node, crate::UiEvent {
+                kind: if success { "load" } else { "error" },
+                bubbles: false,
+                cancelable: false,
+            })?;
+            completed += 1;
+        }
+        Ok(completed)
+    }
+
     /// Start respecting lazy loading in a front end that can observe scroll
     /// positions. Static front ends can continue to load all selected images.
     pub fn enable_lazy_image_loading(&mut self, viewport: ImageViewport) {

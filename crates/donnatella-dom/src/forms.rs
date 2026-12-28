@@ -22,6 +22,21 @@ pub(crate) struct TextareaValue {
     dirty: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct InputCheckState {
+    checked: bool,
+    dirty: bool,
+    indeterminate: bool,
+}
+
+/// The grouping inputs that can change as a consequence of one tree mutation.
+pub(crate) struct RadioGroupBefore {
+    node: NodeId,
+    root: NodeId,
+    owner: Option<NodeId>,
+    connected: bool,
+}
+
 impl Document {
     /// The default value is the character data of direct text children.
     pub fn textarea_default_value(&self, node: NodeId) -> String {
@@ -64,6 +79,7 @@ impl Document {
     /// the new value is identical to the default.
     pub fn set_textarea_value(&mut self, node: NodeId, raw: &str) {
         if self.is_html_element(node, "textarea") {
+            self.user_edited_text_controls.remove(&node);
             let before = self.textarea_value(node);
             self.textarea_values.insert(node, TextareaValue { raw: raw.to_owned(), dirty: true });
             if self.textarea_value(node) != before { self.collapse_text_selection_to_end(node); }
@@ -71,6 +87,7 @@ impl Document {
     }
 
     pub fn reset_textarea_value(&mut self, node: NodeId) {
+        self.user_edited_text_controls.remove(&node);
         if self.textarea_values.remove(&node).is_some() {
             self.clamp_text_selection(node);
         }
@@ -168,6 +185,30 @@ impl Document {
         self.first_labelable_descendant(label)
     }
 
+    /// The label whose click default can run for this target. Interactive
+    /// descendants handle their own activation instead of forwarding it.
+    pub fn label_click_target(&self, target: NodeId) -> Option<NodeId> {
+        for node in std::iter::successors(Some(target), |&node| self.parent(node)) {
+            if self.element_namespace(node) != Some(&Namespace::Html) {
+                continue;
+            }
+            let interactive = match self.element_name(node) {
+                Some("label") => return Some(node),
+                Some("button" | "details" | "embed" | "iframe" | "select" | "summary" | "textarea") => true,
+                Some("a") => self.content_attribute(node, "href").is_some(),
+                Some("audio" | "video") => self.content_attribute(node, "controls").is_some(),
+                Some("img") => self.content_attribute(node, "usemap").is_some()
+                    || self.content_attribute(node, "controls").is_some(),
+                Some("input") => !self.is_input_type(node, "hidden"),
+                _ => false,
+            };
+            if interactive {
+                return None;
+            }
+        }
+        None
+    }
+
     fn first_labelable_descendant(&self, label: NodeId) -> Option<NodeId> {
         let mut descendants: Vec<_> = self.children(label).iter().rev().copied().collect();
         while let Some(node) = descendants.pop() {
@@ -227,20 +268,187 @@ impl Document {
         })
     }
 
-    /// Set an input's checked state and clear other radios in its group.
+    /// Current checkedness, independent of the default in the content attribute.
+    pub fn input_checked(&self, input: NodeId) -> bool {
+        self.input_check_states.get(&input).map_or_else(
+            || self.content_attribute(input, "checked").is_some(), |state| state.checked,
+        )
+    }
+
+    fn check_state(&self, input: NodeId) -> InputCheckState {
+        self.input_check_states.get(&input).copied().unwrap_or_else(|| InputCheckState {
+            checked: self.content_attribute(input, "checked").is_some(),
+            ..InputCheckState::default()
+        })
+    }
+
+    /// Set current checkedness and preserve the default for the next form reset.
     pub fn set_input_checked(&mut self, input: NodeId, checked: bool) {
-        if !checked {
-            self.remove_attribute(input, "checked");
+        let mut state = self.check_state(input);
+        state.checked = checked;
+        state.dirty = true;
+        self.input_check_states.insert(input, state);
+        self.enforce_radio_group(input);
+    }
+
+    pub fn input_indeterminate(&self, input: NodeId) -> bool {
+        self.input_check_states.get(&input).is_some_and(|state| state.indeterminate)
+    }
+
+    pub fn set_input_indeterminate(&mut self, input: NodeId, indeterminate: bool) {
+        let mut state = self.check_state(input);
+        state.indeterminate = indeterminate;
+        self.input_check_states.insert(input, state);
+    }
+
+    pub fn checked_radio_peer(&self, input: NodeId) -> Option<NodeId> {
+        self.radio_group(input).find(|&node| node != input && self.input_checked(node))
+    }
+
+    pub fn is_radio_peer(&self, input: NodeId, peer: NodeId) -> bool {
+        self.radio_group(input).any(|node| node == peer)
+    }
+
+    pub(crate) fn enforce_radio_group(&mut self, input: NodeId) {
+        if !self.is_input_type(input, "radio") || !self.input_checked(input) {
             return;
         }
+        let peers: Vec<_> = self.radio_group(input)
+            .filter(|&node| node != input && self.input_checked(node)).collect();
+        for peer in peers {
+            let mut state = self.check_state(peer);
+            state.checked = false;
+            self.input_check_states.insert(peer, state);
+        }
+    }
+
+    pub(crate) fn track_radio_input(&mut self, input: NodeId) {
         if self.is_input_type(input, "radio") {
-            let checked_siblings: Vec<_> = self.radio_group(input)
-                .filter(|&node| node != input && self.has_attribute(node, "checked")).collect();
-            for node in checked_siblings {
-                self.remove_attribute(node, "checked");
+            self.radio_inputs.insert(input);
+        } else {
+            self.radio_inputs.remove(&input);
+        }
+    }
+
+    fn radio_group_before(&self, node: NodeId) -> Option<RadioGroupBefore> {
+        if !self.input_checked(node)
+            || self.content_attribute(node, "name").is_none_or(str::is_empty)
+        {
+            return None;
+        }
+        Some(RadioGroupBefore {
+            node,
+            root: self.tree_root(node),
+            owner: self.form_owner(node),
+            connected: self.is_connected(node),
+        })
+    }
+
+    fn snapshot_radio_groups(
+        &self,
+        relevant: impl Fn(NodeId) -> bool,
+    ) -> Vec<RadioGroupBefore> {
+        self.radio_inputs.iter().copied()
+            .filter(|&node| relevant(node))
+            .filter_map(|node| self.radio_group_before(node))
+            .collect()
+    }
+
+    pub(crate) fn radio_groups_before_tree_change(&self, subtree: NodeId) -> Vec<RadioGroupBefore> {
+        if !self.children(subtree).is_empty() || self.shadow_root(subtree).is_some() {
+            return self.snapshot_radio_groups(|_| true);
+        }
+        // The parser usually inserts one leaf at a time. Only other controls
+        // referencing this leaf's ID can acquire or lose a form owner.
+        if let Some(id) = self.content_attribute(subtree, "id").filter(|id| !id.is_empty()) {
+            return self.snapshot_radio_groups(|node| {
+                node == subtree || self.content_attribute(node, "form") == Some(id)
+            });
+        }
+        if self.radio_inputs.contains(&subtree) {
+            self.radio_group_before(subtree).into_iter().collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub(crate) fn radio_groups_before_id_change(
+        &self, node: NodeId, name: &str, value: Option<&str>,
+    ) -> Vec<RadioGroupBefore> {
+        if name != "id" || self.radio_inputs.is_empty() || !self.is_connected(node) {
+            return Vec::new();
+        }
+        let previous = self.content_attribute(node, "id");
+        if previous == value {
+            return Vec::new();
+        }
+        let root = self.tree_root(node);
+        self.snapshot_radio_groups(|radio| {
+            self.content_attribute(radio, "form").is_some_and(|id| {
+                !id.is_empty() && [previous, value].contains(&Some(id))
+                    && self.tree_root(radio) == root
+            })
+        })
+    }
+
+    pub(crate) fn reconcile_radio_groups(&mut self, before: Vec<RadioGroupBefore>) {
+        let mut changed: Vec<_> = before.into_iter().filter_map(|old| {
+            let connected = self.is_connected(old.node);
+            (old.owner != self.form_owner(old.node)
+                || connected && (!old.connected || old.root != self.tree_root(old.node)))
+                .then_some(old.node)
+        }).collect();
+        if changed.len() > 1 {
+            changed.sort_by_cached_key(|&node| {
+                let mut path = Vec::new();
+                let mut current = node;
+                while let Some(parent) = self.parent(current) {
+                    let index = self.children(parent).iter().position(|&child| child == current)
+                        .expect("radio ancestor contains its child");
+                    path.push(index);
+                    current = parent;
+                }
+                path.reverse();
+                (current, path)
+            });
+        }
+        for node in changed {
+            self.enforce_radio_group(node);
+        }
+    }
+
+    pub(crate) fn input_check_attribute_changed(&mut self, input: NodeId, name: &str) {
+        if name == "type" {
+            self.track_radio_input(input);
+        }
+        if name == "checked" {
+            let default_checked = self.content_attribute(input, "checked").is_some();
+            if let Some(state) = self.input_check_states.get_mut(&input) {
+                if state.dirty {
+                    return;
+                }
+                state.checked = default_checked;
             }
         }
-        self.set_attribute(input, "checked", "checked");
+        if matches!(name, "checked" | "name" | "type" | "form") {
+            self.enforce_radio_group(input);
+        }
+    }
+
+    pub fn reset_input_checked(&mut self, input: NodeId) {
+        if let Some(state) = self.input_check_states.remove(&input) {
+            if state.indeterminate {
+                self.set_input_indeterminate(input, true);
+            }
+        }
+        self.enforce_radio_group(input);
+    }
+
+    pub fn reset_form_checked(&mut self, form: NodeId) {
+        let inputs: Vec<_> = self.form_controls(form).filter(|&node| self.is_html_element(node, "input")).collect();
+        for input in inputs {
+            self.reset_input_checked(input);
+        }
     }
 
     fn form_by_id(&self, root: NodeId, id: &str) -> Option<NodeId> {
@@ -279,6 +487,7 @@ impl Document {
             && self.tree_root(control) == self.tree_root(form)
         {
             self.parser_form_owners.insert(control, form);
+            self.enforce_radio_group(control);
         }
     }
 

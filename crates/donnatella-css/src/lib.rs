@@ -25,12 +25,14 @@ pub use condition::supports_condition;
 pub mod math;
 mod media_query;
 pub use media_query::serialize_media_queries;
+mod object_style;
+pub use object_style::{ObjectFit, ObjectPosition};
 mod color_input;
 mod color_space;
 pub use color_input::{color_input_attribute_changed, color_input_color, color_input_value, sanitize_color_input_value, serialize_color_input};
 mod presentational;
 mod responsive_image;
-pub use responsive_image::{ImageViewport, allows_auto_sizes, select_image_candidate, select_image_candidate_with_width};
+pub use responsive_image::{ImageSourceSize, ImageViewport, allows_auto_sizes, select_image_candidate, select_image_candidate_with_size, select_image_preload_candidate, select_image_preload_source};
 pub mod parse;
 pub mod parser;
 pub mod selector;
@@ -44,7 +46,7 @@ pub use parse::{
     split_shorthand, Color, FontShorthand, FontSpec, Length,
 };
 pub use parser::{parse_declarations, parse_stylesheet, ParseError, Parser};
-pub use presentational::parse_legacy_color;
+pub use presentational::{html_align_keyword, parse_legacy_color};
 pub use selector::{
     matches_selector, parse_an_plus_b, parse_selector_list, AnPlusB, AttrSelector, Combinator,
     Compound, CueTiming, PseudoClass, PseudoElement, PseudoState, Selector, SelectorError, Specificity,

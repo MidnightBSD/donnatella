@@ -197,6 +197,39 @@ fn match_attribute_selectors() {
 }
 
 #[test]
+fn active_label_matches_its_control_without_activating_the_controls_ancestors() {
+    let mut doc = doc("<label id=label for=first><span id=hit>Choose</span></label>
+                       <div id=wrapper><progress id=first></progress><input id=second></div>
+                       <label id=implicit><span id=implicit_hit>Toggle</span><button id=third></button></label>");
+    let node = |doc: &donnatella_dom::Document, id| doc.get_element_by_id(id).unwrap();
+    let label = node(&doc, "label");
+    let hit = node(&doc, "hit");
+    let implicit_hit = node(&doc, "implicit_hit");
+    let selectors = parse_selector_list(&Tokenizer::tokenize(":active")).unwrap();
+    let active = |doc: &donnatella_dom::Document, id| {
+        selector_matches(doc, node(doc, id), &selectors, &PseudoState::default())
+    };
+
+    doc.set_pointer_active(Some(hit));
+    assert!(active(&doc, "label"));
+    assert!(active(&doc, "first"));
+    assert!(!active(&doc, "wrapper"));
+    doc.set_attribute(label, "for", "second");
+    assert!(!active(&doc, "first"));
+    assert!(active(&doc, "second"));
+    assert!(!active(&doc, "wrapper"));
+
+    doc.set_pointer_active(None);
+    assert!(!active(&doc, "label"));
+    assert!(!active(&doc, "second"));
+    doc.set_pointer_active(Some(implicit_hit));
+    assert!(active(&doc, "implicit"));
+    assert!(active(&doc, "third"));
+    doc.set_pointer_active(None);
+    assert!(!active(&doc, "third"));
+}
+
+#[test]
 fn match_structural_pseudos() {
     let d = doc("<ul> \n<li>1</li><!-- gap --><li>2</li><li>3</li> \n</ul>\n<div>text<span></span><!-- gap --></div>");
     let lis = d.get_elements_by_tag_name("li");
@@ -618,6 +651,38 @@ fn physical_border_shorthands_compete_in_the_longhand_cascade() {
     assert_eq!(inline.get("border-bottom-color"), Some("red"));
     assert_eq!(inline.get("border-right-color"), Some("lime"));
     assert_eq!(inline.get("border-left-width"), Some("1px"));
+}
+
+#[test]
+fn logical_borders_cascade_with_physical_sides_in_the_element_axes() {
+    let doc = donnatella_html::parse("<div><p id=target></p></div>");
+    let mut engine = donnatella_css::StyleEngine::new();
+    engine.set_user_agent_stylesheet_text("#target { border-inline-start-color: red }");
+    engine.add_stylesheet_text(
+        "div { writing-mode: vertical-rl; direction: rtl }
+         p { --stroke: 4px solid aqua;
+             border-block: var(--stroke);
+             border-right-width: 6px;
+             border-inline-width: thin thick;
+             border-bottom-width: var(--missing, medium);
+             border-inline-style: solid dotted;
+             border-bottom-color: green;
+             border-inline-end-color: blue !important;
+             border-top-color: orange }",
+    );
+    let styles = engine.compute_all(&doc);
+    let style = &styles[&doc.get_element_by_id("target").unwrap()];
+    for (side, width, line, color) in [
+        ("right", "6px", "solid", "aqua"),
+        ("left", "4px", "solid", "aqua"),
+        ("bottom", "3px", "solid", "green"),
+        ("top", "5px", "dotted", "blue"),
+    ] {
+        assert_eq!(style.get(&format!("border-{side}-width")), Some(width));
+        assert_eq!(style.get(&format!("border-{side}-style")), Some(line));
+        assert_eq!(style.get(&format!("border-{side}-color")), Some(color));
+    }
+    assert_eq!(style.get("border-block-start-width"), Some("6px"));
 }
 
 #[test]

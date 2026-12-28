@@ -140,9 +140,33 @@ pub(crate) fn link_url(doc: &Document, href: &str) -> String {
         .map_or_else(|_| href.to_owned(), |url| url.to_string())
 }
 
-pub(crate) fn paint_focus(surface: &cairo::ImageSurface, bounds: Rect) -> Result<(), cairo::Error> {
-    let cr = cairo::Context::new(surface)?;
-    cr.rectangle(bounds.0, bounds.1, bounds.2, bounds.3);
+type Rect = (f64, f64, f64, f64);
+
+pub(crate) enum FocusOutline {
+    Rectangle(Rect),
+    Area(AreaOutline),
+}
+
+impl FocusOutline {
+    pub(crate) fn paint(&self, cr: &cairo::Context) -> Result<(), cairo::Error> {
+        match self {
+            Self::Rectangle((x, y, width, height)) => {
+                cr.rectangle(*x, *y, *width, *height);
+                stroke_focus(cr)
+            }
+            Self::Area(outline) => outline.paint(cr),
+        }
+    }
+
+    pub(crate) fn bounds(&self) -> Option<Rect> {
+        match self {
+            Self::Rectangle(rect) => Some(*rect),
+            Self::Area(outline) => outline.visible_bounds(),
+        }
+    }
+}
+
+fn stroke_focus(cr: &cairo::Context) -> Result<(), cairo::Error> {
     cr.set_source_rgb(1.0, 1.0, 1.0);
     cr.set_line_width(5.0);
     cr.stroke_preserve()?;
@@ -151,20 +175,103 @@ pub(crate) fn paint_focus(surface: &cairo::ImageSurface, bounds: Rect) -> Result
     cr.stroke()
 }
 
-type Rect = (f64, f64, f64, f64);
+/// Keep the original local path and the visible image clip while mapping it
+/// through embedded viewports.
+pub(crate) struct AreaOutline {
+    shape: AreaShape,
+    image: Rect,
+    clip: Rect,
+    scale: [f64; 2],
+}
+
+impl AreaOutline {
+    pub(crate) fn paint(&self, cr: &cairo::Context) -> Result<(), cairo::Error> {
+        cr.save()?;
+        cr.rectangle(self.clip.0, self.clip.1, self.clip.2, self.clip.3);
+        cr.clip();
+        cr.save()?;
+        cr.translate(self.image.0, self.image.1);
+        cr.scale(self.scale[0], self.scale[1]);
+        self.shape.append_path(cr, self.image.2, self.image.3);
+        cr.restore()?;
+        stroke_focus(cr)?;
+        cr.restore()
+    }
+
+    fn visible_bounds(&self) -> Option<Rect> {
+        let (left, top, right, bottom) = self.shape.bounds(self.image.2, self.image.3);
+        let left = (self.image.0 + left * self.scale[0]).max(self.clip.0);
+        let top = (self.image.1 + top * self.scale[1]).max(self.clip.1);
+        let right = (self.image.0 + right * self.scale[0]).min(self.clip.0 + self.clip.2);
+        let bottom = (self.image.1 + bottom * self.scale[1]).min(self.clip.1 + self.clip.3);
+        (right > left && bottom > top).then_some((left, top, right - left, bottom - top))
+    }
+
+    /// Scale the path and intersect its clip with the parent viewport.
+    pub(crate) fn project(
+        mut self, bounds: [f64; 4], raster: [u32; 2], offset: [f64; 2],
+    ) -> Option<Self> {
+        let [x, y, width, height] = bounds;
+        if width <= 0.0 || height <= 0.0 || raster.contains(&0) {
+            return None;
+        }
+        let sx = width / f64::from(raster[0]);
+        let sy = height / f64::from(raster[1]);
+        let to_x = |value| x + (value - offset[0]) * sx;
+        let to_y = |value| y + (value - offset[1]) * sy;
+        let left = to_x(self.clip.0).max(x);
+        let top = to_y(self.clip.1).max(y);
+        let right = to_x(self.clip.0 + self.clip.2).min(x + width);
+        let bottom = to_y(self.clip.1 + self.clip.3).min(y + height);
+        if right <= left || bottom <= top {
+            return None;
+        }
+        (self.image.0, self.image.1) = (to_x(self.image.0), to_y(self.image.1));
+        self.scale = [self.scale[0] * sx, self.scale[1] * sy];
+        self.clip = (left, top, right - left, bottom - top);
+        Some(self)
+    }
+}
+
+pub(crate) fn focus_outline(doc: &Document, area: NodeId, rect: Rect) -> Option<AreaOutline> {
+    let shape = area_shape(doc, area)?;
+    shape.clipped_bounds(rect)?;
+    Some(AreaOutline { shape, image: rect, clip: rect, scale: [1.0; 2] })
+}
+
+pub(crate) fn outline_in_tree(doc: &Document, tree: &donnatella_layout::BoxTree, area: NodeId) -> Option<AreaOutline> {
+    if !doc.is_html_element(area, "area") || !allows_focus(doc, area) || !doc.dialog_allows_interaction(area) {
+        return None;
+    }
+    doc.get_elements_by_tag_name("*").into_iter().find_map(|image| {
+        if !has_map(doc, image) || !allows_focus(doc, image) || !doc.dialog_allows_interaction(image)
+            || !links(doc, image).any(|link| link == area)
+        {
+            return None;
+        }
+        focus_outline(doc, area, crate::image_rect(image_box(doc, &tree.root, image)?))
+    })
+}
+
+pub(crate) fn outline_in_nested(
+    doc: &Document, tree: &donnatella_layout::BoxTree,
+    nested: &std::collections::HashMap<NodeId, crate::embedded::EmbeddedDocument>,
+    path: &[crate::embedded::LiveHop], area: NodeId,
+) -> Option<AreaOutline> {
+    let Some((hop, rest)) = path.split_first() else { return outline_in_tree(doc, tree, area) };
+    let child = nested.get(&hop.node)?;
+    let current = crate::embedded::LiveHop::from_presented(doc, hop.node, child)?;
+    if !hop.matches(doc) || !std::sync::Arc::ptr_eq(&current.token, &hop.token) {
+        return None;
+    }
+    outline_in_nested(&child.document, &child.tree, &child.nested, rest, area)?.project(
+        crate::embedded::nested_iframe_bounds(&tree.root, hop.node)?,
+        [child.image.width, child.image.height], child.viewport_offset(),
+    )
+}
 
 pub(crate) fn focus_bounds(doc: &Document, area: NodeId, rect: Rect) -> Option<Rect> {
-    let (left, top, right, bottom) = area_shape(doc, area)?.bounds(rect.2, rect.3);
-    let left = left.clamp(0.0, rect.2);
-    let top = top.clamp(0.0, rect.3);
-    let right = right.clamp(0.0, rect.2);
-    let bottom = bottom.clamp(0.0, rect.3);
-    (right > left && bottom > top).then_some((
-        rect.0 + left,
-        rect.1 + top,
-        right - left,
-        bottom - top,
-    ))
+    area_shape(doc, area)?.clipped_bounds(rect)
 }
 
 pub(crate) fn server_suffix(
@@ -237,6 +344,38 @@ impl AreaShape {
         }
     }
 
+    fn append_path(&self, cr: &cairo::Context, width: f64, height: f64) {
+        match self {
+            Self::Default => cr.rectangle(0.0, 0.0, width, height),
+            Self::Rectangle { left, top, right, bottom } => {
+                cr.rectangle(*left, *top, right - left, bottom - top);
+            }
+            Self::Circle { x, y, radius } => {
+                cr.arc(*x, *y, *radius, 0.0, std::f64::consts::TAU);
+                cr.close_path();
+            }
+            Self::Polygon(vertices) => {
+                let (x, y) = vertices[0];
+                cr.move_to(x, y);
+                for &(x, y) in &vertices[1..] {
+                    cr.line_to(x, y);
+                }
+                cr.close_path();
+            }
+        }
+    }
+
+    fn clipped_bounds(&self, rect: Rect) -> Option<Rect> {
+        let (left, top, right, bottom) = self.bounds(rect.2, rect.3);
+        let left = left.clamp(0.0, rect.2);
+        let top = top.clamp(0.0, rect.3);
+        let right = right.clamp(0.0, rect.2);
+        let bottom = bottom.clamp(0.0, rect.3);
+        (right > left && bottom > top).then_some((
+            rect.0 + left, rect.1 + top, right - left, bottom - top,
+        ))
+    }
+
     fn bounds(&self, width: f64, height: f64) -> (f64, f64, f64, f64) {
         match *self {
             Self::Default => (0.0, 0.0, width, height),
@@ -300,6 +439,34 @@ impl AreaShape {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn circle_and_polygon_outlines_follow_their_paths() {
+        let doc = donnatella_html::parse_document(concat!(
+            "<map name=m><area id=circle shape=circle coords='35,35,20' href=/circle>",
+            "<area id=triangle shape=poly coords='75,15,95,55,55,55' href=/triangle></map>",
+        ));
+        let circle = doc.get_element_by_id("circle").unwrap();
+        let triangle = doc.get_element_by_id("triangle").unwrap();
+        let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 220, 100).unwrap();
+        let image = (0.0, 0.0, 100.0, 70.0);
+        {
+            let cr = cairo::Context::new(&surface).unwrap();
+            focus_outline(&doc, circle, image).unwrap().paint(&cr).unwrap();
+            let outline = focus_outline(&doc, triangle, image).unwrap()
+                .project([95.0, 5.0, 110.0, 70.0], [100, 70], [12.0, 0.0]).unwrap();
+            assert_eq!(outline.visible_bounds(), Some((142.3, 20.0, 44.0, 40.0)));
+            outline.paint(&cr).unwrap();
+        }
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        let painted = |x: usize, y: usize| data[y * stride + x * 4..][..4] != [0; 4];
+        assert!(painted(35, 15), "circle rim is painted");
+        assert!(!painted(15, 15), "circle corner is outside the path");
+        assert!(painted(164, 60), "projected triangle base is painted");
+        assert!(!painted(143, 20), "triangle corner is outside the path");
+    }
+
 
     fn contains(shape: &str, coords: &str, x: f64, y: f64) -> bool {
         AreaShape::parse(shape, coords).is_some_and(|shape| shape.contains(x, y))
@@ -495,7 +662,9 @@ mod tests {
         forms.focus_map_area(&doc, link, image);
         assert_eq!(forms.focus_target(&doc), Some(link));
         assert_eq!(forms.map_area_image(&doc, link), Some(image));
-        assert_eq!(crate::focus_rects(&forms, &doc, &tree), [(rect.0, rect.1, 20., 20.)]);
+        let outlines = crate::focus_outlines(&forms, &doc, &tree);
+        assert_eq!(outlines.iter().filter_map(FocusOutline::bounds).collect::<Vec<_>>(),
+            [(rect.0, rect.1, 20., 20.)]);
     }
 
     #[test]

@@ -995,6 +995,44 @@ fn table_element_interfaces_reflect_attributes_and_keep_live_collections() {
 }
 
 #[test]
+fn table_api_methods_and_collections_use_prototype_receivers() {
+    let mut engine = engine_with("<table><tbody><tr><td></td></tr></tbody></table>");
+    assert!(engine.eval(r#"
+        const table = document.querySelector('table');
+        const tableProto = HTMLTableElement.prototype;
+        const sectionProto = HTMLTableSectionElement.prototype;
+        const rowProto = HTMLTableRowElement.prototype;
+        const cellProto = HTMLTableCellElement.prototype;
+        const { get: getRows } = Object.getOwnPropertyDescriptor(tableProto, 'rows');
+        const { get: getBodies } = Object.getOwnPropertyDescriptor(tableProto, 'tBodies');
+        const { get: getCells } = Object.getOwnPropertyDescriptor(rowProto, 'cells');
+        const { get: getRowIndex } = Object.getOwnPropertyDescriptor(rowProto, 'rowIndex');
+        const { get: getCellIndex } = Object.getOwnPropertyDescriptor(cellProto, 'cellIndex');
+        const rows = getRows.call(table), bodies = getBodies.call(table), section = bodies[0];
+        const first = rows[0], cells = getCells.call(first);
+        if (rows === bodies || rows !== table.rows || bodies !== table.tBodies || cells !== first.cells ||
+            Object.hasOwn(table, 'rows') || Object.hasOwn(table, 'insertRow') ||
+            tableProto.insertRow.length !== 0 || rowProto.deleteCell.length !== 1) throw Error('IDL members');
+        const other = document.createElement('table');
+        const borrowed = table.insertRow;
+        if (borrowed.call(other).parentNode !== other.tBodies[0] || other.rows.length !== 1 || rows.length !== 1)
+            throw Error('borrowed method did not use its receiver');
+        const added = sectionProto.insertRow.call(section);
+        const cell = rowProto.insertCell.call(added);
+        if (getRowIndex.call(added) !== 1 || getCellIndex.call(cell) !== 0 || rows[1] !== added)
+            throw Error('inherited methods did not update the live collections');
+        try { rowProto.insertCell.call(section); throw Error('wrong receiver accepted'); }
+        catch (e) { if (!(e instanceof TypeError)) throw e; }
+        try { first.deleteCell(100); throw Error('missing index failure'); }
+        catch (e) { if (!(e instanceof DOMException) || e.name !== 'IndexSizeError' || e.code !== 1) throw e; }
+        const destination = document.implementation.createHTMLDocument('destination');
+        const result = borrowed.call(table, { valueOf() { destination.adoptNode(table); return -1; } });
+        table.ownerDocument === destination && result.ownerDocument === destination &&
+            rows === table.rows && bodies === table.tBodies && rows[2] === result && cells === first.cells
+    "#).unwrap().to_boolean());
+}
+
+#[test]
 fn table_spans_follow_limited_unsigned_reflection() {
     let mut e = engine_with("");
     let result = e.eval(r#"
@@ -1469,7 +1507,8 @@ fn foreign_document_nodes_cannot_alias_local_nodes_by_arena_index() {
         row.dispatchEvent(new Event('probe'));
         if (events.join(',') !== 'move,second' || row.parentNode !== null ||
             cell.ownerDocument !== foreign || localRows.length !== 1 ||
-            cell.id !== 'moved-cell' || getComputedStyle(cell).color !== 'red') return false;
+            cell.id !== 'moved-cell' || style.color !== 'red' ||
+            getComputedStyle(cell).length !== 0) return false;
         body.appendChild(row);
         local.caption = foreignCaption;
         return local.caption === foreignCaption && source.caption === null &&
@@ -2970,6 +3009,63 @@ fn select_collection_mutations_preserve_option_order_and_element_identity() {
 }
 
 #[test]
+fn select_option_collection_adopts_options_and_groups_from_other_documents() {
+    let mut engine = engine_with("<select id=s><option id=old>Old</option></select>");
+    let result = engine.eval(r#"
+      (() => {
+        const select = document.getElementById('s');
+        const options = select.options;
+        const foreign = document.implementation.createHTMLDocument('foreign');
+        const option = foreign.createElement('option');
+        option.id = 'moving-option';
+        option.value = 'adopted';
+        option.textContent = 'Adopted';
+        option.selected = true;
+        foreign.body.appendChild(option);
+        const previousOwner = option.ownerDocument;
+        options.add(option, 0);
+        if (select.options !== options || select.length !== 2 || options[0] !== option ||
+            option.ownerDocument !== document || option.parentNode !== select || option.value !== 'adopted' ||
+            previousOwner.getElementById('moving-option') !== null) return false;
+
+        const rejected = foreign.createElement('option');
+        foreign.body.appendChild(rejected);
+        try { options.add(rejected, rejected); return false; }
+        catch (error) { if (error.name !== 'NotFoundError') return false; }
+        try { options.add(rejected, document.createElement('div')); return false; }
+        catch (error) { if (error.name !== 'NotFoundError') return false; }
+        if (rejected.ownerDocument !== foreign || rejected.parentNode !== foreign.body) return false;
+
+        const group = foreign.createElement('optgroup');
+        group.label = 'Adopted group';
+        const nested = foreign.createElement('option');
+        nested.value = 'nested';
+        nested.textContent = 'Nested';
+        group.appendChild(nested);
+        options.add(group, null);
+        if (group.ownerDocument !== document || nested.ownerDocument !== document ||
+            group.parentNode !== select || options.length !== 3 || options[0] !== option ||
+            options[2] !== nested) return false;
+
+        const replacement = foreign.createElement('option');
+        replacement.value = 'replacement';
+        options[1] = replacement;
+        if (options[1] !== replacement || replacement.ownerDocument !== document ||
+            replacement.parentNode !== select || options.length !== 3) return false;
+
+        const oversized = foreign.createElement('option');
+        foreign.body.appendChild(oversized);
+        const beforeOversizedWrite = options.length;
+        options[100001] = oversized;
+        if (options.length !== beforeOversizedWrite || oversized.ownerDocument !== foreign ||
+            oversized.parentNode !== foreign.body) return false;
+        return true;
+      })();
+    "#).unwrap();
+    assert!(result.to_boolean());
+}
+
+#[test]
 fn selectedcontent_updates_on_selection_and_queues_option_removals() {
     let mut engine = engine_with(r#"
         <form id=f><select id=s><button><selectedcontent id=sc></selectedcontent></button>
@@ -4133,6 +4229,36 @@ fn form_data_constructor_dispatches_a_shared_event_then_copies_entries() {
 }
 
 #[test]
+fn submission_keeps_its_encoding_when_formdata_changes_accept_charset() {
+    let mut engine = engine_with(
+        "<!doctype html><form id=f accept-charset=windows-1252><input type=hidden name=_charset_></form>",
+    );
+    let submitted = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let received = submitted.clone();
+    engine.set_form_submitter(true, Rc::new(move |_, _, _, data| {
+        received.borrow_mut().push((
+            data.encoding.name(),
+            data.entries[0].pair_value().to_owned(),
+            data.entries[1].pair_value().to_owned(),
+        ));
+    }));
+    engine.eval(r#"
+        const form = document.getElementById('f');
+        if (new FormData(form).get('_charset_') !== 'UTF-8') throw new Error('FormData default encoding');
+        form.addEventListener('formdata', e => {
+            form.acceptCharset = 'UTF-8';
+            e.formData.append('added', 'café');
+        });
+        form.requestSubmit();
+        form.requestSubmit();
+    "#).unwrap();
+    assert_eq!(*submitted.borrow(), [
+        ("windows-1252", "windows-1252".to_owned(), "café".to_owned()),
+        ("UTF-8", "UTF-8".to_owned(), "café".to_owned()),
+    ]);
+}
+
+#[test]
 fn form_data_mutations_feed_the_submission_handler() {
     let mut e = engine_with(
         "<!doctype html><form id=f><input name=field value=original><button id=send name=send value=ok></button></form><dialog id=d open><form id=close method=dialog></form></dialog>",
@@ -4142,7 +4268,7 @@ fn form_data_mutations_feed_the_submission_handler() {
     e.set_form_submitter(
         true,
         Rc::new(move |doc, form, _, entries| {
-            let values: Vec<_> = entries
+            let values: Vec<_> = entries.entries
                 .iter()
                 .map(|entry| (entry.name.clone(), entry.pair_value().to_owned()))
                 .collect();
@@ -4256,4 +4382,203 @@ fn dirname_matches_pinned_wpt_input_type_matrix() {
         applies.every(type => data.get(type + '.dir') === 'ltr') &&
         excluded.every(type => !data.has(type + '.dir')) && data.get('area.dir') === 'ltr';
     "#).unwrap().to_boolean());
+}
+
+#[test]
+fn popover_invokers_dispatch_cancelable_transitions_and_share_the_dialog_top_layer() {
+    let mut engine = engine_with(concat!(
+        "<button id=trigger popovertarget=popup>Show</button>",
+        "<button id=command commandfor=popup command=hide-popover>Hide</button>",
+        "<input id=opener type=button value=Open popovertargetaction=show>",
+        "<div id=popup popover><input id=inside autofocus></div><dialog id=modal></dialog>",
+    ));
+    assert!(engine.eval(r#"
+        const byId = id => document.getElementById(id);
+        const trigger = byId('trigger'), command = byId('command');
+        const popup = byId('popup'), inside = byId('inside'), modal = byId('modal');
+        const changes = [];
+        const queued = [];
+        popup.ontoggle = event => queued.push([event.oldState, event.newState, event.source.id].join(':'));
+        popup.addEventListener('beforetoggle', event => {
+            changes.push([event.oldState, event.newState, event.cancelable, event.source.id].join(':'));
+            if (changes.length === 1) event.preventDefault();
+        });
+        trigger.focus();
+        trigger.click();
+        if (popup.matches(':popover-open')) throw Error('canceled open');
+        trigger.click();
+        if (!popup.matches(':popover-open') || document.activeElement !== inside) throw Error('open with autofocus');
+        command.click();
+        if (popup.matches(':popover-open') || document.activeElement !== trigger) throw Error('close and restore');
+        changes.join(',') === 'closed:open:true:trigger,closed:open:true:trigger,open:closed:false:command'
+    "#).unwrap().to_boolean());
+    engine.pump_timers_until_quiet(10).unwrap();
+    assert!(engine.eval("queued.join(',') === 'closed:closed:command'").unwrap().to_boolean());
+    assert!(engine.eval(r#"
+        modal.showModal();
+        popup.popover = 'manual';
+        const opener = byId('opener');
+        opener.popoverTargetElement = popup;
+        opener.click();
+        opener.popoverTargetElement === popup && popup.matches(':popover-open') && modal.open
+    "#).unwrap().to_boolean());
+    {
+        let doc = engine.host.doc.borrow();
+        assert_eq!(doc.top_layer(), &[doc.get_element_by_id("modal").unwrap(), doc.get_element_by_id("popup").unwrap()]);
+    }
+    assert!(engine.eval("!popup.togglePopover({force: false, source: trigger}) && modal.open").unwrap().to_boolean());
+}
+
+#[test]
+fn popover_dismissal_preserves_nested_ancestors_and_manual_popups() {
+    let mut engine = engine_with(concat!(
+        "<div id=parent popover><span id=inside></span><div id=child popover></div></div>",
+        "<div id=other popover></div><div id=manual popover=manual></div>",
+    ));
+    engine.eval(r#"
+        const get = id => document.getElementById(id);
+        const parentPopup = get('parent'), childPopup = get('child'), other = get('other'), manual = get('manual');
+        const open = element => element.matches(':popover-open');
+        parentPopup.showPopover();
+        childPopup.showPopover();
+        manual.showPopover();
+        if (![parentPopup, childPopup, manual].every(open)) throw Error('nested and manual popovers');
+    "#).unwrap();
+    let inside = engine.host.doc.borrow().get_element_by_id("inside").unwrap();
+    engine.dismiss_popovers_at(Some(inside)).unwrap();
+    assert!(engine.eval("open(parentPopup) && !open(childPopup) && open(manual)").unwrap().to_boolean());
+    engine.eval("other.showPopover()").unwrap();
+    assert!(engine.eval("!open(parentPopup) && open(other) && open(manual)").unwrap().to_boolean());
+    assert!(engine.request_popover_close().unwrap());
+    assert!(!engine.request_popover_close().unwrap());
+    assert!(engine.eval("!open(other) && open(manual)").unwrap().to_boolean());
+    engine.eval("manual.remove()").unwrap();
+    assert!(engine.host.doc.borrow().top_layer().is_empty());
+}
+
+#[test]
+fn interactive_validation_reports_only_uncanceled_invalid_controls() {
+    let mut engine = engine_with("<!doctype html><form id=f><input id=a required><input id=b required></form>");
+    let (a, b) = {
+        let doc = engine.host.doc.borrow();
+        (doc.get_element_by_id("a").unwrap(), doc.get_element_by_id("b").unwrap())
+    };
+    engine.eval("var f=document.getElementById('f'), a=document.getElementById('a'), b=document.getElementById('b');
+        var seen=[]; a.addEventListener('invalid', e => { seen.push('a'); e.preventDefault(); });
+        b.addEventListener('invalid', () => seen.push('b'));").unwrap();
+    assert_eq!(engine.eval("f.checkValidity()").unwrap().as_boolean(), Some(false));
+    assert_eq!(engine.take_validation_feedback(), None);
+    assert_eq!(engine.eval("f.reportValidity()").unwrap().as_boolean(), Some(false));
+    assert_eq!(engine.take_validation_feedback(), Some(b));
+    assert_eq!(engine.eval("document.activeElement === b").unwrap().as_boolean(), Some(true));
+    assert_eq!(engine.eval("a.reportValidity()").unwrap().as_boolean(), Some(false));
+    assert_eq!(engine.take_validation_feedback(), None, "canceled invalid event suppresses feedback");
+    assert_eq!(engine.eval("seen.join() === 'a,b,a,b,a'").unwrap().as_boolean(), Some(true));
+    assert_eq!(engine.host.doc.borrow().validation_message(a), "Please fill out this field.");
+    let form = engine.host.doc.borrow().get_element_by_id("f").unwrap();
+    assert!(engine.dispatch_submit_event(form, None).unwrap());
+    assert_eq!(engine.take_validation_feedback(), Some(b));
+    engine.eval("f.setAttribute('novalidate', '')").unwrap();
+    assert!(!engine.dispatch_submit_event(form, None).unwrap());
+    assert_eq!(engine.take_validation_feedback(), None);
+
+    let mut fixed = engine_with("<!doctype html><input id=i required>");
+    fixed.eval("var i=document.getElementById('i'); i.addEventListener('invalid', () => { i.value = 'fixed'; });").unwrap();
+    assert_eq!(fixed.eval("i.reportValidity()").unwrap().as_boolean(), Some(false));
+    assert_eq!(fixed.take_validation_feedback(), None, "a repaired control must not receive stale feedback");
+}
+
+#[test]
+fn validation_snapshot_stamp_tracks_timer_mutations() {
+    let mut engine = engine_with("<!doctype html><input id=i required>");
+    engine.eval("var i=document.getElementById('i'); i.reportValidity(); setTimeout(() => { i.value='fixed'; }, 0)").unwrap();
+    assert!(engine.take_validation_feedback().is_some());
+    let stamp = engine.host.validation_stamp();
+    assert!(stamp.is_current());
+    engine.pump_timers_until_quiet(5).unwrap();
+    assert!(!stamp.is_current(), "timer mutation invalidates an already queued snapshot");
+    assert!(engine.eval("i.checkValidity()").unwrap().to_boolean());
+
+    let mut engine = engine_with("<!doctype html><input id=i required>");
+    engine.eval("var i=document.getElementById('i'); i.reportValidity(); i.value='fixed'").unwrap();
+    assert_eq!(engine.take_validation_feedback(), None, "same-task repair cancels queued feedback");
+}
+
+#[test]
+fn details_content_computed_style_is_live_and_read_only() {
+    let doc = donnatella_html::parse(r#"
+        <style>
+          details { width: 200px; background-color: blue; color: #005500 }
+          details::details-content {
+            width: 50%; height: 35px; background-color: red; --side: 3px
+          }
+          details[open]::details-content { background-color: green }
+          details[open]::details-content::before {
+            content: "extra"; display: block; width: 25%; height: 5px; color: inherit
+          }
+          .show::details-content { content-visibility: visible }
+        </style>
+        <details><summary>Toggle</summary><p>Body</p></details>
+    "#);
+    let mut engine = donnatella_js::JsEngine::new(doc).unwrap();
+    engine.eval(r#"
+        const details = document.querySelector("details");
+        const style = getComputedStyle(details, "::details-content");
+        function equal(actual, expected) {
+          if (actual !== expected) throw Error("Expected " + expected + ", got " + actual);
+        }
+        equal(style.contentVisibility, "hidden");
+        equal(style.width, "100px");
+        equal(style.height, "35px");
+        equal(style.backgroundColor, "rgb(255, 0, 0)");
+        equal(style.getPropertyValue("--side"), "3px");
+        details.open = true;
+        equal(style.contentVisibility, "visible");
+        equal(style.backgroundColor, "rgb(0, 128, 0)");
+        const before = getComputedStyle(details, "::details-content::before");
+        equal(before.width, "25px");
+        equal(before.color, "rgb(0, 85, 0)");
+        equal(before.content, '"extra"');
+        let error;
+        try { style.setProperty("color", "red"); } catch (e) { error = e.name; }
+        equal(error, "NoModificationAllowedError");
+        equal(details.style.color, "");
+        equal(getComputedStyle(details, "::details-content ").length, 0);
+        equal(getComputedStyle(details, "::unknown").width, "");
+        equal(getComputedStyle(document.querySelector("summary"), "::details-content").length, 0);
+        details.open = false;
+        details.className = "show";
+        equal(style.contentVisibility, "visible");
+    "#).unwrap();
+}
+
+#[test]
+fn computed_style_views_follow_flat_tree_and_frame_visibility() {
+    let mut engine = engine_with(
+        "<section><iframe></iframe></section><div id=host><p>Light content</p></div>",
+    );
+    let result = engine.eval(r#"
+        const frame = document.querySelector("iframe");
+        const child = frame.contentDocument.documentElement;
+        const childStyle = frame.contentWindow.getComputedStyle(child);
+        if (childStyle.length === 0 || childStyle.color === "") throw Error("Visible frame has no styles");
+        frame.parentElement.style.display = "none";
+        if (childStyle.length !== 0 || childStyle.color !== "") throw Error("Hidden frame styles");
+        frame.parentElement.style.display = "block";
+        if (childStyle.length === 0 || childStyle.color === "") throw Error("Frame styles stayed empty");
+
+        const host = document.getElementById("host");
+        const paragraph = host.querySelector("p");
+        const paragraphStyle = getComputedStyle(paragraph);
+        const shadow = host.attachShadow({mode: "open"});
+        if (paragraphStyle.length !== 0) throw Error("Unassigned content has styles");
+        shadow.innerHTML = "<slot></slot>";
+        if (paragraphStyle.display !== "block") throw Error("Assigned content has no styles");
+        paragraph.setAttribute("slot", "missing");
+        if (paragraphStyle.length !== 0) throw Error("Unassigned content regained styles");
+    "#);
+    if let Err(error) = result {
+        let display = error.into_opaque(&mut engine.ctx).unwrap().to_string(&mut engine.ctx).unwrap();
+        panic!("{}", display.to_std_string_escaped());
+    }
 }

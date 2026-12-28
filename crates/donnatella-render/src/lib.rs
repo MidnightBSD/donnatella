@@ -35,10 +35,12 @@ mod gradient;
 pub mod image;
 pub mod svg;
 mod table_border;
+mod response_preload;
 mod responsive_image;
 mod stylesheet;
-pub use stylesheet::{AuthorSheet, author_sheet, author_sheets, author_sheets_before, collect_author_css, default_stylesheet_set, preferred_stylesheet_candidate, stylesheet_candidate, stylesheet_candidates, stylesheet_resource, stylesheet_response_body, StylesheetResource};
-pub use responsive_image::{hydrate_lazy_pictures, ImageViewport, SelectedImage, auto_image_widths, has_auto_sized_images, resolve_document_base,
+pub use stylesheet::{AuthorSheet, author_sheet, author_sheets, author_sheets_before, collect_author_css, default_stylesheet_set, preferred_stylesheet_candidate, stylesheet_candidate, stylesheet_candidates, stylesheet_resource, stylesheet_response_body, stylesheet_set_titles, StylesheetResource};
+pub use response_preload::ResponseImagePreloads;
+pub use responsive_image::{hydrate_lazy_pictures, ImageSourceSize, ImageViewport, SelectedImage, auto_image_sizes, has_auto_sized_images, image_preload_url, image_preloads, resolve_document_base,
     select_image_sources, select_image_requests, select_images_for_layout, select_sized_image_requests, select_video_posters};
 pub mod webfont;
 pub mod fontdecode;
@@ -189,6 +191,25 @@ impl FontMetrics for PangoMetrics {
         };
         Some(pango::itemize_with_base_dir(&self.context, direction, text, 0, text.len() as i32, &pango::AttrList::new(), None)
             .into_iter().map(|item| (item.offset() as usize, (item.offset() + item.length()) as usize, item.analysis().level())).collect())
+    }
+
+    fn character_position(&self, text: &str, index: usize, font: &FontSpec,
+        letter: f64, _word: f64, level: Option<u8>, direction: Option<donnatella_layout::box_tree::Direction>, _rtl: bool) -> f64 {
+        let wrapped = direction.map(|direction| override_text(text, direction))
+            .or_else(|| level.map(|level| bidi_level_text(text, level)));
+        let shaped = wrapped.as_deref().unwrap_or(text);
+        let layout = self.layout_for(shaped, font);
+        if letter != 0.0 {
+            if wrapped.is_some() { set_override_letter_spacing(&layout, shaped, letter); }
+            else {
+                let attrs = pango::AttrList::new();
+                attrs.insert(pango::AttrInt::new_letter_spacing((letter * SCALE as f64) as i32));
+                layout.set_attributes(Some(&attrs));
+            }
+        }
+        let offset = if wrapped.is_some() { 3 } else { 0 };
+        let rect = layout.index_to_pos((index + offset) as i32);
+        f64::from(rect.x()) / f64::from(SCALE) - if wrapped.is_some() { letter / 2.0 } else { 0.0 }
     }
 
     fn text_width_bidi_level(&self, text: &str, font: &FontSpec, letter: f64, word: f64, level: u8) -> f64 {
@@ -418,6 +439,24 @@ fn clip_overflow(cr: &Context, b: &BoxNode) -> bool {
     let (left, top, right, bottom) = cr.clip_extents().unwrap();
     let (x, w) = if horizontal { (b.x, b.width) } else { (left, right - left) };
     let (y, h) = if vertical { (b.y, b.height) } else { (top, bottom - top) };
+    cr.rectangle(x, y, w, h);
+    cr.clip();
+    true
+}
+
+/// A side caption belongs to the wrapper, not to the grid's overflow clip.
+fn clip_side_caption_grid(cr: &Context, table: &BoxNode, child: &BoxNode) -> bool {
+    use donnatella_layout::CaptionSide;
+    let Some([gx, gy, width, height]) = table.table_grid_rect else { return false };
+    if child.kind != BoxKind::TableRow || !table.children.iter().any(|caption| {
+        matches!(caption.props.caption_side, CaptionSide::Left | CaptionSide::Right)
+    }) { return false; }
+    let [horizontal, vertical] = table.overflow_clip_axes();
+    if !horizontal && !vertical { return false; }
+    cr.save().unwrap();
+    let (left, top, right, bottom) = cr.clip_extents().unwrap();
+    let (x, w) = if horizontal { (table.x + gx, width) } else { (left, right - left) };
+    let (y, h) = if vertical { (table.y + gy, height) } else { (top, bottom - top) };
     cr.rectangle(x, y, w, h);
     cr.clip();
     true
@@ -698,7 +737,8 @@ fn paint_form_control(
     }
 
     match appearance.kind {
-        ControlKind::Checkbox { checked } | ControlKind::Radio { checked } => {
+        ControlKind::Checkbox { checked, .. } | ControlKind::Radio { checked } => {
+            let indeterminate = matches!(appearance.kind, ControlKind::Checkbox { indeterminate: true, .. });
             let radio = matches!(appearance.kind, ControlKind::Radio { .. });
             let size = w.min(h);
             let left = x + (w - size) / 2.0;
@@ -711,13 +751,13 @@ fn paint_form_control(
             } else {
                 cr.rectangle(left + 0.5, top + 0.5, (size - 1.0).max(0.0), (size - 1.0).max(0.0));
             }
-            if checked && !radio {
+            if (checked || indeterminate) && !radio {
                 cr.set_source_rgb(accent.0, accent.1, accent.2);
             } else {
                 cr.set_source_rgb(surface, surface, surface);
             }
             cr.fill_preserve().unwrap();
-            if focused || checked {
+            if focused || checked || indeterminate {
                 cr.set_source_rgb(accent.0, accent.1, accent.2);
             } else {
                 cr.set_source_rgb(0.46, 0.46, 0.46);
@@ -727,6 +767,12 @@ fn paint_form_control(
             if checked && radio {
                 cr.arc(center_x, center_y, radius * 0.46, 0.0, std::f64::consts::TAU);
                 cr.fill().unwrap();
+            } else if indeterminate {
+                cr.set_source_rgb(1.0, 1.0, 1.0);
+                cr.set_line_width((size * 0.14).max(1.0));
+                cr.move_to(left + size * 0.23, center_y);
+                cr.line_to(left + size * 0.77, center_y);
+                cr.stroke().unwrap();
             } else if checked {
                 cr.set_source_rgb(1.0, 1.0, 1.0);
                 cr.set_line_width((size * 0.14).max(1.0));
@@ -844,10 +890,8 @@ fn paint_box_background_image(
     let size = b.props.background_size;
     let em = b.props.font.size_px;
     if let Some((_, repeat)) = b.props.background_image.as_ref() {
-        let surface = b.element.and_then(|node| images.elements.get(&node))
-            .and_then(image::background_surface);
-        if let Some(surface) = surface {
-            image::paint_positioned_background(cr, &surface, area, clip, *repeat, position, size, em);
+        if let Some(resource) = b.element.and_then(|node| images.elements.get(&node)) {
+            image::paint_element_background_image(cr, resource, area, clip, *repeat, position, size, em);
         }
     }
     if let Some((tokens, repeat)) = b.props.background_gradient.as_ref() {
@@ -913,7 +957,17 @@ fn paint_box_decoration(cr: &Context, b: &BoxNode, images: &ImageResources<'_>) 
         border_px(&b.props)
     };
     let offset = b.fieldset.as_ref().map_or(0.0, |fieldset| fieldset.border_offset);
-    let (x, y, width, height) = (b.x, b.y + offset, b.width, (b.height - offset).max(0.0));
+    let bottom_offset = b.fieldset.as_ref().map_or(0.0, |fieldset| fieldset.border_bottom_offset);
+    let left_offset = b.fieldset.as_ref().map_or(0.0, |fieldset| fieldset.border_left_offset);
+    let right_offset = b.fieldset.as_ref().map_or(0.0, |fieldset| fieldset.border_right_offset);
+    let width = if left_offset != 0.0 || right_offset != 0.0 {
+        (b.width - left_offset - right_offset).max(0.0)
+    } else { b.width };
+    let (x, y, width, height) = if let Some([gx, gy, gw, gh]) = b.table_grid_rect {
+        (b.x + gx, b.y + gy, gw, gh)
+    } else {
+        (b.x + left_offset, b.y + offset, width, (b.height - offset - bottom_offset).max(0.0))
+    };
     let radius = radius_px(&b.props);
     let any_radius = radius.iter().any(|&r| r > 0.0);
     // background color, then background image on top (all box kinds except
@@ -946,11 +1000,11 @@ fn paint_box_decoration(cr: &Context, b: &BoxNode, images: &ImageResources<'_>) 
     }
     paint_table_backgrounds(cr, b, images);
     let cutout = b.fieldset.as_ref().and_then(|fieldset| fieldset.legend_gap).and_then(|[left, top, w, h]| {
-        let right = (left + w).min(width);
+        let right = (b.x + left + w).min(x + width);
         let bottom = (b.y + top + h).min(y + height);
-        let left = left.max(0.0);
+        let left = (b.x + left).max(x);
         let top = (b.y + top).max(y);
-        (right > left && bottom > top).then_some((x + left, top, right - left, bottom - top))
+        (right > left && bottom > top).then_some((left, top, right - left, bottom - top))
     });
     if let Some((gx, gy, gw, gh)) = cutout {
         cr.save().unwrap();
@@ -1125,6 +1179,14 @@ fn paint_box_inner(
     let clip = clip_overflow(cr, b);
     if decorate {
         paint_box_decoration(cr, b, images);
+        if b.focused && matches!(b.generated_pseudo(), Some((_, donnatella_css::PseudoElement::FileSelectorButton))) {
+            cr.save().unwrap();
+            cr.rectangle(b.x + 1.0, b.y + 1.0, (b.width - 2.0).max(0.0), (b.height - 2.0).max(0.0));
+            cr.set_source_rgb(0.10, 0.45, 0.91);
+            cr.set_line_width(2.0);
+            cr.stroke().unwrap();
+            cr.restore().unwrap();
+        }
         if let Some(gauge) = b.gauge {
             paint_gauge(cr, b, gauge, containing);
         }
@@ -1157,10 +1219,17 @@ fn paint_box_inner(
         }
         if let Some(img) = b.element.and_then(|el| images.elements.get(&el)) {
             if b.control_appearance.kind != donnatella_layout::box_tree::ControlKind::ImageButtonFallback {
-                let [x, y, width, height] = b.image_button_content_rect()
+                let content = b.image_button_content_rect()
                     .or_else(|| b.image_content_rect())
                     .unwrap_or([b.x, b.y, b.width, b.height]);
-                paint_image(cr, img, x, y, width, height);
+                if let Some(svg) = img.svg().filter(|_| b.props.is_html_image) {
+                    image::paint_svg_image(cr, svg, b, content);
+                } else if let Some(style) = &b.image_object_style {
+                    image::paint_fitted_image(cr, img, b, content, style);
+                } else {
+                    let [x, y, width, height] = content;
+                    paint_image(cr, img, x, y, width, height);
+                }
                 if clip {
                     cr.restore().unwrap();
                 }
@@ -1215,12 +1284,14 @@ fn paint_box_inner(
         table_border::paint(cr, b);
     }
     for &child in &order {
+        let grid_clip = clip_side_caption_grid(cr, b, child);
         let prepainted = (collapsed || !decorate) && table_border::is_background_child(b, child);
         if prepainted {
             paint_transformed(cr, child, || paint_box_inner(cr, child, b.width, images, metrics, false));
         } else {
             paint_box(cr, child, b.width, images, metrics);
         }
+        if grid_clip { cr.restore().unwrap(); }
     }
     if clip {
         cr.restore().unwrap();

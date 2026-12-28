@@ -29,7 +29,7 @@ pub(super) fn offset_width(
     cap: &ElCap,
     _: &mut Context,
 ) -> JsResult<JsValue> {
-    whole(measured(cap).map_or(0.0, |b| b.width))
+    whole(measured(cap).map_or(0.0, |b| b.unzoomed(b.width)))
 }
 
 pub(super) fn offset_height(
@@ -38,7 +38,7 @@ pub(super) fn offset_height(
     cap: &ElCap,
     _: &mut Context,
 ) -> JsResult<JsValue> {
-    whole(measured(cap).map_or(0.0, |b| b.height))
+    whole(measured(cap).map_or(0.0, |b| b.unzoomed(b.height)))
 }
 
 pub(super) fn client_width(
@@ -53,7 +53,7 @@ pub(super) fn client_width(
     whole(
         measured(cap)
             .filter(|b| b.display.is_some())
-            .map_or(0.0, |b| b.width - b.border[1] - b.border[3]),
+            .map_or(0.0, |b| b.unzoomed(b.width - b.border[1] - b.border[3])),
     )
 }
 
@@ -69,7 +69,7 @@ pub(super) fn client_height(
     whole(
         measured(cap)
             .filter(|b| b.display.is_some())
-            .map_or(0.0, |b| b.height - b.border[0] - b.border[2]),
+            .map_or(0.0, |b| b.unzoomed(b.height - b.border[0] - b.border[2])),
     )
 }
 

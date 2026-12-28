@@ -7,11 +7,12 @@
 //! static/relative/absolute/fixed, table layout, and partial adjoining block
 //! margin collapse (remaining deviations are documented in COMPLIANCE.md).
 
+use crate::box_tree::IntrinsicTableWidth::{FitContent, MaxContent, MinContent};
 use crate::box_tree::DialogBox;
 use crate::box_tree::{
     is_collapsible_space,
     AlignContent, AlignItems, AlignSelf, BorderStyle, BoxKind, BoxNode, BoxSizing, BoxTree, CaptionSide,
-    ClearSide, ControlAppearance, ControlKind, Display, FlexBasis, FlexDirection, FlexWrap, FloatSide, JustifyContent, LineHeight, Position,
+    ClearSide, ControlAppearance, ControlKind, Display, FlexBasis, FlexDirection, FlexWrap, FloatSide, JustifyContent, LineHeight, Overflow, Position,
     ResolvedProps, RubySpacing, TableCellBackground, TableLayout, TableRowGroupKind, TableRules,
     TableBackgroundImage, TableBackgroundLayer, TableBackgroundSource, TableTrackStyle, TextAlign, VAlign, Visibility,
 };
@@ -79,6 +80,26 @@ pub trait FontMetrics {
         let chars = text.chars().count() as f64;
         let spaces = text.matches(' ').count() as f64;
         base + letter_spacing * (chars - 1.0).max(0.0) + word_spacing * spaces
+    }
+    /// Horizontal position of a character in the shaped run, relative to its painted origin.
+    /// The index is a UTF-8 byte boundary. Backends without shaped geometry
+    /// use prefix measurement, matching the deterministic test metrics.
+    fn character_position(&self, text: &str, index: usize, font: &FontSpec,
+        letter: f64, word: f64, level: Option<u8>, direction: Option<crate::box_tree::Direction>, rtl: bool) -> f64 {
+        let prefix = &text[..index];
+        let width = match level {
+            Some(level) => self.text_width_bidi_level(prefix, font, letter, word, level),
+            None => self.text_width_override(prefix, font, letter, word, direction),
+        };
+        let rtl = direction.map_or_else(|| level.map_or(rtl, |level| level % 2 != 0),
+            |direction| direction == crate::box_tree::Direction::Rtl);
+        if rtl {
+            let total = match level {
+                Some(level) if direction.is_none() => self.text_width_bidi_level(text, font, letter, word, level),
+                _ => self.text_width_override(text, font, letter, word, direction),
+            };
+            total - width
+        } else { width }
     }
     /// Resolve logical UTF-8 byte ranges to Unicode bidi embedding levels.
     /// Backends without a bidi resolver return None.
@@ -205,7 +226,7 @@ impl<'a> Layout<'a> {
         self.measured.borrow_mut().clear();
         number_boxes(&mut tree.root, &mut 0);
         let top_layer_start = tree.root.children.iter()
-            .position(|child| matches!(child.dialog_box, Some(DialogBox::Modal | DialogBox::Backdrop)))
+            .position(|child| matches!(child.dialog_box, Some(DialogBox::Modal | DialogBox::Popover | DialogBox::Backdrop)))
             .unwrap_or(tree.root.children.len());
         let mut top_layer = tree.root.children.split_off(top_layer_start);
         let mut floats = Vec::new();
@@ -224,7 +245,7 @@ impl<'a> Layout<'a> {
         if !top_layer.is_empty() {
             let height = viewport_height.unwrap_or(tree.root.height);
             let mut extent = height;
-            for dialog in top_layer.iter_mut().filter(|child| child.dialog_box == Some(DialogBox::Modal)) {
+            for dialog in top_layer.iter_mut().filter(|child| matches!(child.dialog_box, Some(DialogBox::Modal | DialogBox::Popover))) {
                 layout_modal_dialog(dialog, viewport_width, height, &context);
                 extent = extent.max(dialog.y + dialog.height);
             }
@@ -341,6 +362,16 @@ impl BlockGeometry {
     }
 }
 
+fn table_aligned_margin_left(b: &BoxNode, available: f64, margins: [f64; 4]) -> f64 {
+    let surplus = (available - margins[3] - margins[1]).max(0.0);
+    let alignment = b.table_block_align.filter(|_| b.kind == BoxKind::Block && participates_in_flow(b));
+    margins[3] + match alignment {
+        Some(TextAlign::Center) => surplus / 2.0,
+        Some(TextAlign::Right) => surplus,
+        _ => 0.0,
+    }
+}
+
 fn block_geometry(b: &BoxNode, containing_width: f64, l: &Layout) -> BlockGeometry {
     let props = &b.props;
     let margin = [
@@ -401,7 +432,7 @@ fn block_geometry(b: &BoxNode, containing_width: f64, l: &Layout) -> BlockGeomet
             } else if matches!(props.margin[1], Length::Auto) {
                 (margin[3], total - margin[3])
             } else {
-                (margin[3], margin[1])
+                (table_aligned_margin_left(b, total, margin), margin[1])
             };
             (bw, ml, mr)
         }
@@ -608,25 +639,63 @@ fn layout_block_with_child_height_context(
         marker.y = b.y;
     }
 
-    let content_x = b.x + border[3] + padding[3];
-    let content_width = geometry.content_width();
+    let mut content_x = b.x + border[3] + padding[3];
+    let mut content_width = geometry.content_width();
     let mut legend = None;
     let mut legend_extra = 0.0;
+    let mut legend_at_bottom = false;
+    let mut side_legend_height: f64 = 0.0;
     if let Some(fieldset) = &mut b.fieldset {
         fieldset.border_offset = 0.0;
+        fieldset.border_bottom_offset = 0.0;
+        fieldset.border_left_offset = 0.0;
+        fieldset.border_right_offset = 0.0;
         fieldset.legend_gap = None;
         if let Some(align) = fieldset.legend_alignment {
             let mut child = b.children.remove(0);
+            legend_at_bottom = fieldset.legend_at_bottom;
+            if legend_at_bottom { child.props.margin.swap(0, 2); }
             let (extra, offset, gap) = layout_fieldset_legend(
-                &mut child, align, (b.x, b.y), content_x, content_width, border[0], l, cb,
+                &mut child, align, (b.x, b.y), content_x, content_width,
+                border[if legend_at_bottom { 2 } else { 0 }], l, cb,
             );
-            legend_extra = extra;
-            fieldset.border_offset = offset;
-            fieldset.legend_gap = Some(gap);
+            if legend_at_bottom { child.props.margin.swap(0, 2); }
+            if let Some(side) = fieldset.legend_side {
+                use crate::box_tree::LegacyLegendSide;
+                let margins = child.props.margin.map(|length| l.resolve_len(&length, &child.props, Some(content_width)));
+                let side_border = border[if side == LegacyLegendSide::Left { 3 } else { 1 }];
+                let reserve = (margins[3] + child.width + margins[1] - side_border)
+                    .max(0.0).min(content_width);
+                let outside_margin = if side == LegacyLegendSide::Left { margins[3] } else { margins[1] };
+                let border_offset = (outside_margin + (child.width - side_border) / 2.0).clamp(0.0, reserve);
+                let static_x = if side == LegacyLegendSide::Left {
+                    fieldset.border_left_offset = border_offset;
+                    content_x += reserve;
+                    b.x + border_offset + side_border / 2.0 - child.width / 2.0
+                } else {
+                    fieldset.border_right_offset = border_offset;
+                    b.x + b.width - border_offset - side_border / 2.0 - child.width / 2.0
+                };
+                let static_y = b.y + border[0] + padding[0] + margins[0];
+                let (relative_x, relative_y) = if child.props.position == Position::Relative {
+                    relative_offset(&child.props, l, content_width - reserve)
+                } else { (0.0, 0.0) };
+                let dx = static_x + relative_x - child.x;
+                let dy = static_y + relative_y - child.y;
+                translate(&mut child, dx, dy);
+                fieldset.legend_gap = Some([static_x - b.x, static_y - b.y, child.width, child.height]);
+                side_legend_height = (margins[0] + child.height + margins[2]).max(0.0);
+                content_width -= reserve;
+            } else {
+                legend_extra = extra;
+                if legend_at_bottom { fieldset.border_bottom_offset = offset; }
+                else { fieldset.border_offset = offset; }
+                fieldset.legend_gap = Some(gap);
+            }
             legend = Some(child);
         }
     }
-    let content_y = b.y + border[0] + legend_extra + padding[0];
+    let content_y = b.y + border[0] + if legend_at_bottom { 0.0 } else { legend_extra } + padding[0];
     let mut fieldset_floats = Vec::new();
     let floats = if b.fieldset.is_some() { &mut fieldset_floats } else { floats };
 
@@ -793,6 +862,7 @@ fn layout_block_with_child_height_context(
         l.percentage_height(),
         padding[0] + padding[2] + border[0] + border[2],
     ).max(legend_extra);
+    let used_height = if side_legend_height > 0.0 { used_height.max(side_legend_height) } else { used_height };
     b.height = used_height + padding[0] + padding[2] + border[0] + border[2];
     if b.button {
         let offset = (used_height - content_height).max(0.0) / 2.0;
@@ -815,7 +885,18 @@ fn layout_block_with_child_height_context(
         }
         b.children.push(child);
     }
-    if let Some(legend) = legend {
+    if let Some(mut legend) = legend {
+        if legend_at_bottom {
+            let relative_y = if legend.props.position == Position::Relative {
+                relative_offset(&legend.props, l, content_width).1
+            } else { 0.0 };
+            let static_top = legend.y - b.y - relative_y;
+            let distance = b.height - 2.0 * static_top - legend.height;
+            translate(&mut legend, 0.0, distance);
+            if let Some(gap) = b.fieldset.as_mut().and_then(|fieldset| fieldset.legend_gap.as_mut()) {
+                gap[1] = b.height - gap[1] - gap[3];
+            }
+        }
         b.children.insert(0, legend);
     }
     // height of the margin box relative to y; `clear` may have pushed b.y down
@@ -1020,7 +1101,7 @@ fn layout_flex_f(
             } else if matches!(props.margin[1], Length::Auto) {
                 (margin[3], total - margin[3])
             } else {
-                (margin[3], margin[1])
+                (table_aligned_margin_left(b, total, margin), margin[1])
             };
             (bw, ml, mr)
         }
@@ -2045,7 +2126,7 @@ fn layout_grid_f(
             } else if matches!(props.margin[1], Length::Auto) {
                 (margin[3], total - margin[3])
             } else {
-                (margin[3], margin[1])
+                (table_aligned_margin_left(b, total, margin), margin[1])
             };
             (bw, ml, mr)
         }
@@ -3091,8 +3172,31 @@ fn flex_intrinsic_width(b: &BoxNode, l: &Layout, minimum: bool) -> f64 {
     total
 }
 
+fn side_caption_intrinsic_width(table: &BoxNode, l: &Layout, minimum: bool) -> f64 {
+    table.children.iter().filter(|child| child.props.display == Display::TableCaption
+        && matches!(child.props.caption_side, CaptionSide::Left | CaptionSide::Right))
+        .map(|child| {
+            if minimum && child.props.width.is_none_or(|width| width == Length::Auto) {
+                min_content_width(child, l) + side_caption_margins(child, None, l)
+            } else {
+                let mut measure = child.clone();
+                if measure.props.width == Some(Length::Auto) { measure.props.width = None; }
+                outer_max_content_width(&measure, l)
+            }
+        }).sum::<f64>().max(0.0)
+}
+
 /// Minimum content width: the widest unbreakable word (plus padding/border).
 fn min_content_width(b: &BoxNode, l: &Layout) -> f64 {
+    if matches!(b.props.display, Display::Table | Display::InlineTable) {
+        let side = side_caption_intrinsic_width(b, l, true);
+        if side > 0.0 {
+            let grid = b.children.iter().filter(|child| !(child.props.display == Display::TableCaption
+                && matches!(child.props.caption_side, CaptionSide::Left | CaptionSide::Right)))
+                .map(|child| min_content_width(child, l)).fold(0.0, f64::max);
+            return grid + side + inline_padding_and_border(&b.props, l);
+        }
+    }
     if let Some((_, width)) = ruby_segment_widths(b, l) {
         return width;
     }
@@ -3130,6 +3234,26 @@ fn min_content_width(b: &BoxNode, l: &Layout) -> f64 {
             inner + inline_padding_and_border(&b.props, l)
         }
     }
+}
+
+/// A cell's intrinsic minimum includes definite boxes in its contents, even
+/// when those boxes have no unbreakable text of their own.
+fn table_descendant_width_floor(b: &BoxNode, l: &Layout) -> f64 {
+    let content = if b.props.inline_size_containment {
+        0.0
+    } else {
+        b.children.iter()
+            .filter(|child| !matches!(child.props.position, Position::Absolute | Position::Fixed))
+            .map(|child| {
+                if child.kind != BoxKind::Inline && fixed_width(&child.props).is_some() {
+                    outer_max_content_width(child, l)
+                } else {
+                    table_descendant_width_floor(child, l) + horizontal_margins(child, l)
+                }
+            })
+            .fold(0.0, f64::max)
+    };
+    content + inline_padding_and_border(&b.props, l)
 }
 
 struct TableRows {
@@ -3244,6 +3368,131 @@ fn has_percentage_height(node: &BoxNode) -> bool {
         || node.children.iter().any(has_percentage_height)
 }
 
+#[derive(Clone, Copy)]
+enum HtmlTableAlignment { Text(TextAlign), Character }
+
+fn html_table_alignment(props: &ResolvedProps) -> Option<HtmlTableAlignment> {
+    if props.html_align_char { Some(HtmlTableAlignment::Character) }
+    else { props.html_align_hint.map(HtmlTableAlignment::Text) }
+}
+
+fn set_character_text_alignment(children: &mut [BoxNode], alignment: TextAlign) {
+    for child in children {
+        if child.kind == BoxKind::Table || child.props.display == Display::InlineTable
+            || child.props.text_align_declared || child.props.html_align_hint.is_some() { continue; }
+        child.props.text_align = alignment;
+        set_character_text_alignment(&mut child.children, alignment);
+    }
+}
+
+fn align_table_descendants(children: &mut [BoxNode], alignment: TextAlign, text: Option<TextAlign>) {
+    for child in children {
+        let own_alignment = child.props.html_align_hint;
+        child.table_block_align = own_alignment.is_none().then_some(alignment);
+        if child.kind == BoxKind::Table || child.props.display == Display::InlineTable {
+            continue;
+        }
+        let inherited_text = text.filter(|_| !child.props.text_align_declared);
+        if let Some(text) = inherited_text {
+            child.props.text_align = text;
+        }
+        align_table_descendants(&mut child.children, own_alignment.unwrap_or(alignment), inherited_text);
+    }
+}
+
+// Avoid recursively probing nested tables: their own character-aligned
+// cells are sized by their layout, and duplicating both layouts at every
+// nesting level would make an author-controlled table tree exponential.
+fn character_probe_has_nested_table(node: &BoxNode) -> bool {
+    node.children.iter().any(|child| child.kind == BoxKind::Table
+        || child.props.display == Display::InlineTable || character_probe_has_nested_table(child))
+}
+
+/// Visit text lines participating in a cell's legacy character alignment.
+/// Nested tables and descendants with their own alignment form boundaries.
+fn character_lines(node: &BoxNode, visit: &mut impl FnMut(&BoxNode)) {
+    if node.kind == BoxKind::Table || node.props.display == Display::InlineTable
+        || (node.element.is_some() && (node.props.text_align_declared || node.props.html_align_hint.is_some())) {
+        return;
+    }
+    if node.kind == BoxKind::Line { visit(node); return; }
+    for child in &node.children { character_lines(child, visit); }
+}
+
+fn character_lines_mut(node: &mut BoxNode, visit: &mut impl FnMut(&mut BoxNode)) {
+    if node.kind == BoxKind::Table || node.props.display == Display::InlineTable
+        || (node.element.is_some() && (node.props.text_align_declared || node.props.html_align_hint.is_some())) {
+        return;
+    }
+    if node.kind == BoxKind::Line { visit(node); return; }
+    for child in &mut node.children { character_lines_mut(child, visit); }
+}
+
+fn character_line_marker(line: &BoxNode, character: char, rtl: bool, l: &Layout) -> Option<f64> {
+    let mut fallback: Option<f64> = None;
+    for run in &line.children {
+        if run.kind != BoxKind::TextRun || run.text.is_empty() { continue; }
+        let edge = if rtl { run.x } else { run.x + run.width };
+        fallback = Some(fallback.map_or(edge, |old| if rtl { old.min(edge) } else { old.max(edge) }));
+        if let Some(index) = run.text.find(character) {
+            let letter = l.resolve_len(&run.props.letter_spacing, &run.props, None);
+            let word = l.resolve_len(&run.props.word_spacing, &run.props, None);
+            let direction = run.props.bidi_overrides.last().map(|scope| scope.1);
+            let position = l.metrics.character_position(&run.text, index, &run.props.font,
+                letter, word, run.props.resolved_bidi_level, direction, rtl);
+            return Some(run.x + position);
+        }
+    }
+    fallback
+}
+
+fn align_table_characters(rows: &mut [BoxNode], placements: &[Vec<(usize, usize, usize)>],
+    ncols: usize, table_rtl: bool, l: &Layout) {
+    let mut axes = vec![0.0_f64; ncols];
+    let content_edges = |cell: &BoxNode| {
+        let edge = |side| l.resolve_len(&cell.props.padding[side], &cell.props, Some(cell.width))
+            + l.resolve_len(&cell.props.border_width[side], &cell.props, None);
+        (cell.x + edge(3), cell.x + cell.width - edge(1))
+    };
+    for (row, placement) in rows.iter().zip(placements) {
+        for (cell, &(col, span, _)) in row.children.iter().zip(placement) {
+            if cell.table_cell_fully_collapsed { continue; }
+            let Some(alignment) = cell.props.table_char_alignment.filter(|alignment| alignment.offset.is_none()) else { continue };
+            let column = if table_rtl { col + span - 1 } else { col };
+            let (left, right) = content_edges(cell);
+            for child in &cell.children {
+                character_lines(child, &mut |line| {
+                    if let Some(marker) = character_line_marker(line, alignment.character, cell.props.direction_rtl, l) {
+                        let distance = if cell.props.direction_rtl { right - marker } else { marker - left };
+                        axes[column] = axes[column].max(distance);
+                    }
+                });
+            }
+        }
+    }
+    for (row, placement) in rows.iter_mut().zip(placements) {
+        for (cell, &(col, span, _)) in row.children.iter_mut().zip(placement) {
+            if cell.table_cell_fully_collapsed { continue; }
+            let Some(alignment) = cell.props.table_char_alignment else { continue };
+            let column = if table_rtl { col + span - 1 } else { col };
+            let (left, right) = content_edges(cell);
+            let distance = alignment.offset.map_or(axes[column], |offset| {
+                l.resolve_len(&offset, &cell.props, Some((right - left).max(0.0)))
+            });
+            let rtl = cell.props.direction_rtl;
+            let target = if rtl { right - distance } else { left + distance };
+            for child in &mut cell.children {
+                character_lines_mut(child, &mut |line| {
+                    if let Some(marker) = character_line_marker(line, alignment.character, rtl, l) {
+                        let dx = target - marker;
+                        for item in &mut line.children { translate(item, dx, 0.0); }
+                    }
+                });
+            }
+        }
+    }
+}
+
 fn layout_cell_content(
     cell: &mut BoxNode,
     x: f64,
@@ -3308,6 +3557,87 @@ fn last_inline_baseline(node: &BoxNode, l: &Layout) -> Option<f64> {
         return first_table_baseline(node, l);
     }
     node.children.iter().rev().find_map(|child| last_inline_baseline(child, l))
+}
+
+/// The baseline of an inline table comes from its first row, not its
+/// caption. An empty table falls back to its bottom border edge.
+fn inline_table_first_baseline(table: &BoxNode, l: &Layout) -> f64 {
+    let Some(row) = table.children.iter().find(|child| child.kind == BoxKind::TableRow) else {
+        return table.y + table.height;
+    };
+    let baseline = row.children.iter().filter(|cell| cell.props.vertical_align == VAlign::Baseline)
+        .filter_map(|cell| first_table_baseline(cell, l)).reduce(f64::max);
+    baseline.or_else(|| row.children.iter().map(|cell| {
+        cell.y + cell.height - l.resolve_len(&cell.props.padding[2], &cell.props, Some(cell.width))
+            - l.resolve_len(&cell.props.border_width[2], &cell.props, None)
+    }).reduce(f64::max)).unwrap_or(row.y + row.height / 2.0)
+}
+
+/// Find the last in-flow line of an inline block. A block-level table does
+/// not itself establish an inline-block baseline, but an inline table does.
+fn inline_block_last_baseline(node: &BoxNode, l: &Layout) -> Option<f64> {
+    if matches!(node.props.position, Position::Absolute | Position::Fixed)
+        || node.props.float != FloatSide::None || node.props.display == Display::Table {
+        return None;
+    }
+    if node.props.display == Display::InlineTable { return Some(inline_table_first_baseline(node, l)); }
+    if node.kind == BoxKind::Line {
+        return node.children.iter().filter_map(|child| {
+            if child.props.display == Display::InlineTable { Some(inline_table_first_baseline(child, l)) }
+            else {
+                match child.kind {
+                    BoxKind::TextRun | BoxKind::Marker if !child.text.is_empty() =>
+                        Some(child.y + l.metrics.text_baseline(&child.text, &child.props.font)),
+                    BoxKind::Replaced => Some(child.y + child.height),
+                    BoxKind::InlineBlock => inline_block_last_baseline(child, l).or(Some(child.y + child.height)),
+                    _ => None,
+                }
+            }
+        }).reduce(f64::max).or(Some(node.y + node.height));
+    }
+    node.children.iter().rev().find_map(|child| inline_block_last_baseline(child, l))
+}
+
+/// Align static baseline inline tables, text, replaced boxes and inline blocks.
+/// Non-baseline and positioned inline content uses the existing line path.
+fn align_inline_tables_with_neighbors(
+    items: &mut [BoxNode], heights: &[f64], margins: &[(f64, f64)], line_y: f64, l: &Layout,
+) -> Option<f64> {
+    if !items.iter().any(|item| item.props.display == Display::InlineTable)
+        || items.iter().any(|item| {
+            item.props.position != Position::Static || item.props.vertical_align != VAlign::Baseline
+                || !matches!(item.kind, BoxKind::TextRun | BoxKind::Marker | BoxKind::Replaced | BoxKind::InlineBlock)
+                || item.ruby_base_row.is_some()
+        }) { return None; }
+    let baseline = |item: &BoxNode, bottom: f64| {
+        if item.props.display == Display::InlineTable { inline_table_first_baseline(item, l) }
+        else if item.kind == BoxKind::InlineBlock {
+            if item.props.overflow.iter().all(|mode| *mode == Overflow::Visible) {
+                inline_block_last_baseline(item, l).unwrap_or(item.y + item.height + bottom)
+            } else { item.y + item.height + bottom }
+        } else if item.kind == BoxKind::Replaced || item.natural_size.is_some() {
+            item.y + item.height + bottom
+        } else { item.y + l.metrics.text_baseline(&item.text, &item.props.font) }
+    };
+    let target = items.iter().zip(heights).zip(margins).map(|((item, height), &(top, bottom))| {
+        if matches!(item.kind, BoxKind::TextRun | BoxKind::Marker) && item.natural_size.is_none() {
+            let leading = (height - l.metrics.natural_line_height(&item.props.font)) / 2.0;
+            item.y + leading + l.metrics.text_baseline(&item.text, &item.props.font)
+                .max(l.metrics.text_baseline("", &item.props.font))
+        } else {
+            baseline(item, bottom).max(line_y + top + baseline(item, bottom) - item.y)
+        }
+    }).fold(line_y, f64::max);
+    for (item, &(_, bottom)) in items.iter_mut().zip(margins) {
+        let dy = target - baseline(item, bottom);
+        translate(item, 0.0, dy);
+    }
+    Some(items.iter().zip(heights).zip(margins).map(|((item, height), &(_, bottom))| {
+        if matches!(item.kind, BoxKind::TextRun | BoxKind::Marker) && item.natural_size.is_none() {
+            let leading = (height - l.metrics.natural_line_height(&item.props.font)) / 2.0;
+            item.y + height - leading - line_y
+        } else { item.y + item.height + bottom - line_y }
+    }).fold(0.0, f64::max))
 }
 
 /// Shared track widths for a segment with at least one spanning annotation.
@@ -3427,6 +3757,89 @@ impl TableTracks {
     }
 }
 
+struct SideCaption {
+    box_node: BoxNode,
+    outer_width: f64,
+    used_margin: [Length; 4],
+    used_padding: [Length; 4],
+}
+
+fn side_caption_margins(caption: &BoxNode, base: Option<f64>, l: &Layout) -> f64 {
+    [1, 3].into_iter().map(|side| l.resolve_len(&caption.props.margin[side], &caption.props, base)).sum()
+}
+
+fn side_caption_width(caption: &BoxNode, available: f64, budget: f64, l: &Layout) -> f64 {
+    let margins = side_caption_margins(caption, Some(available), l);
+    if caption.props.width.is_some_and(|width| width != Length::Auto) {
+        return (block_geometry(caption, available, l).width + margins).max(0.0);
+    }
+    // A side caption should leave room for the grid, while unbreakable text
+    // is allowed to overflow rather than be clipped.
+    let mut measure = caption.clone();
+    measure.props.width = None;
+    let edges = inline_padding_and_border(&measure.props, l);
+    let clamp_outer = |width: f64| {
+        let content_box = measure.props.box_sizing == BoxSizing::ContentBox;
+        let sized = if content_box { (width - edges).max(0.0) } else { width };
+        let clamped = l.clamp_width(sized, &measure.props, available);
+        (if content_box { clamped + edges } else { clamped.max(edges) }) + margins
+    };
+    let minimum = clamp_outer(min_content_width(&measure, l)).max(0.0);
+    let preferred = clamp_outer(max_content_width(&measure, l)).max(minimum);
+    preferred.min(budget.max(minimum))
+}
+
+fn layout_side_captions(
+    captions: Vec<SideCaption>, wrapper_x: f64, grid_x: f64, grid_width: f64,
+    y: f64, containing_width: f64, l: &Layout, cb: Cb,
+) -> (Vec<BoxNode>, f64) {
+    // The captions and grid share the wrapper as their containing block.
+    // Relative inset percentages use its width, not the individual caption's.
+    let wrapper_width = grid_width + captions.iter().map(|caption| caption.outer_width).sum::<f64>();
+    let mut left = wrapper_x;
+    let mut right = grid_x + grid_width;
+    let mut end = y;
+    let mut result = Vec::with_capacity(captions.len());
+    for SideCaption { mut box_node, outer_width, used_margin, used_padding } in captions {
+        let x = if box_node.props.caption_side == CaptionSide::Left {
+            let start = left;
+            left += outer_width;
+            start
+        } else {
+            let start = right;
+            right += outer_width;
+            start
+        };
+        let original_margin = box_node.props.margin;
+        let original_padding = box_node.props.padding;
+        box_node.props.margin = used_margin;
+        box_node.props.padding = used_padding;
+        let margins = side_caption_margins(&box_node, Some(containing_width), l);
+        let original_width = box_node.props.width;
+        let original_sizing = box_node.props.box_sizing;
+        let original_min = box_node.props.min_width;
+        let original_max = box_node.props.max_width;
+        box_node.props.width = Some(Length::Px((outer_width - margins).max(0.0)));
+        box_node.props.box_sizing = BoxSizing::BorderBox;
+        box_node.props.min_width = None;
+        box_node.props.max_width = None;
+        let h = layout_block_f(&mut box_node, x, y, outer_width, l, &mut Vec::new(), cb);
+        box_node.props.width = original_width;
+        box_node.props.box_sizing = original_sizing;
+        box_node.props.min_width = original_min;
+        box_node.props.max_width = original_max;
+        box_node.props.margin = original_margin;
+        box_node.props.padding = original_padding;
+        if box_node.props.position == Position::Relative {
+            let (dx, dy) = relative_offset(&box_node.props, l, wrapper_width);
+            translate(&mut box_node, dx, dy);
+        }
+        end = end.max(y + h);
+        result.push(box_node);
+    }
+    (result, end)
+}
+
 /// Lay out a `display: table` box (CSS 2.1 §17.5): automatic or fixed table
 /// layout, `colspan`/`rowspan`, `border-collapse` with full conflict
 /// resolution (§17.6.2.1), `border-spacing`, `caption-side`, and the HTML
@@ -3442,6 +3855,7 @@ fn layout_table_f(
     cb: Cb,
 ) -> f64 {
     b.table_cell_backgrounds.clear();
+    b.table_grid_rect = None;
     b.collapsed_borders.clear();
     CollapsedGrid::restore(b);
     let props = b.props.clone();
@@ -3451,12 +3865,12 @@ fn layout_table_f(
         l.resolve_len(&props.margin[2], &props, Some(containing_width)),
         l.resolve_len(&props.margin[3], &props, Some(containing_width)),
     ];
-    let padding = [
-        l.resolve_len(&props.padding[0], &props, Some(containing_width)),
-        l.resolve_len(&props.padding[1], &props, Some(containing_width)),
-        l.resolve_len(&props.padding[2], &props, Some(containing_width)),
-        l.resolve_len(&props.padding[3], &props, Some(containing_width)),
-    ];
+    // Collapsed tables have no used padding; retain the computed value.
+    let padding = if props.border_collapse {
+        [0.0; 4]
+    } else {
+        std::array::from_fn(|side| l.resolve_len(&props.padding[side], &props, Some(containing_width)))
+    };
     let border = [
         l.resolve_len(&props.border_width[0], &props, None),
         l.resolve_len(&props.border_width[1], &props, None),
@@ -3473,21 +3887,46 @@ fn layout_table_f(
         )
     };
 
-    let avail = (containing_width - margin[1] - margin[3] - padding[1] - padding[3] - border[1] - border[3]).max(0.0);
     let inline_table = props.display == Display::InlineTable;
-    let mut specified = props
-        .width
-        .filter(|width| !inline_table || !matches!(width, Length::Auto))
+    let intrinsic_width = props.intrinsic_table_width;
+    let specified = props.width.filter(|width| *width != Length::Auto)
         .map(|w| l.clamp_width(l.resolve_len(&w, &props, Some(containing_width)), &props, containing_width));
-    let fixed = props.table_layout == TableLayout::Fixed && (!inline_table || specified.is_some());
-    // Preserve block tables' fixed-width fallback. An inline-table with
-    // width:auto uses the automatic algorithm to find its inline size.
-    if fixed && specified.is_none() {
-        specified = Some(avail);
-    }
+    let fixed = props.table_layout == TableLayout::Fixed
+        && (specified.is_some() || matches!(intrinsic_width, Some(MinContent | FitContent)));
 
     let TableRows { mut rows, groups, captions } =
         collect_table_rows(std::mem::take(&mut b.children));
+    let mut ordinary_captions = Vec::new();
+    let mut side_captions = Vec::new();
+    let mut side_left = 0.0;
+    let mut side_right = 0.0;
+    let available_wrapper = (containing_width - margin[1] - margin[3]).max(0.0);
+    let side_budget = specified.map_or(available_wrapper / 2.0, |width| (available_wrapper - width).max(0.0));
+    for caption in captions {
+        if matches!(caption.props.caption_side, CaptionSide::Left | CaptionSide::Right) {
+            // Freeze percentage margins and padding against the available
+            // containing width for both measurement and placement. The
+            // wrapper's percentage-dependent intrinsic size is approximate.
+            let mut measure = caption.clone();
+            for side in 0..4 {
+                for is_margin in [true, false] {
+                    let value = if is_margin { measure.props.margin[side] } else { measure.props.padding[side] };
+                    if value.has_percent() {
+                        let used = Length::Px(l.resolve_len(&value, &measure.props, Some(containing_width)));
+                        if is_margin { measure.props.margin[side] = used; } else { measure.props.padding[side] = used; }
+                    }
+                }
+            }
+            let outer_width = side_caption_width(&measure, containing_width, side_budget, l);
+            if caption.props.caption_side == CaptionSide::Left { side_left += outer_width; }
+            else { side_right += outer_width; }
+            side_captions.push(SideCaption { box_node: caption, outer_width,
+                used_margin: measure.props.margin, used_padding: measure.props.padding });
+        } else {
+            ordinary_captions.push(caption);
+        }
+    }
+    let captions = ordinary_captions;
     let group_starts: Vec<_> = groups.iter().map(|group| group.start).collect();
     if collapse {
         for cell in rows.iter_mut().flat_map(|row| &mut row.children) {
@@ -3517,25 +3956,47 @@ fn layout_table_f(
     }
     let nrows = rows.len();
     if nrows == 0 {
-        b.x = x + margin[3];
         b.y = y + margin[0];
         let edge_width = border[1] + border[3] + padding[1] + padding[3];
-        b.width = match specified {
+        let grid_width = match specified {
             Some(width) if props.box_sizing == crate::box_tree::BoxSizing::BorderBox => width.max(edge_width),
             _ => specified.unwrap_or(0.0) + edge_width,
         };
-        let mut cursor_y = b.y + border[0] + padding[0];
-        let mut out: Vec<BoxNode> = Vec::new();
-        for cap in captions {
-            let mut cap = cap;
-            let h = layout_block_f(&mut cap, b.x, cursor_y, b.width, l, floats, cb);
-            cursor_y += h;
-            out.push(cap);
+        b.width = grid_width + side_left + side_right;
+        b.x = x + margin[3];
+        if !side_captions.is_empty() {
+            if props.margin[3] == Length::Auto && props.margin[1] == Length::Auto {
+                b.x = x + ((containing_width - b.width) / 2.0).max(0.0);
+            } else if props.margin[3] == Length::Auto {
+                b.x = x + (containing_width - b.width - margin[1]).max(0.0);
+            }
         }
-        b.children = out;
+        let grid_x = b.x + side_left;
+        let has_captions = !captions.is_empty() || !side_captions.is_empty();
+        let mut cursor_y = b.y;
+        let mut top = Vec::new();
+        let mut bottom = Vec::new();
+        for mut cap in captions {
+            if cap.props.caption_side == CaptionSide::Bottom {
+                bottom.push(cap);
+            } else {
+                cursor_y += layout_block_f(&mut cap, grid_x, cursor_y, grid_width, l, floats, cb);
+                top.push(cap);
+            }
+        }
+        let grid_y = cursor_y;
         let edge_height = border[0] + border[2] + padding[0] + padding[2];
-        b.height = (cursor_y - b.y) + padding[2] + border[2]
-            + (table_min_height - edge_height).max(0.0);
+        let grid_height = edge_height + (table_min_height - edge_height).max(0.0);
+        let (side, side_end) = layout_side_captions(side_captions, b.x, grid_x, grid_width, grid_y, containing_width, l, cb);
+        cursor_y = (cursor_y + grid_height).max(side_end);
+        for cap in &mut bottom {
+            cursor_y += layout_block_f(cap, grid_x, cursor_y, grid_width, l, floats, cb);
+        }
+        b.children = top;
+        b.children.extend(side);
+        b.children.extend(bottom);
+        b.height = cursor_y - b.y;
+        if has_captions { b.table_grid_rect = Some([side_left, grid_y - b.y, grid_width, grid_height]); }
         return (b.y - y) + b.height + margin[2];
     }
 
@@ -3544,10 +4005,17 @@ fn layout_table_f(
     let mut occupied: Vec<Vec<bool>> = vec![Vec::new(); nrows];
     let mut ncols = 1usize;
     for group in &groups {
+        let group_style = rows[group.start].table_row_group_style.clone();
         for r in group.clone() {
             let mut cursor = 0usize;
             let mut pl = Vec::new();
-            for cell in &rows[r].children {
+            let row_vertical_align = rows[r].props.table_vertical_align
+                .or_else(|| group_style.as_ref()?.props.table_vertical_align);
+            let row_horizontal_align = rows[r].props.html_align_hint
+                .or_else(|| group_style.as_ref()?.props.html_align_hint);
+            let row_props = rows[r].props.clone();
+            for cell in &mut rows[r].children {
+                cell.props.table_char_alignment = None;
                 let cs = cell.colspan.max(1);
                 let remaining = group.end - r;
                 let rs = if cell.rowspan == 0 {
@@ -3557,6 +4025,47 @@ fn layout_table_f(
                 };
                 while cursor < occupied[r].len() && occupied[r][cursor] {
                     cursor += 1;
+                }
+                let column_vertical_align = || {
+                    let column = b.table_columns.get(cursor)?;
+                    column.column.as_ref().and_then(|style| style.props.table_vertical_align)
+                        .or_else(|| column.group.as_ref().and_then(|style| style.props.table_vertical_align))
+                };
+                cell.props.vertical_align = cell.props.table_vertical_align
+                    .or(row_vertical_align)
+                    .or_else(column_vertical_align)
+                    .or(props.table_vertical_align)
+                    .unwrap_or(cell.props.vertical_align);
+                let column = b.table_columns.get(cursor);
+                let column_props = column.and_then(|column| column.column.as_ref().map(|style| &style.props));
+                let column_group_props = column.and_then(|column| column.group.as_ref().map(|style| &style.props));
+                let group_props = group_style.as_ref().map(|style| &style.props);
+                let sources = [Some(&cell.props), column_props, column_group_props,
+                    Some(&row_props), group_props, Some(&props)];
+                let selected = sources.iter().flatten().find_map(|source| {
+                    html_table_alignment(source).map(|alignment| (alignment, source.text_align_declared))
+                });
+                let char_alignment = matches!(selected, Some((HtmlTableAlignment::Character, false)))
+                    && !cell.props.text_align_declared;
+                if char_alignment {
+                    let character = sources.iter().flatten().find_map(|source| source.html_char)
+                        .unwrap_or(cell.props.html_default_char);
+                    let offset = sources.iter().flatten().find_map(|source| source.html_charoff);
+                    cell.props.table_char_alignment = Some(crate::box_tree::TableCharAlignment { character, offset });
+                    let start = if cell.props.direction_rtl { TextAlign::Right } else { TextAlign::Left };
+                    cell.props.text_align = start;
+                    set_character_text_alignment(&mut cell.children, start);
+                } else if let Some((HtmlTableAlignment::Text(alignment), _)) = selected {
+                    let column_horizontal_align = column_props.and_then(|source| source.html_align_hint)
+                        .or_else(|| column_group_props.and_then(|source| source.html_align_hint));
+                    let table_fallback = props.html_align_hint
+                        .filter(|_| row_horizontal_align.is_none() && !props.text_align_declared);
+                    let text_override = column_horizontal_align.or(table_fallback)
+                        .filter(|_| !cell.props.text_align_declared);
+                    if let Some(text) = text_override {
+                        cell.props.text_align = text;
+                    }
+                    align_table_descendants(&mut cell.children, alignment, text_override);
                 }
                 for slots in &mut occupied[r..r + rs] {
                     if slots.len() < cursor + cs {
@@ -3570,6 +4079,20 @@ fn layout_table_f(
             }
             placements.push(pl);
         }
+    }
+
+    // A definite positive explicit column can extend the grid beyond the
+    // cells present in the rows. Percentage and zero-sized trailing tracks
+    // do not establish an intrinsic grid extent.
+    for (index, width) in b.col_widths.iter().enumerate() {
+        if *width == Length::Auto || width.has_percent() { continue; }
+        let style = b.table_columns.get(index).and_then(|column| {
+            column.column.as_ref().or(column.group.as_ref())
+        }).map_or(&props, |style| &style.props);
+        // Constrained column min/max widths need a separate sizing pass;
+        // do not add tracks whose actual width cannot yet honor them.
+        if style.min_width.is_some() || style.max_width.is_some() { continue; }
+        if l.resolve_len(width, style, None) > 0.0 { ncols = ncols.max(index + 1); }
     }
 
     // Resolve collapsed edges before measuring cell widths. Only winning
@@ -3629,74 +4152,206 @@ fn layout_table_f(
         None
     };
 
+    // Conflict resolution determines the used collapsed outer edges. Track
+    // budgets must use those edges too, not the table's authored candidates.
+    let border = if collapse {
+        std::array::from_fn(|side| l.resolve_len(&b.props.border_width[side], &b.props, None))
+    } else {
+        border
+    };
+    let avail = (containing_width - margin[1] - margin[3] - padding[1] - padding[3]
+        - border[1] - border[3] - side_left - side_right).max(0.0);
+
     // pass 2: column widths
     let spacing_total = (ncols + 1) as f64 * hs;
-    let content_w = match specified {
-        Some(w) => (w - padding[1] - padding[3] - border[1] - border[3]).max(0.0),
-        None => 0.0,
-    };
-    // space available for the columns themselves (border-spacing eats the rest)
-    let col_space = match specified {
-        Some(_) => (content_w - spacing_total).max(0.0),
-        None => (avail - spacing_total).max(0.0),
-    };
-    // resolve <col> widths (% against col_space)
-    let mut col_w = vec![None::<f64>; ncols];
-    for (c, wl) in b.col_widths.iter().enumerate().take(ncols) {
-        if !matches!(wl, Length::Auto) {
-            col_w[c] = Some(l.resolve_len(wl, &props, Some(col_space)).min(col_space));
-        }
-    }
+    let table_edges = spacing_total + padding[1] + padding[3] + border[1] + border[3];
     let mut cols: Vec<f64> = if fixed {
-        // CSS 2.1 §17.5.2.1 fixed layout: column widths come from <col> widths
-        // and the first row's cells' `width`; the rest split the remainder
-        // evenly. Cell contents never influence column widths.
-        let mut cols = vec![0.0f64; ncols];
-        let mut have = vec![false; ncols];
-        for c in 0..ncols {
-            if let Some(w) = col_w[c] {
-                cols[c] = w;
-                have[c] = true;
+        // A min-content table starts with no space assigned to its tracks.
+        // Definite column and first-row cell widths establish its minimum.
+        let width = specified.unwrap_or_else(|| {
+            let intrinsic = if intrinsic_width == Some(FitContent) {
+                avail + padding[1] + padding[3] + border[1] + border[3]
+            } else { table_edges };
+            l.clamp_width(intrinsic, &props, containing_width)
+        });
+        let col_space = (width - table_edges).max(0.0);
+        // Keep the resolved length and percentage contributions separate:
+        // percentage widths yield to length widths if the budget is tight.
+        let hint = |width: Length, style: &ResolvedProps, resolved: f64| {
+            let absolute = if width.has_percent() {
+                l.resolve_len(&width, style, Some(0.0)).clamp(0.0, resolved)
+            } else {
+                resolved
+            };
+            (absolute, resolved - absolute)
+        };
+        let mut widths = vec![None; ncols];
+        for (track, &width) in widths.iter_mut().zip(&b.col_widths) {
+            if width != Length::Auto {
+                let resolved = l.resolve_len(&width, &props, Some(col_space)).max(0.0);
+                *track = Some(hint(width, &props, resolved));
             }
         }
-        for (i, &(col, cs, _rs)) in placements[0].iter().enumerate() {
-            if cs == 1 && col < ncols && !have[col] {
-                let cell = &rows[0].children[i];
-                if let Some(w) = cell.props.width {
-                    let cw = l.clamp_width(l.resolve_len(&w, &cell.props, Some(col_space)), &cell.props, col_space);
-                    cols[col] = cw.min(col_space);
-                    have[col] = true;
-                }
+        for (cell, &(col, span, _)) in rows[0].children.iter().zip(&placements[0]) {
+            let Some(width) = cell.props.width.filter(|width| *width != Length::Auto) else { continue };
+            let resolved = l.clamp_width(l.resolve_len(&width, &cell.props, Some(col_space)), &cell.props, col_space).max(0.0);
+            let (mut absolute, percentage) = hint(width, &cell.props, resolved);
+            if !width.has_percent() {
+                let edges = horizontal_edges(cell, Some(col_space), l);
+                absolute = if cell.props.box_sizing == BoxSizing::BorderBox {
+                    absolute.max(edges)
+                } else {
+                    absolute + edges
+                };
+            }
+            // Length hints describe a cell box that includes the gaps inside
+            // its span. Percentage hints already use the width of the tracks.
+            absolute = (absolute - (span - 1) as f64 * hs).max(0.0);
+            let share = (absolute / span as f64, percentage / span as f64);
+            for track in &mut widths[col..col + span] {
+                track.get_or_insert(share);
             }
         }
-        let used: f64 = (0..ncols).filter(|&c| have[c]).map(|c| cols[c]).sum();
-        let rem = (col_space - used).max(0.0);
-        let nfree = (0..ncols).filter(|&c| !have[c]).count();
-        if nfree > 0 {
-            for c in 0..ncols {
-                if !have[c] {
-                    cols[c] = rem / nfree as f64;
-                }
-            }
+        let (absolute_total, percentage_total) = widths.iter().flatten().fold((0.0, 0.0),
+            |(absolute, percentage), &(a, p)| (absolute + a, percentage + p));
+        let auto_count = widths.iter().filter(|width| width.is_none()).count();
+        let percentage_budget = (col_space - absolute_total).max(0.0);
+        let percentage_scale = if percentage_total > percentage_budget {
+            percentage_budget / percentage_total
         } else {
-            // all columns specified: leftover table width splits evenly
-            let extra = rem / ncols as f64;
-            for c in 0..ncols {
-                cols[c] += extra;
-            }
-        }
-        cols
+            1.0
+        };
+        let extra = (percentage_budget - percentage_total).max(0.0);
+        widths.into_iter().map(|width| {
+            let Some((absolute, percentage)) = width else { return extra / auto_count as f64 };
+            let growth = if auto_count > 0 {
+                0.0
+            } else if absolute_total > 0.0 {
+                extra * absolute / absolute_total
+            } else if percentage_total > 0.0 {
+                extra * percentage / percentage_total
+            } else {
+                extra / ncols as f64
+            };
+            absolute + percentage * percentage_scale + growth
+        }).collect()
     } else {
-        // automatic layout: <col> widths first, then preferred/min content widths
+        // Automatic layout uses column hints and the cells' intrinsic widths.
         let mut pref = vec![0.0f64; ncols];
         let mut minw = vec![0.0f64; ncols];
-        for r in 0..nrows {
-            for (i, &(col, cs, _rs)) in placements[r].iter().enumerate() {
-                if cs == 1 && col < ncols {
-                    let cell = &rows[r].children[i];
-                    pref[col] = pref[col].max(max_content_width(cell, l));
-                    minw[col] = minw[col].max(min_content_width(cell, l));
+        let intrinsic_sizing = specified.is_none()
+            && (intrinsic_width.is_some() || props.table_layout == TableLayout::Fixed);
+        for (row, placement) in rows.iter().zip(&placements) {
+            for (cell, &(col, span, _)) in row.children.iter().zip(placement) {
+                if span != 1 {
+                    continue;
                 }
+                let mut maximum = max_content_width(cell, l);
+                if fixed_width(&cell.props).is_some() && cell.props.box_sizing != BoxSizing::BorderBox {
+                    if intrinsic_sizing {
+                        maximum += inline_padding_and_border(&cell.props, l);
+                    } else if collapse {
+                        // Fixed-width cells must include their winning half
+                        // borders even in the ordinary auto table algorithm.
+                        maximum += [1, 3].into_iter().map(|side| {
+                            l.resolve_len(&cell.props.border_width[side], &cell.props, None)
+                        }).sum::<f64>();
+                    }
+                }
+                pref[col] = pref[col].max(maximum);
+                let minimum = min_content_width(cell, l);
+                minw[col] = minw[col].max(if matches!(intrinsic_width, Some(MinContent | FitContent)) {
+                    minimum.max(table_descendant_width_floor(cell, l))
+                } else {
+                    minimum
+                });
+            }
+        }
+        // Character-aligned cells share an axis: the widest prefix and the
+        // widest suffix may belong to different cells. Measure complete lines
+        // at max-content width using the same shaping as final layout.
+        let mut char_before = vec![0.0_f64; ncols];
+        let mut char_after = vec![0.0_f64; ncols];
+        let mut char_edges = vec![0.0_f64; ncols];
+        let mut char_offset_width = vec![0.0_f64; ncols];
+        let mut char_unbreakable = vec![true; ncols];
+        // Each span imposes a minimum on the sum of its tracks, rather than
+        // forcing the entire suffix into its first track.
+        let mut char_spans: Vec<(usize, usize, f64, f64, Option<f64>, bool)> = Vec::new();
+        for (row, placement) in rows.iter().zip(&placements) {
+            if row.props.visibility == Visibility::Collapse || row.table_row_group_style.as_ref()
+                .is_some_and(|style| style.props.visibility == Visibility::Collapse) { continue; }
+            for (cell, &(col, span, _)) in row.children.iter().zip(placement) {
+                let Some(alignment) = cell.props.table_char_alignment else { continue };
+                if alignment.offset.is_some_and(|offset| offset.has_percent())
+                    || character_probe_has_nested_table(cell) { continue; }
+                let max = max_content_width(cell, l).max(1.0);
+                let unbreakable = min_content_width(cell, l) + 0.01 >= max;
+                char_unbreakable[col] &= unbreakable;
+                let edges = horizontal_edges(cell, None, l);
+                if span == 1 { char_edges[col] = char_edges[col].max(edges); }
+                let mut probe = cell.clone();
+                let mut context = l.with_containing_height(None);
+                context.inside_table_cell = true;
+                layout_cell_content(&mut probe, 0.0, 0.0, max, &context, cb);
+                let rtl = cell.props.direction_rtl;
+                for child in &probe.children {
+                    character_lines(child, &mut |line| {
+                        let Some(marker) = character_line_marker(line, alignment.character, rtl, l) else { return };
+                        let mut left = f64::INFINITY;
+                        let mut right = f64::NEG_INFINITY;
+                        for run in &line.children {
+                            if run.kind == BoxKind::TextRun && !run.text.is_empty() {
+                                left = left.min(run.x);
+                                right = right.max(run.x + run.width);
+                            }
+                        }
+                        if left.is_finite() && right.is_finite() {
+                            let (before, after) = if rtl { (right - marker, marker - left) }
+                                else { (marker - left, right - marker) };
+                            let offset = alignment.offset.map(|offset| l.resolve_len(&offset, &cell.props, None).max(0.0));
+                            if offset.is_none() {
+                                char_before[col] = char_before[col].max(before.max(0.0));
+                            }
+                            if span > 1 {
+                                char_spans.push((col, span, after.max(0.0), edges, offset, unbreakable));
+                            } else if let Some(offset) = offset {
+                                char_offset_width[col] = char_offset_width[col].max(offset + after.max(0.0) + edges);
+                            } else {
+                                char_after[col] = char_after[col].max(after.max(0.0));
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        for col in 0..ncols {
+            let required = (char_before[col] + char_after[col] + char_edges[col]).max(char_offset_width[col]);
+            pref[col] = pref[col].max(required);
+            if char_unbreakable[col] { minw[col] = minw[col].max(required); }
+        }
+        // Satisfy shorter spans first. Their constraints may also satisfy a
+        // longer span, so only distribute the remaining deficit to its tracks.
+        let has_char_spans = !char_spans.is_empty();
+        char_spans.sort_by_key(|&(_, span, _, _, _, _)| span);
+        for (col, span, after, edges, offset, unbreakable) in char_spans {
+            let before = offset.unwrap_or(char_before[col]);
+            let required = (before + after + edges - (span - 1) as f64 * hs).max(0.0);
+            let tracks = &mut pref[col..col + span];
+            let extra = (required - tracks.iter().sum::<f64>()).max(0.0) / span as f64;
+            for width in tracks { *width += extra; }
+            if unbreakable && (offset.is_some() || char_unbreakable[col]) {
+                let tracks = &mut minw[col..col + span];
+                let extra = (required - tracks.iter().sum::<f64>()).max(0.0) / span as f64;
+                for width in tracks { *width += extra; }
+            }
+        }
+        // Overlapping constraints can distribute their minimum and preferred
+        // deficits differently; a track's preferred size must still contain
+        // its computed minimum.
+        if has_char_spans {
+            for (preferred, minimum) in pref.iter_mut().zip(&minw) {
+                *preferred = preferred.max(*minimum);
             }
         }
         // A spanned width includes its internal gutters. Contribute any
@@ -3719,22 +4374,35 @@ fn layout_table_f(
                 }
             }
         }
-        let auto_content: f64 = pref.iter().sum::<f64>().min(avail);
-        let content_w = match specified {
-            Some(w) => (w - padding[1] - padding[3] - border[1] - border[3]).max(0.0),
-            None => auto_content,
+        if specified.is_none() {
+            for ((preferred, minimum), &width) in pref.iter_mut().zip(&mut minw).zip(&b.col_widths) {
+                if width != Length::Auto && !width.has_percent() {
+                    let width = l.resolve_len(&width, &props, None);
+                    *preferred = preferred.max(width);
+                    *minimum = minimum.max(width);
+                }
+            }
+        }
+        let preferred: f64 = pref.iter().sum();
+        let minimum: f64 = minw.iter().sum();
+        let available = (avail - spacing_total).max(0.0);
+        let col_space = match (specified, intrinsic_width) {
+            (Some(width), _) => (width - table_edges).max(0.0),
+            (None, Some(keyword)) => {
+                let tracks = match keyword {
+                    MinContent => minimum,
+                    MaxContent => preferred.max(minimum),
+                    FitContent => preferred.min(available).max(minimum),
+                };
+                (l.clamp_width(tracks + table_edges, &props, containing_width) - table_edges).max(0.0)
+            }
+            (None, None) if inline_table => preferred.min(available).max(minimum),
+            (None, None) => preferred.min(available),
         };
-        let col_space = match specified {
-            Some(_) => (content_w - spacing_total).max(0.0),
-            None if inline_table => content_w
-                .min((avail - spacing_total).max(0.0))
-                .max(minw.iter().sum::<f64>()),
-            None => content_w.min((avail - spacing_total).max(0.0)),
-        };
-        // re-resolve <col> widths against the final col_space
-        for c in 0..ncols {
-            if c < b.col_widths.len() && !matches!(b.col_widths[c], Length::Auto) {
-                col_w[c] = Some(l.resolve_len(&b.col_widths[c], &props, Some(col_space)).min(col_space));
+        let mut col_w = vec![None; ncols];
+        for (track, &width) in col_w.iter_mut().zip(&b.col_widths) {
+            if width != Length::Auto {
+                *track = Some(l.resolve_len(&width, &props, Some(col_space)).min(col_space));
             }
         }
         let mut cols = vec![0.0f64; ncols];
@@ -3824,19 +4492,7 @@ fn layout_table_f(
                     }
                 }
             }
-            TableRules::Groups => {
-                for &gr in &group_starts {
-                    if gr > 0 && gr < nrows {
-                        for cell in &mut rows[gr].children {
-                            if !cell.css_border {
-                                cell.props.border_width[0] = one;
-                                cell.props.border_style[0] = solid;
-                            }
-                        }
-                    }
-                }
-            }
-            TableRules::None => {}
+            TableRules::Groups | TableRules::None => {}
         }
     }
 
@@ -3857,14 +4513,18 @@ fn layout_table_f(
     }).collect();
     let column_tracks = TableTracks::new(&cols, collapsed_columns, hs);
     let table_inner_w = column_tracks.end + column_tracks.leading_spacing();
-    b.width = table_inner_w + padding[1] + padding[3] + border[1] + border[3];
+    let grid_width = table_inner_w + padding[1] + padding[3] + border[1] + border[3];
+    b.width = grid_width + side_left + side_right;
     b.x = x + margin[3];
     if matches!(props.margin[1], Length::Auto) && matches!(props.margin[3], Length::Auto) {
         b.x = x + ((containing_width - b.width) / 2.0).max(0.0);
+    } else if !side_captions.is_empty() && props.margin[3] == Length::Auto {
+        b.x = x + (containing_width - b.width - margin[1]).max(0.0);
     }
+    let grid_x = b.x + side_left;
 
     // pass 4: lay out each cell at its final column width (at y=0), measure
-    let content_x = b.x + border[3] + padding[3] + column_tracks.leading_spacing();
+    let content_x = grid_x + border[3] + padding[3] + column_tracks.leading_spacing();
     let cell_w_of = |col: usize, cs: usize| -> f64 {
         cols[col..(col + cs).min(ncols)].iter().sum::<f64>() + (cs.saturating_sub(1)) as f64 * hs
     };
@@ -3938,11 +4598,29 @@ fn layout_table_f(
             }
         }
         for (start, span, minimum) in spans {
+            // In the interoperable unconstrained case, grow nonempty rows
+            // proportionally to their existing measures. Keep the existing
+            // fallback for empty or constrained rows, whose distribution is
+            // more involved and differs among engines.
+            let constrained = |props: &ResolvedProps| {
+                [props.height, props.min_height, props.max_height].into_iter()
+                    .any(|value| table_height_value(value, props, percentage_base, l).is_some())
+            };
+            let group_constrained = groups.iter().find(|group| group.contains(&start))
+                .and_then(|group| rows[group.start].table_row_group_style.as_ref())
+                .is_some_and(|group| constrained(&group.props));
+            let simple = !group_constrained && (start..start + span).all(|r| {
+                heights[r] > 0.0 && !constrained(&rows[r].props)
+                    && rows[r].children.iter().zip(&placements[r]).all(|(cell, &(_, _, rs))| {
+                        rs > 1 || !constrained(&cell.props)
+                    })
+            });
             let covered = &mut heights[start..start + span];
-            let spanned = covered.iter().sum::<f64>() + vs * (span - 1) as f64;
-            let extra = ((minimum - spanned) / span as f64).max(0.0);
+            let total = covered.iter().sum::<f64>();
+            let spanned = total + vs * (span - 1) as f64;
+            let extra = (minimum - spanned).max(0.0);
             for height in covered {
-                *height += extra;
+                *height += if simple { extra * *height / total } else { extra / span as f64 };
             }
         }
         for group in &groups {
@@ -4025,22 +4703,24 @@ fn layout_table_f(
             b.y = clear_y;
         }
     }
-    let content_x = b.x + border[3] + padding[3] + column_tracks.leading_spacing();
-    // captions are laid out at the final table width, top ones above the grid
+    let content_x = grid_x + border[3] + padding[3] + column_tracks.leading_spacing();
+    // Captions above and below use the grid width; side captions share its row.
+    let has_captions = !captions.is_empty() || !side_captions.is_empty();
     let mut cap_top: Vec<BoxNode> = Vec::new();
     let mut cap_bottom: Vec<BoxNode> = Vec::new();
-    let mut cursor_y = b.y + border[0] + padding[0];
+    let mut cursor_y = b.y;
     for cap in captions {
         let mut cap = cap;
         if cap.props.caption_side == CaptionSide::Bottom {
             cap_bottom.push(cap);
         } else {
-            let h = layout_block_f(&mut cap, b.x, cursor_y, b.width, l, floats, cb);
+            let h = layout_block_f(&mut cap, grid_x, cursor_y, grid_width, l, floats, cb);
             cursor_y += h;
             cap_top.push(cap);
         }
     }
-    let content_y = cursor_y + row_tracks.leading_spacing();
+    let grid_y = cursor_y;
+    let content_y = grid_y + border[0] + padding[0] + row_tracks.leading_spacing();
     for r in 0..nrows {
         let row_y = content_y + row_tracks.offsets[r];
         for (i, cell) in rows[r].children.iter_mut().enumerate() {
@@ -4100,18 +4780,20 @@ fn layout_table_f(
             rows[r].suppress_border_paint = true;
         }
     }
+    align_table_characters(&mut rows, &placements, ncols, props.direction_rtl, l);
     if let Some(grid) = collapsed_grid {
         b.collapsed_borders = grid.paint_compacted_segments(
             (&column_tracks.sizes, &column_tracks.removed),
             (&row_tracks.sizes, &row_tracks.removed),
             [content_x - b.x, content_y - b.y],
-            border,
         );
     }
     // bottom captions below the grid
-    let mut cap_end = content_y + row_tracks.end;
+    let grid_bottom = content_y + row_tracks.end + padding[2] + border[2];
+    let (side, side_end) = layout_side_captions(side_captions, b.x, grid_x, grid_width, grid_y, containing_width, l, cb);
+    let mut cap_end = grid_bottom.max(side_end);
     for cap in &mut cap_bottom {
-        let h = layout_block_f(cap, b.x, cap_end, b.width, l, floats, cb);
+        let h = layout_block_f(cap, grid_x, cap_end, grid_width, l, floats, cb);
         cap_end += h;
     }
     b.table_cell_backgrounds = table_cell_backgrounds(
@@ -4119,8 +4801,10 @@ fn layout_table_f(
     );
     b.children = cap_top;
     b.children.extend(rows);
+    b.children.extend(side);
     b.children.extend(cap_bottom);
-    b.height = (cap_end - b.y) + padding[2] + border[2];
+    b.height = cap_end - b.y;
+    if has_captions { b.table_grid_rect = Some([side_left, grid_y - b.y, grid_width, grid_bottom - grid_y]); }
     (b.y - y) + b.height + margin[2]
 }
 
@@ -4258,18 +4942,22 @@ fn replaced_border_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
 }
 
 fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
+    let zoom = b.props.iframe_zoom;
+    // Resolve percentages in the containing coordinate space while scaling
+    // absolute lengths into the iframe element’s displayed box.
+    let unscaled = |base: Option<f64>| base.map(|base| base / zoom);
     // `auto`, and a percentage with nothing definite to resolve against, both
     // leave a dimension unspecified.
     let definite = |length: Length, base: Option<f64>| match length {
         Length::Auto => None,
         length if length.has_percent() && base.is_none() => None,
-        length => Some(l.resolve_len(&length, &b.props, base)),
+        length => Some(l.resolve_len(&length, &b.props, unscaled(base)) * zoom),
     };
     // table cells are sized from their content, so a percentage is cyclic there
     let width_base = if l.inside_table_cell { None } else { l.containing_width };
     let mut css_w = b.props.width.and_then(|w| definite(w, width_base));
     let mut css_h = if l.inside_table_cell {
-        table_height_value(b.props.height, &b.props, l.containing_height, l)
+        table_height_value(b.props.height, &b.props, unscaled(l.containing_height), l).map(|height| height * zoom)
     } else {
         b.props.height.and_then(|h| definite(h, l.containing_height))
     };
@@ -4342,7 +5030,7 @@ fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
             .max(limit(b.props.min_height, l.containing_height).unwrap_or(0.0));
         return (width, height);
     }
-    let attr = |value: f64| (value > 0.0).then_some(value);
+    let attr = |value: f64| (value > 0.0).then_some(value * zoom);
     let attr_w = b.attr_size.and_then(|(w, _)| attr(w));
     let attr_h = b.attr_size.and_then(|(_, h)| attr(h));
     let natural_size = b.natural_size.filter(|_| !b.props.size_containment);
@@ -4360,11 +5048,11 @@ fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
     let spec_h = css_h.or(attr_h.filter(|_| !b.props.height_auto && hinted(b.props.height, css_w)));
     let fallback = if b.props.size_containment {
         let [width, height] = b.props.contain_intrinsic_size.map(|size| {
-            size.map_or(0.0, |length| l.resolve_len(&length, &b.props, None).max(0.0))
+            size.map_or(0.0, |length| l.resolve_len(&length, &b.props, None).max(0.0) * zoom)
         });
         (width, height)
     } else {
-        (300.0, 150.0)
+        (300.0 * zoom, 150.0 * zoom)
     };
     let (natural_w, natural_h) = natural_size.unwrap_or(fallback);
     let mut w = spec_w
@@ -4392,7 +5080,7 @@ fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
         }
     }
     let constrained = if l.inside_table_cell {
-        l.clamp_height(h, &b.props, l.containing_height)
+        l.clamp_height(h / zoom, &b.props, unscaled(l.containing_height)) * zoom
     } else {
         let max_h = limit(b.props.max_height, l.containing_height)
             .map_or(f64::INFINITY, |value| (value - height_adjustment).max(0.0));
@@ -4589,7 +5277,12 @@ fn relative_offset(props: &ResolvedProps, l: &Layout, pct_base: f64) -> (f64, f6
 
 fn inline_padding_and_border(props: &ResolvedProps, l: &Layout) -> f64 {
     let to_px = |length: &Length| length.to_px(props.font.size_px, l.root_font_size, None);
-    to_px(&props.padding[1]) + to_px(&props.padding[3])
+    let padding = if props.border_collapse && matches!(props.display, Display::Table | Display::InlineTable) {
+        0.0
+    } else {
+        to_px(&props.padding[1]) + to_px(&props.padding[3])
+    };
+    padding
         + to_px(&props.border_width[1]) + to_px(&props.border_width[3])
 }
 
@@ -4725,8 +5418,17 @@ fn max_content_width(b: &BoxNode, l: &Layout) -> f64 {
     if let Some((_, width)) = ruby_segment_widths(b, l) {
         return width;
     }
+    if matches!(b.props.display, Display::Table | Display::InlineTable)
+        && b.props.width == Some(Length::Auto)
+        && side_caption_intrinsic_width(b, l, false) > 0.0
+    {
+        return table_max_content_width(b, l);
+    }
     if let Some(w) = fixed_width(&b.props) {
-        return l.resolve_len(&w, &b.props, None);
+        let side = if matches!(b.props.display, Display::Table | Display::InlineTable) {
+            side_caption_intrinsic_width(b, l, false)
+        } else { 0.0 };
+        return l.resolve_len(&w, &b.props, None) + side;
     }
     if matches!(b.props.display, Display::Table | Display::InlineTable) {
         return table_max_content_width(b, l);
@@ -4802,6 +5504,7 @@ fn table_max_content_width(table: &BoxNode, l: &Layout) -> f64 {
     fn measure(b: &BoxNode, l: &Layout, columns: &mut Vec<f64>, other: &mut f64) {
         for child in &b.children {
             match child.props.display {
+                Display::TableCaption if matches!(child.props.caption_side, CaptionSide::Left | CaptionSide::Right) => {},
                 Display::TableRowGroup => measure(child, l, columns, other),
                 Display::TableRow => {
                     let mut column = 0;
@@ -4831,6 +5534,7 @@ fn table_max_content_width(table: &BoxNode, l: &Layout) -> f64 {
     };
     let cells = columns.iter().sum::<f64>() + spacing * (columns.len() + 1) as f64;
     cells.max(other) + inline_padding_and_border(&table.props, l)
+        + side_caption_intrinsic_width(table, l, false)
 }
 
 /// Max-content width of a child's margin box.
@@ -4869,7 +5573,7 @@ fn finalize_positioned_descendants(b: &mut BoxNode, inherited: Cb, l: &Layout) {
         if matches!(child.props.position, Position::Absolute | Position::Fixed)
             && !matches!(
                 child.dialog_box,
-                Some(DialogBox::Modal | DialogBox::Backdrop)
+                Some(DialogBox::Modal | DialogBox::Popover | DialogBox::Backdrop)
             )
         {
             let static_position = (b.kind == BoxKind::TableCell).then_some((child.x, child.y));
@@ -5140,6 +5844,8 @@ fn layout_modal_dialog(dialog: &mut BoxNode, width: f64, height: f64, l: &Layout
 struct InlineItem {
     text: Option<String>,
     replaced: Option<(f64, f64)>, // (w, h)
+    natural_size: Option<(f64, f64)>,
+    image_object_style: Option<std::sync::Arc<crate::box_tree::ImageObjectStyle>>,
     /// the picture of a replaced item that is an inline `<svg>`
     inline_svg: Option<std::sync::Arc<(donnatella_dom::Document, NodeId)>>,
     /// `display: inline-block` box (non-replaced): carried whole so its
@@ -5177,6 +5883,8 @@ impl InlineItem {
         Self {
             text: Some(text),
             replaced: None,
+            natural_size: None,
+            image_object_style: None,
             inline_svg: None,
             ibox: None,
             fixed_w: 0.0,
@@ -5268,6 +5976,8 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                     out.push(InlineItem {
                         text: None,
                         replaced: Some((w, h)),
+                        natural_size: Some((w, h)),
+                        image_object_style: None,
                         inline_svg: None,
                         ibox: None,
                         fixed_w: marker_image_gap(l, &b.props),
@@ -5300,6 +6010,8 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                 let mut item = InlineItem {
                     text: None,
                     replaced: None,
+                    natural_size: None,
+                    image_object_style: None,
                     inline_svg: None,
                     ibox: None,
                     fixed_w: 0.0,
@@ -5354,7 +6066,7 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                 set_replaced_image_insets(&mut b, width_base, l);
                 let (w, h) = replaced_border_size(&b, l);
                 let margin = b.props.margin.map(|length| l.resolve_len(&length, &b.props, width_base));
-                let vertical_margin = if b.props.image_insets.is_some() {
+                let vertical_margin = if b.props.inline_embedded_alignment {
                     b.props.margin[0] = Length::Px(margin[0]);
                     b.props.margin[2] = Length::Px(margin[2]);
                     margin[0] + margin[2]
@@ -5366,6 +6078,8 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                 out.push(InlineItem {
                     text: None,
                     replaced: Some((w, h)),
+                    natural_size: b.natural_size,
+                    image_object_style: b.image_object_style,
                     inline_svg: b.inline_svg.clone(),
                     ibox: None,
                     fixed_w: margin[3] + margin[1],
@@ -5431,6 +6145,8 @@ fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut
                 out.push(InlineItem {
                     text: None,
                     replaced: None,
+                    natural_size: None,
+                    image_object_style: None,
                     inline_svg: None,
                     ibox: Some(b),
                     fixed_w: w,
@@ -5835,11 +6551,11 @@ fn distribute_ruby_line(
     (if around { extra / 2.0 } else { 0.0 }, extra, gaps)
 }
 
-/// Reconcile the normal image margin boxes with the line's alignment edges.
-fn align_inline_images(
+/// Reconcile embedded margin boxes with the line's alignment edges.
+fn align_inline_embedded(
     items: &mut [BoxNode], line_y: f64, height: f64, other_strut: f64, l: &Layout,
 ) -> f64 {
-    if !items.iter().any(|item| item.props.image_insets.is_some()
+    if !items.iter().any(|item| item.props.inline_embedded_alignment
         && !matches!(item.props.vertical_align, VAlign::Baseline | VAlign::Top))
     {
         return height;
@@ -5855,7 +6571,7 @@ fn align_inline_images(
     let mut bottom = line_y + other_strut;
     let mut edge_height = 0.0f64;
     for item in items.iter_mut() {
-        if item.props.image_insets.is_none() {
+        if !item.props.inline_embedded_alignment {
             if matches!(item.kind, BoxKind::Replaced | BoxKind::InlineBlock) {
                 bottom = bottom.max(item.y + item.height);
             }
@@ -5871,33 +6587,32 @@ fn align_inline_images(
         }
         let font_baseline = l.metrics.text_baseline("", &item.props.font);
         let baseline = text_baseline.unwrap_or(font_baseline);
-        item.y = line_y + mt + match align {
+        let y = line_y + mt + match align {
             VAlign::Middle => baseline - item.props.font.size_px / 4.0 - outer_height / 2.0,
             VAlign::BaselineMiddle => baseline - outer_height / 2.0,
             VAlign::TextTop => baseline - font_baseline,
             _ => 0.0,
         };
-        top = top.min(item.y - mt);
-        bottom = bottom.max(item.y + item.height + mb);
+        translate(item, 0.0, y - item.y);
+        top = top.min(y - mt);
+        bottom = bottom.max(y + item.height + mb);
     }
 
     let shift = line_y - top;
     let height = (bottom - top).max(edge_height);
     for item in items {
-        if item.props.image_insets.is_some() {
+        let dy = if item.props.inline_embedded_alignment {
             match item.props.vertical_align {
-                VAlign::Top => {
-                    item.y = line_y + margin(item, 0);
-                    continue;
-                }
-                VAlign::Bottom => {
-                    item.y = line_y + height - item.height - margin(item, 2);
-                    continue;
-                }
-                _ => {}
+                VAlign::Top => line_y + margin(item, 0) - item.y,
+                VAlign::Bottom => line_y + height - item.height - margin(item, 2) - item.y,
+                _ => shift,
             }
+        } else {
+            shift
+        };
+        if dy != 0.0 {
+            translate(item, 0.0, dy);
         }
-        item.y += shift;
     }
     height
 }
@@ -6078,8 +6793,18 @@ impl<'f> LineBuilder<'f> {
         let mut h = h0;
         let mut placed: Vec<BoxNode> = Vec::new();
         let run_heights: Vec<f64> = self.cur.iter().map(|(item, _)| item.line_height).collect();
+        let run_margins: Vec<(f64, f64)> = self.cur.iter().map(|(item, _)| {
+            let props = item.ibox.as_ref().map(|node| &node.props).or(item.style.as_deref());
+            props.map_or((0.0, 0.0), |props| {
+                (l.resolve_len(&props.margin[0], props, Some(self.width)),
+                 l.resolve_len(&props.margin[2], props, Some(self.width)))
+            })
+        }).collect();
         let other_strut = self.cur.iter()
-            .filter(|(item, _)| item.style.as_ref().is_none_or(|props| props.image_insets.is_none()))
+            .filter(|(item, _)| {
+                let props = item.style.as_deref().or_else(|| item.ibox.as_ref().map(|b| &b.props));
+                props.is_none_or(|props| !props.inline_embedded_alignment)
+            })
             .map(|(item, _)| item.line_height)
             .fold(break_height.unwrap_or(0.0), f64::max);
         for (index, (item, mut w)) in self.cur.drain(..).enumerate() {
@@ -6119,6 +6844,10 @@ impl<'f> LineBuilder<'f> {
                     }
                     let mut tmp_floats = Vec::new();
                     layout_block_f(&mut ib, cx + left, self.line_y + top, inner, l, &mut tmp_floats, cb);
+                    if ib.props.inline_embedded_alignment {
+                        ib.props.margin[0] = Length::Px(top);
+                        ib.props.margin[2] = Length::Px(bottom);
+                    }
                 }
                 ib.kind = BoxKind::InlineBlock;
                 ib.x = cx + left;
@@ -6162,16 +6891,15 @@ impl<'f> LineBuilder<'f> {
                     b.focused = focused;
                 }
                 b.inline_svg = item.inline_svg;
+                b.natural_size = item.natural_size;
+                b.image_object_style = item.image_object_style;
                 if let Some((rw, rh)) = item.replaced {
                     b.x += l.resolve_len(&b.props.margin[3], &b.props, None);
-                    if b.props.image_insets.is_some() {
+                    if b.props.inline_embedded_alignment {
                         b.y += l.resolve_len(&b.props.margin[0], &b.props, None);
                     }
                     b.width = rw;
                     b.height = rh;
-                    if item.inside_marker {
-                        b.natural_size = Some((rw, rh));
-                    }
                 }
                 placed.push(b);
             }
@@ -6220,7 +6948,11 @@ impl<'f> LineBuilder<'f> {
             }
         }
         if !ruby {
-            h = align_inline_images(&mut placed, self.line_y, h, other_strut, l);
+            if let Some(height) = align_inline_tables_with_neighbors(&mut placed, &run_heights, &run_margins, self.line_y, l) {
+                h = h.max(height);
+            } else {
+                h = align_inline_embedded(&mut placed, self.line_y, h, other_strut, l);
+            }
         }
         let mut line = BoxNode::new(BoxKind::Line, None, ResolvedProps::default());
         line.x = line_x;

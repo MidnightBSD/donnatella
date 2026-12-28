@@ -13,6 +13,7 @@ use donnatella_layout::box_tree::MarkerImageSize;
 
 use crate::image::Image;
 
+#[derive(Debug)]
 pub(crate) struct SvgImage {
     doc: Document,
     root: NodeId,
@@ -31,23 +32,46 @@ impl SvgImage {
         let height = svg_dimension(&self.doc, self.root, "height");
         let ratio = width.zip(height).filter(|&(width, height)| width > 0.0 && height > 0.0)
             .map(|(width, height)| width / height)
-            .or_else(|| svg_view_box(&self.doc, self.root).map(|[_, _, width, height]| width / height));
+            .or_else(|| svg_view_box(&self.doc, self.root).map(|[_, _, width, height]| width / height))
+            .filter(|ratio| ratio.is_finite() && *ratio > 0.0);
         MarkerImageSize { width, height, ratio }
     }
 
     pub(crate) fn paint(&self, cr: &Context, x: f64, y: f64, width: f64, height: f64) {
-        if width <= 0.0 || height <= 0.0 {
+        if ![x, y, width, height].into_iter().all(f64::is_finite) || width <= 0.0 || height <= 0.0 {
             return;
         }
-        cr.save().unwrap();
+        if cr.save().is_err() {
+            return;
+        }
         cr.rectangle(x, y, width, height);
         cr.clip();
         cr.translate(x, y);
         paint_root_background(cr, &self.doc, self.root);
-        if fit_view_box(cr, &self.doc, self.root, width, height) {
-            draw_children(cr, &self.doc, self.root, &style_of(&self.doc, self.root, &Paint::default()));
+        if let Some(viewport) = fit_view_box(cr, &self.doc, self.root, width, height) {
+            draw_children(cr, &self.doc, self.root, &style_of(&self.doc, self.root, &Paint::default()), viewport);
         }
-        cr.restore().unwrap();
+        let _ = cr.restore();
+    }
+
+    pub(crate) fn paint_clipped(&self, cr: &Context, object: [f64; 4], clip: [f64; 4]) {
+        let [x, y, width, height] = object;
+        if !object.into_iter().all(f64::is_finite) || width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        // Keep draw errors in the image on their own Cairo context.
+        let bounds = cairo::Rectangle::new(0.0, 0.0, width, height);
+        let Ok(surface) = RecordingSurface::create(Content::ColorAlpha, Some(bounds)) else { return };
+        let Ok(picture) = Context::new(&surface) else { return };
+        self.paint(&picture, 0.0, 0.0, width, height);
+        if picture.status().is_ok() && cr.save().is_ok() {
+            let [clip_x, clip_y, clip_width, clip_height] = clip;
+            cr.rectangle(clip_x, clip_y, clip_width, clip_height);
+            cr.clip();
+            let _ = cr.set_source_surface(&surface, x, y);
+            let _ = cr.paint();
+            let _ = cr.restore();
+        }
     }
 }
 
@@ -85,10 +109,10 @@ pub fn rasterize_svg(src: &[u8]) -> Option<Image> {
 }
 
 pub(crate) fn rasterize_svg_thumbnail(src: &[u8], max: Option<u32>) -> Option<Image> {
-    let SvgImage { doc, root } = SvgImage::parse(src)?;
-    let (w, h, vw, vh, vx, vy) = svg_geometry(&doc, root);
+    let svg = SvgImage::parse(src)?;
+    let (w, h) = svg_geometry(&svg.doc, svg.root);
     if w == 0.0 || h == 0.0 {
-        return max.is_none().then(|| Image { width: w as u32, height: h as u32, rgba: Vec::new().into() });
+        return max.is_none().then(|| Image::from_rgba(w as u32, h as u32, Vec::new()).with_svg(svg));
     }
     let (pixel_width, pixel_height) = if let Some(max) = max {
         let scale = (f64::from(max) / w.max(h)).min(1.0);
@@ -108,14 +132,8 @@ pub(crate) fn rasterize_svg_thumbnail(src: &[u8], max: Option<u32>) -> Option<Im
         }
         cr.scale(sx, sy);
     }
-    paint_root_background(&cr, &doc, root);
-    if vw > 0.0 && vh > 0.0 {
-        let s = (w / vw).min(h / vh);
-        if !transform(&cr, cairo::Matrix::new(s, 0.0, 0.0, s, -vx * s, -vy * s)) {
-            return None;
-        }
-    }
-    draw_children(&cr, &doc, root, &style_of(&doc, root, &Paint::default()));
+    svg.paint(&cr, 0.0, 0.0, w, h);
+    cr.status().ok()?;
     drop(cr);
     surface.flush();
     let stride = surface.stride() as usize;
@@ -138,11 +156,8 @@ pub(crate) fn rasterize_svg_thumbnail(src: &[u8], max: Option<u32>) -> Option<Im
             rgba.extend_from_slice(&[r, g, b, a]);
         }
     }
-    Some(Image {
-        width: pixel_width as u32,
-        height: pixel_height as u32,
-        rgba: rgba.into(),
-    })
+    let image = Image::from_rgba(pixel_width as u32, pixel_height as u32, rgba);
+    Some(if max.is_none() { image.with_svg(svg) } else { image })
 }
 
 /// Intrinsic viewport size of a standalone SVG document.
@@ -153,17 +168,16 @@ pub fn document_intrinsic_size(doc: &Document) -> Option<(u32, u32)> {
     {
         return None;
     }
-    let (width, height, ..) = svg_geometry(doc, root);
+    let (width, height) = svg_geometry(doc, root);
     Some((width.clamp(1.0, 4096.0) as u32, height.clamp(1.0, 4096.0) as u32))
 }
 
-fn svg_geometry(doc: &Document, root: NodeId) -> (f64, f64, f64, f64, f64, f64) {
-    let [vx, vy, vw, vh] = svg_view_box(doc, root).unwrap_or([0.0, 0.0, 0.0, 0.0]);
+fn svg_geometry(doc: &Document, root: NodeId) -> (f64, f64) {
     let width = svg_dimension(doc, root, "width");
     let height = svg_dimension(doc, root, "height");
-    let ratio = vw / vh;
-    let ratio = (ratio.is_finite() && ratio > 0.0).then_some(ratio);
-    let (width, height) = match (width, height, ratio) {
+    let ratio = svg_view_box(doc, root).map(|[_, _, width, height]| width / height)
+        .filter(|ratio| ratio.is_finite());
+    match (width, height, ratio) {
         (Some(width), Some(height), _) => (width, height),
         (Some(width), None, Some(ratio)) => (width, width / ratio),
         (None, Some(height), Some(ratio)) => (height * ratio, height),
@@ -172,8 +186,7 @@ fn svg_geometry(doc: &Document, root: NodeId) -> (f64, f64, f64, f64, f64, f64) 
             (width, width / ratio)
         }
         (width, height, None) => (width.unwrap_or(300.0), height.unwrap_or(150.0)),
-    };
-    (width, height, vw, vh, vx, vy)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -304,13 +317,36 @@ fn style_of(doc: &Document, el: NodeId, parent: &Paint) -> Paint {
     p
 }
 
-/// Map the `viewBox`, if any, onto a `width` x `height` viewport, keeping its
-/// aspect ratio and centering it.
-fn fit_view_box(cr: &Context, doc: &Document, root: NodeId, width: f64, height: f64) -> bool {
-    let Some([vx, vy, vw, vh]) = svg_view_box(doc, root) else { return true };
-    let s = (width / vw).min(height / vh);
-    let (x, y) = ((width - vw * s) / 2.0 - vx * s, (height - vh * s) / 2.0 - vy * s);
-    transform(cr, cairo::Matrix::new(s, 0.0, 0.0, s, x, y))
+/// Transform the user coordinate system and return the percentage bases.
+fn fit_view_box(cr: &Context, doc: &Document, root: NodeId, width: f64, height: f64) -> Option<[f64; 2]> {
+    let Some([vx, vy, vw, vh]) = svg_view_box(doc, root) else { return Some([width, height]) };
+    let ratio = doc.get_attribute(root, "preserveAspectRatio").unwrap_or_default();
+    let mut tokens = ratio.split_ascii_whitespace();
+    let align = tokens.next().unwrap_or("xMidYMid");
+    let (mut sx, mut sy) = (width / vw, height / vh);
+    let (mut x, mut y) = (0.0, 0.0);
+    if align != "none" {
+        let scale = if tokens.next() == Some("slice") { sx.max(sy) } else { sx.min(sy) };
+        sx = scale;
+        sy = scale;
+        let (horizontal, vertical) = aspect_alignment(align);
+        x = (width - vw * sx) * horizontal;
+        y = (height - vh * sy) * vertical;
+    }
+    transform(cr, cairo::Matrix::new(sx, 0.0, 0.0, sy, x - vx * sx, y - vy * sy))
+        .then_some([vw, vh])
+}
+
+fn aspect_alignment(align: &str) -> (f64, f64) {
+    let axis = |component| match component {
+        "Min" => Some(0.0),
+        "Mid" => Some(0.5),
+        "Max" => Some(1.0),
+        _ => None,
+    };
+    align.strip_prefix('x').and_then(|value| value.split_once('Y'))
+        .and_then(|(horizontal, vertical)| Some((axis(horizontal)?, axis(vertical)?)))
+        .unwrap_or((0.5, 0.5))
 }
 
 /// Paint an `<svg>` element that lives inside another document.
@@ -328,9 +364,9 @@ pub(crate) fn paint_element(
     let extents = cairo::Rectangle::new(0.0, 0.0, width, height);
     let Ok(surface) = RecordingSurface::create(Content::ColorAlpha, Some(extents)) else { return };
     let Ok(picture) = Context::new(&surface) else { return };
-    if fit_view_box(&picture, doc, root, width, height) {
+    if let Some(viewport) = fit_view_box(&picture, doc, root, width, height) {
         let current = Paint { color: (color.r, color.g, color.b, color.a), ..Paint::default() };
-        draw_children(&picture, doc, root, &style_of(doc, root, &current));
+        draw_children(&picture, doc, root, &style_of(doc, root, &current), viewport);
     }
     if picture.status().is_ok() && cr.save().is_ok() {
         let _ = cr.set_source_surface(&surface, x, y);
@@ -339,7 +375,7 @@ pub(crate) fn paint_element(
     }
 }
 
-fn draw_children(cr: &Context, doc: &Document, el: NodeId, parent: &Paint) {
+fn draw_children(cr: &Context, doc: &Document, el: NodeId, parent: &Paint, viewport: [f64; 2]) {
     for &c in doc.children(el) {
         if let Some(name) = doc.element_name(c) {
             let paint = style_of(doc, c, parent);
@@ -350,30 +386,36 @@ fn draw_children(cr: &Context, doc: &Document, el: NodeId, parent: &Paint) {
                 "g" | "svg" | "a" => {
                     cr.save().ok();
                     if doc.get_attribute(c, "transform").is_none_or(|t| apply_transform(cr, t)) {
-                        draw_children(cr, doc, c, &paint);
+                        draw_children(cr, doc, c, &paint, viewport);
                     }
                     cr.restore().ok();
                 }
-                "rect" => draw_rect(cr, doc, c, &paint),
-                "circle" => draw_circle(cr, doc, c, &paint),
-                "ellipse" => draw_ellipse(cr, doc, c, &paint),
-                "line" => draw_line(cr, doc, c, &paint),
+                "rect" => draw_rect(cr, doc, c, &paint, viewport),
+                "circle" => draw_circle(cr, doc, c, &paint, viewport),
+                "ellipse" => draw_ellipse(cr, doc, c, &paint, viewport),
+                "line" => draw_line(cr, doc, c, &paint, viewport),
                 "polyline" | "polygon" => draw_poly(cr, doc, c, name == "polygon", &paint),
                 "path" => draw_path(cr, doc, c, &paint),
                 _ => {
                     // unknown/container-ish elements: recurse so nested shapes work
-                    draw_children(cr, doc, c, &paint);
+                    draw_children(cr, doc, c, &paint, viewport);
                 }
             }
         }
     }
 }
 
-fn num(doc: &Document, el: NodeId, attr: &str, default: f64) -> f64 {
+fn num(doc: &Document, el: NodeId, attr: &str, percent_base: f64) -> f64 {
     doc.get_attribute(el, attr)
-        .and_then(|v| v.trim().trim_end_matches("px").parse::<f64>().ok())
+        .and_then(|v| {
+            let value = v.trim();
+            if let Some(percent) = value.strip_suffix('%') {
+                return Some(percent.parse::<f64>().ok()? / 100.0 * percent_base);
+            }
+            value.trim_end_matches("px").parse::<f64>().ok()
+        })
         .filter(|v| v.is_finite())
-        .unwrap_or(default)
+        .unwrap_or(0.0)
 }
 
 fn set_fill(cr: &Context, paint: &Paint) {
@@ -414,11 +456,11 @@ fn fill_stroke(cr: &Context, paint: &Paint, fill: bool, stroke: bool) {
     }
 }
 
-fn draw_rect(cr: &Context, doc: &Document, el: NodeId, paint: &Paint) {
-    let x = num(doc, el, "x", 0.0);
-    let y = num(doc, el, "y", 0.0);
-    let w = num(doc, el, "width", 0.0);
-    let h = num(doc, el, "height", 0.0);
+fn draw_rect(cr: &Context, doc: &Document, el: NodeId, paint: &Paint, [width, height]: [f64; 2]) {
+    let x = num(doc, el, "x", width);
+    let y = num(doc, el, "y", height);
+    let w = num(doc, el, "width", width);
+    let h = num(doc, el, "height", height);
     if w <= 0.0 || h <= 0.0 {
         return;
     }
@@ -426,10 +468,10 @@ fn draw_rect(cr: &Context, doc: &Document, el: NodeId, paint: &Paint) {
     fill_stroke(cr, paint, true, true);
 }
 
-fn draw_circle(cr: &Context, doc: &Document, el: NodeId, paint: &Paint) {
-    let cx = num(doc, el, "cx", 0.0);
-    let cy = num(doc, el, "cy", 0.0);
-    let r = num(doc, el, "r", 0.0);
+fn draw_circle(cr: &Context, doc: &Document, el: NodeId, paint: &Paint, [width, height]: [f64; 2]) {
+    let cx = num(doc, el, "cx", width);
+    let cy = num(doc, el, "cy", height);
+    let r = num(doc, el, "r", width.hypot(height) / std::f64::consts::SQRT_2);
     if r <= 0.0 {
         return;
     }
@@ -437,11 +479,11 @@ fn draw_circle(cr: &Context, doc: &Document, el: NodeId, paint: &Paint) {
     fill_stroke(cr, paint, true, true);
 }
 
-fn draw_ellipse(cr: &Context, doc: &Document, el: NodeId, paint: &Paint) {
-    let cx = num(doc, el, "cx", 0.0);
-    let cy = num(doc, el, "cy", 0.0);
-    let rx = num(doc, el, "rx", 0.0);
-    let ry = num(doc, el, "ry", 0.0);
+fn draw_ellipse(cr: &Context, doc: &Document, el: NodeId, paint: &Paint, [width, height]: [f64; 2]) {
+    let cx = num(doc, el, "cx", width);
+    let cy = num(doc, el, "cy", height);
+    let rx = num(doc, el, "rx", width);
+    let ry = num(doc, el, "ry", height);
     if rx <= 0.0 || ry <= 0.0 {
         return;
     }
@@ -454,9 +496,9 @@ fn draw_ellipse(cr: &Context, doc: &Document, el: NodeId, paint: &Paint) {
     fill_stroke(cr, paint, true, true);
 }
 
-fn draw_line(cr: &Context, doc: &Document, el: NodeId, paint: &Paint) {
-    cr.move_to(num(doc, el, "x1", 0.0), num(doc, el, "y1", 0.0));
-    cr.line_to(num(doc, el, "x2", 0.0), num(doc, el, "y2", 0.0));
+fn draw_line(cr: &Context, doc: &Document, el: NodeId, paint: &Paint, [width, height]: [f64; 2]) {
+    cr.move_to(num(doc, el, "x1", width), num(doc, el, "y1", height));
+    cr.line_to(num(doc, el, "x2", width), num(doc, el, "y2", height));
     if paint.stroke.is_some() {
         set_stroke(cr, paint);
         let _ = cr.stroke();

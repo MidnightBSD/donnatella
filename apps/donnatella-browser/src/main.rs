@@ -29,6 +29,8 @@ mod form_state;
 mod media;
 mod form_widgets;
 mod page_runtime;
+mod refresh_referrer;
+mod page_styles;
 mod prefetch;
 mod dialog_input;
 mod forms;
@@ -40,7 +42,12 @@ mod nested_iframes;
 mod image_map;
 mod lazy_images;
 mod link_focus;
+mod accessibility;
+mod gauge_accessibility;
+mod embedded_gauge_accessibility;
 mod table_accessibility;
+mod tab_history;
+mod history_regions;
 mod title_tooltip;
 mod text_edit;
 mod webview;
@@ -56,7 +63,7 @@ use donnatella_dom::{Document, NodeId, TemporalInputKind};
 use form_state::{disclosure_visible, hit_control, hit_disclosure, input_type, labelable, node_path, path_to_node, text_like, FormState, NodePath};
 use forms::{build_submission_with_files, default_submitter, dialog_submission, enter_submits, form_owner, is_disabled, is_submit_button, options, Submission, Submitter};
 use webview::{PageState, WebView};
-use donnatella_js::{JsEngine, UiEvent};
+use donnatella_js::{JsEngine, PointerClick, UiEvent};
 use page_runtime::{Activation, LiveForms, ScriptActions};
 use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(feature = "media")]
@@ -80,10 +87,33 @@ enum HistoryAction {
     Reload,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum FragmentScroll {
-    NewDocument,
-    SameDocument,
+enum NavigationScrollTarget {
+    Fragment { url: String, reset_if_missing: bool },
+    Viewport([f64; 2]),
+}
+
+pub(crate) struct NavigationScroll {
+    target: NavigationScrollTarget,
+    revision: u64,
+}
+
+fn queue_navigation_scroll(page: &mut PageState, target: NavigationScrollTarget) {
+    page.navigation_scroll_revision += 1;
+    page.navigation_scroll_waiting = true;
+    page.pending_navigation_scroll = Some(NavigationScroll { target, revision: page.navigation_scroll_revision });
+}
+
+fn queue_fragment_scroll(page: &mut PageState, url: &str, reset_if_missing: bool) {
+    let reset_if_missing = reset_if_missing || page.pending_navigation_scroll.as_ref().is_some_and(|previous| {
+        matches!(previous.target, NavigationScrollTarget::Fragment { reset_if_missing: true, .. })
+    });
+    queue_navigation_scroll(page, NavigationScrollTarget::Fragment { url: url.to_owned(), reset_if_missing });
+}
+
+fn cancel_navigation_scroll(page: &mut PageState) {
+    page.navigation_scroll_revision += 1;
+    page.navigation_scroll_waiting = false;
+    page.pending_navigation_scroll = None;
 }
 
 enum InboxMsg {
@@ -92,12 +122,15 @@ enum InboxMsg {
         seq: u64,
         requested_url: String,
         history: HistoryAction,
+        network_get: bool,
         url: String,
         html: String,
         character_encoding: &'static str,
         content_type: String,
         refresh_header: Option<String>,
         default_style: Option<String>,
+        referrer_policy: Option<String>,
+        image_preloads: donnatella_render::ResponseImagePreloads,
     },
     LoadError {
         tab_id: usize,
@@ -118,6 +151,7 @@ enum InboxMsg {
         pixels: Vec<u8>,
         blink_pixels: Option<Vec<u8>>,
         tables: Vec<table_accessibility::Table>,
+        gauges: Vec<gauge_accessibility::Gauge>,
         width: i32,
         height: i32,
         title: String,
@@ -129,6 +163,7 @@ enum InboxMsg {
         disclosure_states: Vec<(NodePath, bool)>,
         /// Fields a script rewrote: (path, what was typed, what it is now).
         script_values: Vec<(NodePath, String, String)>,
+        style_sets: page_styles::StyleSets,
     },
     #[cfg(feature = "media")]
     MediaLoaded {
@@ -151,8 +186,15 @@ enum InboxMsg {
         frame: Arc<donnatella_render::webvtt::CaptionFrame>,
     },
     /// A script navigated via `location.href` / `location.assign`.
-    Navigate { tab_id: usize, navigation: u64, url: String },
-    Refresh { tab_id: usize, navigation: u64, url: String },
+    Navigate { tab_id: usize, navigation: u64, url: String, replace: bool, regions: Arc<history_regions::ScrollRegions> },
+    TabHistoryEdits {
+        tab_id: usize,
+        navigation: u64,
+        edits: Vec<(donnatella_js::HistoryEdit, Arc<history_regions::ScrollRegions>)>,
+        scroll_updates: Vec<(usize, donnatella_js::HistoryScrollRestoration)>,
+    },
+    TabHistoryNavigation { tab_id: usize, navigation: u64, delta: i32, regions: Arc<history_regions::ScrollRegions> },
+    Refresh { tab_id: usize, navigation: u64, url: String, regions: Arc<history_regions::ScrollRegions> },
     FragmentNavigation { tab_id: usize, navigation: u64, url: String, history: HistoryAction },
     ChildFragments {
         tab_id: usize,
@@ -164,6 +206,7 @@ enum InboxMsg {
         navigation: u64,
         node: NodeId,
         ticket: u64,
+        nested_source: Option<(Arc<()>, child_runtime::ParentPostSource)>,
         result: Result<Option<embedded::EmbeddedResponse>, &'static str>,
     },
     /// A picture of the page to look at while its scripts load and run.
@@ -176,6 +219,8 @@ enum InboxMsg {
         navigation: u64,
         activation: Activation,
         canceled: bool,
+        label_control: Option<NodeId>,
+        checkable_default: Option<NodeId>,
         text_key: Option<bool>,
         submission: Option<(Option<NodeId>, ControlAction)>,
     },
@@ -562,16 +607,22 @@ fn build_ui(app: &Application) {
     let mi_new_tab = Button::with_label("New tab");
     let mi_close_tab = Button::with_label("Close tab");
     let mi_source = Button::with_label("View source (Ctrl+U)");
+    let popover = gtk4::Popover::new();
+    let mi_styles = page_styles::menu_item(&popover, {
+        let tabs = tabs.clone();
+        let notebook = notebook.clone();
+        move || current_tab(&tabs, &notebook).map(|tab| tab.page)
+    });
     let mi_private = gtk4::ToggleButton::with_label("Private mode");
     let mi_devtools = gtk4::ToggleButton::with_label("Developer tools (F12)");
     let mi_about = Button::with_label("About");
     menu_box.append(&mi_new_tab);
     menu_box.append(&mi_close_tab);
     menu_box.append(&mi_source);
+    menu_box.append(&mi_styles);
     menu_box.append(&mi_private);
     menu_box.append(&mi_devtools);
     menu_box.append(&mi_about);
-    let popover = gtk4::Popover::new();
     popover.set_child(Some(&menu_box));
     menu_btn.set_popover(Some(&popover));
 
@@ -682,7 +733,7 @@ fn build_ui(app: &Application) {
         let status = status.clone();
         move |_| {
             if let Some(tab) = current_tab(&tabs, &notebook) {
-                traverse_history(&tab, -1, &url_entry, &status);
+                traverse_history(&tab, -1, &url_entry, &status, None);
             }
         }
     });
@@ -693,7 +744,7 @@ fn build_ui(app: &Application) {
         let status = status.clone();
         move |_| {
             if let Some(tab) = current_tab(&tabs, &notebook) {
-                traverse_history(&tab, 1, &url_entry, &status);
+                traverse_history(&tab, 1, &url_entry, &status, None);
             }
         }
     });
@@ -706,7 +757,7 @@ fn build_ui(app: &Application) {
             if let Some(tab) = current_tab(&tabs, &notebook) {
                 let url = tab.page.borrow().url.clone();
                 load_request_with_history(
-                    tab.id, &tab.page, Submission::Get { url }, HistoryAction::Reload, &url_entry, &status,
+                    tab.id, &tab.page, Submission::Get { url }, HistoryAction::Reload, &url_entry, &status, None,
                 );
             }
         }
@@ -751,12 +802,15 @@ fn build_ui(app: &Application) {
                         seq,
                         requested_url,
                         history,
+                        network_get,
                         url,
                         html,
                         character_encoding,
                         content_type,
                         refresh_header,
                         default_style,
+                        referrer_policy,
+                        image_preloads,
                     } => {
                         eprintln!("[donnatella] inbox Loaded tab={} url={} bytes={} ctype={}", tab_id, url, html.len(), content_type);
                         if let Some(tab) = tabs.borrow().iter().find(|t| t.id == tab_id).cloned() {
@@ -764,8 +818,9 @@ fn build_ui(app: &Application) {
                                 continue;
                             }
                             close_datalist(&tab.page);
-                            {
+                            let url = {
                                 let mut p = tab.page.borrow_mut();
+                                let url = p.history.loaded(url, history, seq, network_get);
                                 p.url = url.clone();
                                 p.title.clear();
                                 p.html = html;
@@ -773,14 +828,24 @@ fn build_ui(app: &Application) {
                                 p.content_type = content_type;
                                 p.refresh_header = refresh_header;
                                 p.default_style = default_style;
+                                p.referrer_policy = referrer_policy;
+                                p.image_preloads = image_preloads;
+                                p.style_sets = Default::default();
                                 p.loading_document = false;
-                                p.pending_fragment_scroll = Some(FragmentScroll::NewDocument);
-                                record_history(&mut p, &url, history);
+                                if let Some(offset) = p.history.restored_viewport()
+                                    .filter(|_| matches!(history, HistoryAction::Traverse(_) | HistoryAction::Reload))
+                                {
+                                    queue_navigation_scroll(&mut p, NavigationScrollTarget::Viewport(offset));
+                                } else {
+                                    queue_fragment_scroll(&mut p, &url, true);
+                                }
                                 // new page: nothing shared with the previous one, so its
                                 // thread cannot write into this one's document or caches
                                 p.css_cache = Default::default();
                                 p.js_cache = Default::default();
                                 p.img_cache = Default::default();
+                                p.restore_element_scroll = matches!(history, HistoryAction::Traverse(_) | HistoryAction::Reload)
+                                    .then(|| p.history.restored_element_scroll()).flatten();
                                 p.element_scroll.clear();
                                 p.element_scroll_updates.clear();
                                 p.scrollports.clear();
@@ -795,15 +860,19 @@ fn build_ui(app: &Application) {
                                 // new page: no focused control / typed values
                                 p.forms = FormState::default();
                                 p.range_pointer = None;
+                                p.link_press = None;
                                 // the old page's scripts stop with its thread
                                 p.live = None;
-                            }
+                                url
+                            };
                             tab.tab_icon.clear();
                             tab.tab_icon.set_visible(false);
                             tab.webview.clear_blink();
                             #[cfg(feature = "media")]
                             tab.webview.clear_media();
                             tab.webview.set_accessible_tables(Vec::new());
+                            tab.webview.set_accessible_gauges(Vec::new());
+                            tab.webview.set_accessible_gauge_documents(Vec::new());
                             if current_tab(&tabs, &notebook).is_some_and(|current| current.id == tab_id) {
                                 if url_entry.text() == requested_url {
                                     url_entry.set_text(&url);
@@ -821,22 +890,65 @@ fn build_ui(app: &Application) {
                             render_page(tab.id, &tab.page, w, Some(seq));
                         }
                     }
-                    InboxMsg::Navigate { tab_id, navigation, url } => {
+                    InboxMsg::Navigate { tab_id, navigation, url, replace, regions } => {
                         eprintln!("[donnatella] inbox Navigate tab={}", tab_id);
                         let current = tabs.borrow().iter()
                             .find(|t| t.id == tab_id && t.page.borrow().navigation_seq == navigation)
                             .cloned();
                         if let Some(tab) = current {
-                            load_url(tab.id, &tab.page, url, &url_entry, &status);
+                            let (url, action) = if replace { (url, HistoryAction::Replace) }
+                                else { (url_with_default_scheme(url), HistoryAction::Push) };
+                            load_request_with_history(tab.id, &tab.page, Submission::Get { url },
+                                action, &url_entry, &status, Some(regions));
                         }
                     }
-                    InboxMsg::Refresh { tab_id, navigation, url } => {
+                    InboxMsg::TabHistoryEdits { tab_id, navigation, edits, scroll_updates } => {
+                        let tab = tabs.borrow().iter().find(|tab| {
+                            tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
+                        }).cloned();
+                        let Some(tab) = tab else { continue };
+                        let url = edits.last().map(|(edit, _)| edit.url.clone());
+                        {
+                            let mut page = tab.page.borrow_mut();
+                            for (edit, regions) in edits {
+                                page.history.save_element_scroll(regions);
+                                page.history.edit(edit);
+                            }
+                            for (index, mode) in scroll_updates { page.history.update_scroll_restoration(index, mode); }
+                            if let Some(url) = &url { page.url = url.clone(); }
+                        }
+                        if let Some(url) = url {
+                            with_document(&tab.page, |doc| doc.url = Some(url.clone()));
+                            if current_tab(&tabs, &notebook).is_some_and(|current| current.id == tab_id) {
+                                url_entry.set_text(&url);
+                            }
+                        }
+                    }
+                    InboxMsg::TabHistoryNavigation { tab_id, navigation, delta, regions } => {
+                        let tab = tabs.borrow().iter().find(|tab| {
+                            tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
+                        }).cloned();
+                        let Some(tab) = tab else { continue };
+                        if delta == 0 {
+                            let url = {
+                                let page = tab.page.borrow();
+                                page.history.can_reload().then(|| page.url.clone())
+                            };
+                            if let Some(url) = url {
+                                load_request_with_history(tab.id, &tab.page, Submission::Get { url },
+                                    HistoryAction::Reload, &url_entry, &status, Some(regions));
+                            }
+                        } else {
+                            traverse_history(&tab, delta as isize, &url_entry, &status, Some(regions));
+                        }
+                    }
+                    InboxMsg::Refresh { tab_id, navigation, url, regions } => {
                         let tab = tabs.borrow().iter()
                             .find(|tab| tab.id == tab_id && tab.page.borrow().navigation_seq == navigation)
                             .cloned();
                         if let Some(tab) = tab {
                             load_request_with_history(tab.id, &tab.page, Submission::Get { url },
-                                HistoryAction::Replace, &url_entry, &status);
+                                HistoryAction::Replace, &url_entry, &status, Some(regions));
                         }
                     }
                     InboxMsg::FragmentNavigation { tab_id, navigation, url, history } => {
@@ -844,18 +956,32 @@ fn build_ui(app: &Application) {
                             tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
                         }).cloned();
                         let Some(tab) = tab else { continue };
-                        {
+                        let traversal = matches!(history, HistoryAction::Traverse(_));
+                        let (previous_url, position, restoration, offset, regions) = {
                             let mut page = tab.page.borrow_mut();
-                            page.url = url.clone();
-                            record_history(&mut page, &url, history);
-                            page.pending_fragment_scroll.get_or_insert(FragmentScroll::SameDocument);
-                            if let Some(live) = &page.live {
-                                let _ = live.sender.send(PageCmd::FragmentUrl {
-                                    url: url.clone(), activate_declaration: !matches!(history, HistoryAction::Traverse(_)),
-                                });
+                            let previous_url = std::mem::replace(&mut page.url, url.clone());
+                            let position = page.history.fragment(&url, history);
+                            let restoration = page.history.scroll_restoration();
+                            let offset = if traversal { page.history.restored_viewport() } else { None };
+                            if let Some(offset) = offset {
+                                queue_navigation_scroll(&mut page, NavigationScrollTarget::Viewport(offset));
+                            } else if !traversal || (restoration == donnatella_js::HistoryScrollRestoration::Auto
+                                && fragment::fragment_changed(&previous_url, &url))
+                            {
+                                queue_fragment_scroll(&mut page, &url, false);
+                            } else if traversal {
+                                cancel_navigation_scroll(&mut page);
                             }
-                        }
+                            let regions = traversal.then(|| page.history.restored_element_scroll()).flatten();
+                            if regions.is_some() { page.element_scroll_updates.clear(); }
+                            (previous_url, position, restoration, offset, regions)
+                        };
                         with_document(&tab.page, |doc| doc.set_url(Some(url.clone())));
+                        if let Some(live) = &tab.page.borrow().live {
+                            let _ = live.sender.send(PageCmd::FragmentUrl {
+                                previous_url, url: url.clone(), traversal, position, restoration, offset, regions,
+                            });
+                        }
                         if current_tab(&tabs, &notebook).is_some_and(|current| current.id == tab_id) {
                             url_entry.set_text(&url);
                         }
@@ -869,7 +995,7 @@ fn build_ui(app: &Application) {
                             present_child_fragments(&tab);
                         }
                     }
-                    InboxMsg::InlinePostLoaded { scope, tab_id, navigation, node, ticket, result } => {
+                    InboxMsg::InlinePostLoaded { scope, tab_id, navigation, node, ticket, nested_source, result } => {
                         let tab = tabs.borrow().iter().find(|tab| {
                             tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
                         }).cloned();
@@ -882,6 +1008,13 @@ fn build_ui(app: &Application) {
                         {
                             let page = tab.page.borrow();
                             let mut state = page.child_frames(scope).lock().unwrap();
+                            if let Some((token, source)) = &nested_source {
+                                if !state.child(node).is_some_and(|frame| Arc::ptr_eq(&frame.document_token, token)
+                                    && nested_post_source_current(frame, source)) {
+                                    state.inline_posts.finish(node, ticket, None);
+                                    continue;
+                                }
+                            }
                             if !state.inline_posts.finish(node, ticket, response) { continue; }
                             if repaint {
                                 state.history.begin_document(node, child_history::Update::Push, None, None);
@@ -903,7 +1036,7 @@ fn build_ui(app: &Application) {
                             rerender_page(&tab.page);
                         }
                     }
-                    InboxMsg::Activated { tab_id, navigation, activation, canceled, text_key, submission } => {
+                    InboxMsg::Activated { tab_id, navigation, activation, canceled, label_control, checkable_default, text_key, submission } => {
                         let tab = tabs.borrow().iter()
                             .find(|t| t.id == tab_id && t.page.borrow().navigation_seq == navigation)
                             .cloned();
@@ -932,17 +1065,17 @@ fn build_ui(app: &Application) {
                             continue;
                         }
                         match activation {
-                            Activation::Click { hit, x, y, pointer } => {
-                                click_default(&tab.page, &tab.webview, hit, (x, y), pointer, &url_entry, &status);
+                            Activation::Click { hit, x, y, pointer, .. } => {
+                                click_default(&tab.page, &tab.webview, hit, (x, y), pointer, label_control, checkable_default, &url_entry, &status);
                             }
                             Activation::MapClick(click) => {
                                 click_map_default(&tab.page, &tab.webview, click, &url_entry, &status);
                             }
                             Activation::Keyboard { path } => {
-                                activate_focused_default(&tab, &path, &url_entry, &status);
+                                activate_focused_default(&tab, &path, checkable_default, &url_entry, &status);
                             }
                             Activation::ImplicitSubmit { path } => {
-                                submit_implicitly_default(&tab.page, &path, &url_entry, &status);
+                                submit_implicitly_default(&tab.page, &tab.webview, &path, &url_entry, &status);
                             }
                             Activation::KeyDown { path, key, shift, control } => {
                                 if let Some(changed) = text_key {
@@ -962,12 +1095,39 @@ fn build_ui(app: &Application) {
                             tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
                         }).cloned();
                         if let Some(tab) = tab {
-                            apply_scripted_child_edits(&tab.page, &target, output.edits);
+                            apply_scripted_child_history(&tab.page, &target, output.edits, output.scroll_updates);
                             let moved = output.request.is_some_and(|request| {
-                                !matches!(navigate_scripted_child(&tab.page, &target, request), ChildGet::Rejected)
+                                !matches!(navigate_scripted_child(&tab.page, &target, request, output.refresh_referrer), ChildGet::Rejected)
                             });
+                            if let Some(post) = output.parent_post.filter(|_| !moved && scripted_child_is_current(&tab.page, &target)) {
+                                navigate_child_request(&tab.page, target.source, post.request, &status, None, Some(post.source));
+                            }
                             if let Some(action) = output.action.filter(|_| !moved && scripted_child_is_current(&tab.page, &target)) {
-                                perform_child_control_action(action, &tab.page, &tab.webview, target.source, &url_entry, &status);
+                                let action = match action {
+                                    ControlAction::NestedValidation(validation) => {
+                                        let outer_resource = with_document(&tab.page, |doc| {
+                                            embedded::EmbeddedKind::of(doc, target.source.node()).map(|kind| kind.revision(doc, target.source.node()))
+                                        }).flatten();
+                                        let nested = child_events::NestedTarget { outer: target.clone(), outer_resource, path: validation.path };
+                                        show_nested_picker(&tab, navigation, nested,
+                                            child_events::NestedPicker::Validation { node: validation.node, revision: validation.revision, document: validation.document, stamp: validation.stamp }, &status);
+                                        None
+                                    }
+                                    action => Some(action),
+                                };
+                                if let Some(action) = action {
+                                let current = if matches!(&action, ControlAction::Validation { .. }) {
+                                    output.validation_snapshot.is_some_and(|(revision, document, stamp)| {
+                                        if !stamp.is_current() { return false; }
+                                        let page = tab.page.borrow();
+                                        let mut state = page.child_frames(target.source).lock().unwrap();
+                                        let Some(frame) = state.child_mut(target.source.node()) else { return false };
+                                        if !Arc::ptr_eq(&frame.document_token, &target.token) { return false; }
+                                        frame.install_validation_snapshot(revision, document, &stamp)
+                                    })
+                                } else { true };
+                                if current { perform_child_control_action(action, &tab.page, &tab.webview, target.source, &url_entry, &status); }
+                                }
                             }
                         }
                     }
@@ -1185,10 +1345,13 @@ fn build_ui(app: &Application) {
                             let mut page = tab.page.borrow_mut();
                             // Start at the top now, so that the full render keeps
                             // the user's place. A fragment needs its final layout.
-                            if page.url.contains('#') { page.pending_fragment_scroll } else { page.pending_fragment_scroll.take() }
+                            let starts_at_top = page.pending_navigation_scroll.as_ref().is_some_and(|scroll| {
+                                matches!(&scroll.target, NavigationScrollTarget::Fragment { url, .. } if !url.contains('#'))
+                            });
+                            if starts_at_top { page.pending_navigation_scroll.take() } else { None }
                         };
                         if let Some(scroll) = pending {
-                            scroll_to_fragment(&tab, paint.height, scroll);
+                            present_navigation_scroll(&tab, [paint.width, paint.height], scroll);
                         }
                         if !paint.title.is_empty() {
                             tab.tab_title.set_text(&paint.title);
@@ -1200,6 +1363,7 @@ fn build_ui(app: &Application) {
                         pixels,
                         blink_pixels,
                         tables,
+                        gauges,
                         width,
                         height,
                         title,
@@ -1210,6 +1374,7 @@ fn build_ui(app: &Application) {
                         disclosure_toggles,
                         disclosure_states,
                         script_values,
+                        style_sets,
                     } => {
                         eprintln!("[donnatella] inbox Rendered tab={} seq={} {}x{} title={:?}", tab_id, seq, width, height, title);
                         let tab = tabs.borrow().iter().find(|t| t.id == tab_id).cloned();
@@ -1223,6 +1388,7 @@ fn build_ui(app: &Application) {
                             None => continue,
                         }
                         if let Some(tab) = tab {
+                            tab.page.borrow_mut().style_sets = style_sets;
                             tab.page.borrow_mut().forms.pending_disclosure_toggles.retain(|pending| {
                                 !disclosure_toggles.iter().any(|sent| sent.0 == pending.0 && sent.3 == pending.3)
                             });
@@ -1235,12 +1401,14 @@ fn build_ui(app: &Application) {
                                 }
                             }
                             tab.webview.set_accessible_tables(tables);
+                            tab.webview.set_accessible_gauges(gauges);
                             tab.webview.show_pixels(pixels, width, height, blink_pixels);
                             {
                                 let page = tab.page.borrow();
                                 page.frames.lock().unwrap().present(seq);
                                 page.iframe_frames.lock().unwrap().present(seq);
                             }
+                            refresh_accessible_child_gauges(&tab.webview, &tab.page);
                             present_child_fragments(&tab);
                             let current_url = tab.page.borrow().url.clone();
                             with_document(&tab.page, |doc| {
@@ -1250,7 +1418,7 @@ fn build_ui(app: &Application) {
                             });
                             let pending_scroll = {
                                 let mut page = tab.page.borrow_mut();
-                                std::mem::take(&mut page.pending_fragment_scroll)
+                                std::mem::take(&mut page.pending_navigation_scroll)
                             };
                             {
                                 let mut page = tab.page.borrow_mut();
@@ -1262,9 +1430,10 @@ fn build_ui(app: &Application) {
                                 page.scrollports = scrollports;
                             }
                             if let Some(scroll) = viewport_scroll {
+                                cancel_navigation_scroll(&mut tab.page.borrow_mut());
                                 present_viewport_scroll(&tab, seq, [width, height], scroll);
                             } else if let Some(scroll) = pending_scroll {
-                                scroll_to_fragment(&tab, height, scroll);
+                                present_navigation_scroll(&tab, [width, height], scroll);
                             } else if let Some(scrolled) = tab.webview.ancestor(ScrolledWindow::static_type())
                                 .and_then(|ancestor| ancestor.downcast::<ScrolledWindow>().ok())
                             {
@@ -1384,16 +1553,21 @@ fn make_tab(
     let page = Rc::new(RefCell::new(PageState {
         url: url.to_string(),
         title: String::new(),
-        history: Vec::new(),
-        history_pos: 0,
+        history: Default::default(),
         loading_document: false,
         download_pending: false,
-        pending_fragment_scroll: None,
+        pending_navigation_scroll: None,
+        navigation_scroll_revision: 0,
+        navigation_scroll_waiting: false,
+        viewport: scrolled.downgrade(),
         html: String::new(),
         character_encoding: "UTF-8",
         content_type: String::new(),
         refresh_header: None,
         default_style: None,
+        referrer_policy: None,
+        image_preloads: Default::default(),
+        style_sets: Default::default(),
         last_width: Cell::new(0.0),
         viewport_height: Cell::new(0.0),
         device_pixel_ratio: Cell::new(f64::from(scrolled.scale_factor())),
@@ -1406,6 +1580,7 @@ fn make_tab(
         lazy_images: Default::default(),
         lazy_iframes: Default::default(),
         element_scroll: Default::default(),
+        restore_element_scroll: None,
         element_scroll_updates: Default::default(),
         scrollports: Default::default(),
         render_seq: Cell::new(0),
@@ -1418,8 +1593,10 @@ fn make_tab(
         scrollbar_drag: None,
         divider_drag: None,
         range_pointer: None,
+        link_press: None,
         pointer_sequence: 0,
         dialog_pointer_down: None,
+        popover_pointer_down: None,
         forms: FormState::default(),
         keyboard_tip: None,
         datalist: None,
@@ -1443,9 +1620,9 @@ fn make_tab(
         let url_entry = url_entry.clone();
         let status = status.clone();
         let widget = webview.downgrade();
-        move |x, y| {
+        move |x, y, input| {
             if let Some(widget) = widget.upgrade() {
-                handle_click(&page, &widget, x, y, &url_entry, &status);
+                handle_click(&page, &widget, x, y, input, &url_entry, &status);
             }
         }
     }));
@@ -1461,6 +1638,8 @@ fn make_tab(
     }));
     webview.set_release_handler(Box::new({
         let page = page.clone();
+        let url_entry = url_entry.clone();
+        let status = status.clone();
         let widget = webview.downgrade();
         move |x, y| {
             page.borrow_mut().scrollbar_drag = None;
@@ -1468,6 +1647,7 @@ fn make_tab(
             dialog_input::release(&page, x, y);
             if let Some(widget) = widget.upgrade() {
                 move_range_pointer(&page, &widget, [x, y], true);
+                release_link(&page, &widget, x, y, &url_entry, &status);
                 #[cfg(feature = "media")]
                 if let Some(media::Scrub::Commit(action)) = widget.move_scrub(x, true) {
                     if !seek_media_control(&page, action) {
@@ -1599,13 +1779,15 @@ fn load_url(
     url_entry: &Entry,
     status: &Label,
 ) {
-    // Browsers accept scheme-less input.
-    let url = if !url.contains("://") && !url.starts_with("about:") && !url.starts_with("file:") {
+    load_request(tab_id, page, Submission::Get { url: url_with_default_scheme(url) }, url_entry, status);
+}
+
+fn url_with_default_scheme(url: String) -> String {
+    if !url.contains("://") && !url.starts_with("about:") && !url.starts_with("file:") {
         format!("https://{url}")
     } else {
         url
-    };
-    load_request(tab_id, page, Submission::Get { url }, url_entry, status);
+    }
 }
 
 fn load_request(
@@ -1615,7 +1797,7 @@ fn load_request(
     url_entry: &Entry,
     status: &Label,
 ) {
-    load_request_with_history(tab_id, page, request, HistoryAction::Push, url_entry, status);
+    load_request_with_history(tab_id, page, request, HistoryAction::Push, url_entry, status, None);
 }
 
 fn load_request_with_history(
@@ -1625,17 +1807,38 @@ fn load_request_with_history(
     history: HistoryAction,
     url_entry: &Entry,
     status: &Label,
+    regions: Option<Arc<history_regions::ScrollRegions>>,
 ) {
     let url = request.url();
+    let regions = regions.or_else(|| {
+        let (navigation, offsets) = {
+            let state = page.borrow();
+            if state.loading_document || state.navigation_scroll_waiting { return None; }
+            let offsets: Vec<_> = state.scrollports.iter().map(|(&node, port)| {
+                (node, state.element_scroll.get(&node).copied().unwrap_or(port.offset))
+            }).collect();
+            (state.navigation_seq, offsets)
+        };
+        with_document(page, |doc| Arc::new(history_regions::ScrollRegions::capture(navigation, doc, offsets)))
+    });
+    {
+        let mut page = page.borrow_mut();
+        if let Some(regions) = regions { page.history.save_element_scroll(regions); }
+        if !page.loading_document && !page.navigation_scroll_waiting {
+            if let Some(viewport) = page.viewport.upgrade() {
+                page.history.save_viewport([viewport.hadjustment().value(), viewport.vadjustment().value()]);
+            }
+        }
+    }
     let same_document = {
         let p = page.borrow();
-        !p.loading_document
-            && !p.html.is_empty()
-            && matches!(request, Submission::Get { .. })
-            && !matches!(history, HistoryAction::Reload)
-            && (!matches!(history, HistoryAction::Replace) || p.url != url)
-            && (url.contains('#') || matches!(history, HistoryAction::Traverse(_)) && p.url.contains('#'))
-            && fragment::same_document(&p.url, url)
+        !p.loading_document && p.live.is_some() && matches!(request, Submission::Get { .. })
+            && match history {
+                HistoryAction::Traverse(index) => p.history.same_document(index),
+                HistoryAction::Reload => false,
+                HistoryAction::Replace if p.url == url => false,
+                HistoryAction::Push | HistoryAction::Replace => url.contains('#') && fragment::same_document(&p.url, url),
+            }
     };
     if same_document {
         let navigation = page.borrow().navigation_seq;
@@ -1647,12 +1850,19 @@ fn load_request_with_history(
     url_entry.set_text(url);
     status.set_label(&format!("loading {url}…"));
     let requested_url = url.to_owned();
+    let request = match history {
+        HistoryAction::Traverse(index) => page.borrow().history.resource_url(index)
+            .map(|url| Submission::Get { url: url.to_owned() }).unwrap_or(request),
+        _ => request,
+    };
+    let network_get = matches!(&request, Submission::Get { url } if embedded::is_http_url(url));
     // Browsers send the previous page's URL as Referer on navigation.
     let navigation_referer = page.borrow().url.clone();
     let seq = {
         let mut page = page.borrow_mut();
         page.navigation_seq += 1;
         page.range_pointer = None;
+        page.link_press = None;
         page.loading_document = true;
         page.navigation_seq
     };
@@ -1675,10 +1885,12 @@ fn load_request_with_history(
             Submission::Get { url } if url == "about:home" || url == "about:blank" => {
                 let html = if url == "about:home" { HOME_HTML } else { "<html><body></body></html>" };
                 inbox().lock().unwrap().push(InboxMsg::Loaded {
-                    tab_id, seq, requested_url, history, url, html: html.into(), content_type: "text/html".into(),
+                    tab_id, seq, requested_url, history, network_get, url, html: html.into(), content_type: "text/html".into(),
                     character_encoding: "UTF-8",
                     refresh_header: None,
                     default_style: None,
+                    referrer_policy: None,
+                    image_preloads: Default::default(),
                 });
                 return;
             }
@@ -1703,98 +1915,82 @@ fn load_request_with_history(
             seq,
             requested_url,
             history,
+            network_get,
             url,
             html: decoded.text,
             character_encoding: decoded.encoding,
             content_type: content_type.into(),
             refresh_header: response.header("refresh").map(str::to_owned),
             default_style: donnatella_render::default_stylesheet_set(&response).map(str::to_owned),
+            referrer_policy: response.referrer_policy().map(|policy| policy.as_str().to_owned()),
+            image_preloads: donnatella_render::ResponseImagePreloads::from_response(&response),
         });
     });
 }
 
-fn record_history(page: &mut PageState, url: &str, action: HistoryAction) {
-    if page.history.is_empty() {
-        page.history.push(url.to_owned());
-        return;
-    }
-    match action {
-        HistoryAction::Push => {
-            if page.history[page.history_pos] != url {
-                page.history.truncate(page.history_pos + 1);
-                page.history.push(url.to_owned());
-                page.history_pos = page.history.len() - 1;
-            }
-        }
-        HistoryAction::Traverse(position) => {
-            page.history_pos = position;
-            page.history[position] = url.to_owned();
-        }
-        HistoryAction::Reload | HistoryAction::Replace => page.history[page.history_pos] = url.to_owned(),
-    }
-}
-
-fn traverse_history(tab: &Tab, delta: isize, entry: &Entry, status: &Label) {
-    let destination = {
-        let page = tab.page.borrow();
-        page.history_pos.checked_add_signed(delta)
-            .and_then(|position| page.history.get(position).map(|url| (position, url.clone())))
-    };
+fn traverse_history(tab: &Tab, delta: isize, entry: &Entry, status: &Label,
+    regions: Option<Arc<history_regions::ScrollRegions>>) {
+    let destination = tab.page.borrow().history.destination(delta);
     if let Some((position, url)) = destination {
         load_request_with_history(
-            tab.id, &tab.page, Submission::Get { url }, HistoryAction::Traverse(position), entry, status,
+            tab.id, &tab.page, Submission::Get { url }, HistoryAction::Traverse(position), entry, status, regions,
         );
     }
 }
 
-fn scroll_to_fragment(tab: &Tab, height: i32, scroll: FragmentScroll) {
-    let Some(scrolled) = tab.webview.ancestor(ScrolledWindow::static_type())
-        .and_then(|ancestor| ancestor.downcast::<ScrolledWindow>().ok()) else { return };
-    let (url, seq) = {
-        let page = tab.page.borrow();
-        (page.url.clone(), page.navigation_seq)
-    };
-    let y = if let Some((_, fragment)) = url.split_once('#') {
-        with_document(&tab.page, |doc| {
-            let page = tab.page.borrow();
-            let tree = page.tree.lock().unwrap();
-            fragment::scroll_y(doc, &tree.as_ref()?.root, fragment)
-        }).flatten()
-    } else {
-        Some(0.0)
-    };
-    let y = match (y, scroll) {
-        (Some(y), _) => y,
-        (None, FragmentScroll::NewDocument) => 0.0,
-        (None, FragmentScroll::SameDocument) => return,
-    };
-    let adjustment = scrolled.vadjustment();
-    let set_position = move || {
-        adjustment.set_value(y.clamp(adjustment.lower(), (adjustment.upper() - adjustment.page_size()).max(adjustment.lower())));
+fn present_navigation_scroll(tab: &Tab, size: [i32; 2], scroll: NavigationScroll) {
+    let Some(viewport) = tab.page.borrow().viewport.upgrade() else { return };
+    let seq = tab.page.borrow().navigation_seq;
+    let NavigationScroll { target, revision } = scroll;
+    let offset = match target {
+        NavigationScrollTarget::Viewport(offset) => offset.map(Some),
+        NavigationScrollTarget::Fragment { url, reset_if_missing } => {
+            let y = if let Some((_, fragment)) = url.split_once('#') {
+                with_document(&tab.page, |doc| {
+                    let page = tab.page.borrow();
+                    let tree = page.tree.lock().unwrap();
+                    fragment::scroll_y(doc, &tree.as_ref()?.root, fragment)
+                }).flatten()
+            } else {
+                Some(0.0)
+            };
+            let Some(y) = y.or_else(|| reset_if_missing.then_some(0.0)) else {
+                tab.page.borrow_mut().navigation_scroll_waiting = false;
+                return;
+            };
+            [reset_if_missing.then_some(0.0), Some(y)]
+        }
     };
     let page = Rc::downgrade(&tab.page);
-    let adjustment = scrolled.vadjustment();
-    let viewport = scrolled.downgrade();
+    let viewport = viewport.downgrade();
     let mut remaining = 8;
-    // The GtkViewport updates its adjustment after the new texture is laid out.
-    glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
-        let Some(page) = page.upgrade() else { return glib::ControlFlow::Break };
+    // GtkViewport updates its adjustment after the new texture is laid out.
+    glib::timeout_add_local(Duration::from_millis(16), move || {
+        let (Some(page), Some(viewport)) = (page.upgrade(), viewport.upgrade()) else {
+            return glib::ControlFlow::Break;
+        };
         {
             let state = page.borrow();
-            if state.navigation_seq != seq || state.url != url {
+            if state.navigation_seq != seq || state.navigation_scroll_revision != revision {
                 return glib::ControlFlow::Break;
             }
         }
+        let adjustments = [viewport.hadjustment(), viewport.vadjustment()];
         remaining -= 1;
-        if adjustment.upper() >= f64::from(height) || remaining == 0 {
-            set_position();
-            if let Some(viewport) = viewport.upgrade() {
-                resume_lazy_images(&page, &viewport);
-            }
-            glib::ControlFlow::Break
-        } else {
-            glib::ControlFlow::Continue
+        if remaining > 0 && (0..2).any(|axis| offset[axis].is_some()
+            && adjustments[axis].upper() < f64::from(size[axis]))
+        {
+            return glib::ControlFlow::Continue;
         }
+        for (adjustment, offset) in adjustments.iter().zip(offset) {
+            if let Some(offset) = offset {
+                adjustment.set_value(offset.clamp(adjustment.lower(),
+                    (adjustment.upper() - adjustment.page_size()).max(adjustment.lower())));
+            }
+        }
+        page.borrow_mut().navigation_scroll_waiting = false;
+        resume_lazy_images(&page, &viewport);
+        glib::ControlFlow::Break
     });
 }
 
@@ -1838,10 +2034,28 @@ fn report(engine: &mut donnatella_js::JsEngine, tab_id: usize, navigation: u64) 
     for m in engine.host.take_console() {
         devtools::console_inbox().lock().unwrap().push(m);
     }
-    if let Some(url) = engine.take_navigation() {
-        inbox().lock().unwrap().push(InboxMsg::Navigate { tab_id, navigation, url });
-    } else if let Some(url) = engine.take_due_refresh() {
-        inbox().lock().unwrap().push(InboxMsg::Refresh { tab_id, navigation, url });
+    let edits: Vec<_> = engine.take_history_edits().into_iter().map(|mut edit| {
+        let offsets = std::mem::take(&mut edit.element_scroll);
+        let regions = Arc::new(history_regions::ScrollRegions::capture(navigation, &engine.host.doc.borrow(), offsets));
+        (edit, regions)
+    }).collect();
+    let scroll_updates = engine.take_history_scroll_updates();
+    if !edits.is_empty() || !scroll_updates.is_empty() {
+        inbox().lock().unwrap().push(InboxMsg::TabHistoryEdits { tab_id, navigation, edits, scroll_updates });
+    }
+    use donnatella_js::NavigationRequest;
+    let regions = || {
+        let offsets = engine.history_element_scroll();
+        Arc::new(history_regions::ScrollRegions::capture(navigation, &engine.host.doc.borrow(), offsets))
+    };
+    let message = match engine.take_navigation_request() {
+        Some(NavigationRequest::Load { url, replace, .. }) => Some(InboxMsg::Navigate { tab_id, navigation, url, replace, regions: regions() }),
+        Some(NavigationRequest::Traverse(delta)) => Some(InboxMsg::TabHistoryNavigation { tab_id, navigation, delta, regions: regions() }),
+        Some(NavigationRequest::Reload) => Some(InboxMsg::TabHistoryNavigation { tab_id, navigation, delta: 0, regions: regions() }),
+        None => engine.take_due_refresh().map(|url| InboxMsg::Refresh { tab_id, navigation, url, regions: regions() }),
+    };
+    if let Some(message) = message {
+        inbox().lock().unwrap().push(message);
     }
 }
 
@@ -1975,8 +2189,16 @@ impl LiveCaptions {
     }
 }
 
-fn report_scripted_action(engine: &JsEngine, script_actions: &ScriptActions, tab_id: usize, navigation: u64) -> Option<NodeId> {
+fn report_scripted_action(engine: &JsEngine, script_actions: &ScriptActions, tab_id: usize, navigation: u64,
+    dom_slot: &std::sync::Arc<std::sync::Mutex<(u64, Option<Document>)>>,
+) -> Option<NodeId> {
     let picker = engine.take_picker_request();
+    if let Some(node) = engine.take_validation_feedback() {
+        dom_slot.lock().unwrap().1 = Some(engine.host.doc.borrow().clone());
+        inbox().lock().unwrap().push(InboxMsg::ScriptAction {
+            tab_id, navigation, action: ControlAction::Validation { node },
+        });
+    }
     let action = script_actions.take()
         .or_else(|| script_picker_action(&engine.host.doc.borrow(), picker?));
     if let Some(action) = action {
@@ -2005,6 +2227,7 @@ struct RenderRequest {
     child_snapshots: frames::ChildSnapshots,
     inline_posts: HashMap<frames::InlineTarget, std::sync::Arc<embedded::EmbeddedResponse>>,
     forms: FormState,
+    pointer_active: Option<NodeId>,
 }
 
 impl RenderRequest {
@@ -2020,14 +2243,31 @@ impl RenderRequest {
 
 enum PageCmd {
     Render(RenderRequest),
+    SelectStylesheetSet(Option<String>),
     #[cfg(feature = "media")]
     MediaClock(Vec<(NodeId, Option<media::ClockSample>)>, Vec<media::MediaResult>),
     #[cfg(feature = "media")]
     MediaResult(media::MediaResult),
     #[cfg(feature = "media")]
     SeekMediaControl(media::ControlSeek),
-    FragmentUrl { url: String, activate_declaration: bool },
+    FragmentUrl {
+        previous_url: String,
+        url: String,
+        traversal: bool,
+        position: Option<donnatella_js::HistoryPosition>,
+        restoration: donnatella_js::HistoryScrollRestoration,
+        offset: Option<[f64; 2]>,
+        regions: Option<Arc<history_regions::ScrollRegions>>,
+    },
     ChildFragmentUrl(NodeId, Arc<()>, child_history::Commit),
+    ChildReloaded(Box<ChildReload>),
+    NestedPostLoaded {
+        node: NodeId,
+        ticket: u64,
+        token: Arc<()>,
+        source: child_runtime::ParentPostSource,
+        result: Result<Option<embedded::EmbeddedResponse>, &'static str>,
+    },
     StaticDeclaration(NodeId, Arc<()>, frames::NestedFragment),
     ViewportScroll([f64; 2], Option<u64>),
     ChildViewportScroll(frame_scroll::Offsets),
@@ -2035,6 +2275,8 @@ enum PageCmd {
     Activate(FormState, Activation, Instant),
     PlaceCaret(FormState, NodeId, u32),
     RequestDialogClose(NodeId, dialog_input::CloseRequest),
+    DismissPopovers { hit: Option<NodeId>, top: NodeId },
+    ClosePopover(NodeId),
     ChildInteraction(child_events::Target, child_events::Action, Instant),
     NestedInteraction(child_events::NestedTarget, child_events::Action, Instant, Option<u64>),
 }
@@ -2054,6 +2296,8 @@ fn close_page(page: &Rc<RefCell<PageState>>) {
     p.html.clear();
     p.refresh_header = None;
     p.default_style = None;
+    p.referrer_policy = None;
+    p.image_preloads = Default::default();
 }
 
 fn render_request(page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Option<u64>) -> RenderRequest {
@@ -2090,12 +2334,16 @@ fn render_request(page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Op
         child_offsets,
         child_snapshots,
         forms: p.forms.clone(),
+        pointer_active: p.range_pointer.as_ref().and_then(|pointer| pointer.active_element),
     }
 }
 
 /// Paint a page, starting its thread (parse, scripts, load events) if needed.
 fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Option<u64>) {
-    if { let page = page.borrow(); page.html.is_empty() && page.refresh_header.is_none() } {
+    if {
+        let page = page.borrow();
+        page.html.is_empty() && page.refresh_header.is_none() && page.image_preloads.is_empty()
+    } {
         return;
     }
     let mut request = render_request(page, width, icon_navigation);
@@ -2108,11 +2356,15 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         }
     }
     let (sender, receiver) = channel();
-    let (url, html, ctype, character_encoding, refresh_header, default_style, navigation) = {
+    let (url, html, ctype, resource_is_xhtml, character_encoding, refresh_header, default_style,
+        referrer_policy, image_preloads, navigation, history_position, restoration, mut restore_element_scroll) = {
         let mut p = page.borrow_mut();
         let navigation = p.navigation_seq;
         p.live = Some(LivePage { navigation, sender });
-        (p.url.clone(), p.html.clone(), p.content_type.clone(), p.character_encoding, p.refresh_header.clone(), p.default_style.clone(), navigation)
+        let resource_is_xhtml = p.history.current_resource_url().unwrap_or(&p.url).ends_with(".xhtml");
+        (p.url.clone(), p.html.clone(), p.content_type.clone(), resource_is_xhtml, p.character_encoding,
+            p.refresh_header.clone(), p.default_style.clone(), p.referrer_policy.clone(), p.image_preloads.clone(), navigation, p.history.position(), p.history.scroll_restoration(),
+            p.restore_element_scroll.take())
     };
     // clone the shared caches out so the worker only moves Send types (Arc)
     let css_cache = page.borrow().css_cache.clone();
@@ -2131,7 +2383,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         }));
         eprintln!("[donnatella] render tab={} phase=parse bytes={}", tab_id, html.len());
         let mut is_xml = ctype.to_ascii_lowercase().contains("xml")
-            || url.ends_with(".xhtml")
+            || resource_is_xhtml
             || html.trim_start().starts_with("<?xml");
         let mut doc = if is_xml {
             match donnatella_xml::parse(&html) {
@@ -2147,6 +2399,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         };
         doc.character_encoding = character_encoding;
         doc.initialize_preferred_stylesheet_set(default_style);
+        doc.set_referrer_metadata(referrer_policy, None);
         let RenderRequest { seq, width, vh, dpr, icon_navigation, forms, .. } = &request;
         let (seq, width, vh, dpr, icon_navigation) = (*seq, *width, *vh, *dpr, *icon_navigation);
         let image_client = donnatella_net::Client {
@@ -2154,8 +2407,17 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             accept: Some("image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8".to_string()),
             ..page_client()
         };
+        let object_wake: embedded::ObjectWake = Arc::new(move || {
+            inbox().lock().unwrap().push(InboxMsg::Rerender { tab_id, navigation });
+        });
         let mut children = child_runtime::ChildDocuments::with_image_client(image_client.clone());
+        let image_client = donnatella_net::Client {
+            referrer_policy: doc.referrer_policy().and_then(donnatella_net::ReferrerPolicy::parse).unwrap_or_default(),
+            ..image_client
+        };
+        children.set_object_wake(object_wake.clone());
         let mut object_cache = embedded::ObjectResourceCache::default();
+        let mut restored_object_loads = HashMap::<NodeId, Arc<()>>::new();
         let fallback = frames::fallback(&doc, is_xml);
         let use_frameset = vh > 0.0 && frames::frameset(&doc).is_some()
             && (fallback.is_none()
@@ -2200,20 +2462,23 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 resource
             }
         }));
+        let initial_viewport = donnatella_render::ImageViewport {
+            width, height: (vh > 0.0).then_some(vh), device_pixel_ratio: dpr,
+        };
+        let header_images = image_preloads.urls(&doc, initial_viewport);
+        prefetch.request_images(header_images.iter().cloned());
         if !use_frameset {
             let sheets = donnatella_render::author_sheets(&doc).into_iter().filter_map(|(_, sheet)| match sheet {
                 donnatella_render::AuthorSheet::Linked { url } => Some(url),
                 donnatella_render::AuthorSheet::Inline { .. } => None,
             });
             prefetch.request_responses(sheets.chain(donnatella_js::document_script_urls(&doc)));
-            let viewport = donnatella_render::ImageViewport {
-                width, height: (vh > 0.0).then_some(vh), device_pixel_ratio: dpr,
-            };
-            let mut images: Vec<_> = donnatella_render::select_image_sources(&doc, viewport).into_iter()
+            let mut images: Vec<_> = donnatella_render::select_image_sources(&doc, initial_viewport).into_iter()
                 .filter(|&(node, _)| !doc.get_attribute(node, "loading").is_some_and(|v| v.eq_ignore_ascii_case("lazy")))
                 .collect();
             images.sort_unstable_by_key(|&(node, _)| node);
-            prefetch.request_images(images.into_iter().map(|(_, image)| image.url));
+            let preloads = donnatella_render::image_preloads(&doc, initial_viewport).into_iter().map(|(_, url)| url);
+            prefetch.request_images(preloads.chain(images.into_iter().map(|(_, image)| image.url)));
         }
 
         // Stylesheets the early paint has loaded, for the script engine to take.
@@ -2286,6 +2551,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 return;
             }
         };
+        let _ = engine.set_child_history_position(&history_position, false);
+        engine.set_tab_history_scroll_restoration(restoration);
         eprintln!("[donnatella] render tab={} phase=js", tab_id);
         engine.set_stylesheet_resource_loader(Rc::new(move |url| {
             let early = early_sheets.borrow_mut().remove(url);
@@ -2294,6 +2561,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let script_actions = Rc::new(ScriptActions::default());
         script_actions.attach(&engine, true, page_runtime::LinkPolicy::Unrestricted);
         engine.set_viewport(width, (vh > 0.0).then_some(vh));
+        engine.set_device_pixel_ratio(dpr);
         engine.set_requester(donnatella_js::network_requester(page_client()));
         #[cfg(feature = "media")]
         engine.enable_native_media();
@@ -2328,6 +2596,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         };
         let image_loader = |url: &str| load_image(url).map(|resource| resource.image);
         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "DOMContentLoaded");
+        for url in header_images {
+            let _ = load_image(&url);
+        }
         let _ = engine.pump_image_tasks(viewport, &load_image);
         let _ = engine.pump_stylesheet_tasks();
         let mut window_loaded = false;
@@ -2340,6 +2611,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     device_pixel_ratio: request.dpr,
                 };
                 engine.set_viewport(viewport.width, viewport.height);
+                engine.set_device_pixel_ratio(viewport.device_pixel_ratio);
                 let _ = engine.pump_animation_frame();
                 let _ = engine.pump_image_tasks(viewport, &load_image);
                 children.set_visible_images(request.dpr, request.visible_child_lazy_images.clone());
@@ -2357,7 +2629,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         break;
                     }
                     dispatch_frame_loads(&mut engine, &mut frame_loads);
-                    if !frame_loads.window_loaded {
+                    if !frame_loads.window_loaded && !frame_loads.child_load_pending {
                         if engine.host.dirty.get() && load_repaints < 16 {
                             load_repaints += 1;
                             continue;
@@ -2370,7 +2642,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 let focus = frames::Focus::Frameset;
                 report_child_navigations(tab_id, navigation, &mut engine, &frame_state, &mut children, focus);
                 report(&mut engine, tab_id, navigation);
-                report_scripted_action(&engine, &script_actions, tab_id, navigation);
+                report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
                 let mut repaint_requested = engine.take_dirty();
                 if repaint_requested {
                     inbox().lock().unwrap().push(InboxMsg::Rerender { tab_id, navigation });
@@ -2387,17 +2659,32 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     let mut dirty = false;
                     match command {
                         Ok(PageCmd::Render(next)) => { request = next; break; }
-                        Ok(PageCmd::FragmentUrl { url, .. }) => {
-                            engine.host.doc.borrow_mut().set_url(Some(url));
+                        Ok(PageCmd::SelectStylesheetSet(title)) => {
+                            dirty = engine.select_stylesheet_set(title);
+                        }
+                        Ok(PageCmd::FragmentUrl { previous_url, url, traversal, position, restoration, offset, regions }) => {
+                            if let Some(position) = position {
+                                let _ = engine.set_child_history_position(&position, false);
+                                engine.set_tab_history_scroll_restoration(restoration);
+                            }
+                            fragment::commit_tab_fragment(&mut engine, &previous_url, &url, traversal, offset,
+                            regions.as_deref().map(|regions| (regions, navigation)));
                         }
                         Ok(PageCmd::ChildFragmentUrl(node, token, change)) => {
                             dirty = commit_child_fragment(tab_id, navigation, &mut engine, &frame_state, &mut children,
                                 focus(node), token, change);
                         }
+                        Ok(PageCmd::ChildReloaded(reload)) => {
+                            dirty = finish_child_reload(&engine.host.doc.borrow(), &frame_state, *reload);
+                        }
+                        Ok(PageCmd::NestedPostLoaded { node, ticket, token, source, result }) => {
+                            report_nested_post(tab_id, navigation, focus(node), ticket, token, source, result,
+                                &mut engine, &frame_state, &mut children);
+                        }
                         Ok(PageCmd::StaticDeclaration(node, token, fragment)) => {
                             dirty = activate_static_declaration(&mut engine, &frame_state, &mut children, node, &token, &fragment);
                         }
-                        Ok(PageCmd::Activate(..) | PageCmd::PlaceCaret(..) | PageCmd::RequestDialogClose(..)) => {}
+                        Ok(PageCmd::Activate(..) | PageCmd::PlaceCaret(..) | PageCmd::RequestDialogClose(..) | PageCmd::DismissPopovers { .. } | PageCmd::ClosePopover(..)) => {}
                         Ok(PageCmd::ViewportScroll(..)) => {}
                         Ok(PageCmd::ChildViewportScroll(offsets)) => children.sync_viewport_offsets(offsets, Some(&mut engine)),
                         #[cfg(feature = "media")]
@@ -2419,7 +2706,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         Err(RecvTimeoutError::Disconnected) => return,
                     }
                     report(&mut engine, tab_id, navigation);
-                    report_scripted_action(&engine, &script_actions, tab_id, navigation);
+                    report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
                     if (engine.take_dirty() || dirty) && !repaint_requested {
                         repaint_requested = true;
                         inbox().lock().unwrap().push(InboxMsg::Rerender { tab_id, navigation });
@@ -2492,6 +2779,10 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 };
                 match command {
                     Ok(PageCmd::Render(request)) => request,
+                    Ok(PageCmd::SelectStylesheetSet(title)) => {
+                        repaint |= engine.select_stylesheet_set(title);
+                        continue;
+                    }
                     #[cfg(feature = "media")]
                     Ok(PageCmd::SeekMediaControl(action)) => {
                         let request = action.request;
@@ -2506,7 +2797,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                             inbox().lock().unwrap().push(InboxMsg::NativeSeek { tab_id, navigation, request, seek });
                             let _ = engine.pump_timers();
                             report(&mut engine, tab_id, navigation);
-                            report_scripted_action(&engine, &script_actions, tab_id, navigation);
+                            report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
                             repaint |= engine.take_dirty();
                         }
                         continue;
@@ -2516,7 +2807,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         finish_media_command(&mut engine, result);
                         let _ = engine.pump_timers();
                         report(&mut engine, tab_id, navigation);
-                        report_scripted_action(&engine, &script_actions, tab_id, navigation);
+                        report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
                         repaint |= engine.take_dirty();
                         continue;
                     }
@@ -2532,19 +2823,25 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         let _ = engine.pump_timers();
                         captions.publish(&mut engine, tab_id, navigation);
                         report(&mut engine, tab_id, navigation);
-                        report_scripted_action(&engine, &script_actions, tab_id, navigation);
+                        report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
                         repaint |= engine.take_dirty();
                         continue;
                     }
-                    Ok(PageCmd::FragmentUrl { url, activate_declaration }) => {
-                        let mut doc = engine.host.doc.borrow_mut();
-                        let active = activate_declaration.then(|| fragment::activate_declared_object(&mut doc, &url)).flatten();
-                        doc.set_url(Some(url));
-                        if let Some(node) = active {
+                    Ok(PageCmd::FragmentUrl { previous_url, url, traversal, position, restoration, offset, regions }) => {
+                        if let Some(position) = position {
+                            let _ = engine.set_child_history_position(&position, false);
+                            engine.set_tab_history_scroll_restoration(restoration);
+                        }
+                        if let Some(node) = fragment::commit_tab_fragment(&mut engine, &previous_url, &url, traversal, offset,
+                            regions.as_deref().map(|regions| (regions, navigation))) {
+                            let doc = engine.host.doc.borrow();
                             let epoch = iframe_state.lock().unwrap().restart_inline_object(&doc, node);
                             object_cache.restart(node, epoch);
                             restarted_objects.insert(node, epoch);
                         }
+                        *dom_slot.lock().unwrap() = (shown, Some(engine.host.doc.borrow().clone()));
+                        report(&mut engine, tab_id, navigation);
+                        report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
                         continue;
                     }
                     Ok(PageCmd::ViewportScroll(offset, revision)) => {
@@ -2559,6 +2856,15 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         repaint |= commit_child_fragment(tab_id, navigation, &mut engine, &iframe_state,
                             &mut children, frames::Focus::Inline(node), token, change);
                         repaint |= engine.host.dirty.get();
+                        continue;
+                    }
+                    Ok(PageCmd::ChildReloaded(reload)) => {
+                        repaint |= finish_child_reload(&engine.host.doc.borrow(), &iframe_state, *reload);
+                        continue;
+                    }
+                    Ok(PageCmd::NestedPostLoaded { node, ticket, token, source, result }) => {
+                        report_nested_post(tab_id, navigation, frames::Focus::Inline(node), ticket, token, source, result,
+                            &mut engine, &iframe_state, &mut children);
                         continue;
                     }
                     Ok(PageCmd::StaticDeclaration(node, token, fragment)) => {
@@ -2576,7 +2882,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                             }
                             _ => None,
                         };
-                        let canceled = page_runtime::activate_at(&mut engine, &activation, input_time);
+                        let activated = page_runtime::activate_at_with_outcome(&mut engine, &activation, input_time);
+                        let canceled = activated.canceled;
                         let text_key = match &activation {
                             Activation::KeyDown { path, key, shift, control } if !canceled => {
                                 text_target.map(|(node, action)| {
@@ -2593,10 +2900,10 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         let submission = if canceled {
                             None
                         } else {
-                            let accepted = page_runtime::native_submission(&engine.host.doc.borrow(), &activation);
+                            let accepted = page_runtime::native_submission(&engine.host.doc.borrow(), &activation, activated.label_control);
                             accepted.and_then(|(form, button)| {
                                 let submitter = button.map(|node| {
-                                    let image_coordinates = if let Activation::Click { x, y, .. } = &activation {
+                                    let image_coordinates = if let (Activation::Click { x, y, .. }, None) = (&activation, activated.label_control) {
                                         tree_slot.lock().unwrap().as_ref()
                                             .and_then(|tree| control_box(&tree.root, node))
                                             .map_or((0, 0), |control| image_submit_coordinates(control, [*x, *y]))
@@ -2619,12 +2926,14 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         // the default action reads the document the handlers left
                         *dom_slot.lock().unwrap() = (shown, Some(engine.host.doc.borrow().clone()));
                         report(&mut engine, tab_id, navigation);
-                        let picker = report_scripted_action(&engine, &script_actions, tab_id, navigation);
+                        let picker = report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
                         let canceled = canceled || picker.is_some_and(|node| {
-                            page_runtime::picker_is_default_target(&engine.host.doc.borrow(), &activation, node)
+                            page_runtime::picker_is_default_target(&engine.host.doc.borrow(), &activation, activated.label_control, node)
                         });
                         inbox().lock().unwrap().push(InboxMsg::Activated {
-                            tab_id, navigation, activation, canceled, text_key, submission,
+                            tab_id, navigation, activation, canceled,
+                            label_control: activated.label_control,
+                            checkable_default: activated.checkable_default, text_key, submission,
                         });
                         repaint |= engine.take_dirty();
                         continue;
@@ -2635,7 +2944,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         let _ = engine.pump_timers();
                         *dom_slot.lock().unwrap() = (shown, Some(engine.host.doc.borrow().clone()));
                         report(&mut engine, tab_id, navigation);
-                        report_scripted_action(&engine, &script_actions, tab_id, navigation);
+                        report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
                         repaint |= engine.take_dirty();
                         continue;
                     }
@@ -2647,16 +2956,34 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                             captions.publish(&mut engine, tab_id, navigation);
                             *dom_slot.lock().unwrap() = (shown, Some(engine.host.doc.borrow().clone()));
                             report(&mut engine, tab_id, navigation);
-                            report_scripted_action(&engine, &script_actions, tab_id, navigation);
+                            report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
                             repaint |= engine.take_dirty();
                         }
+                        continue;
+                    }
+                    Ok(command @ (PageCmd::DismissPopovers { .. } | PageCmd::ClosePopover(_))) => {
+                        let top = engine.host.doc.borrow().top_dismissible_popover();
+                        match command {
+                            PageCmd::DismissPopovers { hit, top: expected } if top == Some(expected) => {
+                                let _ = engine.dismiss_popovers_at(hit);
+                            }
+                            PageCmd::ClosePopover(expected) if top == Some(expected) => {
+                                let _ = engine.request_popover_close();
+                            }
+                            _ => continue,
+                        }
+                        let _ = engine.pump_timers();
+                        *dom_slot.lock().unwrap() = (shown, Some(engine.host.doc.borrow().clone()));
+                        report(&mut engine, tab_id, navigation);
+                        report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
+                        repaint |= engine.take_dirty();
                         continue;
                     }
                     Ok(PageCmd::ChildInteraction(target, action, input_time)) => {
                         dispatch_child_interaction(tab_id, navigation, &mut engine,
                             &iframe_state, &mut children, target, action, input_time);
                         report(&mut engine, tab_id, navigation);
-                        report_scripted_action(&engine, &script_actions, tab_id, navigation);
+                        report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
                         repaint |= engine.host.dirty.get();
                         continue;
                     }
@@ -2679,7 +3006,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         #[cfg(feature = "media")]
                         captions.publish(&mut engine, tab_id, navigation);
                         report(&mut engine, tab_id, navigation);
-                        report_scripted_action(&engine, &script_actions, tab_id, navigation);
+                        report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
                         repaint |= children.pump_timers(Some(&mut engine)) | engine.take_dirty();
                         report_child_navigations(tab_id, navigation, &mut engine,
                             &iframe_state, &mut children, frames::Focus::Inline);
@@ -2706,7 +3033,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         });
         let RenderRequest {
             seq, width, vh, dpr, icon_navigation, visible_lazy_images, visible_lazy_iframes, visible_child_lazy_images, element_scroll, mut iframe_urls, inline_sources, inline_posts,
-            mut child_epochs, mut child_history, mut child_offsets, mut child_snapshots, forms,
+            mut child_epochs, mut child_history, mut child_offsets, mut child_snapshots, forms, pointer_active,
         } = request;
         for (&node, &epoch) in &restarted_objects {
             iframe_urls.remove(&node);
@@ -2721,7 +3048,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         engine.sync_element_scroll(element_scroll);
         children.set_visible_images(dpr, visible_child_lazy_images);
         engine.set_viewport(width, (vh > 0.0).then_some(vh));
+        engine.set_device_pixel_ratio(dpr);
         live.apply(&mut engine, &forms);
+        engine.set_pointer_active(pointer_active);
         if size != (width, vh) {
             size = (width, vh);
             let _ = engine.dispatch_ui_event(donnatella_dom::DOCUMENT_NODE, UiEvent::notification("resize"));
@@ -2745,10 +3074,10 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         // paint copy, mirroring what page scripts do on scroll-enter.
         donnatella_render::hydrate_lazy_pictures(&mut doc);
         let css = engine.author_stylesheets(&doc, viewport);
-        let page_styles = page_styler.style(
+        let page_styles = Arc::new(page_styler.style(
             &doc, &css, width, viewport.height,
             page_metrics.get_or_insert_with(donnatella_render::PangoMetrics::new),
-        );
+        ));
         #[cfg(feature = "media")]
         {
             let changed = *css_cache.lock().unwrap() != css;
@@ -2771,10 +3100,38 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             images: object_images,
             documents: mut object_documents,
             completions: object_completions,
-        } = embedded::load_object_resources(
+            standby,
+            fetch_pending: _,
+        } = embedded::load_object_resources_with_fetch(
             &doc,
             Some(&page_styles),
-            &|kind, url| embedded::fetch_object_response(&image_client, kind, url),
+            &|node, kind, url| {
+                // Keep the normal worker responsive to DOM changes and input while a
+                // live object's replacement resource is in flight.
+                if iframe_loads.window_loaded && !iframe_urls.contains_key(&node)
+                    && embedded::is_http_url(url) && doc.legacy_object_standby(node).is_some()
+                {
+                    return embedded::ObjectFetch::Pending(embedded::fetch_object_in_background(
+                        &image_client, kind, url, doc.url.as_deref(),
+                        doc.url.as_deref().unwrap_or("about:blank"), object_wake.clone(),
+                    ));
+                }
+                let standby = icon_navigation.and_then(|_| {
+                    early_paint::Snapshot::object_standby(&doc, &page_styles, viewport, node)
+                });
+                let showing_standby = standby.is_some();
+                if let Some(snapshot) = standby {
+                    early_painter.show_object_standby(snapshot);
+                }
+                let referrer = child_history.get(&node).filter(|entry| entry.host.resolve(&doc) == Some(node))
+                    .and_then(|entry| entry.refresh_referrer.as_ref());
+                let client = referrer.map(|referrer| referrer.client(&image_client));
+                let response = embedded::fetch_object_response(client.as_ref().unwrap_or(&image_client), kind, url);
+                if showing_standby {
+                    early_painter.finish_object_standby();
+                }
+                embedded::ObjectFetch::Complete(response)
+            },
             &iframe_urls,
             &posted_responses,
             &child_epochs,
@@ -2785,9 +3142,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let loaded_objects: HashSet<_> = object_images.keys().chain(object_documents.keys()).copied().collect();
         images.extend(object_images);
         images.extend(engine.canvas_bitmaps().into_iter().map(|(node, bitmap)| {
-            (node, donnatella_render::Image {
-                width: bitmap.width, height: bitmap.height, rgba: bitmap.rgba.into(),
-            })
+            (node, donnatella_render::Image::from_rgba(bitmap.width, bitmap.height, bitmap.rgba))
         }));
         eprintln!("[donnatella] render tab={} phase=laid_out_pre", tab_id);
         // CSS background-image: url(...) per element
@@ -2829,8 +3184,10 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             (loaded_objects.contains(&node) && doc.is_html_element(node, "embed"))
                 .then(|| (node, (doc.embed_resource_revision(node), size)))
         }).collect());
+        let standby_document = embedded::ObjectStandbyPaint::new(&doc, &standby);
+        let layout_document = standby_document.as_ref().map_or(&doc, |standby| &standby.document);
         let (mut tree, markers) = donnatella_render::layout_styled_page(
-            &doc,
+            layout_document,
             &page_styles,
             width,
             viewport.height,
@@ -2841,17 +3198,28 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             &object_image_nodes,
             &|u| resource(u),
         );
-        let scrollports = donnatella_layout::apply_scroll_offsets(&mut tree, &engine.element_scroll_offsets());
+        if let Some(standby) = &standby_document {
+            standby.retarget_boxes(&mut tree);
+        }
+        let mut offsets = engine.element_scroll_offsets();
+        let restored = restore_element_scroll.take().map(|regions| regions.resolve(navigation, &doc));
+        if let Some(restored) = &restored {
+            // A script on the newly loaded page can supply its own offset.
+            for (&node, &offset) in restored { offsets.entry(node).or_insert(offset); }
+        }
+        let scrollports = donnatella_layout::apply_scroll_offsets(&mut tree, &offsets);
+        if let Some(restored) = restored {
+            engine.sync_element_scroll(restored.keys().filter_map(|&node| {
+                scrollports.get(&node).map(|port| (node, port.offset))
+            }).collect());
+        }
         children.set_history(child_history, &doc);
         children.set_viewport_offsets(child_offsets.clone());
-        iframe_loads.begin_pass(&doc, visible_lazy_iframes);
+        iframe_loads.begin_pass(layout_document, visible_lazy_iframes);
         let mut child_documents = embedded::load_iframe_documents(
-            &doc,
+            layout_document,
             &loaded_objects,
-            &|node| {
-                let [_, _, width, height] = embedded_box_bounds(&tree.root, node)?;
-                Some([width.ceil() as u32, height.ceil() as u32])
-            },
+            &|node| embedded_box(&tree.root, node).map(child_runtime::ChildViewport::from_box),
             &|u| {
                 fetch_url(u).map(|response| embedded::EmbeddedResponse::from_fetch(response, "text/html"))
             },
@@ -2889,6 +3257,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         }
         let mut child_slots = Vec::new();
         let mut child_content = Vec::new();
+        let mut loading_objects = HashSet::new();
         if !child_documents.is_empty() || !object_documents.is_empty() || !iframe_loads.deferred().is_empty() {
             for node in doc.get_elements_by_tag_name("*") {
                 let iframe = child_documents.remove(&node);
@@ -2913,6 +3282,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     }
                     continue;
                 };
+                if child.load_pending && embedded::EmbeddedKind::of(&doc, node).is_some() {
+                    loading_objects.insert(node);
+                }
                 if doc.is_html_element(node, "object") {
                     engine.set_object_document(node, doc.object_resource_revision(node), children.document_realm(node));
                 } else if doc.is_html_element(node, "embed") {
@@ -2931,7 +3303,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             continue 'page;
         }
         for completion in object_completions {
-            if completion.needs_child && !child_content.iter().any(|frame| frame.slot.node == completion.node) {
+            if completion.needs_child && (loading_objects.contains(&completion.node)
+                || !child_content.iter().any(|frame| frame.slot.node == completion.node))
+            {
                 continue;
             }
             let current = object_cache.claim_completion(&completion, &engine.host.doc.borrow());
@@ -2949,7 +3323,35 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 }
             }
         }
+        restored_object_loads.retain(|&node, _| children.restored_document_matches(node, &doc));
+        for frame in &child_content {
+            let node = frame.slot.node;
+            if loading_objects.contains(&node)
+                || restored_object_loads.get(&node).is_some_and(|token| Arc::ptr_eq(token, &frame.document_token))
+            {
+                continue;
+            }
+            let Some(kind) = embedded::EmbeddedKind::of(&doc, node) else { continue };
+            let current = {
+                let live = engine.host.doc.borrow();
+                children.restored_document_matches(node, &live)
+                    && kind.revision(&live, node) == kind.revision(&doc, node)
+            };
+            if current {
+                restored_object_loads.insert(node, frame.document_token.clone());
+                let _ = engine.dispatch_ui_event(node, UiEvent::notification("load"));
+                let _ = engine.pump_jobs();
+                if engine.host.dirty.get() && load_repaints < 50 {
+                    if let Some(retry) = retry.as_ref() {
+                        load_repaints += 1;
+                        pending = Some(retry.clone());
+                        continue 'page;
+                    }
+                }
+            }
+        }
         repaint |= engine.host.dirty.get();
+        let window_can_load = !iframe_loads.window_loaded && !iframe_loads.child_load_pending && loading_objects.is_empty();
         eprintln!("[donnatella] render tab={} phase=layout done height={}", tab_id, tree.root.height);
         // content may overflow a height:100% root box; size the surface to fit.
         // Horizontal overflow: paint at the full content width so the
@@ -2968,8 +3370,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let deferred_iframes = lazy_images::laid_out_loads(&tree.root, iframe_loads.deferred());
         let tree = Arc::new(tree);
         let blink = blink::hidden_phase(&doc, &tree);
-        let focus = focus_rects(&forms, &doc, &tree);
-        let blink_focus = blink.as_ref().map_or_else(Vec::new, |tree| focus_rects(&forms, &doc, tree));
+        let focus = focus_outlines(&forms, &doc, &tree);
+        let blink_focus = blink.as_ref().map_or_else(Vec::new, |tree| focus_outlines(&forms, &doc, tree));
         let scene = frame_scroll::Scene {
             width: paint_width,
             height,
@@ -2982,7 +3384,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             Ok(surfaces) => surfaces,
             Err(error) => {
                 eprintln!("[donnatella] render error: {error}");
-                if !iframe_loads.window_loaded {
+                if window_can_load {
                     finish_page_load(&mut engine, viewport, &load_image);
                     iframe_loads.window_loaded = true;
                     repaint = true;
@@ -2996,6 +3398,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let title = doc.document_title();
         eprintln!("[donnatella] render tab={} phase=painted {}x{}", tab_id, w, height);
         let tables = table_accessibility::tables(&doc, &tree);
+        let gauges = gauge_accessibility::gauges(&doc, &tree);
         let disclosure_states = forms.disclosure_states(&doc);
         let candidates = icon_navigation.map(|navigation| {
             (navigation, favicon::candidates(&doc, width, viewport.height, dpr))
@@ -3036,6 +3439,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             pixels,
             blink_pixels,
             tables,
+            gauges,
             width: w,
             height,
             title,
@@ -3046,6 +3450,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             disclosure_toggles: forms.pending_disclosure_toggles.clone(),
             disclosure_states,
             script_values,
+            style_sets: page_styles::StyleSets::current(&engine),
         });
         #[cfg(feature = "media")]
         {
@@ -3055,32 +3460,33 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             inbox().lock().unwrap().push(InboxMsg::AutoloadMedia { tab_id, navigation });
             captions.publish(&mut engine, tab_id, navigation);
         }
-        report_scripted_action(&engine, &script_actions, tab_id, navigation);
+        report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
         report_child_navigations(tab_id, navigation, &mut engine,
             &iframe_state, &mut children, frames::Focus::Inline);
         // Async scripts, often large ones for analytics, and load handlers
         // run once the page can be seen and used.
-        if !iframe_loads.window_loaded {
+        if window_can_load {
             finish_page_load(&mut engine, viewport, &load_image);
             iframe_loads.window_loaded = true;
             eprintln!("[donnatella] render tab={} phase=loaded", tab_id);
             report(&mut engine, tab_id, navigation);
-            report_scripted_action(&engine, &script_actions, tab_id, navigation);
+            report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
             repaint = true;
         }
         }
     });
 }
 
-fn focus_rects(forms: &FormState, doc: &Document, tree: &donnatella_layout::BoxTree) -> Vec<frame_scroll::Rect> {
+fn focus_outlines(forms: &FormState, doc: &Document, tree: &donnatella_layout::BoxTree) -> Vec<image_map::FocusOutline> {
     let Some(focused) = forms.focus_target(doc) else { return Vec::new() };
     if let Some(image) = forms.map_area_image(doc, focused) {
         return image_map::image_box(doc, &tree.root, image).and_then(|image_box| {
-            image_map::focus_bounds(doc, focused, image_rect(image_box))
-        }).into_iter().collect();
+            image_map::focus_outline(doc, focused, image_rect(image_box))
+        }).map(image_map::FocusOutline::Area).into_iter().collect();
     }
     if link_focus::is_link(doc, focused) {
-        return link_focus::fragments(doc, &tree.root).remove(&focused).unwrap_or_default();
+        return link_focus::fragments(doc, &tree.root).remove(&focused).unwrap_or_default()
+            .into_iter().map(image_map::FocusOutline::Rectangle).collect();
     }
     Vec::new()
 }
@@ -3165,16 +3571,19 @@ fn commit_child_fragment(
     change: child_history::Commit,
 ) -> bool {
     let node = source.node();
-    {
+    let offset = {
         let state = state.lock().unwrap();
-        if !state.has_child_document(node, &token)
-            || !state.inline_posts.target(node).is_some_and(|host| {
-                host.resolve(&engine.host.doc.borrow()) == Some(node)
-            })
-        {
+        let Some(frame) = state.child(node).filter(|frame| {
+            Arc::ptr_eq(&frame.document_token, &token) && state.child_was_presented(frame)
+        }) else { return false };
+        if !state.inline_posts.target(node).is_some_and(|host| {
+            host.resolve(&engine.host.doc.borrow()) == Some(node)
+        }) {
             return false;
         }
-    }
+        frame.offset
+    };
+    children.sync_viewport_offset(node, &token, offset, Some(engine));
     let dirty = children.commit_fragment(node, &token, change, Some(engine));
     let make_source = match source {
         frames::Focus::Frameset(_) => frames::Focus::Frameset as fn(NodeId) -> frames::Focus,
@@ -3182,6 +3591,34 @@ fn commit_child_fragment(
     };
     report_child_navigations(tab_id, navigation, engine, state, children, make_source);
     dirty
+}
+
+fn report_nested_post(
+    tab_id: usize,
+    navigation: u64,
+    scope: frames::Focus,
+    ticket: u64,
+    token: Arc<()>,
+    source: child_runtime::ParentPostSource,
+    result: Result<Option<embedded::EmbeddedResponse>, &'static str>,
+    engine: &mut donnatella_js::JsEngine,
+    state: &Mutex<frames::FrameState>,
+    children: &mut child_runtime::ChildDocuments,
+) {
+    let node = scope.node();
+    let current = {
+        let state = state.lock().unwrap();
+        state.has_child_document(node, &token) && state.inline_posts.target(node)
+            .is_some_and(|host| host.resolve(&engine.host.doc.borrow()) == Some(node))
+    };
+    // The source can change before the next raster is published to GTK.
+    if !current || !children.parent_post_source_is_current(node, &token, &source, engine) {
+        state.lock().unwrap().inline_posts.finish(node, ticket, None);
+        return;
+    }
+    inbox().lock().unwrap().push(InboxMsg::InlinePostLoaded {
+        scope, tab_id, navigation, node, ticket, nested_source: Some((token, source)), result,
+    });
 }
 
 fn report_child_navigations(
@@ -3281,14 +3718,17 @@ fn render_frameset(
         let scripts = ScriptSettings { enabled: doc.scripting_enabled, opaque_origin: false, forms_allowed: true, meta_refresh_allowed: true, link_policy: crate::page_runtime::LinkPolicy::Unrestricted };
         frame_loads.collect_initial_navigation(doc, node, Some(engine));
         let child = match frame_loads.select(doc, node, parent_url, &parent_base,
-            urls.get(&node).map(String::as_str), responses.contains_key(&node), epoch)
+            urls.get(&node).map(String::as_str), responses.contains_key(&node), epoch, false)
         {
             Load::Start { navigation, parent_url, base, url, initiator, .. } => {
+                let refresh_referrer = children.refresh_referrer(node);
                 let source = if let Some(response) = responses.get(&node) {
                     Source::Posted(response)
                 } else if let Some(url) = &url {
                     if embedded::is_about_blank(url) {
                         Source::Blank { url, inherited_base: &base, initiator: initiator.as_ref() }
+                    } else if let Some(referrer) = refresh_referrer.as_ref() {
+                        Source::Refresh(url, referrer)
                     } else {
                         Source::Url(url)
                     }
@@ -3299,7 +3739,7 @@ fn render_frameset(
                     node, epoch, Some(connection), source, &parent_url, Some(doc.character_encoding),
                     scripts, viewport, margins, &fetch, &load, Some(engine),
                 );
-                frame_loads.complete(node, navigation, child.is_some());
+                frame_loads.observe_child(node, navigation, child.as_ref());
                 child
             }
             Load::Failed | Load::Deferred => None,
@@ -3345,8 +3785,9 @@ fn render_frameset(
     *tree_slot.lock().unwrap() = None;
     inbox().lock().unwrap().push(InboxMsg::Rendered {
         tab_id, seq, pixels: packed_pixels(surface), blink_pixels: blink.map(packed_pixels),
-        tables: Vec::new(), width: w, height: h, title, disclosure_toggles: Vec::new(), disclosure_states: Vec::new(),
+        tables: Vec::new(), gauges: Vec::new(), width: w, height: h, title, disclosure_toggles: Vec::new(), disclosure_states: Vec::new(),
         script_values: Vec::new(), deferred_images: Vec::new(), deferred_iframes: Vec::new(), scrollports: HashMap::new(), viewport_scroll: None,
+        style_sets: page_styles::StyleSets::current(engine),
     });
     true
 }
@@ -3455,10 +3896,10 @@ fn submit_form(
     // dispatching the submit event.
     if !doc.scripting_enabled {
         state.apply_selected_files(doc);
-        if !doc.form_submission_skips_validation(form, submitter.map(|button| button.node))
-            && doc.form_controls(form).any(|node| doc.control_validation_fails(node))
-        {
-            return ControlAction::None;
+        if !doc.form_submission_skips_validation(form, submitter.map(|button| button.node)) {
+            if let Some(node) = doc.form_controls(form).find(|&node| doc.control_validation_fails(node)) {
+                return ControlAction::Validation { node };
+            }
         }
     }
     if let Some((dialog, value)) = dialog_submission(doc, form, submitter) {
@@ -3493,7 +3934,7 @@ fn submission_navigation_from_entries(
     form: NodeId,
     submitter: Option<Submitter>,
     allow_disabled_submitter: bool,
-    entries: Vec<donnatella_js::form_entries::FormEntry>,
+    entries: donnatella_js::form_entries::SubmissionData,
     allow_local_files: bool,
 ) -> ControlAction {
     if forms::exposes_password(doc, form, submitter) {
@@ -3599,11 +4040,11 @@ fn apply_key(
                     path_to_node(doc, path).is_some_and(|node| enter_submits(doc, node))
                 }).unwrap_or(false);
             if search {
-                submit_implicitly(&tab.page, path, url_entry, status);
+                submit_implicitly(&tab.page, &tab.webview, path, url_entry, status);
             } else if tag == "textarea" {
                 edit_focused_value(&tab.page, path, |value| value.push('\n'));
             } else if is_text {
-                submit_implicitly(&tab.page, path, url_entry, status);
+                submit_implicitly(&tab.page, &tab.webview, path, url_entry, status);
             } else {
                 activate_focused_control(tab, path, url_entry, status);
             }
@@ -3630,22 +4071,19 @@ fn apply_key(
     true
 }
 
-fn submit_implicitly(page: &Rc<RefCell<PageState>>, path: &[usize], entry: &Entry, status: &Label) {
+fn submit_implicitly(page: &Rc<RefCell<PageState>>, widget: &WebView, path: &[usize], entry: &Entry, status: &Label) {
     if !offer_to_page(page, Activation::ImplicitSubmit { path: path.to_vec() }) {
-        submit_implicitly_default(page, path, entry, status);
+        submit_implicitly_default(page, widget, path, entry, status);
     }
 }
 
-fn submit_implicitly_default(page: &Rc<RefCell<PageState>>, path: &[usize], entry: &Entry, status: &Label) {
+fn submit_implicitly_default(page: &Rc<RefCell<PageState>>, widget: &WebView, path: &[usize], entry: &Entry, status: &Label) {
     let action = with_document(page, |doc| {
         let control = path_to_node(doc, path)?;
         Some(implicit_form_action(doc, &mut page.borrow_mut().forms, control))
     }).flatten();
-    match action {
-        Some(ControlAction::Navigate { request, target }) => follow_target(page, request, target, entry, status),
-        Some(ControlAction::Refresh) => rerender_page(page),
-        Some(ControlAction::Blocked(reason)) => status.set_label(reason),
-        _ => {}
+    if let Some(action) = action {
+        perform_control_action(action, page, widget, 0.0, 0.0, entry, status);
     }
 }
 
@@ -4136,6 +4574,8 @@ enum ControlAction {
     FollowLink(page_runtime::ScriptedLink),
     Download(downloads::Request),
     Refresh,
+    Validation { node: NodeId },
+    NestedValidation(child_events::NestedValidation),
     Select { node: NodeId, path: NodePath, choices: Vec<forms::SelectOption>, multiple: bool },
     Suggestions { node: NodeId },
     TemporalPicker { node: NodeId, kind: TemporalInputKind, value: String },
@@ -4182,6 +4622,7 @@ fn activate_control(
     state: &mut FormState,
     node: NodeId,
     image_coordinates: (i32, i32),
+    checkable_default: Option<NodeId>,
 ) -> ControlAction {
     if is_disabled(doc, node) {
         return if state.focus.take().is_some() {
@@ -4194,7 +4635,11 @@ fn activate_control(
     let tag = doc.element_name(node).unwrap_or("");
     let ty = input_type(doc, node);
     if tag == "input" && matches!(ty.as_str(), "checkbox" | "radio") {
-        state.toggle(doc, node);
+        if checkable_default == Some(node) {
+            state.accept_native_checkable(doc, node);
+        } else {
+            state.toggle(doc, node);
+        }
     } else if tag == "select" {
         state.apply_to_snapshot(doc, doc.scripting_enabled);
         return ControlAction::Select {
@@ -4239,8 +4684,31 @@ fn perform_control_action(
     status: &Label,
 ) {
     match action {
-        ControlAction::None => {}
+        ControlAction::None | ControlAction::NestedValidation(_) => {}
         ControlAction::Blocked(reason) => status.set_label(reason),
+        ControlAction::Validation { node } => {
+            let message = with_document(page, |doc| {
+                if !doc.is_connected(node) || !doc.control_validation_fails(node) { return None; }
+                let message = doc.validation_message(node);
+                page.borrow_mut().forms.focus_control(doc, node);
+                Some(message)
+            }).flatten();
+            if let Some(message) = message {
+                set_frame_focus(page, widget, None);
+                status.set_label(&message);
+                if let Some((left, top, width, height)) = control_rect(page, node) {
+                    if let Some(scrolled) = widget.ancestor(ScrolledWindow::static_type()).and_then(|w| w.downcast::<ScrolledWindow>().ok()) {
+                        let adjustment = scrolled.vadjustment();
+                        if top < adjustment.value() { adjustment.set_value(top); }
+                        else if top + height > adjustment.value() + adjustment.page_size() {
+                            adjustment.set_value(top + height - adjustment.page_size());
+                        }
+                    }
+                    form_widgets::show_validation(widget, left + width / 2.0, top + height, &message);
+                }
+                widget.queue_draw();
+            }
+        },
         ControlAction::Navigate { request, target } => follow_target(page, request, target, entry, status),
         ControlAction::FollowLink(link) => {
             follow_target(page, Submission::Get { url: link.url }, link.target, entry, status);
@@ -4334,11 +4802,11 @@ fn perform_control_action(
 
 fn activate_focused_control(tab: &Tab, path: &[usize], entry: &Entry, status: &Label) {
     if !offer_to_page(&tab.page, Activation::Keyboard { path: path.to_vec() }) {
-        activate_focused_default(tab, path, entry, status);
+        activate_focused_default(tab, path, None, entry, status);
     }
 }
 
-fn activate_focused_default(tab: &Tab, path: &[usize], entry: &Entry, status: &Label) {
+fn activate_focused_default(tab: &Tab, path: &[usize], checkable_default: Option<NodeId>, entry: &Entry, status: &Label) {
     let action = with_document(&tab.page, |doc| {
         let node = path_to_node(doc, path)?;
         let image = tab.page.borrow().forms.map_area_image(doc, node);
@@ -4361,7 +4829,7 @@ fn activate_focused_default(tab: &Tab, path: &[usize], entry: &Entry, status: &L
             state.forms.toggle_disclosure(doc, node, details);
             ControlAction::Refresh
         } else {
-            activate_control(doc, &mut state.forms, node, (0, 0))
+            activate_control(doc, &mut state.forms, node, (0, 0), checkable_default)
         };
         Some((action, rect))
     }).flatten();
@@ -4386,11 +4854,19 @@ enum RangeEdit {
 }
 
 pub(crate) struct RangePointer {
+    active_element: Option<NodeId>,
+    active_child: Option<ActiveChildPointer>,
+    input: PointerClick,
     id: u64,
     point: [f64; 2],
     pressed: bool,
     drag: Option<RangeDrag>,
     child: Option<ChildRangeCapture>,
+}
+
+enum ActiveChildPointer {
+    Direct(child_events::Target),
+    Nested(child_events::NestedTarget),
 }
 
 #[derive(Clone, Copy)]
@@ -4673,7 +5149,7 @@ fn follow_target(
             load_request(id, page, request, entry, status);
         }
         frames::Target::Frame(node) => {
-            navigate_child_request(page, frames::Focus::Inline(node), request, status, None);
+            navigate_child_request(page, frames::Focus::Inline(node), request, status, None, None);
         }
         frames::Target::New(name) => open_target(page, request, name),
     }
@@ -4694,6 +5170,7 @@ fn navigate_child_get(
     token: Option<&Arc<()>>,
     update: child_history::Update,
     initiator: Option<donnatella_js::NavigationInitiator>,
+    referrer: Option<refresh_referrer::RefreshReferrer>,
 ) -> ChildGet {
     {
         let page = page.borrow();
@@ -4716,20 +5193,31 @@ fn navigate_child_get(
             }
         }));
         state.navigate_get(node, url, update, initiator);
+        state.history.set_refresh_referrer(node, referrer);
     }
     rerender_page(page);
     ChildGet::Document
 }
 
-fn apply_scripted_child_edits(page: &Rc<RefCell<PageState>>, target: &child_events::Target, edits: Vec<donnatella_js::HistoryEdit>) {
+fn apply_scripted_child_history(
+    page: &Rc<RefCell<PageState>>,
+    target: &child_events::Target,
+    edits: Vec<child_history::ScriptEdit>,
+    scroll_updates: Vec<(usize, donnatella_js::HistoryScrollRestoration)>,
+) {
     let node = target.source.node();
-    if edits.is_empty() || !with_document(page, |doc| target.host.resolve(doc) == Some(node)).unwrap_or(false) {
+    if (edits.is_empty() && scroll_updates.is_empty())
+        || !with_document(page, |doc| target.host.resolve(doc) == Some(node)).unwrap_or(false)
+    {
         return;
     }
     let page = page.borrow();
     let mut state = page.child_frames(target.source).lock().unwrap();
     if state.has_child_document(node, &target.token) {
         state.apply_history_edits(node, edits);
+        for (index, mode) in scroll_updates {
+            state.history.update_scroll_restoration(node, index, mode);
+        }
     }
 }
 
@@ -4737,6 +5225,7 @@ fn navigate_scripted_child(
     page: &Rc<RefCell<PageState>>,
     target: &child_events::Target,
     request: donnatella_js::NavigationRequest,
+    referrer: Option<refresh_referrer::RefreshReferrer>,
 ) -> ChildGet {
     // Location belongs to the isolated child's own browsing context, even
     // when an authored link or form has a parent or sibling target.
@@ -4747,14 +5236,111 @@ fn navigate_scripted_child(
     }
     match request {
         donnatella_js::NavigationRequest::Load { url, replace, initiator } => {
+            if replace && page.borrow().child_frames(target.source).lock().unwrap()
+                .replace_srcdoc(target.source.node(), &target.token, &url)
+            {
+                rerender_page(page);
+                return ChildGet::Document;
+            }
             let update = if replace { child_history::Update::Replace } else { child_history::Update::Push };
-            navigate_child_get(page, target.source, url, Some(&target.token), update, initiator)
+            navigate_child_get(page, target.source, url, Some(&target.token), update, initiator, referrer)
         }
         donnatella_js::NavigationRequest::Traverse(delta) => {
             traverse_child(page, target.source, &target.token, delta)
         }
-        donnatella_js::NavigationRequest::Reload => ChildGet::Rejected,
+        donnatella_js::NavigationRequest::Reload => reload_child(page, target, referrer),
     }
+}
+
+struct ChildReload {
+    target: child_events::Target,
+    resource_revision: Option<u64>,
+    ticket: Arc<()>,
+    position: usize,
+    previous: child_history::Entry,
+    response: Option<child_history::Entry>,
+}
+
+fn reload_child(
+    page: &Rc<RefCell<PageState>>,
+    target: &child_events::Target,
+    referrer: Option<refresh_referrer::RefreshReferrer>,
+) -> ChildGet {
+    let node = target.source.node();
+    if page.borrow().child_frames(target.source).lock().unwrap().reload_srcdoc(node, &target.token) {
+        rerender_page(page);
+        return ChildGet::Document;
+    }
+    let Some(parent) = with_document(page, |doc| doc.clone()) else { return ChildGet::Rejected };
+    let parent_security = parent.url.clone().unwrap_or_default();
+    let (worker, child_security, mut reload) = {
+        let page = page.borrow();
+        let Some(live) = page.live.as_ref().filter(|live| live.navigation == page.navigation_seq) else {
+            return ChildGet::Rejected;
+        };
+        let mut state = page.child_frames(target.source).lock().unwrap();
+        if !state.has_child_document(node, &target.token) {
+            return ChildGet::Rejected;
+        }
+        let Some((position, previous, _)) = state.history.traversal(node, 0) else {
+            return ChildGet::Rejected;
+        };
+        if !previous.response.network_get || !embedded::is_http_url(&previous.url) {
+            return ChildGet::Rejected;
+        }
+        let child_security = state.child(node).unwrap().security_url.clone();
+        let reload = ChildReload {
+            target: target.clone(),
+            resource_revision: embedded::EmbeddedKind::of(&parent, node).map(|kind| kind.revision(&parent, node)),
+            ticket: state.start_reload(node),
+            position,
+            previous,
+            response: None,
+        };
+        (live.sender.clone(), child_security, reload)
+    };
+    spawn_worker(move || {
+        let client = referrer.map_or_else(page_client, |referrer| referrer.client(&page_client()));
+        reload.response = if reload.resource_revision.is_some() {
+            child_runtime::reload_entry(
+                &parent, &parent_security, &child_security, reload.previous.clone(), Some(&client), &|_| None,
+            )
+        } else {
+            child_runtime::reload_response(&parent_security, &child_security, &reload.previous, Some(&client), &|_| None)
+                .map(|response| {
+                    let scripts = child_runtime::ScriptSettings::for_frame(parent.scripting_enabled, parent.get_attribute(node, "sandbox"));
+                    embedded::frame_history_response(&parent, node, response, scripts, true)
+                })
+        };
+        let _ = worker.send(PageCmd::ChildReloaded(Box::new(reload)));
+    });
+    ChildGet::Document
+}
+
+
+fn finish_child_reload(
+    parent: &Document,
+    state: &Mutex<frames::FrameState>,
+    reload: ChildReload,
+) -> bool {
+    let node = reload.target.source.node();
+    let mut state = state.lock().unwrap();
+    if !state.finish_reload(node, &reload.ticket)
+        || reload.target.host.resolve(parent) != Some(node)
+        || embedded::EmbeddedKind::of(parent, node).map(|kind| kind.revision(parent, node)) != reload.resource_revision
+        || !state.has_child_document(node, &reload.target.token)
+    {
+        return false;
+    }
+    let Some(entry) = reload.response else { return false };
+    let Some((position, current, _)) = state.history.traversal(node, 0) else { return false };
+    if position != reload.position || current.url != reload.previous.url
+        || !Arc::ptr_eq(&current.response, &reload.previous.response)
+    {
+        return false;
+    }
+    state.commit_reload(node, entry);
+    true
 }
 
 fn scripted_child_is_current(page: &Rc<RefCell<PageState>>, target: &child_events::Target) -> bool {
@@ -4791,22 +5377,39 @@ fn traverse_child(
     ChildGet::Document
 }
 
+fn nested_post_source_current(frame: &frames::FrameContent, source: &child_runtime::ParentPostSource) -> bool {
+    let doc = &frame.document;
+    source.owner.matches(doc, source.node)
+        && frame.nested.get(&source.node).is_some_and(|child| {
+            embedded::LiveHop::from_presented(doc, source.node, child)
+                .is_some_and(|hop| Arc::ptr_eq(&hop.token, &source.token))
+        })
+}
+
 fn navigate_child_request(
     page: &Rc<RefCell<PageState>>, target: frames::Focus, request: Submission, status: &Label,
     initiator: Option<donnatella_js::NavigationInitiator>,
+    source: Option<child_runtime::ParentPostSource>,
 ) {
     let node = target.node();
     match request {
-        Submission::Get { url } => { navigate_child_get(page, target, url, None, child_history::Update::Push, initiator); }
+        Submission::Get { url } => { navigate_child_get(page, target, url, None, child_history::Update::Push, initiator, None); }
         Submission::Post { url, content_type, body } => {
-            let (tab_id, navigation, ticket, is_object) = {
+            let (tab_id, navigation, ticket, is_object, nested_source) = {
                 let page = page.borrow();
                 let mut state = page.child_frames(target).lock().unwrap();
-                let Some((ticket, is_object)) = state.inline_posts.start(node) else {
+                let nested_source = if let Some(source) = source {
+                    let Some(frame) = state.child(node).filter(|frame| state.child_was_presented(frame)
+                        && nested_post_source_current(frame, &source)) else { return };
+                    let Some(worker) = page.live.as_ref().filter(|live| live.navigation == page.navigation_seq)
+                        .map(|live| live.sender.clone()) else { return };
+                    Some((frame.document_token.clone(), source, frame.security_url.clone(), worker))
+                } else { None };
+                let Some((ticket, is_object)) = state.start_post(node) else {
                     status.set_label("Embedded form target is no longer available");
                     return;
                 };
-                (page.tab_id, page.navigation_seq, ticket, is_object)
+                (page.tab_id, page.navigation_seq, ticket, is_object, nested_source)
             };
             status.set_label("Submitting form to embedded frame…");
             spawn_worker(move || {
@@ -4816,14 +5419,24 @@ fn navigate_child_request(
                         if matches!(response.status, 204 | 205) {
                             return Ok(None);
                         }
+                        if nested_source.as_ref().is_some_and(|(_, source, destination, _)| {
+                            let url = response.final_url.to_string();
+                            !embedded::allowed_from(&source.security_url, &url) || !embedded::allowed_from(destination, &url)
+                        }) {
+                            return Err("Embedded form target rejected the response");
+                        }
                         if is_object && !(200..300).contains(&response.status) {
                             return Err("Embedded form target rejected the response");
                         }
                         Ok(Some(embedded::EmbeddedResponse::from_fetch(response, "text/html")))
                     });
-                inbox().lock().unwrap().push(InboxMsg::InlinePostLoaded {
-                    scope: target, tab_id, navigation, node, ticket, result,
-                });
+                if let Some((token, source, _, worker)) = nested_source {
+                    let _ = worker.send(PageCmd::NestedPostLoaded { node, ticket, token, source, result });
+                } else {
+                    inbox().lock().unwrap().push(InboxMsg::InlinePostLoaded {
+                        scope: target, tab_id, navigation, node, ticket, nested_source: None, result,
+                    });
+                }
             });
         }
     }
@@ -4868,7 +5481,7 @@ fn activate_nested_fragment_target(
     token: &Arc<()>,
     fragment: &frames::NestedFragment,
 ) -> bool {
-    if fragment.declaration_route.is_some() {
+    if fragment.activates_declaration {
         let page = page.borrow();
         let mut state = page.child_frames(source).lock().unwrap();
         let Some(live) = page.live.as_ref().filter(|live| live.navigation == page.navigation_seq) else { return false };
@@ -5154,7 +5767,12 @@ fn focused_frame(page: &Rc<RefCell<PageState>>) -> Option<frames::Focus> {
     }).flatten()
 }
 
-fn focused_frame_rects(page: &Rc<RefCell<PageState>>) -> Option<([f64; 4], Vec<[f64; 4]>)> {
+enum FrameFocusOutline {
+    Rectangles(Vec<[f64; 4]>),
+    MapArea(image_map::AreaOutline),
+}
+
+fn focused_frame_outline(page: &Rc<RefCell<PageState>>) -> Option<([f64; 4], FrameFocusOutline)> {
     let focus = focused_frame(page)?;
     let page = page.borrow();
     let state = page.child_frames(focus).lock().unwrap();
@@ -5164,6 +5782,11 @@ fn focused_frame_rects(page: &Rc<RefCell<PageState>>) -> Option<([f64; 4], Vec<[
     if let Some(nested) = page.nested_focus.as_ref().filter(|nested| nested.sequential && nested.target.outer.source == focus) {
         let frame = state.child(focus.node())?;
         if !state.child_was_presented(frame) || !Arc::ptr_eq(&frame.document_token, &nested.target.outer.token) { return None; }
+        if let Some(outline) = image_map::outline_in_nested(
+            &frame.document, &frame.tree, &frame.nested, &nested.target.path, nested.node,
+        ).and_then(|outline| outline.project(frame.slot.bounds, [frame.image.width, frame.image.height], frame.offset)) {
+            return Some((frame.slot.bounds, FrameFocusOutline::MapArea(outline)));
+        }
         let rect = frame.tab_targets().into_iter().find_map(|target| match target {
             frames::FrameTabTarget::NestedFocus { path, node, rect }
                 if node == nested.node && path.len() == nested.target.path.len()
@@ -5173,10 +5796,17 @@ fn focused_frame_rects(page: &Rc<RefCell<PageState>>) -> Option<([f64; 4], Vec<[
         let [left, top, width, height] = frame.slot.bounds;
         let sx = width / f64::from(frame.image.width);
         let sy = height / f64::from(frame.image.height);
-        return Some((frame.slot.bounds, vec![[left + (rect.0 - frame.offset[0]) * sx,
-            top + (rect.1 - frame.offset[1]) * sy, rect.2 * sx, rect.3 * sy]]));
+        return Some((frame.slot.bounds, FrameFocusOutline::Rectangles(vec![[left + (rect.0 - frame.offset[0]) * sx,
+            top + (rect.1 - frame.offset[1]) * sy, rect.2 * sx, rect.3 * sy]])));
     }
-    state.focus_rects(focus.node())
+    let frame = state.child(focus.node())?;
+    if let Some(outline) = state.focused_node(focus.node())
+        .and_then(|area| image_map::outline_in_tree(&frame.document, &frame.tree, area))
+        .and_then(|outline| outline.project(frame.slot.bounds, [frame.image.width, frame.image.height], frame.offset))
+    {
+        return Some((frame.slot.bounds, FrameFocusOutline::MapArea(outline)));
+    }
+    state.focus_rects(focus.node()).map(|(bounds, rects)| (bounds, FrameFocusOutline::Rectangles(rects)))
 }
 
 fn advance_frame_element_focus(tab: &Tab, focus: frames::Focus, backward: bool) -> bool {
@@ -5299,6 +5929,32 @@ fn present_child_fragments(tab: &Tab) {
     }
 }
 
+fn refresh_accessible_child_gauges(widget: &WebView, page: &Rc<RefCell<PageState>>) {
+    let (dom, frames, iframes) = {
+        let state = page.borrow();
+        if state.loading_document {
+            return;
+        }
+        (state.dom.clone(), state.frames.clone(), state.iframe_frames.clone())
+    };
+    let mut documents = Vec::new();
+    for state in [frames, iframes] {
+        let state = state.lock().unwrap();
+        if state.scene.is_none() {
+            continue;
+        }
+        // The producer publishes the frame snapshot before the corresponding DOM.
+        let snapshot = dom.lock().unwrap();
+        if state.presented != state.generation || state.presented != snapshot.0 {
+            return;
+        }
+        if let Some(doc) = &snapshot.1 {
+            documents.extend(embedded_gauge_accessibility::documents(doc, &state));
+        }
+    }
+    widget.set_accessible_gauge_documents(documents);
+}
+
 fn show_frame_repaint(
     widget: &WebView,
     surfaces: Option<(cairo::ImageSurface, Option<cairo::ImageSurface>)>,
@@ -5326,6 +5982,7 @@ fn show_frame_repaint(
                 }
             }
             drop(state);
+            refresh_accessible_child_gauges(&widget, &page);
             resume_lazy_images(&page, &scrolled);
         }
     });
@@ -5422,7 +6079,7 @@ fn navigate_child_link(
                 frames::Focus::Inline(_) => frames::Focus::Inline(node),
             };
             let initiator = child_navigation_initiator(page, source);
-            navigate_child_request(page, target, Submission::Get { url }, status, initiator);
+            navigate_child_request(page, target, Submission::Get { url }, status, initiator, None);
             true
         }
         frames::Target::Top => {
@@ -5442,18 +6099,23 @@ fn offer_child_interaction(
     source: frames::Focus,
     action: impl FnOnce(&frames::FrameState, &frames::FrameContent) -> Option<child_events::Action>,
 ) -> bool {
-    let Some(host) = with_document(page, |doc| frames::InlineTarget::from_document(doc, source.node())).flatten()
-        else { return false; };
+    offer_child_input(page, source, action).is_some()
+}
+
+fn offer_child_input(
+    page: &Rc<RefCell<PageState>>,
+    source: frames::Focus,
+    action: impl FnOnce(&frames::FrameState, &frames::FrameContent) -> Option<child_events::Action>,
+) -> Option<child_events::Target> {
+    let host = with_document(page, |doc| frames::InlineTarget::from_document(doc, source.node())).flatten()?;
     let page = page.borrow();
-    let Some(live) = &page.live else { return false; };
-    if live.navigation != page.navigation_seq {
-        return false;
-    }
+    let live = page.live.as_ref().filter(|live| live.navigation == page.navigation_seq)?;
     let state = page.child_frames(source).lock().unwrap();
-    let Some(frame) = state.child(source.node()).filter(|frame| frame.scripted) else { return false; };
-    let Some(action) = action(&state, frame) else { return false; };
+    let frame = state.child(source.node()).filter(|frame| frame.scripted)?;
+    let action = action(&state, frame)?;
     let target = child_events::Target { source, host, token: frame.document_token.clone() };
-    live.sender.send(PageCmd::ChildInteraction(target, action, Instant::now())).is_ok()
+    live.sender.send(PageCmd::ChildInteraction(target.clone(), action, Instant::now())).ok()?;
+    Some(target)
 }
 
 fn send_nested_input(
@@ -5513,6 +6175,49 @@ fn show_nested_picker(
 ) {
     use child_events::{Action, NestedPicker};
 
+    if let NestedPicker::Validation { node, revision, document, stamp } = picker {
+        if !stamp.is_current() { return; }
+        let source = target.outer.source;
+        let owner = source.node();
+        let valid = with_document(&tab.page, |doc| {
+            target.outer.host.resolve(doc) == Some(owner)
+                && embedded::EmbeddedKind::of(doc, owner).map(|kind| kind.revision(doc, owner)) == target.outer_resource
+                && doc.dialog_allows_interaction(owner) && disclosure_visible(doc, owner)
+        }).unwrap_or(false);
+        if !valid || tab.page.borrow().navigation_seq != navigation { return; }
+        let details = {
+            let page = tab.page.borrow();
+            let mut state = page.child_frames(source).lock().unwrap();
+            let Some(frame) = state.child(owner).filter(|frame| state.child_was_presented(frame)
+                && Arc::ptr_eq(&frame.document_token, &target.outer.token)) else { return };
+            let _ = frame;
+            let Some(frame) = state.child_mut(owner) else { return };
+            if !stamp.is_current() || !frame.install_live_leaf_snapshot(&target.path, revision, document, Some(&stamp)) { return; }
+            let Some((leaf, _)) = frame.live_leaf_at(&target.path, None) else { return };
+            if !(child_events::PickerControl::Validation { node }).is_current(&leaf.document) { return; }
+            let message = leaf.document.validation_message(node);
+            let Some((rect, offsets)) = embedded::plan_focus_reveal(&frame.document, &frame.tree, &frame.nested, &target.path, node) else { return };
+            let _ = frame;
+            let surfaces = frame_scroll::repaint(&mut state, owner, frame_scroll::Motion::Reveal(rect));
+            let Some(frame) = state.child(owner) else { return };
+            let [left, top, width, height] = frame.slot.bounds;
+            let sx = width / f64::from(frame.image.width);
+            let sy = height / f64::from(frame.image.height);
+            let anchor = [left + (rect.0 + rect.2 / 2.0 - frame.offset[0]) * sx,
+                top + (rect.1 + rect.3 - frame.offset[1]) * sy];
+            (message, anchor, offsets, surfaces)
+        };
+        if !stamp.is_current() { return; }
+        set_frame_focus(&tab.page, &tab.webview, Some(source));
+        clear_nested_focus(&tab.page);
+        tab.page.borrow_mut().nested_focus = Some(child_events::NestedFocus { target: target.clone(), node, sequential: true });
+        send_nested_input(&tab.page, target, child_events::Action::FocusReveal { node, offsets: details.2 }, None);
+        show_frame_repaint(&tab.webview, details.3);
+        status.set_label(&details.0);
+        form_widgets::show_validation(&tab.webview, details.1[0], details.1[1], &details.0);
+        tab.webview.queue_draw();
+        return;
+    }
     if let NestedPicker::Datalist { node, suggestions, initial, require_focus } = picker {
         show_nested_datalist(tab, navigation, target, node, suggestions, initial, require_focus);
         return;
@@ -5566,7 +6271,7 @@ fn show_nested_picker(
                 dispatch(Ok(Action::Temporal { node, kind, value }))
             });
         }
-        NestedPicker::Datalist { .. } => unreachable!("datalist uses its own popup callbacks"),
+        NestedPicker::Datalist { .. } | NestedPicker::Validation { .. } => unreachable!("handled above"),
     }
 }
 
@@ -5667,7 +6372,7 @@ fn offer_nested_key(page: &Rc<RefCell<PageState>>, key: gtk4::gdk::Key, shift: b
     send_nested_input(page, input.0, input.1, None)
 }
 
-fn offer_nested_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f64, y: f64, pointer: u64) -> bool {
+fn offer_nested_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f64, y: f64, pointer: u64, input: PointerClick) -> bool {
     let Some((host, outer_resource)) = with_document(page, |doc| {
         let node = source.node();
         let host = frames::InlineTarget::from_document(doc, node)?;
@@ -5690,6 +6395,8 @@ fn offer_nested_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f
         let Some(hit) = frame.live_hit_at(x, y) else { return false; };
         let leaf = hit.document;
         let doc = &leaf.document;
+        let [sx, sy] = leaf.viewport_offset();
+        let input = input.at([hit.point[0] - sx, hit.point[1] - sy]);
         let control = hit_control(doc, hit.node).filter(|&node| !is_disabled(doc, node));
         let control_geometry = control.and_then(|node| control_box(&leaf.tree.root, node));
         let coordinates = control_geometry.map_or((0, 0), |geometry| image_submit_coordinates(geometry, hit.point));
@@ -5716,12 +6423,15 @@ fn offer_nested_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f
             let rect = image_rect(image_box);
             let point = (hit.point[0], hit.point[1]);
             image_map::server_suffix(doc, hit.node, point, rect).map(|_| child_events::Action::ServerMapClick {
-                image: hit.node, focus, point, rect,
+                image: hit.node, focus, point, rect, input,
             })
         });
         let is_map = map.is_some() || server_map.is_some();
-        let action = map.or(server_map).unwrap_or(child_events::Action::Click {
-            hit: hit.node, focus, coordinates, range, nested_fragment: None, caret,
+        let action = map.or(server_map).unwrap_or_else(|| {
+            let nested_fragment = embedded::EmbeddedDocument::static_fragment_at(
+                doc, &leaf.tree, &leaf.nested, hit.node, hit.point,
+            );
+            child_events::Action::Click { hit: hit.node, focus, coordinates, range, nested_fragment, caret, input }
         });
         (child_events::NestedTarget {
             outer: child_events::Target { source, host, token: frame.document_token.clone() },
@@ -5733,17 +6443,18 @@ fn offer_nested_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f
         clear_nested_focus(page);
     }
     let capture = range_node.map(|node| ChildRangeCapture::Nested { target: target.clone(), node });
-    let offered = send_nested_input(page, target, action, Some(pointer));
-    if offered && capture.is_some() {
+    let offered = send_nested_input(page, target.clone(), action, Some(pointer));
+    if offered {
         if let Some(state) = page.borrow_mut().range_pointer.as_mut().filter(|state| state.id == pointer && state.pressed) {
+            state.active_child = Some(ActiveChildPointer::Nested(target));
             state.child = capture;
         }
     }
     offered
 }
 
-fn offer_child_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f64, y: f64, pointer: u64) -> bool {
-    if offer_nested_click(page, source, x, y, pointer) {
+fn offer_child_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f64, y: f64, pointer: u64, input: PointerClick) -> bool {
+    if offer_nested_click(page, source, x, y, pointer, input) {
         return true;
     }
     clear_nested_focus(page);
@@ -5754,17 +6465,19 @@ fn offer_child_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f6
     };
     if !scripted { return false; }
     let mut child_pointer = None;
-    let offered = offer_child_interaction(page, source, |state, frame| {
+    let offered = offer_child_input(page, source, |state, frame| {
         if !state.child_was_presented(frame) {
             return None;
         }
         let hit = frame.hit_at(x, y)?;
+        let [client_x, client_y] = frame.child_position(x, y)?;
+        let input = input.at([client_x - frame.offset[0], client_y - frame.offset[1]]);
         if let Some((image, area, point, rect)) = frame.map_at(x, y) {
             return Some(child_events::Action::MapClick { image, area, point, rect });
         }
         if let Some((image, point, rect)) = frame.server_map_at(x, y) {
             return Some(child_events::Action::ServerMapClick {
-                image, focus: frame.link_node(image), point, rect,
+                image, focus: frame.link_node(image), point, rect, input,
             });
         }
         let control = frame.control_at(x, y);
@@ -5783,10 +6496,11 @@ fn offer_child_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f6
         let nested_fragment = state.nested_fragment_at(source.node(), x, y)
             .map(|(fragment, _)| fragment);
         let caret = control.and_then(|(node, _)| frame.caret_at(node, [x, y]).map(|offset| (node, offset)));
-        Some(child_events::Action::Click { hit, focus, coordinates, range, nested_fragment, caret })
+        Some(child_events::Action::Click { hit, focus, coordinates, range, nested_fragment, caret, input })
     });
-    if offered {
+    if let Some(target) = offered {
         if let Some(current) = page.borrow_mut().range_pointer.as_mut().filter(|current| current.id == pointer) {
+            current.active_child = Some(ActiveChildPointer::Direct(target));
             current.child = child_pointer.map(ChildRangeCapture::Direct);
         }
     }
@@ -5893,8 +6607,10 @@ fn finish_child_interaction(
     }).unwrap_or(false) {
         return;
     }
+    let validation_stale = matches!(&output.action, Some(ControlAction::Validation { .. }))
+        && output.validation_snapshot.as_ref().is_none_or(|(_, _, stamp)| !stamp.is_current());
     let edited_history = !output.edits.is_empty();
-    apply_scripted_child_edits(&tab.page, &target, output.edits);
+    apply_scripted_child_history(&tab.page, &target, output.edits, output.scroll_updates);
     let link = {
         let page = tab.page.borrow();
         let mut state = page.child_frames(source).lock().unwrap();
@@ -5905,7 +6621,7 @@ fn finish_child_interaction(
         if result.revision < frame.revision && matches!(&result.effect, Effect::NestedFragment(_)) {
             return;
         }
-        if result.revision >= frame.revision {
+        if !validation_stale && result.revision >= frame.revision {
             let mut document = result.document;
             if !edited_history && frame.document.url.as_deref().zip(document.url.as_deref())
                 .is_some_and(|(current, worker)| fragment::same_document(current, worker))
@@ -5933,7 +6649,7 @@ fn finish_child_interaction(
         }
     };
     if let Some(request) = output.request {
-        match navigate_scripted_child(&tab.page, &target, request) {
+        match navigate_scripted_child(&tab.page, &target, request, output.refresh_referrer) {
             ChildGet::Fragment => {
                 if result.dirty { rerender_page(&tab.page); }
                 return;
@@ -5942,7 +6658,7 @@ fn finish_child_interaction(
             ChildGet::Rejected => {}
         }
     }
-    let effect = output.action.map_or(result.effect, Effect::Control);
+    let effect = if validation_stale { Effect::None } else { output.action.map_or(result.effect, Effect::Control) };
     let navigating = match effect {
         Effect::Control(action) => perform_child_control_action(action, &tab.page, &tab.webview, source, entry, status),
         Effect::Link(_) | Effect::ServerMap { .. } => link.is_some_and(|link| follow_child_link(&tab.page, source, link, entry, status)),
@@ -6014,8 +6730,8 @@ fn child_key_default(doc: &mut Document, forms: &mut FormState, node: NodeId, ke
             ControlAction::Refresh
         }
         Key::Return | Key::KP_Enter if text => implicit_form_action(doc, forms, node),
-        Key::Return | Key::KP_Enter => activate_control(doc, forms, node, (0, 0)),
-        Key::space if !text => activate_control(doc, forms, node, (0, 0)),
+        Key::Return | Key::KP_Enter => activate_control(doc, forms, node, (0, 0), None),
+        Key::space if !text => activate_control(doc, forms, node, (0, 0), None),
         Key::BackSpace if text => {
             forms.edit(doc, &path, |value| { value.pop(); });
             ControlAction::Refresh
@@ -6046,7 +6762,7 @@ fn child_control_at(page: &Rc<RefCell<PageState>>, focus: frames::Focus, x: f64,
         frame.forms.apply_to_snapshot(&mut doc, false);
         start_range_drag(&mut doc, &mut frame.forms, node, position, position, radius)
     });
-    let action = activate_control(&mut doc, &mut frame.forms, node, coordinates);
+    let action = activate_control(&mut doc, &mut frame.forms, node, coordinates, None);
     frame.forms.focus = None;
     let child = drag.map(|drag| ChildRangePointer {
         source: focus, node, token: frame.document_token.clone(), local: Some(drag),
@@ -6163,6 +6879,27 @@ fn perform_child_control_action(
     match action {
         ControlAction::Blocked(reason) => status.set_label(reason),
         ControlAction::Refresh => repaint_child_controls(page, widget, source),
+        ControlAction::Validation { node } => {
+            let details = {
+                let page = page.borrow();
+                let mut state = page.child_frames(source).lock().unwrap();
+                let Some(frame) = state.child(source.node()).filter(|frame| state.child_was_presented(frame)) else { return false };
+                if !frame.document.is_connected(node) || !frame.document.control_validation_fails(node) { return false; }
+                let message = frame.document.validation_message(node);
+                let rect = frame.targets.iter().find(|target| target.node == node).and_then(|target| target.rects.first()).copied();
+                state.select_element(source.node(), node);
+                let surfaces = rect.and_then(|rect| frame_scroll::repaint(&mut state, source.node(), frame_scroll::Motion::Reveal(rect)));
+                let anchor = state.child(source.node()).and_then(|frame| frame.control_anchor(node));
+                (message, anchor, surfaces)
+            };
+            set_frame_focus(page, widget, Some(source));
+            status.set_label(&details.0);
+            show_frame_repaint(widget, details.2);
+            if let Some([left, top, width, height]) = details.1 {
+                form_widgets::show_validation(widget, left + width / 2.0, top + height, &details.0);
+            }
+            widget.queue_draw();
+        }
         ControlAction::Upload { node, multiple, accept, .. } => {
             choose_child_files(page, widget, source, node, multiple, accept.as_deref(), status);
         }
@@ -6232,7 +6969,7 @@ fn perform_child_control_action(
                     };
                     let renders = matches!(request, Submission::Get { .. });
                     let initiator = child_navigation_initiator(page, source);
-                    navigate_child_request(page, target, request, status, initiator);
+                    navigate_child_request(page, target, request, status, initiator, None);
                     return renders;
                 }
                 frames::Target::Top => {
@@ -6415,21 +7152,132 @@ fn show_child_color_picker(
     });
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum LinkPress {
+    Anchor(NodeId),
+    MapArea(NodeId),
+}
+
+fn clear_active_pointer(page: &Rc<RefCell<PageState>>) -> Option<LinkPress> {
+    let (press, changed, child) = {
+        let mut state = page.borrow_mut();
+        let (active, child) = state.range_pointer.as_mut().map_or((None, None), |pointer| {
+            (pointer.active_element.take(), pointer.active_child.take())
+        });
+        (state.link_press.take(), active.is_some() && !state.loading_document, child)
+    };
+    match child {
+        Some(ActiveChildPointer::Direct(target)) => {
+            let page = page.borrow();
+            if let Some(live) = page.live.as_ref().filter(|live| live.navigation == page.navigation_seq) {
+                let _ = live.sender.send(PageCmd::ChildInteraction(
+                    target, child_events::Action::PointerRelease, Instant::now(),
+                ));
+            }
+        }
+        Some(ActiveChildPointer::Nested(target)) => {
+            send_nested_input(page, target, child_events::Action::PointerRelease, None);
+        }
+        None => {}
+    }
+    if changed {
+        rerender_page(page);
+    }
+    press
+}
+
+fn activate_pointer_element(page: &Rc<RefCell<PageState>>, node: NodeId, link: Option<LinkPress>) {
+    {
+        let mut state = page.borrow_mut();
+        if state.loading_document {
+            return;
+        }
+        if let Some(pointer) = state.range_pointer.as_mut() {
+            pointer.active_element = Some(node);
+        }
+        state.link_press = link;
+    }
+    rerender_page(page);
+}
+
+fn pressed_anchor(doc: &Document, hit: NodeId) -> Option<NodeId> {
+    if !doc.dialog_allows_interaction(hit) || hit_control(doc, hit).is_some() {
+        return None;
+    }
+    let link = ancestor_element(doc, hit, "a")?;
+    doc.has_attribute(link, "href").then_some(link)
+}
+
+fn map_click_at(page: &Rc<RefCell<PageState>>, hit: NodeId, point: (f64, f64)) -> Option<page_runtime::MapClick> {
+    with_document(page, |doc| {
+        if !image_map::has_map(doc, hit) || !doc.dialog_allows_interaction(hit) {
+            return None;
+        }
+        let rect = with_image_box(page, doc, hit, image_rect)?;
+        let area = image_map::area_at(doc, hit, point, rect)?;
+        Some(page_runtime::MapClick { image: hit, area, point, rect })
+    }).flatten()
+}
+
+fn release_link(page: &Rc<RefCell<PageState>>, widget: &WebView, x: f64, y: f64, url_entry: &Entry, status: &Label) {
+    let Some(press) = clear_active_pointer(page) else { return };
+    let Some(hit) = page_hit(page, x, y) else { return };
+    match press {
+        LinkPress::Anchor(link) => {
+            if with_document(page, |doc| pressed_anchor(doc, hit)).flatten() != Some(link) {
+                return;
+            }
+            let (pointer, input) = {
+                let page = page.borrow();
+                (page.pointer_sequence, page.range_pointer.as_ref().map_or_else(PointerClick::default, |p| p.input))
+            };
+            let input = viewport_click(page, x, y, input);
+            if !offer_to_page(page, Activation::Click { hit, x, y, pointer, input }) {
+                click_default(page, widget, hit, (x, y), pointer, None, None, url_entry, status);
+            }
+        }
+        LinkPress::MapArea(area) => {
+            if let Some(click) = map_click_at(page, hit, (x, y)).filter(|click| click.area == area) {
+                if !offer_to_page(page, Activation::MapClick(click)) {
+                    click_map_default(page, widget, click, url_entry, status);
+                }
+            }
+        }
+    }
+}
+
+fn page_hit(page: &Rc<RefCell<PageState>>, x: f64, y: f64) -> Option<NodeId> {
+    let state = page.borrow();
+    let tree = state.tree.lock().unwrap();
+    tree.as_ref().and_then(|tree| donnatella_layout::hit_test_visible_overflow(&tree.root, x, y))
+}
+
+fn viewport_click(page: &Rc<RefCell<PageState>>, x: f64, y: f64, input: PointerClick) -> PointerClick {
+    let [sx, sy] = page.borrow().viewport.upgrade().map_or([0.0; 2], |viewport| {
+        [viewport.hadjustment().value(), viewport.vadjustment().value()]
+    });
+    input.at([x - sx, y - sy])
+}
+
 fn handle_click(
     page: &Rc<RefCell<PageState>>,
     widget: &WebView,
     x: f64,
     y: f64,
+    input: PointerClick,
     url_entry: &Entry,
     status: &Label,
 ) {
     #[cfg(feature = "media")]
     widget.clear_media_control();
+    clear_active_pointer(page);
     let pointer = {
         let mut state = page.borrow_mut();
         state.pointer_sequence += 1;
         let id = state.pointer_sequence;
-        state.range_pointer = Some(RangePointer { id, point: [x, y], pressed: true, drag: None, child: None });
+        state.range_pointer = Some(RangePointer {
+            id, input, point: [x, y], pressed: true, drag: None, child: None, active_element: None, active_child: None,
+        });
         id
     };
     title_tooltip::dismiss_keyboard(page);
@@ -6459,7 +7307,7 @@ fn handle_click(
     if let Some((focus, action)) = frame_action {
         set_frame_focus(page, widget, focus);
         if let Some(source) = focus {
-            if offer_child_click(page, source, x, y, pointer) {
+            if offer_child_click(page, source, x, y, pointer, input) {
                 return;
             }
             if let Some(control) = child_control_at(page, source, x, y, pointer) {
@@ -6472,19 +7320,14 @@ fn handle_click(
         }
         return;
     }
-    let hit = {
-        let state = page.borrow();
-        let guard = state.tree.lock().unwrap();
-        guard.as_ref().and_then(|tree| donnatella_layout::hit_test_visible_overflow(&tree.root, x, y))
-    };
-    let Some(hit) = hit else {
+    let Some(hit) = page_hit(page, x, y) else {
         set_frame_focus(page, widget, None);
         return;
     };
     if let Some(action) = inline_child_link(page, hit, x, y, true) {
         let source = frames::Focus::Inline(hit);
         let blurred_form = set_frame_focus(page, widget, Some(source));
-        let navigating = if offer_child_click(page, source, x, y, pointer) {
+        let navigating = if offer_child_click(page, source, x, y, pointer, input) {
             false
         } else if let Some(control) = child_control_at(page, source, x, y, pointer) {
             perform_child_control_action(control, page, widget, source, url_entry, status)
@@ -6503,24 +7346,30 @@ fn handle_click(
     if with_document(page, |doc| doc.dialog_allows_interaction(hit)).unwrap_or(false) {
         set_frame_focus(page, widget, None);
     }
-    let map_click = with_document(page, |doc| {
-        if !image_map::has_map(doc, hit) || !doc.dialog_allows_interaction(hit) {
-            return None;
-        }
-        let rect = with_image_box(page, doc, hit, image_rect)?;
-        let point = (x, y);
-        let area = image_map::area_at(doc, hit, point, rect)?;
-        Some(page_runtime::MapClick { image: hit, area, point, rect })
-    }).flatten();
-    if let Some(click) = map_click {
-        if !offer_to_page(page, Activation::MapClick(click)) {
-            click_map_default(page, widget, click, url_entry, status);
+    if let Some(click) = map_click_at(page, hit, (x, y)) {
+        let link = with_document(page, |doc| image_map::area_href(doc, click.image, click.area).is_some())
+            .unwrap_or(false);
+        if link && !page.borrow().loading_document {
+            activate_pointer_element(page, click.area, Some(LinkPress::MapArea(click.area)));
+        } else {
+            activate_pointer_element(page, click.area, None);
+            if !offer_to_page(page, Activation::MapClick(click)) {
+                click_map_default(page, widget, click, url_entry, status);
+            }
         }
         return;
     }
     let interactive = with_document(page, |doc| doc.dialog_allows_interaction(hit)).unwrap_or(false);
-    if !interactive || !offer_to_page(page, Activation::Click { hit, x, y, pointer }) {
-        click_default(page, widget, hit, (x, y), pointer, url_entry, status);
+    if interactive && !page.borrow().loading_document {
+        let link = with_document(page, |doc| pressed_anchor(doc, hit)).flatten();
+        activate_pointer_element(page, hit, link.map(LinkPress::Anchor));
+        if link.is_some() {
+            return;
+        }
+    }
+    let input = viewport_click(page, x, y, input);
+    if !interactive || !offer_to_page(page, Activation::Click { hit, x, y, pointer, input }) {
+        click_default(page, widget, hit, (x, y), pointer, None, None, url_entry, status);
     }
 }
 
@@ -6554,6 +7403,8 @@ fn click_default(
     hit: NodeId,
     (x, y): (f64, f64),
     pointer: u64,
+    label_control: Option<NodeId>,
+    checkable_default: Option<NodeId>,
     url_entry: &Entry,
     status: &Label,
 ) {
@@ -6604,13 +7455,16 @@ fn click_default(
         return;
     }
     let action = with_document(page, |doc| {
-        if !doc.dialog_allows_interaction(hit) {
+        if !doc.dialog_allows_interaction(label_control.unwrap_or(hit)) {
             return ControlAction::None;
         }
-        if let Some(control) = hit_control(doc, hit) {
-            let image_coordinates = with_control_box(page, control, |control| {
-                image_submit_coordinates(control, [x, y])
-            }).unwrap_or_default();
+        if let Some(control) = page_runtime::click_control(doc, hit, label_control) {
+            let image_coordinates = if label_control.is_some() {
+                (0, 0)
+            } else {
+                with_control_box(page, control, |control| image_submit_coordinates(control, [x, y]))
+                    .unwrap_or_default()
+            };
             if hit == control {
                 begin_range_pointer(page, doc, control, [x, y], pointer);
             }
@@ -6618,13 +7472,16 @@ fn click_default(
                 with_control_box(page, control, |b| text_caret_at(doc, control, b, [x, y])).flatten()
             }).flatten();
             let mut state = page.borrow_mut();
-            let action = activate_control(doc, &mut state.forms, control, image_coordinates);
+            let action = activate_control(doc, &mut state.forms, control, image_coordinates, checkable_default);
             if let Some(offset) = caret.filter(|_| state.forms.focus_target(doc) == Some(control)) {
                 if let Some(live) = state.live.as_ref().filter(|live| live.navigation == state.navigation_seq) {
                     let _ = live.sender.send(PageCmd::PlaceCaret(state.forms.clone(), control, offset));
                 }
             }
             return action;
+        }
+        if label_control.is_some() {
+            return ControlAction::None;
         }
         let focused = page.borrow_mut().forms.focus.take().is_some();
         if let Some(link) = ancestor_element(doc, hit, "a") {
@@ -6791,4 +7648,86 @@ fn show_source(window: &ApplicationWindow, tabs: &Rc<RefCell<Vec<Tab>>>, noteboo
     vbox.append(&sw);
     win.set_child(Some(&vbox));
     win.present();
+}
+
+#[cfg(test)]
+mod child_reload_tests {
+    use super::*;
+
+    #[test]
+    fn reload_completion_needs_the_latest_ticket_and_current_owner() {
+        let mut parent = donnatella_html::parse("<object data='/old'></object>");
+        let node = parent.get_elements_by_tag_name("object")[0];
+        let host = frames::InlineTarget::from_document(&parent, node).unwrap();
+        let slot = frames::FrameSlot { node, name: None, src: None, bounds: [0., 0., 160., 100.] };
+        let url = "https://example.test/old";
+        let mut frame = embedded::render_embedded_document("<p>old", url, "text/html", 160, 100, &|_| None)
+            .unwrap().into_frame(slot);
+        let previous = child_history::Entry {
+            response: Arc::new(child_history::Response {
+                document: frame.document.clone(),
+                markup: "<p>old".into(),
+                refresh_header: None,
+                image_preloads: Default::default(),
+                inherited_origin: false,
+                blank_initiator: None,
+                network_get: true,
+                initial_blank: false,
+                navigation_image: None,
+            }),
+            url: url.into(),
+            state: None,
+            viewport_offset: None,
+            element_scroll: None,
+            scroll_restoration: Default::default(),
+        };
+        let target = child_events::Target { source: frames::Focus::Inline(node), host: host.clone(),
+            token: frame.document_token.clone() };
+        frame.history_entry = Some(previous.clone());
+        let mut state = frames::FrameState::default();
+        state.content.push(frame);
+        state.history.publish_entry(node, host, &previous);
+        let mut request = || ChildReload {
+            target: target.clone(),
+            resource_revision: Some(parent.object_resource_revision(node)),
+            ticket: state.start_reload(node),
+            position: 0,
+            previous: previous.clone(),
+            response: Some(previous.clone()),
+        };
+        let older = request();
+        let mut latest = request();
+        let state = Mutex::new(state);
+        assert!(!finish_child_reload(&parent, &state, older));
+
+        parent.set_attribute(node, "data", "/other");
+        parent.set_attribute(node, "data", "/old");
+        assert!(!finish_child_reload(&parent, &state, ChildReload { target: latest.target.clone(),
+            ticket: latest.ticket.clone(), previous: latest.previous.clone(), response: latest.response.clone(), ..latest }));
+        assert!(state.lock().unwrap().history.pending_response(node).is_none());
+
+        latest.ticket = state.lock().unwrap().start_reload(node);
+        latest.resource_revision = Some(parent.object_resource_revision(node));
+        assert!(finish_child_reload(&parent, &state, latest));
+        assert!(state.lock().unwrap().history.pending_response(node).is_some());
+    }
+}
+
+#[cfg(test)]
+mod validation_feedback_tests {
+    use super::*;
+
+    #[test]
+    fn native_invalid_submission_targets_the_control_and_honors_formnovalidate() {
+        let mut doc = donnatella_html::parse("<form id=f action='/ok'><input id=i required><button id=b formnovalidate>Go</button></form>");
+        doc.url = Some("https://example.test/".into());
+        doc.scripting_enabled = false;
+        let form = doc.get_element_by_id("f").unwrap();
+        let input = doc.get_element_by_id("i").unwrap();
+        let button = doc.get_element_by_id("b").unwrap();
+        let mut state = FormState::default();
+        assert!(matches!(submit_form(&mut doc, &mut state, form, None), ControlAction::Validation { node } if node == input));
+        let submitter = Submitter { node: button, image_coordinates: (0, 0) };
+        assert!(matches!(submit_form(&mut doc, &mut state, form, Some(submitter)), ControlAction::Navigate { .. }));
+    }
 }

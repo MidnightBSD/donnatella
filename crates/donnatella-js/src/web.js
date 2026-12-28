@@ -277,7 +277,7 @@
 
   // ---- event interfaces ----
   if (typeof global.Event === 'function') {
-    for (const name of ['KeyboardEvent', 'InputEvent', 'PointerEvent', 'TouchEvent', 'MessageEvent',
+    for (const name of ['KeyboardEvent', 'InputEvent', 'TouchEvent', 'MessageEvent',
       'ErrorEvent', 'ProgressEvent', 'StorageEvent', 'SubmitEvent']) {
       if (name in global) continue;
       const holder = {
@@ -975,7 +975,6 @@
   getter(document, 'images', () => Array.from(document.querySelectorAll('img')));
   getter(document, 'links', () => Array.from(document.querySelectorAll('a[href], area[href]')));
 
-  getter(global, 'devicePixelRatio', () => 1);
   getter(global, 'outerWidth', () => global.innerWidth);
   getter(global, 'outerHeight', () => global.innerHeight);
   getter(global, 'isSecureContext', () => /^(https|file):$/.test(global.location.protocol));

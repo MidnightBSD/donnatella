@@ -5,11 +5,20 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use boa_engine::gc::{Finalize, GcRefCell, Trace};
 use boa_engine::{JsData, JsObject, JsValue};
 use donnatella_dom::{Document, NodeId};
+
+/// A freshness check for a queued validation snapshot.
+#[derive(Clone)]
+pub struct ValidationStamp(Arc<AtomicU64>, u64);
+
+impl ValidationStamp {
+    pub fn is_current(&self) -> bool { self.0.load(Ordering::Acquire) == self.1 }
+}
 
 /// Fetches an external resource (script src, module imports, etc.) by URL.
 /// Returns the raw bytes, or `None` if unavailable (offline mode). Shared
@@ -23,7 +32,7 @@ pub type FormSubmitHandler = Rc<dyn Fn(
     &Document,
     NodeId,
     Option<crate::form_entries::Submitter>,
-    Vec<crate::form_entries::FormEntry>,
+    crate::form_entries::SubmissionData,
 )>;
 
 /// Capture hyperlink activation from the live document and its browsing context.
@@ -135,6 +144,8 @@ impl NavigationSandbox {
 #[derive(Trace, Finalize, JsData)]
 pub struct DomHost {
     #[unsafe_ignore_trace]
+    validation_epoch: Arc<AtomicU64>,
+    #[unsafe_ignore_trace]
     pub doc: Rc<RefCell<Document>>,
     /// Weak canonical identities for node wrappers and their captured operations.
     #[unsafe_ignore_trace]
@@ -161,6 +172,9 @@ pub struct DomHost {
     pub(crate) focus_sequence: Cell<u64>,
     #[unsafe_ignore_trace]
     pub(crate) focus_before_dialog: RefCell<HashMap<NodeId, Option<NodeId>>>,
+    #[unsafe_ignore_trace]
+    pub(crate) focus_before_popover: RefCell<HashMap<NodeId, NodeId>>,
+    pub(crate) changing_popover: Cell<bool>,
     pub(crate) animation_frames: GcRefCell<Vec<(u64, JsValue)>>,
     #[unsafe_ignore_trace]
     pub(crate) time_origin: Instant,
@@ -172,6 +186,7 @@ pub struct DomHost {
     /// Set with `dirty`, but cleared only when scripts' measurements are redone.
     #[unsafe_ignore_trace]
     pub(crate) layout_stale: Cell<bool>,
+    pub(crate) device_pixel_ratio: Cell<f64>,
     #[unsafe_ignore_trace]
     pub(crate) geometry: RefCell<crate::geometry::Geometry>,
     #[unsafe_ignore_trace]
@@ -186,6 +201,8 @@ pub struct DomHost {
     pub(crate) dynamic_script_tasks: RefCell<Vec<crate::script::PreparedScript>>,
     #[unsafe_ignore_trace]
     pub image_requests: RefCell<HashMap<NodeId, ImageRequest>>,
+    #[unsafe_ignore_trace]
+    pub(crate) completed_image_preloads: RefCell<HashMap<NodeId, String>>,
     #[unsafe_ignore_trace]
     pub(crate) script_images: RefCell<BTreeSet<NodeId>>,
     pub(crate) image_decodes: GcRefCell<Vec<crate::image_loading::DecodeTask>>,
@@ -221,6 +238,7 @@ pub struct DomHost {
     pub(crate) picker_same_origin: Cell<bool>,
     #[unsafe_ignore_trace]
     pub(crate) picker_request: Cell<Option<NodeId>>,
+    pub(crate) validation_feedback: Cell<Option<NodeId>>,
     #[unsafe_ignore_trace]
     pub(crate) reporting_error: std::cell::Cell<bool>,
     /// Set once a script has been fetched over the network. The loader does
@@ -245,6 +263,10 @@ pub struct DomHost {
     pub(crate) child_history_state: GcRefCell<JsValue>,
     #[unsafe_ignore_trace]
     pub(crate) history_edits: RefCell<Vec<crate::HistoryEdit>>,
+    #[unsafe_ignore_trace]
+    pub(crate) history_scroll_restoration: Cell<Option<crate::HistoryScrollRestoration>>,
+    #[unsafe_ignore_trace]
+    pub(crate) history_scroll_updates: RefCell<Vec<(usize, crate::HistoryScrollRestoration)>>,
     /// The JS `document` object, stored during `bindings::install` so element
     /// `ownerDocument` and `defaultView` can reference it.
     pub document_obj: GcRefCell<Option<JsObject>>,
@@ -357,6 +379,9 @@ impl DomHost {
         if source.picker_request.get().is_some_and(|node| nodes.contains_key(&node)) {
             source.picker_request.set(None);
         }
+        if source.validation_feedback.get().is_some_and(|node| nodes.contains_key(&node)) {
+            source.validation_feedback.set(None);
+        }
     }
 
     pub(crate) fn register_detached_document(&self, document: &Rc<DomHost>) {
@@ -398,12 +423,16 @@ impl DomHost {
             focused: Cell::new(None),
             focus_sequence: Cell::new(0),
             focus_before_dialog: RefCell::new(HashMap::new()),
+            focus_before_popover: RefCell::new(HashMap::new()),
+            changing_popover: Cell::new(false),
             animation_frames: GcRefCell::new(Vec::new()),
             time_origin: Instant::now(),
+            validation_epoch: Arc::new(AtomicU64::new(0)),
             dirty: Cell::new(false),
             selectedcontent_job_pending: Cell::new(false),
             slot_change_job_pending: Cell::new(false),
             layout_stale: Cell::new(false),
+            device_pixel_ratio: Cell::new(1.0),
             geometry: RefCell::default(),
             loader,
             ready_state: Cell::default(),
@@ -411,6 +440,7 @@ impl DomHost {
             async_parser_scripts: RefCell::default(),
             dynamic_script_tasks: RefCell::default(),
             image_requests: RefCell::new(HashMap::new()),
+            completed_image_preloads: RefCell::default(),
             script_images: RefCell::new(BTreeSet::new()),
             image_decodes: GcRefCell::new(Vec::new()),
             canvases: GcRefCell::new(HashMap::new()),
@@ -434,6 +464,7 @@ impl DomHost {
             picker_request: Cell::new(None),
             reporting_error: Default::default(),
             mute_errors: Default::default(),
+            validation_feedback: Cell::new(None),
             firing_submission_events: RefCell::new(HashSet::new()),
             element_handlers: GcRefCell::new(Vec::new()),
             declarative_refresh: RefCell::new(None),
@@ -443,6 +474,8 @@ impl DomHost {
             opaque_child_history: Cell::new(false),
             child_history_state: GcRefCell::new(JsValue::null()),
             history_edits: RefCell::new(Vec::new()),
+            history_scroll_restoration: Cell::new(None),
+            history_scroll_updates: RefCell::new(Vec::new()),
             document_obj: GcRefCell::new(None),
             current_script: RefCell::default(),
             requester: RefCell::new(None),
@@ -472,7 +505,12 @@ impl DomHost {
         std::mem::take(&mut *self.console_log.lock().unwrap())
     }
 
+    pub fn validation_stamp(&self) -> ValidationStamp {
+        ValidationStamp(self.validation_epoch.clone(), self.validation_epoch.load(Ordering::Acquire))
+    }
+
     pub fn mark_dirty(&self) {
+        self.validation_epoch.fetch_add(1, Ordering::AcqRel);
         self.dirty.set(true);
         self.layout_stale.set(true);
     }
@@ -595,10 +633,12 @@ impl DomHost {
         self.timers.borrow_mut().clear();
         self.animation_frames.borrow_mut().clear();
         self.dynamic_script_tasks.borrow_mut().clear();
+        self.completed_image_preloads.borrow_mut().clear();
         self.form_submitter.borrow_mut().take();
         self.link_activation.borrow_mut().take();
         self.declarative_refresh.borrow_mut().take();
         self.picker_request.set(None);
+        self.validation_feedback.set(None);
         self.navigated_to.borrow_mut().take();
         self.history_edits.borrow_mut().clear();
         self.child_documents.borrow_mut().clear();

@@ -112,7 +112,7 @@ pub(crate) fn autoload(doc: &Document) -> Vec<(Request, Autoload)> {
 
 fn resolve_request(doc: &Document, node: NodeId) -> Option<Request> {
     if !doc.is_live_node(node) || !doc.is_in_subtree(node, donnatella_dom::DOCUMENT_NODE)
-        || doc.in_dormant_object_declaration(node)
+        || doc.in_dormant_object_declaration(node) || doc.legacy_object_has_classid(node)
     {
         return None;
     }
@@ -708,6 +708,26 @@ mod tests {
         let base = doc.get_elements_by_tag_name("base")[0];
         doc.set_attribute(base, "href", "file:///tmp/");
         assert!(request(&doc, replacement).is_none());
+    }
+
+    #[test]
+    fn object_media_honors_legacy_classid_fallback_and_ignores_it_in_html5() {
+        let markup = r#"<body><object id="video" type="video/webm" data="/movie.webm"></object></body>"#;
+        let xhtml = format!(r#"<html xmlns="http://www.w3.org/1999/xhtml">{markup}</html>"#);
+        for (mut doc, legacy) in [
+            (donnatella_html::parse_with_mode(markup, donnatella_html::ParserMode::Html4), true),
+            (donnatella_xml::parse(&xhtml).unwrap(), true),
+            (donnatella_html::parse(markup), false),
+        ] {
+            doc.set_url(Some("https://example.test/parent".into()));
+            let node = doc.get_element_by_id("video").unwrap();
+            let native = resolve_request(&doc, node).unwrap();
+            let revision = doc.object_resource_revision(node);
+            doc.set_attribute(node, "classid", "/unsupported");
+            assert_eq!(native.current(&doc).is_none(), legacy);
+            assert_eq!(resolve_request(&doc, node).is_none(), legacy);
+            assert_eq!(doc.object_resource_revision(node) != revision, legacy);
+        }
     }
 
     #[test]

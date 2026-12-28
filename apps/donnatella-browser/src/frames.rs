@@ -542,12 +542,13 @@ pub(crate) struct FrameContent {
     pub(crate) nested_fragments: BTreeMap<Vec<NodeId>, NestedFragment>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NestedFragment {
     pub(crate) path: Vec<NodeId>,
     pub(crate) url: String,
     pub(crate) sources: Vec<crate::embedded::NestedSource>,
-    pub(crate) declaration_route: Option<Vec<u64>>,
+    pub(crate) preview_ids: Vec<u64>,
+    pub(crate) activates_declaration: bool,
 }
 
 /// Visible fragments of a sequentially focusable child element.
@@ -583,10 +584,16 @@ fn control_boxes(doc: &Document, root: &donnatella_layout::BoxNode, bounds: &mut
     if root.table_cell_fully_collapsed {
         return;
     }
-    if root.kind == donnatella_layout::BoxKind::Replaced && root.width > 0.0 && root.height > 0.0
+    if root.width > 0.0 && root.height > 0.0
         && root.props.visibility == donnatella_layout::Visibility::Visible
     {
-        if let Some(node) = root.element.filter(|&node| form_control_enabled(doc, node)) {
+        use donnatella_layout::BoxKind;
+        if let Some(node) = root.element.filter(|&node| {
+            let control_box = root.kind == BoxKind::Replaced
+                || matches!(root.kind, BoxKind::Block | BoxKind::InlineBlock)
+                    && doc.is_input_type(node, "file");
+            control_box && form_control_enabled(doc, node)
+        }) {
             bounds.insert(node, vec![(root.x, root.y, root.width, root.height)]);
         }
     }
@@ -634,7 +641,7 @@ struct ChildElementFocus {
 }
 
 /// Source attributes that identify a child across paints of its parent.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum InlineSource {
     FrameUrl(Option<String>, u64),
     IframeUrl(Option<String>, u64),
@@ -658,7 +665,7 @@ impl InlineSource {
             ))
         } else if doc.is_html_element(node, "frame") {
             Some(Self::FrameUrl(attr("src"), doc.frame_connection_epoch(node)))
-        } else if doc.is_html_element(node, "object") {
+        } else if doc.is_html_element(node, "object") && !doc.legacy_object_has_classid(node) {
             Some(Self::Object {
                 data: attr("data"),
                 media_type: attr("type"),
@@ -691,6 +698,7 @@ impl InlineSource {
             Self::Embed(revision) => doc.is_html_element(node, "embed")
                 && *revision == doc.embed_resource_revision(node),
             Self::Object { data, media_type, codebase } => doc.is_html_element(node, "object")
+                && !doc.legacy_object_has_classid(node)
                 && data.as_deref() == attr("data") && media_type.as_deref() == attr("type")
                 && codebase.as_deref() == doc.legacy_object_codebase(node),
         }
@@ -710,7 +718,7 @@ pub(crate) struct InlineTarget {
 
 impl InlineTarget {
     pub(crate) fn from_document(doc: &Document, node: NodeId) -> Option<Self> {
-        if doc.in_dormant_object_declaration(node) { return None; }
+        if doc.in_dormant_object_declaration(node) || doc.legacy_object_has_classid(node) { return None; }
         let kind = ["frame", "iframe", "object", "embed"].into_iter().find(|name| doc.is_html_element(node, name))?;
         let attributes = ["name", "id", "src", "srcdoc", "data", "type", "sandbox"]
             .map(|attr| doc.get_attribute(node, attr).map(str::to_owned));
@@ -781,6 +789,10 @@ impl InlinePosts {
         true
     }
 
+    fn cancel_pending(&mut self, node: NodeId) {
+        self.pending.remove(&node);
+    }
+
     fn clear_frame(&mut self, node: NodeId) {
         self.pending.remove(&node);
         if let Some(target) = self.targets.get(&node) {
@@ -810,6 +822,7 @@ pub(crate) struct FrameState {
     pub child_epochs: HashMap<NodeId, u64>,
     focused_element: Option<ChildElementFocus>,
     pending_fragments: HashMap<NodeId, PendingFragment>,
+    pending_reloads: HashMap<NodeId, Arc<()>>,
     pub history: crate::child_history::Histories,
     rendered_history: HashMap<NodeId, (Arc<()>, crate::child_history::Commit)>,
 }
@@ -930,7 +943,10 @@ impl FrameState {
         {
             return false;
         }
-        self.pending_fragments.insert(node, PendingFragment { token: frame.document_token.clone(), url: url.to_owned(), update });
+        let token = frame.document_token.clone();
+        self.inline_posts.cancel_pending(node);
+        self.pending_reloads.remove(&node);
+        self.pending_fragments.insert(node, PendingFragment { token, url: url.to_owned(), update });
         true
     }
 
@@ -968,8 +984,8 @@ impl FrameState {
         std::mem::take(&mut self.rendered_history)
     }
 
-    pub(crate) fn apply_history_edits(&mut self, node: NodeId, edits: Vec<donnatella_js::HistoryEdit>) {
-        let Some(url) = edits.last().map(|edit| edit.url.clone()) else { return };
+    pub(crate) fn apply_history_edits(&mut self, node: NodeId, edits: Vec<crate::child_history::ScriptEdit>) {
+        let Some(url) = edits.last().map(|(edit, _)| edit.url.clone()) else { return };
         for edit in edits { self.history.edit(node, edit); }
         let Some(frame) = self.child_mut(node) else { return };
         frame.document.url = Some(url.clone());
@@ -1005,6 +1021,29 @@ impl FrameState {
         self.child_epochs[&node]
     }
 
+    fn retained_srcdoc(&self, node: NodeId, token: &Arc<()>) -> Option<crate::child_history::Entry> {
+        if !self.has_child_document(node, token) { return None; }
+        let (_, entry, _) = self.history.traversal(node, 0)?;
+        entry.is_srcdoc().then_some(entry)
+    }
+
+    /// A declarative refresh replaces the current entry with the inline response.
+    pub(crate) fn replace_srcdoc(&mut self, node: NodeId, token: &Arc<()>, url: &str) -> bool {
+        let Some(entry) = self.retained_srcdoc(node, token).filter(|entry| entry.url == url) else { return false };
+        self.inline_posts.clear_frame(node);
+        self.history.begin_document(node, crate::child_history::Update::Replace, Some(entry), None);
+        self.reset_scroll(node);
+        self.urls.remove(&node);
+        true
+    }
+
+    /// Scripted reload recreates the document from its inline response and keeps its history state.
+    pub(crate) fn reload_srcdoc(&mut self, node: NodeId, token: &Arc<()>) -> bool {
+        let Some(entry) = self.retained_srcdoc(node, token) else { return false };
+        self.commit_reload(node, entry);
+        true
+    }
+
     pub(crate) fn restore_history(&mut self, node: NodeId, entry: crate::child_history::Entry, position: usize) {
         self.inline_posts.clear_frame(node);
         self.history.begin_document(node, crate::child_history::Update::Traverse(position), Some(entry), None);
@@ -1012,10 +1051,56 @@ impl FrameState {
         self.urls.remove(&node);
     }
 
+    pub(crate) fn start_reload(&mut self, node: NodeId) -> Arc<()> {
+        self.inline_posts.cancel_pending(node);
+        self.pending_fragments.remove(&node);
+        let ticket = Arc::new(());
+        self.pending_reloads.insert(node, ticket.clone());
+        ticket
+    }
+
+    pub(crate) fn finish_reload(&mut self, node: NodeId, ticket: &Arc<()>) -> bool {
+        if self.pending_reloads.get(&node).is_none_or(|pending| !Arc::ptr_eq(pending, ticket)) {
+            return false;
+        }
+        self.pending_reloads.remove(&node);
+        true
+    }
+
+    pub(crate) fn commit_reload(&mut self, node: NodeId, mut entry: crate::child_history::Entry) {
+        if let Some(frame) = self.presented_child(node) {
+            entry.viewport_offset = Some(frame.offset);
+            entry.element_scroll = Some(frame.history_regions());
+        }
+        self.inline_posts.clear_frame(node);
+        self.history.begin_document(node, crate::child_history::Update::Reload, Some(entry), None);
+        self.reset_scroll(node);
+        self.urls.remove(&node);
+    }
+
+    pub(crate) fn start_post(&mut self, node: NodeId) -> Option<(u64, bool)> {
+        let receipt = self.inline_posts.start(node)?;
+        self.pending_reloads.remove(&node);
+        Some(receipt)
+    }
+
+    fn presented_child(&self, node: NodeId) -> Option<&FrameContent> {
+        self.child(node).filter(|frame| self.child_was_presented(frame))
+    }
+
+    pub(crate) fn save_presented_scroll(&mut self, node: NodeId) {
+        if let Some((offset, regions)) = self.presented_child(node).map(|frame| (frame.offset, frame.history_regions())) {
+            self.history.save_viewport_offset(node, Some(offset));
+            self.history.save_element_scroll(node, regions);
+        }
+    }
+
     pub(crate) fn reset_scroll(&mut self, node: NodeId) {
+        self.save_presented_scroll(node);
         *self.child_epochs.entry(node).or_default() += 1;
         self.reset_on_render.insert(node);
         self.pending_fragments.remove(&node);
+        self.pending_reloads.remove(&node);
         if self.focused_element.as_ref().is_some_and(|focus| focus.frame == node) {
             self.clear_element_focus();
         }
@@ -1177,9 +1262,7 @@ impl FrameState {
     pub(crate) fn nested_fragment_at(&self, hit: NodeId, x: f64, y: f64) -> Option<(NestedFragment, Arc<()>)> {
         if self.presented != self.generation { return None; }
         let frame = self.child(hit)?;
-        let (path, url, sources) = frame.nested_fragment_at(x, y)?;
-        let declaration_route = crate::embedded::EmbeddedDocument::nested_declaration_route(&frame.nested, &path, &url);
-        Some((NestedFragment { path, url, sources, declaration_route }, frame.document_token.clone()))
+        Some((frame.nested_fragment_at(x, y)?, frame.document_token.clone()))
     }
 
     pub(crate) fn prepare_static_declaration(
@@ -1189,10 +1272,10 @@ impl FrameState {
             return false;
         }
         self.child_mut(node).is_some_and(|frame| {
-            let route = crate::embedded::EmbeddedDocument::nested_declaration_route(
-                &frame.nested, &fragment.path, &fragment.url,
+            let current = crate::embedded::EmbeddedDocument::capture_nested_fragment(
+                &frame.document, &frame.nested, fragment.path.clone(), fragment.url.clone(),
             );
-            if route.is_none() || route != fragment.declaration_route {
+            if current.as_ref() != Some(fragment) || !fragment.activates_declaration {
                 return false;
             }
             // The worker supplies the new fragment on the next render.
@@ -1235,9 +1318,24 @@ pub(crate) struct FormPaint {
     pub(crate) blink_image: Option<donnatella_render::Image>,
     offset: [f64; 2],
     extent: [f64; 2],
+    element_scroll: HashMap<NodeId, [f64; 2]>,
 }
 
 impl FrameContent {
+    /// Install feedback state only if no later script change has been published.
+    pub(crate) fn install_validation_snapshot(
+        &mut self, revision: u64, mut document: Document, stamp: &donnatella_js::ValidationStamp,
+    ) -> bool {
+        if !stamp.is_current() || revision < self.revision { return false; }
+        if self.document.url.as_deref().zip(document.url.as_deref())
+            .is_some_and(|(current, worker)| crate::fragment::same_document(current, worker)) {
+            document.set_url(self.document.url.clone());
+        }
+        self.base_url = crate::embedded::document_base_url(&document);
+        self.document = document;
+        self.revision = revision;
+        true
+    }
     pub(crate) fn tab_targets(&self) -> Vec<FrameTabTarget> {
         let mut ordered = Vec::new();
         let mut nested = crate::embedded::live_nested_focus_targets(&self.document, &self.tree, &self.nested);
@@ -1266,7 +1364,7 @@ impl FrameContent {
         x >= left && x < left + width && y >= top && y < top + height
     }
 
-    fn child_position(&self, x: f64, y: f64) -> Option<[f64; 2]> {
+    pub(crate) fn child_position(&self, x: f64, y: f64) -> Option<[f64; 2]> {
         if !self.contains(x, y) { return None; }
         self.child_point([x, y])
     }
@@ -1354,6 +1452,33 @@ impl FrameContent {
         Some((leaf?, point))
     }
 
+    /// Install a newer leaf snapshot only while every embedding hop remains live.
+    pub(crate) fn install_live_leaf_snapshot(
+        &mut self, path: &[crate::embedded::LiveHop], revision: u64, document: Document,
+        stamp: Option<&donnatella_js::ValidationStamp>,
+    ) -> bool {
+        if stamp.is_some_and(|stamp| !stamp.is_current()) { return false; }
+        fn install(doc: &Document, nested: &mut HashMap<NodeId, crate::embedded::EmbeddedDocument>,
+            path: &[crate::embedded::LiveHop], revision: u64, mut document: Document) -> bool {
+            let Some((hop, rest)) = path.split_first() else { return false };
+            let Some(child) = nested.get_mut(&hop.node) else { return false };
+            if crate::embedded::LiveHop::from_presented(doc, hop.node, child)
+                .is_none_or(|current| !Arc::ptr_eq(&current.token, &hop.token)) { return false; }
+            if !rest.is_empty() { return install(&child.document, &mut child.nested, rest, revision, document); }
+            let Some(runtime) = child.runtime.as_mut() else { return false };
+            if revision < runtime.revision { return false; }
+            if child.document.url.as_deref().zip(document.url.as_deref())
+                .is_some_and(|(current, worker)| crate::fragment::same_document(current, worker)) {
+                document.set_url(child.document.url.clone());
+            }
+            child.base_url = crate::embedded::document_base_url(&document);
+            child.document = document;
+            runtime.revision = revision;
+            true
+        }
+        install(&self.document, &mut self.nested, path, revision, document)
+    }
+
     pub(crate) fn live_control_anchor(&self, path: &[crate::embedded::LiveHop], node: NodeId) -> Option<[f64; 2]> {
         let (leaf, _) = self.live_leaf_at(path, None)?;
         let control = crate::control_box(&leaf.tree.root, node)?;
@@ -1397,23 +1522,12 @@ impl FrameContent {
             .unwrap_or(PhysicalSide::Left)
     }
 
-    pub(crate) fn nested_fragment_at(&self, x: f64, y: f64) -> Option<(Vec<NodeId>, String, Vec<crate::embedded::NestedSource>)> {
-        let [cx, cy] = self.child_position(x, y)?;
-        let hit = donnatella_layout::hit_test_visible_overflow(&self.tree.root, cx, cy)?;
-        if !self.document.dialog_allows_interaction(hit)
-            || !crate::form_state::disclosure_visible(&self.document, hit)
-        {
-            return None;
-        }
-        let child = self.nested.get(&hit)?;
-        let [left, top, width, height] = crate::embedded::nested_iframe_bounds(&self.tree.root, hit)?;
-        if width <= 0.0 || height <= 0.0 { return None; }
-        let nested_x = (cx - left) * f64::from(child.image.width) / width;
-        let nested_y = (cy - top) * f64::from(child.image.height) / height;
-        let (mut path, url) = child.nested_fragment_at(nested_x, nested_y)?;
-        path.insert(0, hit);
-        let sources = crate::embedded::EmbeddedDocument::nested_source_chain_from(&self.document, &self.nested, &path)?;
-        Some((path, url, sources))
+    pub(crate) fn nested_fragment_at(&self, x: f64, y: f64) -> Option<NestedFragment> {
+        let point = self.child_position(x, y)?;
+        let hit = donnatella_layout::hit_test_visible_overflow(&self.tree.root, point[0], point[1])?;
+        crate::embedded::EmbeddedDocument::static_fragment_at(
+            &self.document, &self.tree, &self.nested, hit, point,
+        )
     }
 
     pub(crate) fn activate_nested_fragment(
@@ -1421,9 +1535,10 @@ impl FrameContent {
         fragment: &NestedFragment,
         metrics: &donnatella_render::PangoMetrics,
     ) -> bool {
-        if crate::embedded::EmbeddedDocument::nested_source_chain_from(&self.document, &self.nested, &fragment.path)
-            .as_deref() != Some(fragment.sources.as_slice())
-        {
+        let current = crate::embedded::EmbeddedDocument::capture_nested_fragment(
+            &self.document, &self.nested, fragment.path.clone(), fragment.url.clone(),
+        );
+        if !current.is_some_and(|current| current.sources == fragment.sources) {
             return false;
         }
         let Some((&node, rest)) = fragment.path.split_first() else { return false };
@@ -1457,24 +1572,38 @@ impl FrameContent {
         ])
     }
 
+    fn history_regions(&self) -> Arc<crate::history_regions::ScrollRegions> {
+        Arc::new(crate::history_regions::ScrollRegions::capture_child(
+            &self.document_token, &self.document, self.paint.element_scroll.iter().map(|(&node, &offset)| (node, offset)),
+        ))
+    }
+
     pub(crate) fn paint_controls(&self, metrics: &donnatella_render::PangoMetrics) -> Option<FormPaint> {
-        self.paint_document(self.document.clone(), None, metrics)
+        self.paint_document(self.document.clone(), None, None, None, metrics)
     }
 
     #[cfg(test)]
     pub(crate) fn paint_fragment(&self, url: String, metrics: &donnatella_render::PangoMetrics) -> Option<(Document, FormPaint)> {
-        self.paint_history_url(url, true, metrics)
+        self.paint_history_url(url, true, None, None, metrics)
     }
 
-    pub(crate) fn paint_history_url(&self, url: String, update_fragment_target: bool, metrics: &donnatella_render::PangoMetrics) -> Option<(Document, FormPaint)> {
+    pub(crate) fn paint_history_url(
+        &self,
+        url: String,
+        update_fragment_target: bool,
+        restored_offset: Option<[f64; 2]>,
+        restored_regions: Option<&crate::history_regions::ScrollRegions>,
+        metrics: &donnatella_render::PangoMetrics,
+    ) -> Option<(Document, FormPaint)> {
         let mut document = self.document.clone();
-        if !update_fragment_target {
+        let fragment = if update_fragment_target {
+            document.set_url(Some(url.clone()));
+            Some(url.split_once('#').map_or("", |(_, fragment)| fragment))
+        } else {
             document.url = Some(url);
-            return Some((document.clone(), self.paint_document(document, None, metrics)?));
-        }
-        document.set_url(Some(url));
-        let fragment = document.url.as_deref()?.split_once('#').map_or("", |(_, fragment)| fragment);
-        let paint = self.paint_document(document.clone(), Some(fragment), metrics)?;
+            None
+        };
+        let paint = self.paint_document(document.clone(), fragment, restored_offset, restored_regions, metrics)?;
         Some((document, paint))
     }
 
@@ -1482,6 +1611,8 @@ impl FrameContent {
         &self,
         mut doc: Document,
         fragment: Option<&str>,
+        restored_offset: Option<[f64; 2]>,
+        restored_regions: Option<&crate::history_regions::ScrollRegions>,
         metrics: &donnatella_render::PangoMetrics,
     ) -> Option<FormPaint> {
         self.forms.apply_to_snapshot(&mut doc, self.scripted);
@@ -1489,17 +1620,21 @@ impl FrameContent {
             self.forms.apply_selected_files(&mut doc);
         }
         self.forms.apply_output_resets(&mut doc);
-        let tree = self.paint.layout(&doc, metrics);
+        let restored = restored_regions.map(|regions| regions.resolve_child(&self.document_token, &doc));
+        let (tree, element_scroll) = self.paint.layout(&doc, restored, metrics);
         let extent = crate::embedded::ChildPaint::extent(&tree);
-        let mut offset = self.offset;
-        if let Some(y) = fragment.and_then(|name| crate::fragment::scroll_y(&doc, &tree.root, name)) {
-            offset[1] = y;
-        }
+        let offset = restored_offset.unwrap_or_else(|| {
+            let mut offset = self.offset;
+            if let Some(y) = fragment.and_then(|name| crate::fragment::scroll_y(&doc, &tree.root, name)) {
+                offset[1] = y;
+            }
+            offset
+        });
         let offset = self.paint.constrain_to(offset, extent);
         let image = self.paint.render(&tree, offset, metrics)?;
         let blink_image = self.paint.render_blink_phase(&doc, &tree, &self.nested, offset, metrics);
         let targets = child_focus_targets(&doc, &tree);
-        Some(FormPaint { tree, targets, image, blink_image, offset, extent })
+        Some(FormPaint { tree, targets, image, blink_image, offset, extent, element_scroll })
     }
 
     pub(crate) fn install_form_paint(&mut self, paint: FormPaint) {
@@ -1508,6 +1643,7 @@ impl FrameContent {
         self.image = paint.image;
         self.offset = paint.offset;
         self.paint.set_extent(paint.extent);
+        self.paint.element_scroll = paint.element_scroll;
     }
 
     pub(crate) fn restore_child_state(&mut self, snapshots: &ChildSnapshots, metrics: &donnatella_render::PangoMetrics) {
@@ -1711,13 +1847,19 @@ mod navigation_tests {
         let (ticket, _) = state.inline_posts.start(node).unwrap();
         assert!(state.inline_posts.finish(node, ticket, Some(EmbeddedResponse {
             refresh_header: None,
-            default_style: None,
+            default_style: None, referrer_policy: None, image_preloads: Default::default(),
             url: url.into(), content_type: "text/html".into(), body: source.as_bytes().to_vec(),
         })));
         assert!(!state.queue_fragment(node, url, crate::child_history::Update::Push));
         assert!(!state.queue_fragment(node, "https://example.test/other#end", crate::child_history::Update::Push));
         state.generation = 1;
+        let (pending_post, _) = state.inline_posts.start(node).unwrap();
         assert!(state.queue_fragment(node, target_url, crate::child_history::Update::Push));
+        assert!(!state.inline_posts.finish(node, pending_post, Some(EmbeddedResponse {
+            refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(), url: "https://example.test/late".into(),
+            content_type: "text/html".into(), body: Vec::new(),
+        })));
+        assert_eq!(state.inline_posts.snapshot().values().next().unwrap().url, url);
         assert!(crate::frame_scroll::repaint_fragments(&mut state, |_, _, _| {}).is_none());
         state.presented = 1;
         assert!(crate::frame_scroll::repaint_fragments(&mut state, |_, _, _| {}).is_some());
@@ -1744,6 +1886,104 @@ mod navigation_tests {
         assert!(state.queue_fragment(node, "https://example.test/receipt#", crate::child_history::Update::Push));
         assert!(crate::frame_scroll::repaint_fragments(&mut state, |_, _, _| {}).is_some());
         assert_eq!(state.content[0].offset, [0.0; 2]);
+    }
+
+    #[test]
+    fn child_history_restores_painted_offsets_and_ignores_an_unpresented_replacement() {
+        use crate::child_history::Update;
+        use crate::frame_scroll::{Motion, repaint, repaint_fragments};
+
+        let parent = donnatella_html::parse("<iframe id=child></iframe>");
+        let node = parent.get_element_by_id("child").unwrap();
+        let host = InlineTarget::from_document(&parent, node).unwrap();
+        let slot = FrameSlot { node, name: None, src: None, bounds: [0., 0., 180., 120.] };
+        let source = "<style>body{margin:0}</style><div style='width:700px;height:900px'></div>";
+        let parent_url = "https://example.test/container";
+        let mut children = crate::child_runtime::ChildDocuments::default();
+        let render = |children: &mut crate::child_runtime::ChildDocuments, epoch| children.render(
+            node, epoch, crate::child_runtime::Source::Inline { markup: source, inherited_base: parent_url },
+            parent_url, None, crate::child_runtime::ScriptSettings::for_frame(true, None),
+            [180, 120], (None, None), &|_| None, &|_| None,
+        ).unwrap();
+        let initial = render(&mut children, 0);
+        let first_entry = initial.history_entry.as_ref().unwrap().clone();
+        let mut state = FrameState {
+            content: vec![initial.into_frame(slot.clone())],
+            scene: Some(crate::frame_scroll::Scene { width: 180, height: 120, page: None, dividers: Vec::new() }),
+            ..Default::default()
+        };
+        state.history.publish_entry(node, host, &first_entry);
+        state.present(0);
+        assert!(repaint(&mut state, node, Motion::To([24., 500.])).is_some());
+        assert!(state.queue_fragment(node, "about:srcdoc#other", Update::Push));
+        assert!(repaint_fragments(&mut state, |_, _, _| {}).is_some());
+        assert!(repaint(&mut state, node, Motion::To([33., 700.])).is_some());
+
+        assert!(state.queue_fragment(node, "about:srcdoc", Update::Traverse(0)));
+        assert!(repaint_fragments(&mut state, |_, _, change| assert!(change.traversal)).is_some());
+        assert_eq!(state.child(node).unwrap().offset, [24., 500.]);
+        assert_eq!(state.history.entry_at(node, 1).unwrap().viewport_offset, Some([33., 700.]));
+
+        let unpresented = render(&mut children, 1).into_frame(slot.clone());
+        state.content[0] = unpresented;
+        state.save_presented_scroll(node);
+        assert_eq!(state.history.entry_at(node, 0).unwrap().viewport_offset, Some([24., 500.]));
+
+        let (_, restored, _) = state.history.traversal(node, 0).unwrap();
+        state.restore_history(node, restored, 0);
+        children.set_history(state.history.render_snapshot(), &parent);
+        let restored = render(&mut children, state.child_epochs[&node] + 1);
+        assert_eq!(restored.viewport_offset(), [24., 500.]);
+    }
+
+    #[test]
+    fn child_manual_scroll_mode_does_not_restore_a_saved_viewport() {
+        use crate::child_history::Update;
+        use crate::frame_scroll::{Motion, repaint, repaint_fragments};
+        use donnatella_js::HistoryScrollRestoration::{Auto, Manual};
+
+        let parent = donnatella_html::parse("<iframe id=child></iframe>");
+        let node = parent.get_element_by_id("child").unwrap();
+        let host = InlineTarget::from_document(&parent, node).unwrap();
+        let slot = FrameSlot { node, name: None, src: None, bounds: [0., 0., 180., 120.] };
+        let source = "<style>body{margin:0}</style><div style='width:700px;height:900px'></div>";
+        let parent_url = "https://example.test/container";
+        let mut children = crate::child_runtime::ChildDocuments::default();
+        let render = |children: &mut crate::child_runtime::ChildDocuments, epoch| children.render(
+            node, epoch, crate::child_runtime::Source::Inline { markup: source, inherited_base: parent_url },
+            parent_url, None, crate::child_runtime::ScriptSettings::for_frame(true, None),
+            [180, 120], (None, None), &|_| None, &|_| None,
+        ).unwrap();
+        let initial = render(&mut children, 0);
+        let first = initial.history_entry.as_ref().unwrap().clone();
+        let mut state = FrameState {
+            content: vec![initial.into_frame(slot)],
+            scene: Some(crate::frame_scroll::Scene { width: 180, height: 120, page: None, dividers: Vec::new() }),
+            ..Default::default()
+        };
+        state.history.publish_entry(node, host, &first);
+        state.present(0);
+        assert_eq!(state.history.position(node).scroll_restoration, Auto);
+        state.history.update_scroll_restoration(node, 0, Manual);
+        assert!(repaint(&mut state, node, Motion::To([20., 200.])).is_some());
+        assert!(state.queue_fragment(node, "about:srcdoc#new", Update::Push));
+        assert!(repaint_fragments(&mut state, |_, _, _| {}).is_some());
+        assert_eq!(state.history.position(node).scroll_restoration, Manual);
+
+        state.history.update_scroll_restoration(node, 1, Auto);
+        assert!(repaint(&mut state, node, Motion::To([30., 450.])).is_some());
+        assert!(state.queue_fragment(node, "about:srcdoc", Update::Traverse(0)));
+        assert!(repaint_fragments(&mut state, |_, _, change| {
+            assert_eq!(change.position.scroll_restoration, Manual);
+        }).is_some());
+        assert_eq!(state.child(node).unwrap().offset, [30., 450.]);
+        assert_eq!(state.history.entry_at(node, 0).unwrap().viewport_offset, Some([20., 200.]));
+
+        let (_, entry, _) = state.history.traversal(node, 0).unwrap();
+        state.commit_reload(node, entry);
+        children.set_history(state.history.render_snapshot(), &parent);
+        let reloaded = render(&mut children, state.child_epochs[&node]);
+        assert_eq!(reloaded.viewport_offset(), [0., 0.]);
     }
 
     #[test]
@@ -1947,7 +2187,7 @@ mod inline_post_tests {
         let (latest, _) = state.inline_posts.start(node).unwrap();
         let response = || EmbeddedResponse {
             refresh_header: None,
-            default_style: None,
+            default_style: None, referrer_policy: None, image_preloads: Default::default(),
             url: "https://example.test/thanks".into(),
             content_type: "text/html".into(),
             body: b"<p>Submitted</p>".to_vec(),
@@ -1992,7 +2232,7 @@ mod inline_post_tests {
         let (ticket, _) = state.inline_posts.start(node).unwrap();
         state.inline_posts.finish(node, ticket, Some(EmbeddedResponse {
             refresh_header: None,
-            default_style: None,
+            default_style: None, referrer_policy: None, image_preloads: Default::default(),
             url: "https://example.test/thanks".into(),
             content_type: "text/html".into(),
             body: b"<p>Submitted</p>".to_vec(),
@@ -2009,7 +2249,7 @@ mod inline_post_tests {
         let (ticket, _) = state.inline_posts.start(node).unwrap();
         state.inline_posts.finish(node, ticket, Some(EmbeddedResponse {
             refresh_header: None,
-            default_style: None,
+            default_style: None, referrer_policy: None, image_preloads: Default::default(),
             url: "https://example.test/another-receipt".into(),
             content_type: "text/html".into(), body: b"<p>Submitted again</p>".to_vec(),
         }));

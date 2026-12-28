@@ -325,24 +325,66 @@ fn redirect_remembers_an_origin_change_even_when_the_final_origin_matches() {
     let other_addr = other.local_addr().unwrap();
     let first_server = thread::spawn(move || {
         let (mut start, _) = first.accept().unwrap();
-        assert_eq!(capture_request(&mut start).line, "GET /start HTTP/1.1");
+        let request = capture_request(&mut start);
+        assert_eq!(request.line, "GET /start HTTP/1.1");
+        assert_eq!(request.header("Referer"), Some(format!("http://{first_addr}/source?q=1").as_str()));
         write!(start, "HTTP/1.1 302 Found\r\nLocation: http://{other_addr}/hop\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
         let (mut end, _) = first.accept().unwrap();
-        assert_eq!(capture_request(&mut end).line, "GET /end HTTP/1.1");
+        let request = capture_request(&mut end);
+        assert_eq!(request.line, "GET /end HTTP/1.1");
+        assert_eq!(request.header("Referer"), Some(format!("http://{first_addr}/").as_str()));
         end.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").unwrap();
     });
     let other_server = thread::spawn(move || {
         let (mut hop, _) = other.accept().unwrap();
-        assert_eq!(capture_request(&mut hop).line, "GET /hop HTTP/1.1");
+        let request = capture_request(&mut hop);
+        assert_eq!(request.line, "GET /hop HTTP/1.1");
+        assert_eq!(request.header("Referer"), Some(format!("http://{first_addr}/").as_str()));
         write!(hop, "HTTP/1.1 302 Found\r\nLocation: http://{first_addr}/end\r\nContent-Length: 0\r\n\r\n").unwrap();
     });
     let start = format!("http://{first_addr}/start");
-    let response = donnatella_net::fetch_http_with(&post_test_client(), &start).unwrap();
+    let client = Client {
+        referer: Some(format!("http://{first_addr}/source?q=1#fragment")),
+        ..post_test_client()
+    };
+    let response = donnatella_net::fetch_http_with(&client, &start).unwrap();
     assert!(response.final_url.same_http_origin(&Url::parse(&start).unwrap()));
     assert!(response.crossed_origin);
     assert_eq!(response.body, b"ok");
     first_server.join().unwrap();
     other_server.join().unwrap();
+}
+
+#[test]
+fn redirect_policies_pick_the_last_token_and_keep_suppression_request_local() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let source = format!("http://{address}/source?q=1");
+    let expected = source.clone();
+    let server = thread::spawn(move || {
+        for (path, referer, response) in [
+            ("/start", Some(expected.as_str()),
+                "HTTP/1.1 302 Found\r\nLocation: /continue\r\nReferrer-Policy: origin\r\nreferrer-policy: no-referrer, future-policy\r\n"),
+            ("/continue", None,
+                "HTTP/1.1 302 Found\r\nLocation: /end\r\nReferrer-Policy: unsafe-url\r\n"),
+            ("/end", None, "HTTP/1.1 200 OK\r\n"),
+            ("/independent", Some(expected.as_str()), "HTTP/1.1 200 OK\r\n"),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = capture_request(&mut stream);
+            assert_eq!(request.line, format!("GET {path} HTTP/1.1"));
+            assert_eq!(request.header("Referer"), referer, "{path}");
+            write!(stream, "{response}Connection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
+        }
+    });
+    let client = Client {
+        referer: Some(format!("{source}#not-sent")),
+        ..post_test_client()
+    };
+    let fetch = |path| donnatella_net::fetch_http_with(&client, &format!("http://{address}{path}"));
+    assert_eq!(fetch("/start").unwrap().final_url.path, "/end");
+    assert_eq!(fetch("/independent").unwrap().status, 200);
+    server.join().unwrap();
 }
 
 #[test]
@@ -1181,6 +1223,30 @@ impl CacheDir {
 impl Drop for CacheDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn cached_redirect_still_applies_its_referrer_policy() {
+    let (_dir, client) = CacheDir::new("redirect-referrer");
+    let (url, log) = keep_alive_server(|_, _, request| {
+        if request.starts_with("get /start ") {
+            Some("HTTP/1.1 301 Moved Permanently\r\nLocation: /end\r\nReferrer-Policy: no-referrer\r\nCache-Control: max-age=60\r\nContent-Length: 0\r\n\r\n".into())
+        } else {
+            ok("Cache-Control: no-store\r\n", "ok")
+        }
+    });
+    let client = Client { referer: Some(format!("{url}/source")), ..client };
+    for _ in 0..2 {
+        assert_eq!(fetch_with(&client, &format!("{url}/start")).unwrap().text(), "ok");
+    }
+    let log = log.lock().unwrap();
+    let requests: Vec<_> = log.iter().map(|(_, request)| request.as_str()).collect();
+    assert_eq!(requests.len(), 3, "the second redirect should come from cache");
+    assert!(requests[0].contains(&format!("referer: {url}/source\r\n")));
+    for request in &requests[1..] {
+        assert!(request.starts_with("get /end "));
+        assert!(!request.contains("referer:"));
     }
 }
 

@@ -2,6 +2,7 @@
 
 use donnatella_dom::{Document, Namespace, NodeId, NodeKind};
 use donnatella_net::Url;
+use encoding_rs::Encoding;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -26,7 +27,7 @@ impl Submission {
 }
 
 pub(crate) use donnatella_js::form_entries::{Submitter, form_controls};
-use donnatella_js::form_entries::{FormEntry as Entry, EntryValue, collect_entries, urlencoded};
+use donnatella_js::form_entries::{FormEntry as Entry, EntryValue, SubmissionData, collect_entries, submission_encoding};
 
 pub(crate) use donnatella_dom::{FormFile as UploadedFile, SelectOption};
 
@@ -101,6 +102,38 @@ fn normalize_newlines(value: &str) -> String {
     normalized
 }
 
+fn encode_component(value: &str, output: &mut String, encoding: &'static Encoding) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let normalized = normalize_newlines(value);
+    for &byte in encoding.encode(&normalized).0.iter() {
+        match byte {
+            b' ' => output.push('+'),
+            b'*' | b'-' | b'.' | b'_' => output.push(char::from(byte)),
+            _ if byte.is_ascii_alphanumeric() => output.push(char::from(byte)),
+            _ => {
+                output.push('%');
+                output.push(char::from(HEX[usize::from(byte >> 4)]));
+                output.push(char::from(HEX[usize::from(byte & 15)]));
+            }
+        }
+    }
+}
+
+fn urlencoded(entries: &[Entry], encoding: &'static Encoding) -> String {
+    let mut output = String::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if index != 0 {
+            output.push('&');
+        }
+        if index != 0 || !entry.legacy_isindex {
+            encode_component(&entry.name, &mut output, encoding);
+            output.push('=');
+        }
+        encode_component(entry.pair_value(), &mut output, encoding);
+    }
+    output
+}
+
 fn plain_text(entries: &[Entry]) -> String {
     let mut result = String::new();
     for entry in entries {
@@ -112,27 +145,33 @@ fn plain_text(entries: &[Entry]) -> String {
     result
 }
 
-fn escape_part_parameter(value: &str) -> String {
-    value
-        .replace('\r', "%0D")
-        .replace('\n', "%0A")
-        .replace('"', "%22")
+fn append_part_parameter(body: &mut Vec<u8>, value: &str, encoding: &'static Encoding) {
+    for &byte in encoding.encode(value).0.iter() {
+        match byte {
+            b'\r' => body.extend_from_slice(b"%0D"),
+            b'\n' => body.extend_from_slice(b"%0A"),
+            b'"' => body.extend_from_slice(b"%22"),
+            _ => body.push(byte),
+        }
+    }
 }
 
-fn multipart_boundary(entries: &[Entry]) -> String {
+fn multipart_boundary(entries: &[Entry], encoding: &'static Encoding) -> String {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    // Check raw content as well as using a per-submission token so uploaded
-    // bytes cannot be mistaken for a part boundary.
+    // Check encoded fields and file bytes for collisions with the boundary.
     loop {
         let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let candidate = format!("----Donnatella{stamp:x}-{sequence:x}");
+        let contains_boundary = |text: &str| {
+            encoding.encode(text).0.windows(candidate.len()).any(|bytes| bytes == candidate.as_bytes())
+        };
         if entries.iter().all(|entry| {
-            !entry.name.contains(&candidate)
-                && !entry.pair_value().contains(&candidate)
+            !contains_boundary(&entry.name)
+                && !contains_boundary(entry.pair_value())
                 && match &entry.value {
                     EntryValue::File(Some(file)) => !file
                         .bytes
@@ -157,24 +196,24 @@ fn upload_content_type(file: Option<&UploadedFile>) -> &str {
         .unwrap_or("application/octet-stream")
 }
 
-fn multipart_bytes(entries: &[Entry], boundary: &str) -> Vec<u8> {
+fn multipart_bytes(entries: &[Entry], boundary: &str, encoding: &'static Encoding) -> Vec<u8> {
     let mut body = Vec::new();
     for entry in entries {
-        let name = escape_part_parameter(&normalize_newlines(&entry.name));
-        let mut head = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"");
+        body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"").as_bytes());
+        append_part_parameter(&mut body, &normalize_newlines(&entry.name), encoding);
+        body.push(b'"');
         match &entry.value {
             EntryValue::Text(text) => {
-                head.push_str("\r\n\r\n");
-                body.extend_from_slice(head.as_bytes());
-                body.extend_from_slice(normalize_newlines(text).as_bytes());
+                body.extend_from_slice(b"\r\n\r\n");
+                let normalized = normalize_newlines(text);
+                body.extend_from_slice(&encoding.encode(&normalized).0);
             }
             EntryValue::File(file) => {
-                let filename = escape_part_parameter(file.as_ref().map_or("", |file| file.name.as_str()));
+                let filename = file.as_ref().map_or("", |file| file.name.as_str());
+                body.extend_from_slice(b"; filename=\"");
+                append_part_parameter(&mut body, filename, encoding);
                 let content_type = upload_content_type(file.as_ref());
-                head.push_str(&format!(
-                    "; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n"
-                ));
-                body.extend_from_slice(head.as_bytes());
+                body.extend_from_slice(format!("\"\r\nContent-Type: {content_type}\r\n\r\n").as_bytes());
                 if let Some(file) = file {
                     body.extend_from_slice(&file.bytes);
                 }
@@ -267,7 +306,8 @@ pub(crate) fn build_submission_with_files<'a>(
     files: impl Fn(NodeId) -> Option<&'a [UploadedFile]>,
 ) -> Option<Submission> {
     build_submission_from_entries(doc, form, submitter, allow_disabled_submitter, || {
-        collect_entries(doc, form, submitter, files)
+        let encoding = submission_encoding(doc, form);
+        SubmissionData { entries: collect_entries(doc, form, submitter, encoding, files), encoding }
     })
 }
 
@@ -276,7 +316,7 @@ pub(crate) fn build_submission_from_entries(
     form: NodeId,
     submitter: Option<Submitter>,
     allow_disabled_submitter: bool,
-    entries: impl FnOnce() -> Vec<Entry>,
+    entries: impl FnOnce() -> SubmissionData,
 ) -> Option<Submission> {
     if html_name(doc, form) != Some("form") && !doc.is_legacy_xhtml_isindex(form) {
         return None;
@@ -315,29 +355,29 @@ pub(crate) fn build_submission_from_entries(
     if !post && http && has_filled_password(doc, form) {
         return None;
     }
-    let entries = entries();
+    let SubmissionData { entries, encoding } = entries();
     if !post {
         if http && entries.iter().any(|entry| entry.contains_password) {
             return None;
         }
-        url.query = Some(urlencoded(doc, form, &entries));
+        url.query = Some(urlencoded(&entries, encoding));
         return Some(Submission::Get {
             url: url.to_string(),
         });
     }
     let enctype = attribute("enctype", "formenctype");
     let (content_type, body) = if enctype.eq_ignore_ascii_case("multipart/form-data") {
-        let boundary = multipart_boundary(&entries);
+        let boundary = multipart_boundary(&entries, encoding);
         (
             format!("multipart/form-data; boundary={boundary}"),
-            multipart_bytes(&entries, &boundary),
+            multipart_bytes(&entries, &boundary, encoding),
         )
     } else if enctype.eq_ignore_ascii_case("text/plain") {
-        ("text/plain".to_owned(), plain_text(&entries).into_bytes())
+        ("text/plain".to_owned(), encoding.encode(&plain_text(&entries)).0.into_owned())
     } else {
         (
             "application/x-www-form-urlencoded".to_owned(),
-            urlencoded(doc, form, &entries).into_bytes(),
+            urlencoded(&entries, encoding).into_bytes(),
         )
     };
     Some(Submission::Post {
@@ -359,16 +399,67 @@ mod tests {
     }
 
     #[test]
+    fn get_uses_the_document_encoding_and_legacy_charset_list() {
+        let (mut doc, form) = document("<form action=/result><input name=café value='€😀'><input type=hidden name=_charset_></form>");
+        doc.character_encoding = "windows-1252";
+        let get = |doc: &Document| build_submission(doc, form, None).unwrap();
+        assert_eq!(get(&doc), Submission::Get {
+            url: "https://example.test/result?caf%E9=%80%26%23128512%3B&_charset_=windows-1252".into(),
+        });
+
+        doc.set_attribute(form, "accept-charset", "unknown,windows-1252");
+        assert_eq!(get(&doc), Submission::Get {
+            url: "https://example.test/result?caf%C3%A9=%E2%82%AC%F0%9F%98%80&_charset_=UTF-8".into(),
+        });
+
+        doc.legacy_html_compatibility = true;
+        assert_eq!(get(&doc), Submission::Get {
+            url: "https://example.test/result?caf%E9=%80%26%23128512%3B&_charset_=windows-1252".into(),
+        });
+    }
+
+    #[test]
+    fn post_uses_legacy_encoding_for_each_enctype() {
+        let (mut doc, form) = document(
+            "<form action=/result method=post accept-charset=Shift_JIS><textarea name=あ>あ
+あ</textarea></form>",
+        );
+        assert_eq!(build_submission(&doc, form, None).unwrap(), Submission::Post {
+            url: "https://example.test/result".into(),
+            content_type: "application/x-www-form-urlencoded".into(),
+            body: b"%82%A0=%82%A0%0D%0A%82%A0".to_vec(),
+        });
+
+        doc.set_attribute(form, "enctype", "text/plain");
+        assert_eq!(build_submission(&doc, form, None).unwrap(), Submission::Post {
+            url: "https://example.test/result".into(),
+            content_type: "text/plain".into(),
+            body: b"\x82\xA0=\x82\xA0\r\n\x82\xA0\r\n".to_vec(),
+        });
+
+        doc.set_attribute(form, "enctype", "multipart/form-data");
+        let Submission::Post { content_type, body, .. } = build_submission(&doc, form, None).unwrap() else {
+            panic!("expected multipart POST");
+        };
+        let boundary = content_type.strip_prefix("multipart/form-data; boundary=").unwrap();
+        let mut expected = format!("--{boundary}\r\n").into_bytes();
+        expected.extend_from_slice(b"Content-Disposition: form-data; name=\"\x82\xA0\"\r\n\r\n\x82\xA0\r\n\x82\xA0\r\n");
+        expected.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        assert_eq!(body, expected);
+    }
+
+    #[test]
     fn get_blocks_captured_password_after_the_control_is_removed() {
         let (mut doc, form) = document("<form action=/login><input id=p type=password name=p value=secret></form>");
         let input = doc.get_element_by_id("p").unwrap();
-        let entries = collect_entries(&doc, form, None, |_| None);
+        let encoding = encoding_rs::UTF_8;
+        let entries = collect_entries(&doc, form, None, encoding, |_| None);
         assert_eq!(entries.len(), 1);
         assert!(entries[0].contains_password);
 
         doc.detach(input);
         assert!(!exposes_password(&doc, form, None));
-        assert!(build_submission_from_entries(&doc, form, None, false, || entries).is_none());
+        assert!(build_submission_from_entries(&doc, form, None, false, || SubmissionData { entries, encoding }).is_none());
     }
 
     fn submitter(doc: &Document, id: &str) -> Submitter {
@@ -387,6 +478,11 @@ mod tests {
         assert_eq!(form_owner(&doc, node), Some(node));
         assert_eq!(build_submission(&doc, node, None), Some(Submission::Get {
             url: "https://example.test/search?cats+%26+dogs".into(),
+        }));
+        doc.character_encoding = "windows-1252";
+        doc.set_attribute(node, "value", "café");
+        assert_eq!(build_submission(&doc, node, None), Some(Submission::Get {
+            url: "https://example.test/search?caf%E9".into(),
         }));
     }
 

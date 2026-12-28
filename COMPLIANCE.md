@@ -14,7 +14,7 @@ or test-run logs; git history and commit messages hold those.
 - Parser coverage includes all 91 HTML 4.01 element names (Strict, Transitional, Frameset). In HTML4 mode, `isindex` serializes as its generated form.
 - Adoption agency recovery, formatting reconstruction and per-template insertion modes are implemented.
 - The parser builds the whole tree before scripts run (no streaming or script-driven tree mutation during parsing). `document.write()` only appends the parsed markup to `<body>`, and throws on XML documents.
-- HTML4 mode expands `isindex` into a form (browser selects it for HTML 4.0/4.01 public doctypes). XHTML 1.0 Transitional keeps the element and adds a prompt and field. Submission is UTF-8, not document-encoding dependent. HTML5 and XHTML Strict leave it alone.
+- HTML4 mode expands `isindex` into a form (browser selects it for HTML 4.0/4.01 public doctypes). XHTML 1.0 Transitional keeps the element and adds a prompt and field. Submission uses the form submission encoding. HTML5 and XHTML Strict leave it alone.
 - `<template>` contents live in an inert `DocumentFragment` (`template.content`).
 
 ### Character encoding
@@ -27,7 +27,7 @@ or test-run logs; git history and commit messages hold those.
 ### Document and DOM elements
 
 - `HTMLHtmlElement`/`HeadElement`/`BodyElement`, live `document.head`/`body`, checked document mutations with `DOMException`.
-- Legacy body `bgcolor`, `text`, `background`, `link` are presentation hints. **Visited/active link color hints are not applied.**
+- Legacy body `bgcolor`, `text` and `background` are presentation hints. The body’s `link`, `alink` and `vlink` define document-level CSS link system colors. A top-level link uses the active color while the pointer is held. History-based visited styling and active pointer styling inside child documents remain open.
 - `document.title`, `HTMLTitleElement.text` and `HTMLMetaElement` reflection; standalone SVG titles.
 - `base` `href`/`target` drive `baseURI`, links, images and navigation.
 - `q`/`blockquote` `cite`, `ins`/`del` `cite`/`dateTime`, `time`, `data`; anchor/area URL properties and `relList`; `map.areas`; `div align`, `pre width`.
@@ -44,18 +44,20 @@ or test-run logs; git history and commit messages hold those.
 
 ### Meta refresh and `Refresh` header
 
-- Works for tabs and live child documents (first valid directive; replaces the history entry). Ignored in shadow roots and script-blocking sandboxes (header still applies).
-- Gaps: parser-time ordering against scripts, legacy non-ASCII header URL bytes, reloading inline `srcdoc`, embedded-refresh referrer behavior; static nested iframe previews have no refresh timer.
+- Tabs and live child documents honor the first valid refresh directive and replace the history entry. Retained static iframe previews also honor meta and HTTP refresh, including URL-less `srcdoc` refresh, within the current preview. Meta refresh is ignored in shadow roots and script-blocking sandboxes. HTTP Refresh still applies in those sandboxes.
+- Embedded refresh applies the initiating document’s referrer policy from its HTTP response or referrer meta element. For `srcdoc`, the referrer source comes from the containing document. Opaque sandboxes send no `Referer`. Redirect responses can update the request policy for subsequent hops.
+- Gaps: parser-time ordering against scripts and legacy non-ASCII header URL bytes. Standalone previews without a browser worker have no refresh timer.
 
 ### Stylesheet elements
 
 - `<style>` and `<link rel=stylesheet>` cascade in document order; `disabled`, media, preferred/alternate sets, HTTP `Default-Style`, `load`/`error` events.
 - CSSOM: `sheet`, live `document.styleSheets`, `CSSRuleList` with `insertRule`/`deleteRule`/`addRule`/`removeRule`, `MediaList`; cross-origin rules throw `SecurityError`.
-- Open: user selection of alternate sets; full parser/render blocking; nested rule lists; imported sheet objects; shadow-root sheet lists; constructed sheets; CORS stylesheet requests; advanced media query evaluation; CSS rule parsing has incomplete selector/at-rule validation.
+- The browser’s Page style menu switches among associated titled stylesheets for the top-level document and restores its preferred set through Page default. Untitled sheets continue to apply, subject to disabled state and media; the selection survives same-document navigation and resets when a new document loads.
+- Open: full parser/render blocking; nested rule lists; imported sheet objects; shadow-root sheet lists; constructed sheets; CORS stylesheet requests; advanced media query evaluation; CSS rule parsing has incomplete selector/at-rule validation.
 
 ### Text-level and legacy elements
 
-- UA defaults for text-level elements and legacy `listing`, `xmp`, `menu`, `dir`, `center`; `align` on paragraphs/headings; `hr` and `br clear` legacy attributes.
+- UA defaults cover text-level elements and legacy `listing`, `xmp`, `menu`, `dir` and `center`. Legacy attributes cover `align` on paragraphs and headings, `hr` customization, `br clear`, and whitespace-preserving soft wrapping with `pre wrap`.
 - `search` and `hgroup` use `HTMLElement` with UA defaults of `display: block` and `unicode-bidi: isolate`.
 - `font` hints in all modes; `basefont` works only in HTML4 and XHTML Transitional/Frameset (inert in HTML5/Strict) and is applied during box construction.
 - `title` tooltips (hover, Shift+F1; Escape dismisses), including embedded documents.
@@ -68,11 +70,11 @@ or test-run logs; git history and commit messages hold those.
 
 #### `details` / `summary`
 - Click and keyboard activation, named groups, `open`/`name`, `toggle` events (`ToggleEvent`), `::details-content`.
-- Open: pseudo-element computed-style queries.
+- CSSOM exposes the live style of `::details-content` and its generated `::before` and `::after` boxes, including the visibility change when `open` changes.
 
 #### `dialog`
 - `show`/`showModal`/`close`/`requestClose`, `closedBy`, `beforetoggle`/`toggle`, modal top layer and backdrop, `method=dialog`, autofocus and focus restoration.
-- Open: scroll-aware fixed positioning, popover API, continuous animation across dump renders.
+- Open: scroll-aware fixed positioning and continuous animation across dump renders.
 
 ### Links and navigation
 
@@ -80,12 +82,22 @@ or test-run logs; git history and commit messages hold those.
 - `download`: Save As, `referrerpolicy`, sandbox `allow-downloads`; buffered, 64 MiB cap. No streaming or resume; attachment handling only for links with `download`.
 - Links are in Tab order with `tabindex`.
 - Fragments (`:target`, legacy named anchors, Back/Forward) work at top level and in child documents.
-- Open: `javascript:` URLs, scripted targets in deeper nested contexts, `hashchange` for top-level fragment navigation, arbitrary history scroll restoration, blob URLs; tabs opened from a sandbox require `allow-popups-to-escape-sandbox`.
+- Top-level same-document fragment changes from links, the address bar, and script dispatch `hashchange`. Browser history traversal dispatches `popstate` before `hashchange` when the fragment changes.
+- Top-level `pushState` and `replaceState` update the address and store structured state without a fetch or fragment event. `history.back()`, `forward()` and `go()` traverse the same history as the toolbar. Entries from the current document restore state without rebuilding the page. Traversal from another document can reload the backing resource of a rewritten URL and restore its state.
+- Top-level `location.reload()` and `history.go(0)` revalidate HTTP(S) GET documents and preserve the current history entry on a same-URL response.
+- Tab history entries restore horizontal and vertical offsets for the viewport and in-page CSS scroll regions on traversal and reload. `history.scrollRestoration` selects automatic or manual restoration per tab entry. Live regions keep their element identity. On a fresh render, saved regions match by element ID or DOM path and clamp to the available scroll range. Scripted scrolling during a fresh destination render takes precedence.
+- Open: `javascript:` URLs, scripted targets in deeper nested contexts, retrying region restoration for content added after the destination layout, a back-forward cache for full document state, scripted reload of POST or non-network documents, and blob URLs. Tabs opened from a sandbox require `allow-popups-to-escape-sandbox`.
 
 ### Images
 
-- `picture`, `srcset`, `sizes` (including `auto`), density, `currentSrc`, `decode()`, legacy `align`/`hspace`/`vspace`/`border`, `loading=lazy` (tabs and first-level frames).
-- Open: `decoding`/`fetchPriority` do not affect scheduling; lazy loading and image events in deeper embedded documents; full asynchronous request lifecycle; two-dimensional `sizes` selection with `object-fit`/height descriptors.
+- `picture`, `srcset`, `sizes` (including `auto`), density, `currentSrc`, `decode()`, legacy `align`/`hspace`/`vspace`/`border`, `loading=lazy` (tabs, live frames and live nested object/embed documents).
+- Image and picture source selection supports the tentative two-dimensional `contain`/`cover` sizes syntax and paired width and height descriptors. Lazy `sizes=auto` selection uses the CSS content box and computed `object-fit`.
+- HTML images, including `picture` sources, paint `object-fit` and `object-position` inside the content box. Natural-size fitting uses density-adjusted dimensions, and positioning supports lengths, percentages, and physical edge offsets.
+- External SVG images use the fitted rectangle as their viewport, with optional natural dimensions, `viewBox`, and `preserveAspectRatio`. Nonrepeating SVG element backgrounds draw into their resolved background tiles.
+- Markup and dynamic `link rel=preload as=image` use `imagesrcset`, `imagesizes`, `media`, and `type` to select one image. Live links dispatch load or error and share the decoded resource cache with ordinary image requests.
+- Final HTTP `Link` response fields preload images in top-level GTK documents, live embedded documents, and dump renders or script runs with `--fetch`. Responsive candidates use the receiving document’s initial viewport and device pixel ratio and share its ordinary image cache.
+- Live iframe documents use the iframe element’s CSS zoom for device pixel ratio and responsive image selection, including image preloads and nested live frames. The child viewport uses unzoomed dimensions.
+- Open: general CSS zoom on other elements and fully zoom-aware iframe borders, padding, and static previews. HTTP Link preloads in static embedded previews or from 103 Early Hints, preloads with CORS or explicit integrity/referrer attributes, Resource Timing entries, fitting other replaced elements, `decoding` and `fetchPriority` scheduling, lazy loading in static embedded previews, and the full asynchronous request lifecycle.
 - The headless dump loads images eagerly.
 
 ### Scrolling
@@ -96,9 +108,10 @@ or test-run logs; git history and commit messages hold those.
 ### Forms-related display elements
 
 - `output` (value/defaultValue/reset, `htmlFor`, `labels`); native reset works from reconstructed page state.
-- `progress`/`meter` with `appearance: none`; indeterminate is static; **no GTK accessibility widgets**.
+- `progress` and `meter` honor `appearance: none`. Indeterminate progress renders a static indicator.
+- GTK exposes top-level `progress` and `meter` as read-only accessible ranges, including HTML labels, ARIA names and descriptions, and live value updates. Indeterminate progress omits the numeric GTK properties. The proxies are view children. Visible gauges in presented frames, iframes, and embedded HTML documents appear under named document groups, including nested groups. Position and visibility follow child viewport and CSS overflow clipping. Embedded documents with no visible gauges have no group in this gauge-specific accessibility view.
 - `datalist`, `optgroup` (with `legend`), `option`.
-- `fieldset`/`legend`: border gap, `align`, `justify-self`. Partial: flex/grid fieldsets, vertical writing, advanced overflow, positioned legend descendants (25/36 WPT static reftests).
+- `fieldset`/`legend`: border gap, `align`, `justify-self`; HTML4 and XHTML Transitional/Frameset support bottom and side-border legends. Side legends remain unrotated and reserve available fieldset content width; exceptionally wide legends can overflow. Partial: flex/grid fieldsets, vertical writing, advanced overflow, positioned legend descendants (26/36 WPT static reftests).
 
 ### Canvas
 
@@ -112,20 +125,21 @@ or test-run logs; git history and commit messages hold those.
 
 Supported:
 
-- Text-like inputs, password (masked, real value submitted), textarea (separate live and default values, `rows`/`cols`, `textLength`, `wrap=hard`, `dirname`), checkbox, radio groups, reset, disabled (including fieldset descendants), readonly, labels, Tab/Shift+Tab.
+- Text-like inputs, password (masked, real value submitted), textarea (separate live and default values, `rows`/`cols`, `maxLength`/`minLength`, `textLength`, `wrap=hard`, `dirname`), checkbox, radio groups, reset, disabled (including fieldset descendants), readonly, labels, Tab/Shift+Tab.
+- Checkbox and radio checkedness is independent of the `checked` attribute and resets to the current default. Scripted clicks, dispatched mouse clicks, and direct native pointer and keyboard activation expose updated state during listeners, restore it if canceled, and fire trusted `input` then `change` on successful activation. Native activation works in tabs and live child documents. Checkbox indeterminate state is exposed in the DOM, selectors and painting. Radio groups follow form-owner changes from ID edits, insertion, and disconnection.
+- Scripted label activation forwards clicks to its current associated control and respects cancellation, disabled state, and interactive descendants. Calling `focus()` on a label without its own focus target forwards to its associated control. Native label clicks forward a trusted click to the associated control in top-level pages and live frames, with checkbox and radio pre-activation and cancellation. Holding the pointer down on a label in the top-level document or a live frame also matches its associated control against `:active`. Native label forwarding preserves the click’s PointerEvent interface, trust, pointer type and ID, click count, client coordinates, and modifier keys. Full pointer streams, capture, and device contact tracking remain open.
 - Text selection: `selectionStart/End/Direction`, `select()`, `setSelectionRange()`, `setRangeText()` (UTF-16 offsets); caret and highlight painting, click placement, Shift+arrows/Home/End, Ctrl+A, in top-level and live child documents.
 - Numeric, range and temporal inputs: step validation, `valueAsNumber`, `valueAsDate`, `stepUp()`/`stepDown()`. Range follows writing mode and direction, with click, drag and keys. Native pickers for date, month, week, time, datetime-local and color (including Display P3 and `alpha`; the preview is sRGB).
-- Select: native chooser (single and multiple), live `options`/`selectedOptions`, `add`/`remove`/indexed writes, rich option markup and `selectedcontent` parsing and mirroring.
+- Select: native chooser (single and multiple), live `options`/`selectedOptions`, `add`/`remove`/indexed writes, cross-document adoption of inserted options and optgroups, rich option markup and `selectedcontent` parsing and mirroring.
 - Datalist: prefix-matched popup (keyboard and pointer) in top-level and live child documents, including nested objects and embeds. `input.list` and `datalist.options` are exposed.
-- File inputs: native chooser, `FileList`, `File` reads, `C:\fakepath\` value; script-built `DataTransfer` lists.
-- Image submit buttons with click coordinates, image sizing and `alt` fallback.
+- File inputs: native chooser, `FileList`, `File` reads, `C:\fakepath\` value; script-built `DataTransfer` lists. File inputs with a split selector button remain in the Tab order of embedded documents.
+- Image submit buttons with click coordinates, image sizing and `alt` fallback. Legacy `align`, `hspace`, `vspace` and `border` apply only while the input is an image button.
 - `showPicker()` for temporal, color, file, datalist and select (needs user activation; origin checks apply).
 
 Gaps:
 
 - No drag selection, vertical or grapheme-cluster caret movement, or clipboard editing. No selection in static child previews. Splitting a surrogate pair yields U+FFFD.
 - Customizable (rich) picker rendering is not implemented.
-- Cross-document option adoption is missing.
 - HTML5 `<select>` parsing follows the current standard, so four tentative WPT cases expecting `<input>` to stay inside a select fail.
 - Native drag-and-drop and clipboard integration for `DataTransfer` are missing.
 - Activation does not propagate between browsing contexts.
@@ -137,14 +151,12 @@ Supported:
 - GET and POST (URL-encoded, multipart, plain text), externally associated controls, `formtarget`/`target`/`base target`, new and named tabs, named iframes and objects.
 - URL-encoded submissions use the first encoding in `accept-charset`, else the document's (UTF-16 pages send UTF-8), with numeric character references for unmappable characters; multipart and plain text are UTF-8. In the CLI dump tool only `GET` submissions into a named frame navigate.
 - `submit` event with `submitter`, `requestSubmit()`, `submit()`, `method=dialog`, `FormData` and the `formdata` event.
+- Submissions use the selected `accept-charset` or document encoding, including the encoding name in hidden `_charset_` controls. HTML4 and XHTML accept comma-separated encoding lists. `new FormData(form)` uses UTF-8 for `_charset_`.
 - `form.elements`, `document.forms`, `labels`, `RadioNodeList`, named access; form ownership set by the parser survives table foster placement and moves.
-- Constraint validation: required, custom errors, email/URL type, number and date/time ranges, step, `pattern`; `checkValidity()`, `reportValidity()`, `invalid` events, `:in-range`/`:out-of-range` and validity selectors.
+- Constraint validation: required, custom errors, email/URL type, user-edited text length, number and date/time ranges, step, `pattern`; `checkValidity()`, `reportValidity()`, `invalid` events, `:in-range`/`:out-of-range` and validity selectors. Interactive validation focuses an uncanceled invalid control and shows a browser prompt in top-level and live embedded documents. Queued embedded prompts are discarded if later script changes make their document snapshot stale; unrelated document changes can also suppress a queued prompt.
 
 Gaps:
 
-- `reportValidity()` and blocked submission show no validation prompt.
-- Constraint validation is incomplete: 104 of 130 cases pass in each of the broader WPT `checkValidity` and `reportValidity` fixtures.
-- No legacy form encodings (non-UTF-8 `accept-charset`).
 - `FormData` cannot preserve unpaired UTF-16 surrogates.
 - Synthetic mouse coordinates on image submitters and submitter reassociation during submission are not handled.
 - POST is sent over HTTP/1.x only. A GET into an embedded target may be re-fetched on relayout.
@@ -155,12 +167,13 @@ Supported:
 
 - Shadow DOM: declarative roots, `attachShadow`, named and manual slots, `slotchange`, flat-tree rendering, `:host`, `:host()`, `::slotted()`, event retargeting and `composedPath()`.
 - `moveBefore()`, `DOMParser`, `XMLSerializer`, XML creation APIs.
-- `ToggleEvent`; button `command`/`commandForElement` with dialog commands; dialog autofocus, focus delegation and focus restoration.
+- `ToggleEvent`; button `command`/`commandForElement` with dialog and popover commands; dialog autofocus, focus delegation and focus restoration.
+- HTML popover state, `:popover-open`, top-layer painting, show/hide/toggle methods, and button and input invokers. Auto and hint popovers support Escape and outside-click dismissal. Manual popovers stay open until explicitly closed.
 
 Gaps:
 
 - Shadow styling: no linked stylesheets or `@import` in shadow trees, `:host-context()` or `::part()`. Many `css-shadow` and `shadow-dom` reftests still fail.
-- No popover API or popover commands. Commands are inert in embedded documents with scripting disabled.
+- Commands and popover invokers are inert in embedded documents with scripting disabled. Popover anchor positioning and some stack, focus-order, and reentrant transition cases are incomplete.
 - Native focus and wheel events lack typed `relatedTarget`; legacy UI event initializers are missing.
 - `XMLSerializer`: no Attr nodes or legacy namespace/prefix output; quoting of attribute values follows the draft rule, which some XHTML WPT cases reject.
 
@@ -172,12 +185,16 @@ Gaps:
 - Scripts run in a separate global per frame, kept across resize and repaint. `sandbox` controls scripts, origin, forms, popups, downloads and top navigation. Network documents cannot load local files.
 - Child interaction: links, targets, form controls and submission, file, select, datalist and picker popups, focus, keyboard and wheel scrolling, overlay scrollbars (`scrolling`), `:target` and fragments.
 - `frameborder=0` (or an invalid value) removes the border; author CSS overrides.
+- Legacy `align` sets float or inline vertical alignment.
 - `loading=lazy` defers loading until near the viewport (nested included); eager frames load before the parent's `load`.
+
+- Rendered nested iframes in live child documents have live browsing contexts, including `srcdoc`, sandboxed scripts and origin settings, controls, and child history. Native and scripted forms submit to the same context, live named siblings, or the immediate parent, subject to sandbox restrictions. History traversal restores POST responses without resubmission.
+- Lazy nested iframe navigations resume near the viewport without delaying the containing document’s load. Script-disabled parents load their nested frames eagerly and pass their script restrictions to descendants. Same-origin ancestors can read the committed descendant documents.
 
 Gaps:
 
-- Iframes nested inside a child document are static renderings: no scripts, controls, history, refresh timers, or cross-document/named-target navigation (fragment links work). Limits: 8 levels, 128 documents, 16 million pixels; response cache 128 entries / 16 MiB.
-- No live navigation of nested iframes, and no `javascript:` URL frame navigation.
+- Nested iframes inside static documents use static previews. Fragment links and declarative refresh work in those previews. Embedded rendering limits are 8 levels, 128 documents and 16 million pixels, with a static response cache of 128 entries or 16 MiB.
+- `javascript:` frame URLs remain unsupported.
 - Script access to pending lazy contexts and the full asynchronous navigation lifecycle are incomplete.
 - Keyboard events in children lack full release timing.
 
@@ -189,12 +206,14 @@ Gaps:
 ### Child navigation, history and window access
 
 - Children support `location` assignment, `assign`, `replace`, `hash`, `hashchange`, `popstate`, per-context session history (including POST receipts without resubmission), `pushState`/`replaceState` with structured state.
+- Live child history restores viewport and in-page CSS scroll region positions on traversal and reload for direct iframe, frame, object, and embed documents and nested live iframe, object, and embed documents. Each entry's `history.scrollRestoration` mode selects automatic or manual restoration. Live scroll regions keep element identity. Recreated documents resolve regions by verified ID or DOM path and clamp offsets to their new scroll ranges.
 - Cross-origin parents can navigate a child and read `closed`; other access throws `SecurityError`.
+- Scripted reload revalidates HTTP(S) GET documents in direct iframe, frame, object, and embed browsing contexts and in nested live iframe, object, and embed documents. Scripted reload also recreates live iframe `srcdoc` documents from their retained source. The current history entry retains its state.
 
 Gaps:
 
-- History traversal across documents does not restore script or form state. Viewport restoration is limited to live nested object and embed documents.
-- Scripted reload is limited to live nested object and embed HTTP(S) GET documents.
+- History traversal across documents does not restore script or form state.
+- Scripted reload of other non-network documents and POST responses is unsupported.
 - No indexed window access, messages between windows, or cross-origin `focus`/`blur`/`close`.
 - A cross-origin child cannot write an ancestor's location.
 - Window proxies keep reflected properties configurable and reject non-configurable definitions.
@@ -203,30 +222,29 @@ Gaps:
 
 - `object` and `embed` load HTML, XHTML, XML, SVG and raster images in the top-level and live child documents, with scripts, `contentDocument`, `getSVGDocument()`, `load`/`error` events and object fallback. Objects also have `contentWindow`; embeds add plain text.
 - Live nested objects and embeds accept pointer and keyboard input, Tab traversal of links and form controls, native pickers, GET/POST submission and their own history. `location.reload()` and `history.go(0)` revalidate HTTP(S) GET documents while preserving the current history entry, its state and the WindowProxy.
-- Same-context scripted links and GET forms also work when triggered by timers. Back and forward traversal restore the viewport offset of each live nested document history entry.
+- Same-context scripted links and GET forms also work when triggered by timers. Nested links and forms can target the embedding context by its own non-reserved creation-time name, including POST. Unsandboxed nested links and GET/POST forms can navigate their immediate parent through `_parent` or the parent context’s creation-time name, including from timers. Unsandboxed links and GET/POST forms can target an existing live object or embed sibling by its creation-time name in the same containing document. Back and forward traversal restore the viewport offset of each live nested document history entry.
+- Navigation inside live nested objects and embeds can display supported raster images and plain text. Raster history entries retain the decoded response for traversal.
 - Static iframe previews paint objects and embeds without scripts.
-- HTML 4 / XHTML `<object declare>` stays dormant until a fragment reference activates it. Same-document links in static iframe preview chains can activate declarations.
-- HTML4 and XHTML `object` resolve relative `data` URLs against the legacy `codebase` attribute.
+- `object` and `embed` apply legacy `align`, `hspace` and `vspace` as overridable presentation hints. `object` also applies `border`.
+- HTML 4 / XHTML `<object declare>` stays dormant until a fragment reference activates it. Same-document links in static iframe previews can activate declarations, including previews reached through a live nested object or embed.
+- HTML4 and XHTML `object` resolve relative `data` URLs against the legacy `codebase` attribute. A nonempty legacy `classid` selects fallback for the unsupported implementation, including when `data` is present. HTML5 ignores `classid`.
+- In the browser, HTML4 and XHTML `object standby` can replace fallback during initial top-level object fetches and HTTP(S) object loads in child documents, including script-disabled sandboxed frames and retained static iframe previews. Later HTTP(S) source changes also show standby in live documents. Asynchronous fetches leave the page interactive and defer dependent load events.
 
 Gaps:
 
 - No plugins (other than the audio/video path below).
-- `declare`: no `standby` text or `param` references.
-- Nested content: no `history.scrollRestoration` control or POST resubmission on reload. Some navigation targets and non-document destinations are unsupported.
+- Standalone previews rendered without a live browser worker lack standby text. `param` attributes reflect in the DOM. Runtime object references require an implementation that consumes them.
+- Nested content: no POST resubmission on reload. Some navigation targets and resource types, including PDF, audio and video documents, are unsupported.
 - Blob URLs are not supported.
 
 ### Applets
 
-`applet` shows its fallback (or `alt` in HTML 4 and XHTML Transitional/Frameset) and exposes `HTMLAppletElement`. Java execution is not supported.
+`applet` shows its fallback (or `alt` in HTML 4 and XHTML Transitional/Frameset), applies legacy `align`, `hspace` and `vspace` as overridable presentation hints, and exposes `HTMLAppletElement`. Java execution is not supported.
 
 ### Image maps
 
 - Client-side `usemap` on images (rect, circle, poly, default), hover preview, click, Tab/Enter; clicks dispatch to the matched `area` (also without `href`) and cancellation is honored; server-side `ismap` (in child documents too). HTML 4 / XHTML also support `usemap` on image objects, with shaped links in block content. HTML5 ignores `usemap` on `object`.
-- Maps work in iframes, frames, objects and retained nested object/embed documents. Live nested hover previews use the leaf document's viewport, base URL and navigation restrictions. Tab and Shift+Tab reach nested map regions, with Enter dispatched to the focused region.
-
-Gaps:
-
-- Focus outlines use the bounding rectangle, also for circles and polygons.
+- Maps work in iframes, frames, objects and retained nested object/embed documents. Live nested hover previews use the leaf document's viewport, base URL and navigation restrictions. Tab and Shift+Tab reach nested map regions, with Enter dispatched to the focused region. Keyboard focus outlines follow the region's shape and are clipped to its displayed image and embedded viewports.
 
 ## Audio and video
 
@@ -270,7 +288,6 @@ The browser keeps each page's script engine and live document until navigation. 
 
 - Of pointer input, only `click` is raised: no `mousedown`, `mouseup`, mouse movement, `dblclick` or `contextmenu`.
 - `keydown`/`keyup` reach scripts only from a focused control, for keys that edit text or have a default action. There is no `keypress` or `code`, and `altKey`/`metaKey` are always false.
-- A user click toggles a checkbox only after its `click` handlers have run; `element.click()` follows the HTML order (toggle, `click`, `input`, `change`).
 - Enter in a `<textarea>` with `enterkeyhint="search"` or `type="search"` submits its form (deviation from HTML); Shift+Enter adds a line.
 - `alert()` writes to the console, `confirm()` always returns `true`, and `prompt()` returns an empty string; no dialog is shown.
 - Listener options `capture`, `once`, `passive` and `signal` work.
@@ -292,7 +309,6 @@ The browser keeps each page's script engine and live document until navigation. 
 | `window` | `name`, `status`, `length`, `clientInformation`, `visualViewport`, screen position and scroll limits | `open()` returns `null`; `focus`, `blur`, `close`, `stop`, `print` and move/resize do nothing; no `on…` handler properties beyond the events raised |
 | `document` | Node members, `compareDocumentPosition`, `children`, `anchors`, `embeds`, body color and `dir` reflection, `lastModified`, `fonts` | `fonts` always reports loaded; `execCommand` and full screen refuse; no `elementFromPoint` or `evaluate` (XPath) |
 | Traversal and files | `TreeWalker`, `NodeIterator`, `NodeFilter`, `FileReader`, `DOMRect`, `DOMPoint` | |
-| Popovers | `popover`, `showPopover()`/`hidePopover()`/`togglePopover()`, `popovertarget`, `:popover-open`, `beforetoggle`/`toggle`, closing by an outside click or Escape | An open popover sits at the top of the page rather than centred, and is not in a top layer |
 | Ranges | `Range`, `StaticRange`, `createRange`, `getSelection()`/`Selection`, `selectionchange`, `splitText`, `wholeText` | A range is not moved when other code changes the tree; a script selection is not painted and page text cannot be selected with the pointer |
 
 `customElements` supports autonomous elements: `define`, `get`, `getName`, `upgrade`, `whenDefined`, the connected, disconnected and attribute-changed callbacks (run before the DOM call returns) and `:defined`. Missing: customized built-ins (`extends`/`is`), `adoptedCallback`, `attachInternals` and form association; elements in a detached tree (including `innerHTML` there) upgrade only when connected or passed to `upgrade`; closed shadow roots declared in markup are not reached.
@@ -303,7 +319,8 @@ Not implemented: `indexedDB`, `caches`, `cookieStore`, `crypto.subtle`, Media So
 
 Layout measurements (`offset*`, `client*`, `getBoundingClientRect`, `getClientRects`, scroll properties, `window.innerWidth`/`Height`) lay the page out on demand:
 
-- `getComputedStyle` covers box geometry and a subset of other properties; the rest come from the inline style only.
+- `getComputedStyle` returns read-only live values for elements and the supported box pseudo-elements. Element queries cover geometry and selected properties, with an inline-style fallback. Pseudo-element queries use their own cascade and generated-box geometry where available. Computed declarations are empty for elements outside the flat tree or inside frames without layout boxes. Property defaults and serialization remain partial.
+- `::file-selector-button` has a live computed style and a separate rendered button alongside the selected-file summary. The button honors supported font, color, background, border, padding, size and display styles. Inline-block minimum sizing, complex bidi filenames and button-specific hover remain limited.
 - After two seconds of layout on one page, scripts see old results; elements added later are measured with only their ancestors, so in-flow positions are approximate.
 - Images not yet loaded and webfonts not yet installed are measured without them.
 
@@ -346,6 +363,7 @@ Supported: block and inline flow, `inline-block` (shrink-to-fit), `list-item`, `
 
 Supported: background color; one image layer (`url()`, linear and radial gradients, repeating forms) with repeat, position and size; per-side border width, style and color; `border-radius`; `opacity`; `visibility`; `overflow` clipping and scrolling; `clip-path: inset()`; `text-decoration` (underline, overline, line-through).
 
+- Logical border shorthands and longhands map to physical sides using the element's writing mode and direction. Logical and physical declarations share the cascade.
 - No multiple background layers, conic gradients, `box-shadow`, `text-shadow`, `filter` or CSS `outline`.
 - Explicit radial centers and radii and gradient interpolation hints are incomplete.
 - Outside collapsed tables, `ridge`/`outset`/`groove`/`inset` paint as solid; `dashed`, `dotted` and `double` are drawn.
@@ -408,19 +426,23 @@ WPT static suite (`tools/wpt/run_css_lists.py`, revision `078ddfbdf50e1444e3de9f
 
 Supported:
 
-- CSS table display types with anonymous boxes, `inline-table`, automatic and `fixed` layout, `<col>`/`<colgroup>` widths, `colspan`, `rowspan` (bounded by row group; `0` spans to its end), header/footer group ordering.
-- `border-collapse` with per-segment conflict resolution, joins and relief shading; `border-spacing`; `empty-cells`; captions with `caption-side`; RTL column order.
-- `vertical-align` including baseline; percentage row, group and cell heights in definite tables.
+- CSS table display types with anonymous boxes, `inline-table`, automatic and `fixed` layout, `<col>`/`<colgroup>` widths, `colspan`, `rowspan` (bounded by row group; `0` spans to its end), header/footer group ordering. Fixed layout divides definite first-row cell widths across spanned columns, with explicit column widths taking precedence. Positive definite trailing column widths extend the grid beyond the cells present in a row; separate borders also add their spacing. Collapsed tables ignore used padding. Collapsed winning outer borders are shared between the table and the cells they touch. Tables with `width: auto` or `max-content` use automatic column sizing. In fixed mode `width: min-content` uses definite first-row and column widths. Table `width: fit-content` clamps available width to intrinsic bounds in automatic layout and uses fixed track hints in fixed layout.
+- `border-collapse` with per-segment conflict resolution, joins and relief shading. `border-spacing`, `empty-cells` and RTL column order also work. Top and bottom captions from `caption-side` sit outside the grid border and background. HTML4 and XHTML Transitional/Frameset `caption align=left/right` reserve side space in the table wrapper. Relative horizontal percentage offsets on those side captions use the wrapper width.
+- `vertical-align` including baseline; percentage row, group and cell heights in definite tables. A rowspan distributes extra height proportionally across unconstrained rows with nonzero measured heights. Static baseline-aligned inline tables share the first row baseline with adjacent baseline text, replaced elements and inline blocks; empty inline tables use their bottom edge.
 - Table, group, column, row and cell background layers (colors, images, gradients).
 - `visibility: collapse` on rows, columns and groups.
-- HTML hints: `cellpadding`, `cellspacing`, `border`, `frame`, `rules`, `width`, `align`, `valign`, `bgcolor`.
+- HTML hints: `cellpadding`, `cellspacing`, `border`, `frame`, `rules`, `width`, `align`, `valign`, `bgcolor`. Recognized `rules` values use collapsed borders: `groups` draws row- and column-group boundaries, `rows` draws row boundaries, `cols` draws column boundaries, and `all` draws both. Author CSS can override the hints.
+- `valign` applies to cells, rows and row groups, using ASCII case-insensitive keywords. HTML4 and legacy XHTML also use the first column and its group as fallbacks for cells without a row or cell alignment.
+- `align` on cells, rows and row groups aligns text and block descendants with a definite width and non-auto margins. Legacy column and group hints use the first column of a spanning cell. Cells support `nowrap`, including the fixed-width quirks exception.
 
-Gaps: collapsed-border T-junctions and crossings, some collapsed gradient geometry, column-span clipping with collapsed tracks, row-group outlines, mixed row-height constraints, baseline alignment in vertical tables, inline-table baselines. `rules=groups` draws only between row groups; `table-layout: fixed` ignores first-row cells with `colspan` > 1.
+- HTML4 and XHTML Transitional/Frameset tables support `align=char`, `char`, and pixel or percentage `charoff`, including inherited table, column-group, column, row-group, row, and cell hints. Automatic layout sizes single-column and spanning aligned cells from their combined measured prefixes and suffixes, including fixed offsets.
+
+Remaining layout gaps include collapsed-border T-junctions and crossings, some collapsed gradient geometry, column-span clipping with collapsed tracks, row-group outlines, mixed row-height constraints, baseline alignment in vertical tables, and inline-table baselines with positioned inline content or descendants, non-baseline alignment or ruby content. `width: fit-content()`, missing-cell column background painting, trailing column min/max constraints and some spanning or percentage intrinsic-size constraints remain unsupported. Legacy side-caption percentages use the available containing width. Cyclic sizing against the final wrapper remains open. Character alignment uses shaped positions within individual text runs; bidirectional ordering across runs, shaping across formatting boundaries, independent nested alignment hints, character-alignment intrinsic sizing with fixed track constraints, percentage offsets, breakable minimum widths, offsets smaller than the prefix, nested tables, non-text inline content and percentage cell edges, and locale decimal conventions beyond the supported common languages remain limited.
 
 #### Table DOM
 
-- Live `rows`, `tBodies` and `cells` as `HTMLCollection`s; row/cell insertion and deletion; caption, head, foot and body creation and replacement; specialized element interfaces with reflected attributes.
-- Some other DOM APIs return array snapshots, and table collection and mutation members are not placed on the proper prototypes.
+- Table, row-group, row and cell interfaces expose their members on the corresponding prototypes. Live `rows`, `tBodies` and `cells` maintain collection identity, including across adoption. Row and cell edits and caption/section replacement use DOM exceptions for invalid indices and hierarchies.
+- Some other DOM APIs return array snapshots.
 
 #### Table accessibility
 
@@ -439,7 +461,7 @@ Gaps: collapsed-border T-junctions and crossings, some collapsed gradient geomet
 - A GIF the decoder rejects becomes a transparent bitmap of its logical screen size.
 - Inline `<svg>` is sized from `width`/`height`/`viewBox` and painted with the page's `color`, `fill`, `stroke` and `fill-rule`; full path grammar.
 - The SVG rasterizer (inline and image) draws basic shapes and paths only: no text, gradients, masks or `<use>`.
-- An SVG with only a `viewBox` is at most 300px wide.
+- The default intrinsic width of an SVG with only a `viewBox` is capped at 300px.
 
 ### Scrolling and large pages
 
@@ -532,7 +554,7 @@ Most recent recorded score per directory. Rows were measured at different times 
 | `css/css-position` | 35/167 |
 | `css/css-ruby` | 53/141 |
 | `css/css-shadow` (scripts on) | 22/69 |
-| `css/css-tables` | 50/104 |
+| `css/css-tables` | 80/188 |
 | `css/css-text` | 382/1292 |
 | `css/css-ui` | 867/908 |
 | `css/css-values` | 35/106 |

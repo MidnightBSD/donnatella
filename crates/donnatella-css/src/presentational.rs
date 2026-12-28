@@ -2,7 +2,7 @@
 
 use donnatella_dom::{Document, Namespace, NodeId, QuirksMode};
 
-use crate::{Color, colors::NAMED_COLORS, tokenizer::{Token, Tokenizer}, values::Declaration};
+use crate::{Color, colors::NAMED_COLORS, tokenizer::{Token, Tokenizer}, values::{Declaration, tokens_to_string}};
 
 pub(crate) fn for_element(
     doc: &Document, node: NodeId, viewport_width: f64, viewport_height: Option<f64>,
@@ -12,22 +12,52 @@ pub(crate) fn for_element(
     }
     let (property, keyword) = match doc.element_name(node) {
         Some("body") => return body_hints(doc, node),
-        Some("a" | "area") if doc.has_attribute(node, "href") => {
-            let color = doc.body().filter(|&body| doc.is_html_element(body, "body"))
-                .and_then(|body| doc.get_attribute(body, "link"))
-                .and_then(parse_legacy_color);
-            return color.map_or_else(Vec::new, |color| vec![Declaration {
-                name: "color".into(), value: vec![color_token(color)], important: false,
-            }]);
-        }
         Some("img") => {
             let source = crate::responsive_image::image_dimension_source(doc, node, viewport_width, viewport_height);
-            return image_hints(doc, node, source);
+            let mut hints = image_dimensions(doc, source);
+            hints.extend(embedded_hints(doc, node, "img"));
+            return hints;
         }
-        Some("input") if doc.is_input_type(node, "image") => return image_dimensions(doc, node),
-        Some("iframe") => return iframe_frameborder(doc, node),
+        Some("input") if doc.is_input_type(node, "image") => {
+            let mut hints = image_dimensions(doc, node);
+            hints.extend(embedded_hints(doc, node, "input"));
+            return hints;
+        }
+        Some("iframe") => {
+            let mut hints = iframe_frameborder(doc, node);
+            hints.extend(embedded_hints(doc, node, "iframe"));
+            return hints;
+        }
+        Some(tag @ ("object" | "embed")) => return embedded_hints(doc, node, tag),
+        Some("applet") if doc.legacy_html_compatibility => return embedded_hints(doc, node, "applet"),
         Some("font") => return font_hints(doc, node),
         Some("hr") => return horizontal_rule(doc, node),
+        Some("pre") if doc.has_attribute(node, "wrap") => ("white-space", "pre-wrap".into()),
+        Some("td" | "th" | "tr" | "thead" | "tbody" | "tfoot") => {
+            let mut hints = Vec::new();
+            let mut add = |name: &str, keyword: &str| hints.push(Declaration {
+                name: name.into(), value: vec![Token::Ident(keyword.into())], important: false,
+            });
+            let align = doc.content_attribute(node, "align").unwrap_or_default();
+            if let Some(keyword) = html_align_keyword(align) {
+                add("text-align", keyword);
+            } else if align.eq_ignore_ascii_case("absmiddle") {
+                add("text-align", "center");
+            }
+            if let Some(value) = doc.content_attribute(node, "valign") {
+                let keyword = value.to_ascii_lowercase();
+                if matches!(keyword.as_str(), "top" | "middle" | "bottom" | "baseline") {
+                    add("vertical-align", &keyword);
+                }
+            }
+            if matches!(doc.element_name(node), Some("td" | "th")) && doc.has_attribute(node, "nowrap") {
+                let fixed_width_quirk = doc.quirks_mode == QuirksMode::Quirks
+                    && doc.content_attribute(node, "width").and_then(dimension)
+                        .is_some_and(|value| matches!(value, Token::Dimension(width, _) if width > 0.0));
+                add("white-space", if fixed_width_quirk { "normal" } else { "nowrap" });
+            }
+            return hints;
+        }
         Some("br") => {
             let value = doc.get_attribute(node, "clear").unwrap_or_default().to_ascii_lowercase();
             match value.as_str() {
@@ -37,26 +67,90 @@ pub(crate) fn for_element(
             }
         }
         Some("div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6") => {
-            let value = doc.get_attribute(node, "align").unwrap_or_default().to_ascii_lowercase();
-            match value.as_str() {
-                "left" | "right" | "center" | "justify" => ("text-align", value),
-                _ => return Vec::new(),
-            }
+            let Some(value) = doc.content_attribute(node, "align")
+                .filter(|value| !value.eq_ignore_ascii_case("middle") || doc.is_html_element(node, "div"))
+                .and_then(html_align_keyword)
+            else {
+                return Vec::new();
+            };
+            ("text-align", value.into())
         }
         _ => return Vec::new(),
     };
     vec![Declaration { name: property.into(), value: vec![Token::Ident(keyword)], important: false }]
 }
 
-fn image_hints(doc: &Document, node: NodeId, source: NodeId) -> Vec<Declaration> {
-    let mut hints = image_dimensions(doc, source);
+/// The body attributes define document-level system colors.
+pub(crate) struct BodyLinkColors([Option<Color>; 3]);
+
+impl BodyLinkColors {
+    pub(crate) fn new(doc: &Document) -> Self {
+        let body = doc.body().filter(|&body| doc.is_html_element(body, "body"));
+        Self(["link", "vlink", "alink"].map(|attribute| {
+            body.and_then(|node| doc.get_attribute(node, attribute)).and_then(parse_legacy_color)
+        }))
+    }
+
+    pub(crate) fn resolve(&self, style: &mut crate::ComputedStyle) {
+        if self.0.iter().all(Option::is_none) {
+            return;
+        }
+        for (property, value) in &mut style.props {
+            if !(property == "color" || property.ends_with("-color")
+                || matches!(property.as_str(), "background" | "background-image" | "fill" | "stroke"
+                    | "box-shadow" | "text-shadow" | "text-decoration" | "filter"))
+            {
+                continue;
+            }
+            let mut replaced = false;
+            let mut tokens = Tokenizer::tokenize(value);
+            for token in &mut tokens {
+                let Token::Ident(name) = token else { continue };
+                let color = match name.to_ascii_lowercase().as_str() {
+                    "linktext" => self.0[0],
+                    "visitedtext" => self.0[1],
+                    "activetext" => self.0[2],
+                    _ => None,
+                };
+                if let Some(color) = color {
+                    *token = color_token(color);
+                    replaced = true;
+                }
+            }
+            if replaced {
+                *value = tokens_to_string(&tokens);
+            }
+        }
+    }
+}
+
+/// Normalize the ASCII case-insensitive legacy horizontal alignment keywords.
+pub fn html_align_keyword(value: &str) -> Option<&'static str> {
+    match value.to_ascii_lowercase().as_str() {
+        "left" => Some("left"),
+        "right" => Some("right"),
+        "center" | "middle" => Some("center"),
+        "justify" => Some("justify"),
+        _ => None,
+    }
+}
+
+fn embedded_hints(doc: &Document, node: NodeId, tag: &str) -> Vec<Declaration> {
+    let mut hints = Vec::new();
     let mut add = |name: &str, value: Token| {
         hints.push(Declaration { name: name.into(), value: vec![value], important: false });
     };
     let pixels = |value| Token::Dimension(value, "px".into());
     let ident = |keyword: &str| Token::Ident(keyword.into());
-    let hspace = doc.content_attribute(node, "hspace").and_then(dimension);
-    let quirks_float_gap = doc.quirks_mode == QuirksMode::Quirks && hspace.is_none();
+    let space = |name| {
+        if tag == "iframe" {
+            None
+        } else {
+            doc.content_attribute(node, name).and_then(dimension)
+        }
+    };
+    let hspace = space("hspace");
+    let quirks_float_gap = tag == "img" && doc.quirks_mode == QuirksMode::Quirks && hspace.is_none();
 
     if let Some(align) = doc.content_attribute(node, "align") {
         match align.to_ascii_lowercase().as_str() {
@@ -73,19 +167,21 @@ fn image_hints(doc: &Document, node: NodeId, source: NodeId) -> Vec<Declaration>
                 }
             }
             "top" => add("vertical-align", ident("top")),
-            "baseline" | "bottom" => add("vertical-align", ident("baseline")),
+            "baseline" => add("vertical-align", ident("baseline")),
+            "bottom" if tag == "img" || doc.legacy_html_compatibility => {
+                add("vertical-align", ident("baseline"));
+            }
             "texttop" => add("vertical-align", ident("text-top")),
             "absmiddle" | "abscenter" => add("vertical-align", ident("middle")),
-            "absbottom" => add("vertical-align", ident("bottom")),
+            "bottom" | "absbottom" => add("vertical-align", ident("bottom")),
             // Legacy middle aligns to the baseline without the x-height offset.
             "middle" | "center" => add("vertical-align", ident("-webkit-baseline-middle")),
             _ => {}
         }
     }
-    let vspace = doc.content_attribute(node, "vspace").and_then(dimension);
     for (value, first, second) in [
         (hspace, "margin-left", "margin-right"),
-        (vspace, "margin-top", "margin-bottom"),
+        (space("vspace"), "margin-top", "margin-bottom"),
     ] {
         if let Some(value) = value {
             add(first, value.clone());
@@ -93,7 +189,9 @@ fn image_hints(doc: &Document, node: NodeId, source: NodeId) -> Vec<Declaration>
         }
     }
     if let Some(width) = doc.content_attribute(node, "border")
-        .and_then(nonnegative_integer).filter(|&width| width > 0.0)
+        .filter(|_| matches!(tag, "img" | "object" | "input"))
+        .and_then(nonnegative_integer)
+        .filter(|&width| width > 0.0)
     {
         for side in ["top", "right", "bottom", "left"] {
             add(&format!("border-{side}-width"), pixels(width));
@@ -288,7 +386,7 @@ fn digit_count(input: &str) -> usize {
     input.bytes().take_while(u8::is_ascii_digit).count()
 }
 
-fn nonnegative_integer(input: &str) -> Option<f64> {
+pub(crate) fn nonnegative_integer(input: &str) -> Option<f64> {
     let input = input.trim_start_matches(|ch: char| ch.is_ascii_whitespace());
     let digits = input.strip_prefix(['+', '-']).unwrap_or(input);
     let number = digits[..digit_count(digits)].parse::<f64>().ok()?;

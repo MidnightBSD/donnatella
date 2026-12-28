@@ -66,7 +66,8 @@ pub(crate) fn labelable(doc: &Document, node: NodeId) -> bool {
 }
 
 /// The hit element, its form-control ancestor, or the control of an owning label.
-pub(crate) fn hit_control(doc: &Document, mut node: NodeId) -> Option<NodeId> {
+pub(crate) fn hit_control(doc: &Document, hit: NodeId) -> Option<NodeId> {
+    let mut node = hit;
     loop {
         if labelable(doc, node) {
             return Some(node);
@@ -76,7 +77,8 @@ pub(crate) fn hit_control(doc: &Document, mut node: NodeId) -> Option<NodeId> {
             return None;
         }
         if doc.is_html_element(node, "label") {
-            return doc.labeled_control(node).filter(|&control| labelable(doc, control));
+            return doc.label_click_target(hit).and_then(|label| doc.labeled_control(label))
+                .filter(|&control| labelable(doc, control));
         }
         node = doc.parent(node)?;
     }
@@ -121,6 +123,7 @@ pub(crate) fn disclosure_visible(doc: &Document, mut node: NodeId) -> bool {
 
 pub(crate) fn keeps_live_value(doc: &Document, node: NodeId) -> bool {
     doc.text_selection_applies(node)
+        || doc.is_input_type(node, "email")
         || doc.has_numeric_input_value(node)
         || doc.is_input_type(node, "color")
 }
@@ -365,12 +368,14 @@ impl FormState {
         }
     }
 
-    pub fn toggle(&mut self, doc: &Document, node: NodeId) {
+    pub fn toggle(&mut self, doc: &mut Document, node: NodeId) {
         if is_disabled(doc, node) {
             return;
         }
         let path = node_path(doc, node);
-        if input_type(doc, node) == "radio" {
+        self.live_value_sequence += 1;
+        self.live_value_edits.insert(path.clone(), self.live_value_sequence);
+        let checked = if doc.is_input_type(node, "radio") {
             if let Some(name) = doc.get_attribute(node, "name").filter(|name| !name.is_empty()) {
                 let owner = form_owner(doc, node);
                 for sibling in doc.get_elements_by_tag_name("input") {
@@ -379,16 +384,41 @@ impl FormState {
                         && doc.get_attribute(sibling, "name") == Some(name)
                         && form_owner(doc, sibling) == owner
                     {
-                        self.checked.insert(node_path(doc, sibling), false);
+                        let path = node_path(doc, sibling);
+                        self.live_value_edits.insert(path.clone(), self.live_value_sequence);
+                        self.checked.insert(path, false);
                     }
                 }
             }
-            self.checked.insert(path, true);
+            true
         } else {
-            let checked = self.checked.entry(path).or_insert_with(|| doc.has_attribute(node, "checked"));
-            *checked = !*checked;
-        }
+            doc.set_input_indeterminate(node, false);
+            !doc.input_checked(node)
+        };
+        self.checked.insert(path, checked);
+        doc.set_input_checked(node, checked);
         self.clear_output_resets_for_control(doc, node);
+    }
+
+    /// Forget stale UI overrides after the page worker's native click
+    /// algorithm has committed a checkbox/radio state. The worker document is
+    /// authoritative, so the UI must not snapshot a possibly older value or
+    /// replay an input/change notification.
+    pub(crate) fn accept_native_checkable(&mut self, doc: &Document, node: NodeId) {
+        if !doc.is_input_type(node, "checkbox") && !doc.is_input_type(node, "radio") {
+            return;
+        }
+        let mut group = vec![node];
+        if doc.is_input_type(node, "radio") {
+            group.extend(doc.get_elements_by_tag_name("input").into_iter()
+                .filter(|&peer| peer != node && doc.is_radio_peer(node, peer)));
+        }
+        for control in group {
+            let path = node_path(doc, control);
+            self.checked.remove(&path);
+            self.live_value_edits.remove(&path);
+            self.clear_output_resets_for_control(doc, control);
+        }
     }
 
     pub fn select(&mut self, doc: &mut Document, select: NodeId, option: NodeId, active: bool) {
@@ -447,7 +477,8 @@ impl FormState {
         self.value_commits.retain(|path, _| keep(path));
         self.live_value_sequence += 1;
         self.live_value_resets.extend(doc.form_controls(form)
-            .filter(|&node| keeps_live_value(doc, node) || doc.is_html_element(node, "select"))
+            .filter(|&node| keeps_live_value(doc, node) || doc.is_html_element(node, "select")
+                || doc.is_input_type(node, "checkbox") || doc.is_input_type(node, "radio"))
             .map(|node| (node_path(doc, node), self.live_value_sequence)));
         self.output_resets.extend(doc.form_controls(form)
             .filter(|&node| doc.is_html_element(node, "output"))
@@ -505,6 +536,7 @@ impl FormState {
                 if let Some(node) = path_to_node(doc, path) {
                     doc.reset_textarea_value(node);
                     doc.reset_live_input_value(node);
+                    doc.reset_input_checked(node);
                     doc.reset_select_selection(node);
                 }
             }
@@ -521,27 +553,19 @@ impl FormState {
                 } else if !preserve_live_values && !doc.edit_numeric_input_value(node, value)
                     && !doc.set_color_input_value(node, value)
                 {
-                    doc.set_text_control_value(node, value);
-                }
-            }
-        }
-        for (path, &checked) in &self.checked {
-            if let Some(node) = path_to_node(doc, path) {
-                set_boolean(doc, node, "checked", checked);
-            }
-        }
-        // If markup checks several radios initially, the last one wins.
-        let mut radios = HashMap::new();
-        for node in doc.get_elements_by_tag_name("input") {
-            if input_type(doc, node) == "radio" && doc.has_attribute(node, "checked") {
-                if let Some(name) = doc.get_attribute(node, "name").filter(|name| !name.is_empty()) {
-                    if let Some(previous) = radios.insert((form_owner(doc, node), name.to_owned()), node) {
-                        doc.remove_attribute(previous, "checked");
-                    }
+                    doc.set_user_text_control_value(node, value);
                 }
             }
         }
         if !preserve_live_values {
+            for (path, &checked) in &self.checked {
+                if let Some(node) = path_to_node(doc, path) {
+                    doc.set_input_checked(node, checked);
+                    if doc.is_input_type(node, "checkbox") {
+                        doc.set_input_indeterminate(node, false);
+                    }
+                }
+            }
             for (path, edit) in &self.selections {
                 if let Some(node) = path_to_node(doc, path) {
                     let selected = edit.options.iter().filter_map(|path| path_to_node(doc, path)).collect();
@@ -606,25 +630,45 @@ mod tests {
         assert!(!state.edit(&doc, &node_path(&doc, keep), |s| s.push('!')));
         state.focus_control(&doc, comments);
         assert!(state.edit(&doc, &node_path(&doc, comments), |s| s.push_str("\nnew")));
-        state.toggle(&doc, two);
-        state.toggle(&doc, two);
+        state.toggle(&mut doc, two);
+        state.toggle(&mut doc, two);
         state.apply(&mut doc);
         assert_eq!(doc.text_content(comments), "seed");
         assert_eq!(doc.textarea_value(comments), "seed\nnew");
-        assert!(!doc.has_attribute(one, "checked"));
-        assert!(doc.has_attribute(two, "checked"));
+        assert!(!doc.input_checked(one));
+        assert!(doc.input_checked(two));
         state.reset(&doc, form);
         let mut doc = donnatella_html::parse(html);
         state.apply(&mut doc);
         assert_eq!(doc.text_content(comments), "seed");
-        assert!(doc.has_attribute(one, "checked"));
-        assert!(!doc.has_attribute(two, "checked"));
+        assert!(doc.input_checked(one));
+        assert!(!doc.input_checked(two));
     }
 }
 
 #[cfg(test)]
 mod disclosure_tests {
     use super::*;
+
+    #[test]
+    fn replayed_native_text_values_keep_length_validity_without_overwriting_script_state() {
+        let mut doc = donnatella_html::parse("<input id=i minlength=5><textarea id=t minlength=5></textarea><input id=e type=email minlength=9>");
+        let input = doc.get_element_by_id("i").unwrap();
+        let area = doc.get_element_by_id("t").unwrap();
+        let email = doc.get_element_by_id("e").unwrap();
+        let mut forms = FormState::default();
+        forms.record_value_edit(&doc, input, "ab".into());
+        forms.record_value_edit(&doc, area, "abc".into());
+        forms.record_value_edit(&doc, email, "a@b.co".into());
+        forms.apply_to_snapshot(&mut doc, false);
+        assert!(doc.text_length_too_short(input));
+        assert!(doc.text_length_too_short(area));
+        assert!(doc.text_length_too_short(email));
+        doc.set_text_control_value(input, "a");
+        forms.apply_to_snapshot(&mut doc, true);
+        assert_eq!(doc.text_control_value(input).as_deref(), Some("a"));
+        assert!(!doc.text_length_too_short(input));
+    }
 
     #[test]
     fn input_paths_and_visibility_cross_closed_shadow_roots() {

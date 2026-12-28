@@ -156,11 +156,7 @@ fn unclean_image_pixels_block_all_readback_and_taint_canvas_copies() {
             donnatella_js::ImageRequest {
                 url: "https://other.example/image.png".into(),
                 natural_size: Some((1, 1)),
-                bitmap: Some(donnatella_render::Image {
-                    width: 1,
-                    height: 1,
-                    rgba: vec![255, 128, 32, 255].into(),
-                }),
+                bitmap: Some(donnatella_render::Image::from_rgba(1, 1, vec![255, 128, 32, 255])),
                 origin_clean: false,
             },
         )])

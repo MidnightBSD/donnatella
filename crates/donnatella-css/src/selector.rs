@@ -119,6 +119,7 @@ pub enum PseudoElement {
     DetailsContent,
     DetailsContentBefore,
     DetailsContentAfter,
+    FileSelectorButton,
     Cue,
     CueRegion,
 }
@@ -310,7 +311,7 @@ fn parse_selector(p: &mut SelParser) -> Result<Selector, SelectorError> {
         return Err(SelectorError("empty compound".into()));
     };
     if ancestors.iter().any(|compound| compound.slotted.is_some() || compound.pseudo_element.as_ref()
-        .is_some_and(|pe| *pe == PseudoElement::Marker || pe.is_webvtt() || pe.is_details_content()))
+        .is_some_and(|pe| *pe == PseudoElement::Marker || *pe == PseudoElement::FileSelectorButton || pe.is_webvtt() || pe.is_details_content()))
     {
         return Err(SelectorError("pseudo-element must end the selector".into()));
     }
@@ -408,8 +409,8 @@ fn parse_compound(p: &mut SelParser) -> Result<Compound, SelectorError> {
                             return Err(SelectorError("invalid ::details-content pseudo-element chain".into())),
                         (_, next) => next,
                     };
-                    if c.pseudo_element == Some(PseudoElement::Marker)
-                        || (c.pseudo_element.is_some() && pseudo == PseudoElement::Marker)
+                    if matches!(c.pseudo_element, Some(PseudoElement::Marker | PseudoElement::FileSelectorButton))
+                        || (c.pseudo_element.is_some() && matches!(pseudo, PseudoElement::Marker | PseudoElement::FileSelectorButton))
                     {
                         return Err(SelectorError("chained marker pseudo-element unsupported".into()));
                     }
@@ -419,7 +420,7 @@ fn parse_compound(p: &mut SelParser) -> Result<Compound, SelectorError> {
                     if let Some(Token::Ident(name)) = p.peek() {
                         match name.to_ascii_lowercase().as_str() {
                             "before" | "after" | "first-line" | "first-letter" => {
-                                if c.pseudo_element.as_ref().is_some_and(|pe| *pe == PseudoElement::Marker || pe.is_details_content()) {
+                                if c.pseudo_element.as_ref().is_some_and(|pe| matches!(pe, PseudoElement::Marker | PseudoElement::FileSelectorButton) || pe.is_details_content()) {
                                     return Err(SelectorError("invalid pseudo-element chain".into()));
                                 }
                                 c.pseudo_element = Some(parse_pseudo_element(p)?);
@@ -535,6 +536,39 @@ fn parse_attr(p: &mut SelParser) -> Result<AttrSelector, SelectorError> {
     })
 }
 
+/// Parse CSSOM's pseudo-element argument without accepting a full selector.
+pub fn parse_pseudo_element_selector(value: &str) -> Option<PseudoElement> {
+    let tokens = crate::Tokenizer::tokenize(value);
+    let mut p = SelParser { tokens: &tokens, pos: 0, cue_context: false };
+    if !matches!(p.bump(), Some(Token::Delim(':'))) {
+        return None;
+    }
+    let double_colon = matches!(p.peek(), Some(Token::Delim(':')));
+    if double_colon {
+        p.bump();
+    }
+    let mut pseudo = parse_pseudo_element(&mut p).ok()?;
+    if !double_colon
+        && !matches!(pseudo, PseudoElement::Before | PseudoElement::After
+            | PseudoElement::FirstLetter | PseudoElement::FirstLine)
+    {
+        return None;
+    }
+    if pseudo == PseudoElement::DetailsContent
+        && matches!(p.peek(), Some(Token::Delim(':')))
+        && matches!(p.peek_at(1), Some(Token::Delim(':')))
+    {
+        p.bump();
+        p.bump();
+        pseudo = match parse_pseudo_element(&mut p).ok()? {
+            PseudoElement::Before => PseudoElement::DetailsContentBefore,
+            PseudoElement::After => PseudoElement::DetailsContentAfter,
+            _ => return None,
+        };
+    }
+    matches!(p.peek(), None | Some(Token::Eof)).then_some(pseudo)
+}
+
 fn parse_pseudo_element(p: &mut SelParser) -> Result<PseudoElement, SelectorError> {
     match p.bump() {
         Some(Token::Ident(name)) => match name.to_ascii_lowercase().as_str() {
@@ -545,6 +579,7 @@ fn parse_pseudo_element(p: &mut SelParser) -> Result<PseudoElement, SelectorErro
             "first-letter" => Ok(PseudoElement::FirstLetter),
             "backdrop" => Ok(PseudoElement::Backdrop),
             "details-content" => Ok(PseudoElement::DetailsContent),
+            "file-selector-button" => Ok(PseudoElement::FileSelectorButton),
             other => Err(SelectorError(format!("unknown pseudo-element ::{}", other))),
         },
         t => Err(SelectorError(format!("expected pseudo-element, got {:?}", t))),
@@ -1053,7 +1088,7 @@ fn match_pseudo(doc: &Document, el: NodeId, pc: &PseudoClass, state: &PseudoStat
             .iter()
             .any(|s| match_from(doc, el, s, s.compounds.len() - 1, state, scope)),
         PseudoClass::Hover => state.hover,
-        PseudoClass::Active => state.active,
+        PseudoClass::Active => state.active || doc.is_pointer_active(el),
         PseudoClass::Focus => state.focus,
         PseudoClass::Target => doc.fragment_target() == Some(el),
         PseudoClass::Link => {
@@ -1061,7 +1096,9 @@ fn match_pseudo(doc: &Document, el: NodeId, pc: &PseudoClass, state: &PseudoStat
                 && doc.has_attribute(el, "href")
         }
         PseudoClass::Visited => state.visited,
-        PseudoClass::Indeterminate => doc.progress(el).is_some_and(|progress| progress.value.is_none()),
+        PseudoClass::Indeterminate => doc.progress(el).is_some_and(|progress| progress.value.is_none())
+            || doc.is_input_type(el, "checkbox") && doc.input_indeterminate(el)
+            || doc.is_input_type(el, "radio") && !doc.input_checked(el) && doc.checked_radio_peer(el).is_none(),
         PseudoClass::Valid => doc.element_constraint_validity(el) == Some(true),
         PseudoClass::Invalid => doc.element_constraint_validity(el) == Some(false),
         PseudoClass::InRange | PseudoClass::OutOfRange => doc.will_validate(el)
@@ -1074,7 +1111,7 @@ fn match_pseudo(doc: &Document, el: NodeId, pc: &PseudoClass, state: &PseudoStat
                     .get_attribute(el, "type")
                     .map(|t| t.eq_ignore_ascii_case("checkbox") || t.eq_ignore_ascii_case("radio"))
                     .unwrap_or(false)
-                && doc.has_attribute(el, "checked"))
+                && doc.input_checked(el))
                 || doc.is_html_element(el, "option") && doc.option_selected(el)
         }
         PseudoClass::Disabled => doc.form_control_disabled(el),

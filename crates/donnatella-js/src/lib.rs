@@ -34,6 +34,7 @@ mod form_data;
 pub mod form_entries;
 mod scroll;
 pub use scroll::ViewportScroll;
+mod checkable_activation;
 mod events;
 mod focus;
 mod image_loading;
@@ -68,9 +69,10 @@ use boa_engine::{js_string, Context, JsData, JsError, JsResult, JsValue, Source}
 use donnatella_dom::{Document, NodeId, DOCUMENT_NODE};
 
 pub use events::UiEvent;
+pub use bindings::PointerClick;
 pub use bindings::media_playback::{MediaCommand, MediaPosition, MediaSeek};
-pub use host::{DomHost, ImageRequest, Loader};
-pub use history_state::{HistoryEdit, HistoryPosition, HistoryState};
+pub use host::{DomHost, ImageRequest, Loader, ValidationStamp};
+pub use history_state::{HistoryEdit, HistoryPosition, HistoryScrollRestoration, HistoryState};
 pub use xhr::{network_requester, Requester, ScriptRequest, ScriptResponse};
 
 /// Report an uncaught error to the console, appending the JS stack trace
@@ -179,6 +181,16 @@ fn is_about_blank(url: &donnatella_net::Url) -> bool {
     url.scheme() == "about" && url.path == "blank"
 }
 
+/// The result of processing a trusted click before front-end default actions.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NativeClick {
+    pub allowed: bool,
+    /// The control that received a forwarded label click.
+    pub label_control: Option<NodeId>,
+    /// The checkbox or radio whose activation already ran.
+    pub checkable_default: Option<NodeId>,
+}
+
 /// A JS engine bound to one DOM document.
 pub struct JsEngine {
     pub ctx: Context,
@@ -186,7 +198,7 @@ pub struct JsEngine {
     agent: Rc<document_realm::RealmAgent>,
     origin: Origin,
     lazy_images: Option<image_loading::LazyImages>,
-    auto_image_widths: std::collections::HashMap<NodeId, f64>,
+    auto_image_sizes: std::collections::HashMap<NodeId, donnatella_render::ImageSourceSize>,
     completed_stylesheets: std::collections::HashMap<NodeId, donnatella_render::AuthorSheet>,
 }
 
@@ -255,7 +267,7 @@ impl JsEngine {
             agent,
             origin,
             lazy_images: None,
-            auto_image_widths: Default::default(),
+            auto_image_sizes: Default::default(),
             completed_stylesheets: Default::default(),
         })
     }
@@ -301,10 +313,25 @@ impl JsEngine {
         Ok(host)
     }
 
-    /// Set the viewport that scripts measure the page against (800x600 by
-    /// default).
+    /// Update the primary pointer's pressed element, returning whether it changed.
+    pub fn set_pointer_active(&self, node: Option<NodeId>) -> bool {
+        let changed = self.host.doc.borrow_mut().set_pointer_active(node);
+        if changed {
+            self.host.layout_stale.set(true);
+        }
+        changed
+    }
+
+    /// Set the viewport that scripts measure the page against (800x600 by default).
     pub fn set_viewport(&self, width: f64, height: Option<f64>) {
         self.host.set_viewport(width, height);
+    }
+
+    /// Update the real browsing-context scale independently of its replaceable JS property.
+    pub fn set_device_pixel_ratio(&self, ratio: f64) {
+        if ratio.is_finite() && ratio > 0.0 {
+            self.host.device_pixel_ratio.set(ratio);
+        }
     }
 
     /// Evaluate ECMAScript source in the global scope. Uncaught exceptions
@@ -426,7 +453,7 @@ impl JsEngine {
                     continue;
                 }
                 let identity = host.node_identity(node);
-                let source = identity.dialog_toggle_source.borrow_mut().take().map(|source| source.resolved());
+                let source = identity.toggle_source.borrow_mut().take().map(|source| source.resolved());
                 toggle_event::fire(&host, node, "toggle", (old, new, false), source.as_ref(), &mut self.ctx)?;
                 toggle_count += 1;
                 self.ctx.run_jobs()?;
@@ -833,11 +860,12 @@ impl JsEngine {
         let mut metrics = None;
         for _ in 0..50 {
             self.ctx.run_jobs()?;
+            let preloads = self.pump_image_preloads(viewport, load)?;
             let (selected, document_url) = {
                 let doc = self.host.doc.borrow();
                 let nodes: Vec<_> = self.host.script_images.borrow().iter().copied().collect();
                 let requests = self.host.image_requests.borrow();
-                self.auto_image_widths.retain(|&node, _| {
+                self.auto_image_sizes.retain(|&node, _| {
                     doc.is_connected(node)
                         && donnatella_css::allows_auto_sizes(&doc, node)
                 });
@@ -847,12 +875,12 @@ impl JsEngine {
                         Some((id, request.natural_size?))
                     }).collect();
                     let metrics = metrics.get_or_insert_with(donnatella_render::PangoMetrics::new);
-                    self.auto_image_widths.extend(donnatella_render::auto_image_widths(
+                    self.auto_image_sizes.extend(donnatella_render::auto_image_sizes(
                         &doc, &css, viewport, metrics, &sizes,
                     ));
                 }
                 let mut selected = donnatella_render::select_sized_image_requests(
-                    &doc, viewport, &nodes, &self.auto_image_widths,
+                    &doc, viewport, &nodes, &self.auto_image_sizes,
                 );
                 if let Some(lazy) = &mut self.lazy_images {
                     lazy.preserve_auto_selections(&doc, viewport, &mut selected, &requests);
@@ -880,7 +908,7 @@ impl JsEngine {
             let decoded = crate::image_loading::settle_decodes(&self.host, &mut self.ctx)?;
             // Run image selection again after load handlers and their promise
             // jobs, before a timer can resume the newly selected lazy request.
-            if count == 0 && decoded == 0 && self.pump_timers()? == 0 {
+            if preloads == 0 && count == 0 && decoded == 0 && self.pump_timers()? == 0 {
                 break;
             }
         }
@@ -893,7 +921,7 @@ impl JsEngine {
         doc: &Document,
         viewport: donnatella_render::ImageViewport,
     ) -> std::collections::HashMap<NodeId, donnatella_render::SelectedImage> {
-        let mut sources = donnatella_render::select_sized_image_requests(doc, viewport, &[], &self.auto_image_widths);
+        let mut sources = donnatella_render::select_sized_image_requests(doc, viewport, &[], &self.auto_image_sizes);
         if let Some(lazy) = &self.lazy_images {
             lazy.apply_held_selections(doc, &mut sources);
         }
@@ -967,21 +995,7 @@ impl JsEngine {
     /// Run a button's command behavior after a native click is accepted.
     pub fn activate_button_command(&mut self, node: NodeId) -> JsResult<()> {
         let cap = bindings::ElCap::new(self.host.clone(), node);
-        if bindings::popover::activate(&cap, &mut self.ctx)? {
-            return Ok(());
-        }
         bindings::command::activate(&cap, &mut self.ctx)
-    }
-
-    /// Close the automatic popovers a native click on `node` landed outside.
-    pub fn dismiss_popovers(&mut self, node: NodeId) -> JsResult<()> {
-        let cap = bindings::ElCap::new(self.host.clone(), node);
-        bindings::popover::light_dismiss(&cap, &mut self.ctx)
-    }
-
-    /// Close the latest automatic popover, as Escape does; false if none is open.
-    pub fn close_top_popover(&mut self) -> JsResult<bool> {
-        bindings::popover::close_top(&self.host, &mut self.ctx)
     }
 
     /// Record activation from a native input event.
@@ -1004,6 +1018,14 @@ impl JsEngine {
 
     pub fn set_picker_same_origin(&self, same_origin: bool) {
         self.host.picker_same_origin.set(same_origin);
+    }
+
+    /// Consume interactive constraint-validation feedback for the front end.
+    pub fn take_validation_feedback(&self) -> Option<NodeId> {
+        self.host.validation_feedback.take().filter(|&node| {
+            let doc = self.host.doc.borrow();
+            doc.is_connected(node) && doc.control_validation_fails(node)
+        })
     }
 
     pub fn take_picker_request(&self) -> Option<NodeId> {
@@ -1082,9 +1104,83 @@ impl JsEngine {
         Ok(canceled)
     }
 
+    /// Dispatch a trusted click and forward it through an associated label.
+    pub fn dispatch_native_click(&mut self, node: NodeId, input: PointerClick) -> JsResult<NativeClick> {
+        let host = self.host.clone();
+        let (node, label) = {
+            let doc = host.doc.borrow();
+            if !doc.is_live_node(node) {
+                return Ok(NativeClick::default());
+            }
+            let node = std::iter::successors(Some(node), |&node| doc.parent(node))
+                .find(|&node| doc.is_element(node)).unwrap_or(node);
+            (node, doc.label_click_target(node))
+        };
+        let target = bindings::ElCap::new(host.clone(), node);
+        let label = label.map(|label| bindings::ElCap::new(host.clone(), label));
+        let mut result = Self::dispatch_trusted_click(&target, input, &mut self.ctx)?;
+        if let Some(label) = label.filter(|_| result.allowed) {
+            result = NativeClick::default();
+            let label = label.current();
+            let control = {
+                let doc = label.host.doc.borrow();
+                doc.labeled_control(label.node)
+                    .filter(|&node| doc.is_connected(node) && doc.dialog_allows_interaction(node)
+                        && !doc.form_control_disabled(node))
+            };
+            if let Some(control) = control {
+                let control = bindings::ElCap::new(label.host.clone(), control);
+                result = Self::dispatch_trusted_click(&control, input, &mut self.ctx)?;
+                let current = control.current();
+                if !Rc::ptr_eq(&host, &current.host) || !host.doc.borrow().is_connected(current.node) {
+                    result = NativeClick::default();
+                } else {
+                    result.label_control = Some(current.node);
+                }
+            }
+        }
+        self.ctx.run_jobs()?;
+        Ok(result)
+    }
+
+    fn dispatch_trusted_click(cap: &bindings::ElCap, input: PointerClick, ctx: &mut Context) -> JsResult<NativeClick> {
+        let checkable = {
+            let doc = cap.host.doc.borrow();
+            doc.is_input_type(cap.node, "checkbox") || doc.is_input_type(cap.node, "radio")
+        };
+        let allowed = checkable_activation::dispatch(cap, ctx, |ctx| {
+            bindings::fire_click(ctx, &cap.host, cap.node, input, true)
+        })?;
+        Ok(NativeClick {
+            allowed,
+            checkable_default: (allowed && checkable).then_some(cap.node),
+            label_control: None,
+        })
+    }
+
     /// Process a close request for a dialog after the UI checks its close policy.
     pub fn request_dialog_close(&mut self, node: NodeId) -> JsResult<bool> {
         let closed = bindings::request_dialog_close(&self.host, node, None, &mut self.ctx)?;
+        self.ctx.run_jobs()?;
+        Ok(closed)
+    }
+
+    /// Light-dismiss popovers above the popup or invoker the pointer reached.
+    pub fn dismiss_popovers_at(&mut self, hit: Option<NodeId>) -> JsResult<()> {
+        if self.host.doc.borrow().top_dismissible_popover().is_none() {
+            return Ok(());
+        }
+        let boundary = hit.and_then(|node| {
+            let doc = self.host.doc.borrow();
+            doc.is_live_node(node).then(|| doc.popover_ancestor_for_target(node)).flatten()
+        });
+        bindings::popover::dismiss(&self.host, boundary, &mut self.ctx)?;
+        self.ctx.run_jobs()
+    }
+
+    /// Handle an Escape close request on the live document.
+    pub fn request_popover_close(&mut self) -> JsResult<bool> {
+        let closed = bindings::popover::escape(&self.host, &mut self.ctx)?;
         self.ctx.run_jobs()?;
         Ok(closed)
     }
@@ -1105,7 +1201,7 @@ impl JsEngine {
         &mut self,
         form: NodeId,
         submitter: Option<form_entries::Submitter>,
-    ) -> JsResult<Option<Vec<form_entries::FormEntry>>> {
+    ) -> JsResult<Option<form_entries::SubmissionData>> {
         let cap = bindings::ElCap::new(self.host.clone(), form);
         form_data::submission_entries(&cap, submitter, &mut self.ctx)
     }
@@ -1159,11 +1255,12 @@ impl JsEngine {
         self.host.mark_dirty();
     }
 
-    /// Bind this runtime to an active child history entry.
+    /// Bind this runtime to the active entry of its browsing context.
     pub fn set_child_history_position(&mut self, position: &HistoryPosition, opaque_origin: bool) -> JsResult<()> {
         self.host.child_history_length.set(Some(position.length));
         self.host.child_history_index.set(position.index);
         self.host.opaque_child_history.set(opaque_origin);
+        self.host.history_scroll_restoration.set(Some(position.scroll_restoration));
         *self.host.child_history_state.borrow_mut() = match &position.state {
             Some(state) => state.deserialize(&mut self.ctx)?,
             None => JsValue::null(),
@@ -1179,11 +1276,25 @@ impl JsEngine {
     /// A child can request navigation without changing its DOM or layout.
     pub fn has_pending_child_navigation(&self) -> bool {
         self.host.navigated_to.borrow().is_some() || !self.host.history_edits.borrow().is_empty()
+            || !self.host.history_scroll_updates.borrow().is_empty()
     }
 
     pub fn take_history_edits(&self) -> Vec<HistoryEdit> {
         std::mem::take(&mut *self.host.history_edits.borrow_mut())
     }
+
+    pub fn set_tab_history_scroll_restoration(&self, mode: HistoryScrollRestoration) {
+        self.host.history_scroll_restoration.set(Some(mode));
+    }
+
+    pub fn history_scroll_restoration(&self) -> Option<HistoryScrollRestoration> {
+        self.host.history_scroll_restoration.get()
+    }
+
+    pub fn take_history_scroll_updates(&self) -> Vec<(usize, HistoryScrollRestoration)> {
+        std::mem::take(&mut *self.host.history_scroll_updates.borrow_mut())
+    }
+
 
     /// A location navigation for callers that do not expose child history.
     pub fn take_navigation(&self) -> Option<String> {
@@ -1280,12 +1391,32 @@ pub fn dispatch_event_object(
         command.trusted.set(false);
     }
     let target = if window { hashchange::WINDOW_TARGET } else { node };
-    events::dispatch_object(ctx, host, target, event)
+    let mouse = event.downcast_ref::<bindings::RelatedEvent>().is_some_and(|data| data.mouse);
+    if !window && mouse && event.get(js_string!("type"), ctx)?.as_string()
+        .is_some_and(|kind| kind == js_string!("click"))
+    {
+        let cap = bindings::ElCap::new(host.clone(), target);
+        let bubbles = event.get(js_string!("bubbles"), ctx)?.to_boolean();
+        let targets = bindings::ActivationTargets::of(&cap, bubbles);
+        let allowed = checkable_activation::dispatch(&cap, ctx, |ctx| {
+            events::dispatch_object(ctx, host, target, event)
+        })?;
+        if allowed {
+            targets.activate(&cap, ctx)?;
+        }
+        Ok(allowed)
+    } else {
+        events::dispatch_object(ctx, host, target, event)
+    }
 }
 
 /// Dispatch a cancelable click, returning whether its default was prevented.
 pub(crate) fn dispatch_click(ctx: &mut Context, host: &Rc<DomHost>, node: NodeId) -> JsResult<bool> {
-    dispatch_cancelable_event(ctx, host, node, "click")
+    let cap = bindings::ElCap::new(host.clone(), node);
+    let allowed = checkable_activation::dispatch(&cap, ctx, |ctx| {
+        bindings::fire_click(ctx, host, node, PointerClick::default(), false)
+    })?;
+    Ok(!allowed)
 }
 
 /// Dispatch a bubbling, cancelable event and report whether it was canceled.

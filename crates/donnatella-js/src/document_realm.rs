@@ -37,7 +37,7 @@ pub struct DocumentRealm {
     is_svg: bool,
     window: Option<(WindowProxy, JsObject)>,
     lazy_images: Option<LazyImages>,
-    auto_image_widths: HashMap<NodeId, f64>,
+    auto_image_sizes: HashMap<NodeId, donnatella_render::ImageSourceSize>,
     completed_stylesheets: HashMap<NodeId, AuthorSheet>,
 }
 
@@ -59,7 +59,7 @@ impl DocumentRealm {
         mem::swap(&mut self.host, &mut engine.host);
         mem::swap(&mut self.origin, &mut engine.origin);
         mem::swap(&mut self.lazy_images, &mut engine.lazy_images);
-        mem::swap(&mut self.auto_image_widths, &mut engine.auto_image_widths);
+        mem::swap(&mut self.auto_image_sizes, &mut engine.auto_image_sizes);
         mem::swap(
             &mut self.completed_stylesheets,
             &mut engine.completed_stylesheets,
@@ -351,7 +351,7 @@ impl RealmAgent {
             is_svg,
             window: Some((window, global)),
             lazy_images: None,
-            auto_image_widths: HashMap::new(),
+            auto_image_sizes: HashMap::new(),
             completed_stylesheets: HashMap::new(),
         })
     }
@@ -495,23 +495,26 @@ pub(crate) fn ensure_initial_frame(
         window,
         ctx,
     )?;
+    document.host.device_pixel_ratio.set(owner.device_pixel_ratio.get());
     document
         .host
         .ready_state
         .set(crate::script::ReadyState::Complete);
+    document.host.history_scroll_restoration.set(Some(crate::HistoryScrollRestoration::Auto));
     document
         .host
         .forms_allowed
         .set(owner.forms_allowed.get() && permits("allow-forms"));
-    if initialization.sandbox.is_some() {
-        document
-            .host
-            .navigation_sandbox
-            .set(owner.navigation_sandbox.get().restrict(
-                permits("allow-top-navigation"),
-                permits("allow-top-navigation-by-user-activation"),
-            ));
-    }
+    let inherited_navigation = owner.navigation_sandbox.get();
+    let navigation = if initialization.sandbox.is_some() {
+        inherited_navigation.restrict(
+            permits("allow-top-navigation"),
+            permits("allow-top-navigation-by-user-activation"),
+        )
+    } else {
+        inherited_navigation
+    };
+    document.host.navigation_sandbox.set(navigation);
     register_child_document(
         owner,
         &owner_origin,
@@ -619,6 +622,7 @@ mod tests {
             "<iframe id='child' sandbox='allow-scripts allow-same-origin allow-top-navigation-by-user-activation'></iframe>",
             "https://example.test/parent",
         )).unwrap();
+        engine.set_child_history_length(1);
         let node = engine.host.doc.borrow().get_element_by_id("child").unwrap();
         let mut child = engine
             .take_initial_frame(node, 0)
@@ -632,13 +636,18 @@ mod tests {
                 let blocked = false;
                 try { parent.location.href = '/must-not-navigate'; }
                 catch (e) { blocked = e.name === 'SecurityError'; }
-                blocked && parent.document.URL === 'https://example.test/parent';
+                let stateBlocked = false;
+                try { parent.history.replaceState({wrong: true}, '', '/must-not-rewrite'); }
+                catch (e) { stateBlocked = e.name === 'SecurityError'; }
+                blocked && stateBlocked && parent.history.state === null
+                    && parent.document.URL === 'https://example.test/parent';
             "#,
                 )
                 .unwrap();
             assert_eq!(result.as_boolean(), Some(true));
         });
         assert!(engine.take_navigation_request().is_none());
+        assert!(engine.take_history_edits().is_empty());
         engine.with_document(&mut child, |child| {
             child.notify_user_activation(std::time::Instant::now());
             child.eval("top.location.href = '/allowed';").unwrap();

@@ -3,8 +3,9 @@
 //! reused until the DOM changes.
 
 use crate::host::{DomHost, Loader};
+use donnatella_css::selector::PseudoElement;
 use donnatella_dom::{Document, NodeId};
-use donnatella_layout::box_tree::{BoxKind, BoxNode, BoxTree, Display, Position};
+use donnatella_layout::box_tree::{BoxKind, BoxNode, BoxSizing, BoxTree, Display, Position};
 use donnatella_render::{ImageViewport, StylesheetResource};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -38,16 +39,22 @@ pub(crate) struct ElementBox {
     /// `None` for inline elements, which have no box of their own.
     pub display: Option<Display>,
     pub positioned: bool,
+    pub border_box: bool,
+    pub iframe_zoom: Option<f64>,
     pub unscrolled: [f64; 2],
 }
 
 impl ElementBox {
+    pub fn unzoomed(&self, length: f64) -> f64 {
+        length / self.iframe_zoom.unwrap_or(1.0)
+    }
+
     pub fn content_width(&self) -> f64 {
-        (self.width - self.padding[1] - self.padding[3] - self.border[1] - self.border[3]).max(0.0)
+        self.unzoomed(self.width - self.padding[1] - self.padding[3] - self.border[1] - self.border[3]).max(0.0)
     }
 
     pub fn content_height(&self) -> f64 {
-        (self.height - self.padding[0] - self.padding[2] - self.border[0] - self.border[2]).max(0.0)
+        self.unzoomed(self.height - self.padding[0] - self.padding[2] - self.border[0] - self.border[2]).max(0.0)
     }
 
     fn union(&mut self, other: &ElementBox) {
@@ -61,6 +68,7 @@ impl ElementBox {
 }
 
 pub(crate) type Boxes = Rc<HashMap<NodeId, ElementBox>>;
+type PseudoBoxes = BTreeMap<(NodeId, PseudoElement), ElementBox>;
 
 pub(crate) struct Geometry {
     pub width: f64,
@@ -72,7 +80,9 @@ pub(crate) struct Geometry {
     sheets: RefCell<HashMap<String, Option<StylesheetResource>>>,
     cache: Option<Boxes>,
     embed_sizes: HashMap<NodeId, (u64, (u32, u32))>,
-    styles: BTreeMap<NodeId, donnatella_css::ComputedStyle>,
+    pub(crate) styles: BTreeMap<NodeId, donnatella_css::ComputedStyle>,
+    pub(crate) pseudo_styles: donnatella_layout::box_tree::PseudoStyles,
+    pub(crate) pseudo_boxes: PseudoBoxes,
     spent: Duration,
     /// When a page over budget may be laid out again.
     next_layout: Option<Instant>,
@@ -102,6 +112,8 @@ impl Default for Geometry {
             cache: None,
             embed_sizes: HashMap::new(),
             styles: BTreeMap::new(),
+            pseudo_styles: BTreeMap::new(),
+            pseudo_boxes: BTreeMap::new(),
             spent: Duration::ZERO,
             next_layout: None,
             known_nodes: 0,
@@ -216,6 +228,25 @@ impl crate::JsEngine {
             }
         }
         Ok(())
+    }
+
+    pub fn stylesheet_set_titles(&self) -> Vec<String> {
+        let doc = self.host.doc.borrow();
+        let geometry = self.host.geometry.borrow();
+        let sheets = geometry.sheets.borrow();
+        donnatella_render::stylesheet_set_titles(&doc, &|url| sheets.get(url).is_some_and(Option::is_some))
+    }
+
+    /// Select a currently associated set, or restore the document default.
+    pub fn select_stylesheet_set(&self, title: Option<String>) -> bool {
+        if title.as_ref().is_some_and(|title| !self.stylesheet_set_titles().contains(title)) {
+            return false;
+        }
+        if self.host.doc.borrow_mut().set_selected_stylesheet_set(title) {
+            self.host.mark_dirty();
+            return true;
+        }
+        false
     }
 
     /// Use the same resource cache for the rendered page and script measurements.
@@ -340,18 +371,8 @@ impl DomHost {
         self.element_boxes();
         let geometry = self.geometry.borrow();
         let style = geometry.styles.get(&node)?;
-        let tokens = style.get("color").map(donnatella_css::Tokenizer::tokenize).unwrap_or_default();
-        if let Some(relative) = donnatella_css::computed_relative_rgb(&tokens) {
-            return Some(relative);
-        }
-        let color = donnatella_css::parse_color(&tokens)
-            .unwrap_or(donnatella_css::Color::BLACK);
-        let donnatella_css::Color { r, g, b, a } = color;
-        Some(if a == 1.0 {
-            format!("rgb({r}, {g}, {b})")
-        } else {
-            format!("rgba({r}, {g}, {b}, {a})")
-        })
+        Some(crate::style::resolved_color(style.get("color").unwrap_or("black"))
+            .unwrap_or_else(|| "rgb(0, 0, 0)".into()))
     }
 
     /// The computed `transform` value for `getComputedStyle`: per spec the
@@ -435,7 +456,7 @@ impl DomHost {
             &doc, &page, width, Some(height), metrics, &sizes, &unavailable,
             &HashSet::new(), &HashSet::new(), &|_| None,
         );
-        let boxes = element_boxes(&doc, &tree);
+        let boxes = element_boxes(&doc, &tree, &mut PseudoBoxes::new());
         let mut found = *boxes.get(&node)?;
         let fixed = std::iter::successors(Some(node), |&node| above(node)).any(|node| {
             page.elements.get(&node).and_then(|style| style.get("position"))
@@ -474,7 +495,8 @@ impl DomHost {
             &HashSet::new(),
             &|_| None,
         );
-        let mut boxes = element_boxes(&doc, &tree);
+        let mut pseudo_boxes = PseudoBoxes::new();
+        let mut boxes = element_boxes(&doc, &tree, &mut pseudo_boxes);
         geometry.scrollports = donnatella_layout::apply_scroll_offsets(&mut tree, &geometry.element_scroll);
         geometry.element_scroll = geometry.scrollports.iter().filter_map(|(&node, port)| {
             (port.offset != [0.0; 2]).then_some((node, port.offset))
@@ -484,7 +506,7 @@ impl DomHost {
             (donnatella_render::content_height(&tree) - height).max(0.0),
         ];
         if !geometry.element_scroll.is_empty() {
-            let mut visual = element_boxes(&doc, &tree);
+            let mut visual = element_boxes(&doc, &tree, &mut PseudoBoxes::new());
             for (&id, rect) in &mut visual {
                 if let Some(original) = boxes.get(&id) {
                     rect.unscrolled = [original.x, original.y];
@@ -494,6 +516,8 @@ impl DomHost {
         }
         geometry.styles = page.elements;
         geometry.tree = Some(tree);
+        geometry.pseudo_styles = page.pseudo;
+        geometry.pseudo_boxes = pseudo_boxes;
         boxes
     }
 
@@ -563,10 +587,10 @@ impl DomHost {
 
 }
 
-fn element_boxes(doc: &Document, tree: &BoxTree) -> HashMap<NodeId, ElementBox> {
+fn element_boxes(doc: &Document, tree: &BoxTree, pseudos: &mut PseudoBoxes) -> HashMap<NodeId, ElementBox> {
     let mut own = HashMap::new();
     let mut runs = HashMap::new();
-    collect(&tree.root, 0.0, &mut own, &mut runs);
+    collect(&tree.root, 0.0, &mut own, &mut runs, pseudos);
     include_inline(doc, donnatella_dom::DOCUMENT_NODE, &mut own, &runs);
     for rect in own.values_mut() {
         rect.unscrolled = [rect.x, rect.y];
@@ -583,6 +607,7 @@ fn collect(
     containing_width: f64,
     own: &mut HashMap<NodeId, ElementBox>,
     runs: &mut HashMap<NodeId, ElementBox>,
+    pseudos: &mut PseudoBoxes,
 ) {
     let props = &node.props;
     let px = |length: &donnatella_css::Length| {
@@ -596,28 +621,33 @@ fn collect(
         height: node.height,
         ..ElementBox::default()
     };
+    let measured = || ElementBox {
+        margin: std::array::from_fn(|i| px(&props.margin[i])),
+        padding: std::array::from_fn(|i| px(&props.padding[i])),
+        border: std::array::from_fn(|i| px(&props.border_width[i])),
+        display: Some(props.display),
+        positioned: props.position != Position::Static,
+        border_box: props.box_sizing == BoxSizing::BorderBox,
+        iframe_zoom: (props.iframe_zoom != 1.0).then_some(props.iframe_zoom),
+        ..rect
+    };
     if let Some(element) = node.element {
         match node.kind {
             BoxKind::TextRun => add(runs, element, rect),
             BoxKind::Line | BoxKind::AnonymousBlock | BoxKind::Marker => {}
             _ => {
-                own.insert(element, ElementBox {
-                    margin: std::array::from_fn(|i| px(&props.margin[i])),
-                    padding: std::array::from_fn(|i| px(&props.padding[i])),
-                    border: std::array::from_fn(|i| px(&props.border_width[i])),
-                    display: Some(props.display),
-                    positioned: props.position != Position::Static,
-                    ..rect
-                });
+                own.insert(element, measured());
             }
         }
+    } else if let Some((origin, pseudo)) = node.generated_pseudo() {
+        pseudos.insert((origin, pseudo.clone()), measured());
     }
     let inner = (node.width
         - px(&props.padding[1]) - px(&props.padding[3])
         - px(&props.border_width[1]) - px(&props.border_width[3]))
         .max(0.0);
     for child in &node.children {
-        collect(child, inner, own, runs);
+        collect(child, inner, own, runs, pseudos);
     }
 }
 

@@ -4,22 +4,14 @@
 use crate::bindings::{ElCap, ElementData};
 use boa_engine::object::builtins::JsProxyBuilder;
 use boa_engine::object::{FunctionObjectBuilder, JsObject};
-use boa_engine::native_function::NativeFunctionPointer;
 use boa_engine::{Context, JsArgs, JsResult, JsString, JsValue};
 use donnatella_layout::box_tree::Display;
 
+mod computed;
+pub(crate) use computed::computed;
+
 /// Build the style object for one element.
 pub fn object(cap: ElCap, ctx: &mut Context) -> JsResult<JsValue> {
-    proxy(cap, get_trap, ctx)
-}
-
-/// The `getComputedStyle` view. Box dimensions come from layout; properties
-/// it does not measure fall back to the inline style.
-pub fn computed(cap: ElCap, ctx: &mut Context) -> JsResult<JsValue> {
-    proxy(cap, computed_trap, ctx)
-}
-
-fn proxy(cap: ElCap, get: NativeFunctionPointer, ctx: &mut Context) -> JsResult<JsValue> {
     let target = JsObject::from_proto_and_data(
         None,
         ElementData {
@@ -28,14 +20,14 @@ fn proxy(cap: ElCap, get: NativeFunctionPointer, ctx: &mut Context) -> JsResult<
     );
     for (name, method) in [
         ("setProperty", set_property as Method),
-        ("getPropertyValue", if get == get_trap as NativeFunctionPointer { get_property } else { get_computed_property }),
+        ("getPropertyValue", get_property),
         ("removeProperty", remove_property),
     ] {
         let function = crate::bindings::element_native(method, &cap);
         let function = FunctionObjectBuilder::new(ctx.realm(), function).build();
         target.create_data_property_or_throw(JsString::from(name), function, ctx)?;
     }
-    let proxy = JsProxyBuilder::new(target).get(get).set(set_trap).build(ctx)?;
+    let proxy = JsProxyBuilder::new(target).get(get_trap).set(set_trap).build(ctx)?;
     Ok(JsValue::from(JsObject::from(proxy)))
 }
 
@@ -212,6 +204,16 @@ fn computed_value(cap: &ElCap, name: &str) -> String {
             return value;
         }
     }
+    if name.starts_with("--") {
+        cap.host.element_boxes();
+        return cap.host.geometry.borrow().styles.get(&cap.node)
+            .and_then(|style| style.custom.get(name)).cloned().unwrap_or_default();
+    }
+    if name == "background-color" {
+        if let Some(value) = cap.host.computed_cascaded_value(cap.node, name, "transparent") {
+            return resolved_color(&value).unwrap_or(value);
+        }
+    }
     if name == "color" {
         if let Some(value) = cap.host.computed_color(cap.node) {
             return value;
@@ -314,21 +316,17 @@ fn computed_value(cap: &ElCap, name: &str) -> String {
     }
 }
 
-fn get_computed_property(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult<JsValue> {
-    let name = text(args.get_or_undefined(0), ctx)?.to_ascii_lowercase();
-    Ok(JsValue::from(JsString::from(computed_value(cap, &name))))
-}
-
-fn computed_trap(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let Some((target, cap)) = target_cap(args.get_or_undefined(0)) else {
-        return Ok(JsValue::undefined());
-    };
-    let key = args.get_or_undefined(1);
-    if key.is_symbol() || target.has_own_property(key.to_property_key(ctx)?, ctx)? {
-        return get_trap(this, args, ctx);
+pub(crate) fn resolved_color(value: &str) -> Option<String> {
+    let tokens = donnatella_css::Tokenizer::tokenize(value);
+    if let Some(relative) = donnatella_css::computed_relative_rgb(&tokens) {
+        return Some(relative);
     }
-    let name = css_name(&text(key, ctx)?);
-    Ok(JsValue::from(JsString::from(computed_value(&cap, &name))))
+    let donnatella_css::Color { r, g, b, a } = donnatella_css::parse_color(&tokens)?;
+    Some(if a == 1.0 {
+        format!("rgb({r}, {g}, {b})")
+    } else {
+        format!("rgba({r}, {g}, {b}, {a})")
+    })
 }
 
 fn set_trap(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {

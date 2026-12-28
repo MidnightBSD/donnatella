@@ -15,6 +15,11 @@ pub(crate) fn same_document(current: &str, destination: &str) -> bool {
     without_fragment(current).is_some_and(|url| without_fragment(destination) == Some(url))
 }
 
+pub(crate) fn fragment_changed(previous_url: &str, url: &str) -> bool {
+    previous_url.split_once('#').map(|(_, fragment)| fragment)
+        != url.split_once('#').map(|(_, fragment)| fragment)
+}
+
 pub(crate) fn declared_object(doc: &Document, url: &str) -> Option<NodeId> {
     let (_, fragment) = url.split_once('#')?;
     let IndicatedPart::Element(node) = doc.indicated_part(fragment)? else { return None };
@@ -25,6 +30,48 @@ pub(crate) fn declared_object(doc: &Document, url: &str) -> Option<NodeId> {
 pub(crate) fn activate_declared_object(doc: &mut Document, url: &str) -> Option<NodeId> {
     let node = declared_object(doc, url)?;
     doc.activate_object_declaration(node).then_some(node)
+}
+
+/// Apply a tab's committed fragment navigation to its live document.
+pub(crate) fn commit_tab_fragment(
+    engine: &mut donnatella_js::JsEngine,
+    previous_url: &str,
+    url: &str,
+    traversal: bool,
+    restored_viewport: Option<[f64; 2]>,
+    restored_regions: Option<(&crate::history_regions::ScrollRegions, u64)>,
+) -> Option<NodeId> {
+    let declaration = {
+        let mut doc = engine.host.doc.borrow_mut();
+        let declaration = if traversal {
+            None
+        } else {
+            activate_declared_object(&mut doc, url)
+                .map(|node| (node, doc.object_resource_revision(node)))
+        };
+        doc.set_url(Some(url.to_owned()));
+        declaration
+    };
+    if traversal {
+        let _ = engine.dispatch_popstate();
+    }
+    if let Some(offset) = restored_viewport {
+        engine.sync_viewport_scroll(offset, None);
+    }
+    if let Some((regions, navigation)) = restored_regions {
+        let offsets = regions.resolve(navigation, &engine.host.doc.borrow());
+        engine.restore_history_element_scroll(offsets);
+    }
+    if fragment_changed(previous_url, url) {
+        let _ = engine.dispatch_hashchange(previous_url, url);
+    }
+
+    // A listener may change the target or replace the object before its load starts.
+    declaration.and_then(|(node, revision)| {
+        let doc = engine.host.doc.borrow();
+        (doc.url.as_deref() == Some(url) && declared_object(&doc, url) == Some(node)
+            && doc.object_resource_revision(node) == revision).then_some(node)
+    })
 }
 
 pub(crate) fn scroll_y(doc: &Document, root: &BoxNode, fragment: &str) -> Option<f64> {
@@ -75,6 +122,32 @@ pub(crate) fn scroll_y(doc: &Document, root: &BoxNode, fragment: &str) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn committed_tab_fragments_fire_trusted_events_with_the_previous_tab_url() {
+        let mut doc = donnatella_html::parse("<body><p id=target>Target</p></body>");
+        let base = "https://example.test/page?x=1";
+        let target = format!("{base}#target");
+        // A script assignment can already have updated the live URL.
+        doc.set_url(Some(target.clone()));
+        let mut engine = donnatella_js::JsEngine::new(doc).unwrap();
+        engine.eval(r#"
+            let events = [];
+            window.onpopstate = () => events.push("pop:" + location.hash);
+            window.onhashchange = e => {
+                events.push([e.oldURL, e.newURL, location.href, e.isTrusted,
+                    e.target === window, !!document.querySelector(":target")].join("|"));
+            };
+        "#).unwrap();
+        commit_tab_fragment(&mut engine, base, &target, false, None, None);
+        commit_tab_fragment(&mut engine, &target, &target, false, None, None);
+        commit_tab_fragment(&mut engine, &target, base, true, None, None);
+        engine.eval(r#"document.body.setAttribute("data-events", events.join(";"))"#).unwrap();
+        let doc = engine.host.doc.borrow();
+        let actual = doc.get_attribute(doc.body().unwrap(), "data-events").unwrap();
+        assert_eq!(actual,
+            format!("{base}|{target}|{target}|true|true|true;pop:;{target}|{base}|{base}|true|true|false"));
+    }
 
     #[test]
     fn indicated_fragment_prioritizes_exact_ids_and_supports_legacy_names() {

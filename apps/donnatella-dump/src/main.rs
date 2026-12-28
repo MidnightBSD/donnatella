@@ -255,7 +255,7 @@ impl Frames {
             let Some(mut url) = doc.url.as_deref()
                 .and_then(|base| donnatella_net::Url::parse(base).ok())
                 .and_then(|base| base.join(action).ok()) else { return };
-            url.query = Some(donnatella_js::form_entries::urlencoded(doc, form, &entries));
+            url.query = Some(donnatella_js::form_entries::urlencoded(doc, form, &entries.entries));
             url.fragment = None;
             submitted.borrow_mut().push((target.to_string(), url.to_string()));
         }));
@@ -345,6 +345,8 @@ fn main() -> ExitCode {
 
     let mut content_type = String::new();
     let mut default_style = None;
+    let mut image_preloads = donnatella_render::ResponseImagePreloads::default();
+    let mut image_referrer_policy = donnatella_net::ReferrerPolicy::default();
     let input = if let Some(input_url) = fetch {
         if file.is_some() || url.is_some() {
             eprintln!("error: --fetch supplies both the document and its URL");
@@ -361,6 +363,8 @@ fn main() -> ExitCode {
         url = Some(response.final_url.to_string());
         content_type = response.header("content-type").unwrap_or_default().to_owned();
         default_style = donnatella_render::default_stylesheet_set(&response).map(str::to_owned);
+        image_preloads = donnatella_render::ResponseImagePreloads::from_response(&response);
+        image_referrer_policy = response.referrer_policy().unwrap_or_default();
         response.body
     } else if file.as_deref() == Some("-") {
         let mut buf = Vec::new();
@@ -426,6 +430,7 @@ fn main() -> ExitCode {
         cookies: Some(store()),
         // Browsers send an image-specific Accept; some CDNs negotiate on it.
         accept: Some("image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8".to_string()),
+        referrer_policy: image_referrer_policy,
         ..Default::default()
     };
     let allow_file_images = doc.url.as_deref().is_none_or(|url| {
@@ -437,6 +442,11 @@ fn main() -> ExitCode {
         }).clone()
     };
     let image_loader = |url: &str| load_image(url).map(|resource| resource.image);
+    if render.is_some() || run_scripts && scripting {
+        for url in image_preloads.urls(&doc, viewport) {
+            let _ = load_image(&url);
+        }
+    }
 
     let mut canvas_bitmaps = Vec::new();
     let mut scripted_css = None;
@@ -471,6 +481,7 @@ fn main() -> ExitCode {
             cookies: Some(store()),
             ..Default::default()
         }));
+        engine.set_device_pixel_ratio(device_pixel_ratio);
         engine.set_stylesheet_resource_loader(Rc::new(move |url| {
             fetch_for_page(&stylesheet_page_url, url).and_then(|response| donnatella_render::stylesheet_resource(&stylesheet_page_url, response))
         }));
@@ -561,13 +572,16 @@ fn main() -> ExitCode {
         eprintln!("[{} webfonts installed]", nfonts);
         let metrics = donnatella_render::PangoMetrics::new();
         // fetch + decode <img> resources (http(s), file, data: URIs)
+        if !run_scripts || !scripting {
+            for (_, url) in donnatella_render::image_preloads(&doc, viewport) {
+                let _ = load_image(&url);
+            }
+        }
         let sources = donnatella_render::select_images_for_layout(&doc, &css, viewport, &metrics);
         let mut images = donnatella_render::load_selected_images(&sources, &image_loader);
         let unavailable = donnatella_render::image::unavailable_images(&doc, &images);
         images.extend(canvas_bitmaps.into_iter().map(|(node, bitmap)| {
-            (node, donnatella_render::Image {
-                width: bitmap.width, height: bitmap.height, rgba: bitmap.rgba.into(),
-            })
+            (node, donnatella_render::Image::from_rgba(bitmap.width, bitmap.height, bitmap.rgba))
         }));
         let page_styles = donnatella_layout::style_page_for_layout(&doc, &css, width, viewport.height, &metrics);
         for (el, img) in donnatella_render::collect_styled_background_images(&doc, &page_styles.elements, &|u| {

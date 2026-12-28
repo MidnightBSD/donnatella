@@ -30,7 +30,8 @@ mod parser;
 pub(crate) mod child_document;
 pub(crate) mod window_named;
 mod ui_events;
-pub(crate) use ui_events::{RelatedEvent, fire_focus_event};
+pub(crate) use ui_events::{RelatedEvent, fire_click, fire_focus_event};
+pub use ui_events::PointerClick;
 
 type ElementGetter = fn(&JsValue, &[JsValue], &ElCap, &mut Context) -> JsResult2<JsValue>;
 
@@ -44,7 +45,7 @@ use boa_engine::native_function::NativeFunction;
 use boa_engine::object::builtins::JsArray;
 use boa_engine::object::{FunctionObjectBuilder, JsObject};
 use boa_engine::property::{Attribute, PropertyDescriptor, PropertyKey};
-use boa_engine::{js_string, Context, JsData, JsError, JsNativeError, JsString, JsValue};
+use boa_engine::{js_string, Context, JsArgs, JsData, JsError, JsNativeError, JsString, JsValue};
 use donnatella_dom::{Document, Namespace, NodeId, NodeKind, DOCUMENT_NODE};
 
 use crate::host::DomHost;
@@ -75,10 +76,9 @@ pub(crate) struct NodeIdentity {
     location: RefCell<NodeLocation>,
     pub(crate) constructing_entry_list: Cell<bool>,
     click_in_progress: Cell<bool>,
-    pub(crate) dialog_toggle_source: RefCell<Option<ElementCapture>>,
+    pub(crate) toggle_source: RefCell<Option<ElementCapture>>,
     pub(crate) command_target: RefCell<Option<(u64, std::rc::Weak<NodeIdentity>)>>,
-    /// Set by `popoverTargetElement`.
-    pub(crate) popover_target: RefCell<Option<std::rc::Weak<NodeIdentity>>>,
+    pub(crate) popover_target: RefCell<Option<(u64, std::rc::Weak<NodeIdentity>)>>,
 }
 
 #[derive(Clone)]
@@ -89,7 +89,7 @@ pub(crate) struct NodeLocation {
 
 impl NodeIdentity {
     pub(crate) fn new(host: Rc<DomHost>, node: NodeId) -> Self {
-        Self { location: RefCell::new(NodeLocation { host, node }), constructing_entry_list: Default::default(), click_in_progress: Cell::new(false), dialog_toggle_source: RefCell::new(None), command_target: RefCell::new(None), popover_target: RefCell::new(None) }
+        Self { location: RefCell::new(NodeLocation { host, node }), constructing_entry_list: Default::default(), click_in_progress: Cell::new(false), toggle_source: RefCell::new(None), command_target: RefCell::new(None), popover_target: RefCell::new(None) }
     }
     pub(crate) fn relocate(&self, host: Rc<DomHost>, node: NodeId) {
         *self.location.borrow_mut() = NodeLocation { host, node };
@@ -212,7 +212,7 @@ fn install_form_prototype(prototype: &JsObject, ctx: &mut Context) -> JsResult2<
         ("submit", el_form_submit),
         ("requestSubmit", el_form_request_submit),
         ("checkValidity", validation::check_form),
-        ("reportValidity", validation::check_form),
+        ("reportValidity", validation::report_form),
     ] {
         let function = FunctionObjectBuilder::new(ctx.realm(), bind(method)).name(js_string!(name)).build();
         prototype.define_property_or_throw(
@@ -668,7 +668,6 @@ pub fn element_obj(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsRes
 fn build_element_object(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsObject> {
     let host = &cap.host;
     let node = cap.node;
-    let part = table::part(&host.doc.borrow(), node);
     let metadata = metadata::Interface::for_element(&host.doc.borrow(), node);
     let is_textarea = host.doc.borrow().is_html_element(node, "textarea");
     let (
@@ -888,7 +887,11 @@ fn build_element_object(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsObject> {
         if is_input || is_textarea {
             accessor("readOnly", el_get_read_only, Some(el_set_read_only))?;
         }
-        accessor("checked", el_get_checked, Some(el_set_checked))?;
+        if is_input {
+            accessor("checked", el_get_checked, Some(el_set_checked))?;
+            accessor("defaultChecked", el_get_default_checked, Some(el_set_default_checked))?;
+            accessor("indeterminate", el_get_indeterminate, Some(el_set_indeterminate))?;
+        }
         accessor("oncommand", command_event::get_handler, Some(command_event::set_handler))?;
         if is_dialog {
             accessor("onclose", el_get_dialog_close, Some(el_set_dialog_close))?;
@@ -964,9 +967,6 @@ fn build_element_object(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsObject> {
     if is_input || is_select || is_textarea
         || matches!(metadata, Some(metadata::Interface::Button | metadata::Interface::Fieldset | metadata::Interface::Object)) {
         validation::install(&obj, cap, is_input, ctx)?;
-    }
-    if let Some(part) = part {
-        table::install(&obj, cap, part, ctx)?;
     }
     if is_select {
         table::install_select_collections(&obj, cap, ctx)?;
@@ -1296,10 +1296,6 @@ fn el_remove_event_listener(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &m
 
 fn el_dispatch_event(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     if let Some(event) = args.first().and_then(JsValue::as_object) {
-        // a script's click acts on the element just as click() does
-        if is_mouse_click(&event, ctx)? && !cap.host.doc.borrow().form_control_disabled(cap.node) {
-            return Ok(JsValue::from(activate_click(cap, Some(&event), ctx)?));
-        }
         return Ok(JsValue::from(crate::dispatch_event_object(ctx, &cap.host, cap.node, &event, false)?));
     }
     let ty = arg_string(args, 0, ctx)?;
@@ -1834,147 +1830,110 @@ fn el_click(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsR
     if cap.host.doc.borrow().form_control_disabled(cap.node) || cap.identity.click_in_progress.replace(true) {
         return Ok(JsValue::undefined());
     }
-    let result = activate_click(cap, None, ctx);
+    let result = activate_click(cap, ctx);
     cap.identity.click_in_progress.set(false);
-    result.map(|_| JsValue::undefined())
+    result
 }
 
-fn is_mouse_click(event: &JsObject, ctx: &mut Context) -> JsResult2<bool> {
-    if event.get(js_string!("type"), ctx)?.as_string().is_none_or(|kind| kind != "click") {
-        return Ok(false);
+fn activate_click(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let targets = ActivationTargets::of(cap, true);
+    if !crate::dispatch_click(ctx, &cap.host, cap.node)? {
+        targets.activate(cap, ctx)?;
     }
-    let Some(constructor) = ctx.global_object().get(js_string!("MouseEvent"), ctx)?.as_object() else {
-        return Ok(false);
-    };
-    JsValue::from(event.clone()).instance_of(&constructor.into(), ctx)
+    Ok(JsValue::undefined())
 }
 
-/// Click the element, with a new event or the one a script made, then do
-/// what clicking it does. Returns false if the click was canceled.
-fn activate_click(cap: &ElCap, event: Option<&JsObject>, ctx: &mut Context) -> JsResult2<bool> {
-    // the click lands on `cap`; the nearest element that does something with
-    // one, which may be an ancestor, is the one activated
-    let target = {
+/// What a click does besides being heard, decided before listeners can move
+/// the clicked element.
+pub(crate) struct ActivationTargets {
+    label: Option<ElCap>,
+    link: Option<ElCap>,
+    button: Option<ElCap>,
+}
+
+impl ActivationTargets {
+    /// An event that does not bubble activates only the element it is sent to.
+    pub(crate) fn of(cap: &ElCap, bubbles: bool) -> Self {
         let doc = cap.host.doc.borrow();
-        activation_target(&doc, cap.node)
-    }.map(|node| ElCap::new(cap.host.clone(), node));
-    // a checkbox or radio is already checked while click listeners run
-    let toggled = target.as_ref().and_then(toggle_checkedness);
-    let canceled = match event {
-        Some(event) => !crate::dispatch_event_object(ctx, &cap.host, cap.node, event, false)?,
-        None => crate::dispatch_click(ctx, &cap.host, cap.node)?,
-    };
-    if canceled {
-        if let Some(before) = toggled {
+        let reaches = |node: &NodeId| bubbles || *node == cap.node;
+        let element = |node| ElCap::new(cap.host.clone(), node);
+        // content inside a button is part of the button
+        let button = std::iter::successors(Some(cap.node), |&node| doc.parent(node))
+            .take_while(|&node| !["a", "input", "label", "select", "textarea"].iter()
+                .any(|name| doc.is_html_element(node, name)))
+            .find(|&node| doc.is_html_element(node, "button"))
+            .filter(reaches)
+            .map(element);
+        Self {
+            label: doc.label_click_target(cap.node).filter(reaches).map(element),
+            link: click_hyperlink_target(&doc, cap.node).filter(reaches).map(element),
+            button,
+        }
+    }
+
+    pub(crate) fn activate(self, cap: &ElCap, ctx: &mut Context) -> JsResult2<()> {
+        if let Some(label) = self.label {
+            return forward_label_click(&label, ctx);
+        }
+        if let Some(link) = self.link {
+            follow_clicked_hyperlink(&link.current());
+            return Ok(());
+        }
+        let cap = &self.button.unwrap_or_else(|| cap.current()).current();
+        if cap.host.doc.borrow().form_control_disabled(cap.node) {
+            return Ok(());
+        }
+        let submit_form = {
+            let doc = cap.host.doc.borrow();
+            doc.is_submit_button(cap.node).then(|| doc.form_owner(cap.node)).flatten()
+        };
+        if let Some(form) = submit_form {
+            let form = ElCap::new(cap.host.clone(), form);
+            if !submission_canceled(&form, Some(cap.node), ctx)? {
+                submit_form_default(&form, Some(cap.node), ctx)?;
+            }
+            return Ok(());
+        }
+        let form = {
+            let doc = cap.host.doc.borrow();
+            (doc.is_html_element(cap.node, "input") || doc.is_html_element(cap.node, "button"))
+                .then(|| doc.get_attribute(cap.node, "type"))
+                .flatten()
+                .filter(|kind| kind.eq_ignore_ascii_case("reset"))
+                .and_then(|_| doc.form_owner(cap.node))
+        };
+        if let Some(node) = form {
+            output::reset_form(&ElCap::new(cap.host.clone(), node), ctx)?;
+        } else {
+            command::activate(cap, ctx)?;
             let mut doc = cap.host.doc.borrow_mut();
-            for (node, checked) in before {
-                doc.set_input_checked(node, checked);
+            if let Some(details) = doc.summary_details(cap.node) {
+                doc.toggle_details(details);
+                cap.host.mark_dirty();
             }
         }
-        return Ok(false);
+        Ok(())
     }
-    let Some(cap) = target.map(|target| target.current()) else {
-        return Ok(true);
-    };
-    let cap = &cap;
-    if toggled.is_some() {
-        cap.host.mark_dirty();
-        let connected = cap.host.doc.borrow().is_connected(cap.node);
-        if connected {
-            for kind in ["input", "change"] {
-                crate::events::dispatch(ctx, &cap.host, cap.node,
-                    crate::events::UiEvent::notification(kind), crate::events::EventDetail::None)?;
-            }
-        }
-        return Ok(true);
-    }
-    let (is_link, labeled) = {
-        let doc = cap.host.doc.borrow();
-        (
-            doc.is_html_element(cap.node, "a") || doc.is_html_element(cap.node, "area"),
-            doc.is_html_element(cap.node, "label").then(|| doc.labeled_control(cap.node)),
-        )
-    };
-    if is_link {
-        follow_clicked_hyperlink(cap);
-        return Ok(true);
-    }
-    if let Some(control) = labeled {
-        if let Some(control) = control {
-            el_click(&JsValue::undefined(), &[], &ElCap::new(cap.host.clone(), control), ctx)?;
-        }
-        return Ok(true);
-    }
-    if popover::activate(cap, ctx)? {
-        return Ok(true);
-    }
-    let submit_form = {
-        let doc = cap.host.doc.borrow();
-        doc.is_submit_button(cap.node).then(|| doc.form_owner(cap.node)).flatten()
-    };
-    if let Some(form) = submit_form {
-        let form = ElCap::new(cap.host.clone(), form);
-        if !submission_canceled(&form, Some(cap.node), ctx)? {
-            submit_form_default(&form, Some(cap.node), ctx)?;
-        }
-        return Ok(true);
-    }
-    let form = {
-        let doc = cap.host.doc.borrow();
-        (doc.is_html_element(cap.node, "input") || doc.is_html_element(cap.node, "button"))
-            .then(|| doc.get_attribute(cap.node, "type"))
-            .flatten()
-            .filter(|kind| kind.eq_ignore_ascii_case("reset"))
-            .and_then(|_| doc.form_owner(cap.node))
-    };
-    if let Some(node) = form {
-        output::reset_form(&ElCap::new(cap.host.clone(), node), ctx)?;
-    } else {
-        command::activate(cap, ctx)?;
-        let mut doc = cap.host.doc.borrow_mut();
-        if let Some(details) = doc.summary_details(cap.node) {
-            doc.toggle_details(details);
-            cap.host.mark_dirty();
-        }
-    }
-    Ok(true)
 }
 
-/// Change a clicked checkbox or radio button, returning what to restore if
-/// the click is canceled.
-fn toggle_checkedness(cap: &ElCap) -> Option<Vec<(NodeId, bool)>> {
-    let mut doc = cap.host.doc.borrow_mut();
-    let radio = doc.is_input_type(cap.node, "radio");
-    if !radio && !doc.is_input_type(cap.node, "checkbox") {
-        return None;
+pub(crate) fn forward_label_click(label: &ElCap, ctx: &mut Context) -> JsResult2<()> {
+    let label = label.current();
+    let control = label.host.doc.borrow().labeled_control(label.node);
+    if let Some(node) = control {
+        let cap = ElCap::new(label.host.clone(), node);
+        el_click(&JsValue::undefined(), &[], &cap, ctx)?;
     }
-    let checked = doc.has_attribute(cap.node, "checked");
-    let mut before = vec![(cap.node, checked)];
-    if radio {
-        if let Some(name) = doc.get_attribute(cap.node, "name").map(str::to_owned).filter(|name| !name.is_empty()) {
-            let owner = doc.form_owner(cap.node);
-            let root = doc.tree_root(cap.node);
-            before.extend(table::descendant_elements(&doc, root).into_iter().filter(|&node| {
-                node != cap.node && doc.is_input_type(node, "radio") && doc.has_attribute(node, "checked")
-                    && doc.get_attribute(node, "name") == Some(name.as_str()) && doc.form_owner(node) == owner
-            }).map(|node| (node, true)));
-        }
-    }
-    doc.set_input_checked(cap.node, radio || !checked);
-    Some(before)
+    Ok(())
 }
 
-fn activation_target(doc: &Document, node: NodeId) -> Option<NodeId> {
+fn click_hyperlink_target(doc: &Document, node: NodeId) -> Option<NodeId> {
     for current in std::iter::successors(Some(node), |&node| doc.parent(node)) {
         if doc.element_namespace(current) != Some(&Namespace::Html) {
             continue;
         }
         match doc.element_name(current) {
-            Some("a" | "area") if doc.has_attribute(current, "href") => return Some(current),
-            Some("button" | "label" | "summary") => return Some(current),
-            Some("input") if ["checkbox", "radio", "submit", "reset", "image", "button"]
-                .iter().any(|kind| doc.is_input_type(current, kind)) => return Some(current),
-            Some("input" | "select" | "textarea") => return None,
+            Some("a" | "area") => return Some(current),
+            Some("button" | "input" | "label" | "select" | "summary" | "textarea") => return None,
             _ => {}
         }
     }
@@ -2074,12 +2033,37 @@ fn el_set_value(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) 
 
 fn el_get_checked(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
     let doc = cap.host.doc.borrow();
-    Ok(JsValue::from(doc.has_attribute(cap.node, "checked")))
+    Ok(doc.input_checked(cap.node).into())
 }
 
 fn el_set_checked(_t: &JsValue, args: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
     let v = args.get(0).map(|x| x.to_boolean()).unwrap_or(false);
     cap.host.doc.borrow_mut().set_input_checked(cap.node, v);
+    cap.host.mark_dirty();
+    Ok(JsValue::undefined())
+}
+
+fn el_get_default_checked(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
+    Ok(cap.host.doc.borrow().content_attribute(cap.node, "checked").is_some().into())
+}
+
+fn el_set_default_checked(_t: &JsValue, args: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
+    let mut doc = cap.host.doc.borrow_mut();
+    if args.first().is_some_and(JsValue::to_boolean) {
+        doc.set_attribute(cap.node, "checked", "");
+    } else {
+        doc.remove_attribute(cap.node, "checked");
+    }
+    cap.host.mark_dirty();
+    Ok(JsValue::undefined())
+}
+
+fn el_get_indeterminate(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
+    Ok(cap.host.doc.borrow().input_indeterminate(cap.node).into())
+}
+
+fn el_set_indeterminate(_t: &JsValue, args: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
+    cap.host.doc.borrow_mut().set_input_indeterminate(cap.node, args.first().is_some_and(JsValue::to_boolean));
     cap.host.mark_dirty();
     Ok(JsValue::undefined())
 }
@@ -2294,7 +2278,7 @@ pub(crate) fn submission_canceled(cap: &ElCap, submitter: Option<NodeId>, ctx: &
     }
     let result = (|| {
         let skip = cap.host.doc.borrow().form_submission_skips_validation(cap.node, submitter);
-        if !skip && !validation::validate_form(cap, ctx)? {
+        if !skip && !validation::validate_form(cap, ctx, true)? {
             return Ok(true);
         }
         crate::events::dispatch(ctx, &cap.host, cap.node, crate::UiEvent::cancelable("submit"),
@@ -2394,7 +2378,8 @@ fn show_dialog(cap: &ElCap, modal: bool, source: Option<&ElCap>, ctx: &mut Conte
             .map_err(|message| crate::dom_exception::new_error("InvalidStateError", message, ctx))?;
     }
     cap.host.mark_dirty();
-    *cap.identity.dialog_toggle_source.borrow_mut() = source.map(ElCap::capture);
+    *cap.identity.toggle_source.borrow_mut() = source.map(ElCap::capture);
+    if modal { popover::dismiss(&cap.host, None, ctx)?; }
     crate::focus::dialog_opened(&cap.host, cap.node, ctx)?;
     Ok(JsValue::undefined())
 }
@@ -2476,7 +2461,7 @@ fn close_dialog_from(
         return Ok(false);
     }
     cap.host.mark_dirty();
-    *cap.identity.dialog_toggle_source.borrow_mut() = source.map(ElCap::capture);
+    *cap.identity.toggle_source.borrow_mut() = source.map(ElCap::capture);
     crate::focus::dialog_closed(&cap.host, cap.node, was_modal, ctx)?;
     let callback = NativeFunction::from_copy_closure_with_captures(
         |_, _, cap: &ElementCapture, ctx| {
@@ -3148,6 +3133,24 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
             ctx,
         )?;
     }
+    let get_dpr = NativeFunction::from_copy_closure_with_captures(
+        |_, _, cap: &Cap, _| Ok(cap.host.device_pixel_ratio.get().into()), cap.clone(),
+    );
+    let replace_dpr = NativeFunction::from_copy_closure_with_captures(
+        |_, args, global: &JsObject, ctx| {
+            global.define_property_or_throw(js_string!("devicePixelRatio"), PropertyDescriptor::builder()
+                .value(args.first().cloned().unwrap_or_else(JsValue::undefined))
+                .writable(true).enumerable(true).configurable(true).build(), ctx)?;
+            Ok(JsValue::undefined())
+        },
+        global.clone(),
+    );
+    global.define_property_or_throw(
+        js_string!("devicePixelRatio"),
+        PropertyDescriptor::builder().get(nf(get_dpr, ctx)).set(nf(replace_dpr, ctx))
+            .enumerable(true).configurable(true).build(),
+        ctx,
+    )?;
 
     for name in ["self", "frames"] {
         ctx.register_global_property(js_string!(name), window.clone(), Attribute::all())?;
@@ -3197,6 +3200,23 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
     );
     history.define_property_or_throw(js_string!("state"),
         PropertyDescriptor::builder().get(nf(state, ctx)).enumerable(true).configurable(true).build(), ctx)?;
+    let restoration = NativeFunction::from_copy_closure_with_captures(
+        |_, _, cap: &Cap, ctx| {
+            let Some(mode) = cap.host.history_scroll_restoration.get() else {
+                return Ok(JsValue::undefined());
+            };
+            if document_global(&cap.host).is_none() {
+                return Err(crate::window_proxy::security_error(ctx));
+            }
+            Ok(match mode {
+                crate::HistoryScrollRestoration::Auto => js_string!("auto").into(),
+                crate::HistoryScrollRestoration::Manual => js_string!("manual").into(),
+            })
+        }, cap.clone(),
+    );
+    let set_restoration = NativeFunction::from_copy_closure_with_captures(history_set_scroll_restoration, cap.clone());
+    history.define_property_or_throw(js_string!("scrollRestoration"), PropertyDescriptor::builder()
+        .get(nf(restoration, ctx)).set(nf(set_restoration, ctx)).enumerable(true).configurable(true).build(), ctx)?;
     for (name, function) in [
         ("back", NativeFunction::from_copy_closure_with_captures(|_, _, cap: &Cap, ctx| history_traverse(cap, -1, ctx), cap.clone())),
         ("forward", NativeFunction::from_copy_closure_with_captures(|_, _, cap: &Cap, ctx| history_traverse(cap, 1, ctx), cap.clone())),
@@ -3770,7 +3790,7 @@ fn cancel_raf(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> J
 fn get_computed_style(_t: &JsValue, args: &[JsValue], _cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     let element = args.first().and_then(|value| element_cap(value, ctx));
     match element {
-        Some(element) => crate::style::computed(element, ctx),
+        Some(element) => crate::style::computed(element, args.get_or_undefined(1), ctx),
         None => Ok(JsValue::from(JsObject::with_null_proto())),
     }
 }
@@ -3969,6 +3989,21 @@ fn history_traverse(cap: &Cap, delta: i32, ctx: &mut Context) -> JsResult2<JsVal
     Ok(JsValue::undefined())
 }
 
+fn history_set_scroll_restoration(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    if cap.host.history_scroll_restoration.get().is_none() {
+        return Ok(JsValue::undefined());
+    }
+    let mode = match arg_string(args, 0, ctx)?.as_str() {
+        "auto" => crate::HistoryScrollRestoration::Auto,
+        "manual" => crate::HistoryScrollRestoration::Manual,
+        _ => return Err(JsNativeError::typ().with_message("Invalid history scroll restoration mode").into()),
+    };
+    allow_location_navigation(&cap.host, ctx)?;
+    cap.host.history_scroll_restoration.set(Some(mode));
+    cap.host.history_scroll_updates.borrow_mut().push((cap.host.child_history_index.get(), mode));
+    Ok(JsValue::undefined())
+}
+
 fn history_push_state(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     history_edit(args, cap, ctx, false)
 }
@@ -3984,6 +4019,7 @@ fn history_edit(args: &[JsValue], cap: &Cap, ctx: &mut Context, replace: bool) -
     if args.len() < 2 {
         return Err(JsNativeError::typ().with_message("History state requires a value and title").into());
     }
+    allow_location_navigation(&cap.host, ctx)?;
     let _ = args[1].to_string(ctx)?;
     let url = args.get(2).filter(|value| !value.is_null_or_undefined())
         .map(|value| value.to_string(ctx).map(|url| url.to_std_string_lossy())).transpose()?;
@@ -3996,7 +4032,8 @@ fn history_edit(args: &[JsValue], cap: &Cap, ctx: &mut Context, replace: bool) -
             let current = donnatella_net::Url::parse(current).ok()?;
             let base = donnatella_render::resolve_document_base(&doc, Some(&current));
             let candidate = donnatella_net::Url::parse_with_base(url, base.as_ref()).ok()?;
-            let same_web_origin = !cap.host.opaque_child_history.get() && current.same_http_origin(&candidate);
+            let same_web_origin = !cap.host.opaque_child_history.get() && current.same_http_origin(&candidate)
+                && current.username == candidate.username && current.password == candidate.password;
             let same_resource = {
                 let mut current = current;
                 let mut candidate = candidate.clone();
@@ -4026,7 +4063,11 @@ fn history_edit(args: &[JsValue], cap: &Cap, ctx: &mut Context, replace: bool) -
     }
     *cap.host.child_history_state.borrow_mut() = cloned;
     let viewport_offset = cap.host.scroll_position(DOCUMENT_NODE);
-    cap.host.history_edits.borrow_mut().push(crate::HistoryEdit { url, state, replace, viewport_offset });
+    let scroll_restoration = cap.host.history_scroll_restoration.get();
+    let element_scroll = if scroll_restoration.is_some() { cap.host.history_element_scroll() } else { Vec::new() };
+    cap.host.history_edits.borrow_mut().push(crate::HistoryEdit {
+        url, state, replace, viewport_offset, element_scroll, scroll_restoration,
+    });
     Ok(JsValue::undefined())
 }
 

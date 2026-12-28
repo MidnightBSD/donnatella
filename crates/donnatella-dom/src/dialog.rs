@@ -69,51 +69,7 @@ impl Document {
     pub(crate) fn forget_open_dialog(&mut self, node: NodeId) {
         self.open_dialogs.retain(|&dialog| dialog != node);
         self.modal_dialogs.retain(|&dialog| dialog != node);
-        if self.open_popovers.iter().any(|&(popover, _)| popover == node) {
-            self.open_popovers.retain(|&(popover, _)| popover != node);
-            self.touch_tree();
-        }
-    }
-
-    /// The state of an HTML element's `popover` attribute.
-    pub fn popover_kind(&self, node: NodeId) -> Option<&'static str> {
-        if self.element_namespace(node) != Some(&crate::Namespace::Html) {
-            return None;
-        }
-        let value = self.get_attribute(node, "popover")?;
-        Some(if value.is_empty() || value.eq_ignore_ascii_case("auto") {
-            "auto"
-        } else if value.eq_ignore_ascii_case("hint") {
-            "hint"
-        } else {
-            "manual"
-        })
-    }
-
-    pub fn is_popover_open(&self, node: NodeId) -> bool {
-        self.open_popovers.iter().any(|&(popover, kind)| popover == node && self.popover_kind(node) == Some(kind))
-    }
-
-    /// Showing popovers, oldest first.
-    pub fn open_popovers(&self) -> impl DoubleEndedIterator<Item = NodeId> + '_ {
-        self.open_popovers.iter().map(|&(node, _)| node)
-    }
-
-    /// Close popovers that left the document or changed what kind they are.
-    pub(crate) fn close_stale_popovers(&mut self) {
-        if !self.open_popovers.is_empty() {
-            let mut popovers = std::mem::take(&mut self.open_popovers);
-            popovers.retain(|&(node, kind)| self.is_connected(node) && self.popover_kind(node) == Some(kind));
-            self.open_popovers = popovers;
-        }
-    }
-
-    pub fn set_popover_open(&mut self, node: NodeId, open: bool) {
-        self.open_popovers.retain(|&(popover, _)| popover != node);
-        if let Some(kind) = self.popover_kind(node).filter(|_| open) {
-            self.open_popovers.push((node, kind));
-        }
-        self.touch_tree();
+        if !self.is_popover_open(node) { self.top_layer.retain(|&entry| entry != node); }
     }
 
     /// The top modal makes the rest of the document inert.
@@ -135,6 +91,9 @@ impl Document {
                 Err("The dialog is already open in the other mode.")
             };
         }
+        if modal && self.is_popover_open(node) {
+            return Err("An open popover cannot become a modal dialog.");
+        }
         if modal && !self.is_connected(node) {
             return Err("A modal dialog must be connected to the document.");
         }
@@ -149,6 +108,7 @@ impl Document {
         if modal {
             self.modal_dialogs.retain(|&dialog| dialog != node);
             self.modal_dialogs.push(node);
+            self.top_layer.push(node);
         }
         self.queue_toggle_task(node, false, true);
         Ok(())
@@ -179,7 +139,6 @@ impl Document {
     }
 
     pub(crate) fn remove_detached_dialogs(&mut self) {
-        self.close_stale_popovers();
         if !self.open_dialogs.is_empty() {
             let mut dialogs = std::mem::take(&mut self.open_dialogs);
             dialogs.retain(|&node| self.is_connected(node));
@@ -187,7 +146,14 @@ impl Document {
         }
         if !self.modal_dialogs.is_empty() {
             let mut dialogs = std::mem::take(&mut self.modal_dialogs);
-            dialogs.retain(|&node| self.is_connected(node));
+            dialogs.retain(|&node| {
+                if self.is_connected(node) {
+                    true
+                } else {
+                    self.top_layer.retain(|&entry| entry != node);
+                    false
+                }
+            });
             self.modal_dialogs = dialogs;
         }
     }

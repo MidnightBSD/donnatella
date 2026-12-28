@@ -215,6 +215,7 @@ impl Document {
     }
 
     pub fn reset_live_input_value(&mut self, node: NodeId) {
+        self.user_edited_text_controls.remove(&node);
         if self.live_input_values.remove(&node).is_some() {
             self.clamp_text_selection(node);
         }

@@ -83,6 +83,7 @@ fn interact_in_child(
                 return None;
             }
             let route_current = || ancestors_current() && hop.matches(&host.doc.borrow());
+            let context_name = containing.nested_navigation.context_name(hop.node).map(str::to_owned);
             let children = &mut containing.embedded_objects;
             let leaf = children.slots.get_mut(&hop.node)?;
             if !Arc::ptr_eq(&leaf.token, &hop.token) {
@@ -112,7 +113,7 @@ fn interact_in_child(
                 }
                 _ => None,
             };
-            let (mut result, request, focused) =
+            let (mut result, request, targeted_get, focused, leaf_stamp) =
                 leaf.document.with_engine(Some(engine), |leaf_engine| {
                     let result = leaf.events.interact_at(leaf_engine, action, input_time);
                     let request = default_request(
@@ -121,8 +122,19 @@ fn interact_in_child(
                         leaf_engine.navigation_initiator(),
                         &leaf.security_url,
                         leaf.scripts.forms_allowed,
+                        context_name.as_deref(),
                     );
-                    (result, request, leaf_engine.focused_node())
+                    let targeted_get = request.is_none().then(|| {
+                        let (url, target) = navigation_destination(
+                            &result.effect, &leaf_engine.host, leaf.scripts.forms_allowed,
+                        )?;
+                        let target = target.filter(|name| {
+                            name.eq_ignore_ascii_case("_parent")
+                                || super::nested_targets::is_other_context_name(name, context_name.as_deref())
+                        })?;
+                        Some(ControlAction::Navigate { request: Submission::Get { url }, target: Some(target) })
+                    }).flatten();
+                    (result, request, targeted_get, leaf_engine.focused_node(), leaf_engine.host.validation_stamp())
                 })?;
             let mut output = leaf.take_history_output(Some(engine));
             if !route_current() {
@@ -136,6 +148,7 @@ fn interact_in_child(
             let revealed = apply_reveal(leaf, offsets.and_then(|offsets| offsets.first()).copied(), engine);
             // An explicit Location write or scripted action takes precedence.
             let mut picker = None;
+            let mut fragment_changed = false;
             if output.request.is_none() {
                 let scripted = output.action.is_some();
                 let mut effect = output.action.take().map_or_else(
@@ -149,8 +162,15 @@ fn interact_in_child(
                             ..
                         },
                     ) => output.action = Some(action),
+                    Effect::NestedFragment(fragment) => {
+                        fragment_changed = leaf.navigate_static_fragment(&fragment, Some(engine));
+                    }
                     _ => {
-                        picker = take_picker(&mut effect).or_else(|| {
+                        picker = if let Effect::Control(ControlAction::Validation { node }) = &effect {
+                            let (revision, document, stamp) = output.validation_snapshot.take()
+                                .unwrap_or_else(|| (result.revision, result.document.clone(), leaf_stamp));
+                            Some(NestedPicker::Validation { node: *node, revision, document, stamp })
+                        } else { take_picker(&mut effect) }.or_else(|| {
                             let (node, initial, require_focus) = match effect {
                                 Effect::Control(ControlAction::Suggestions { node })
                                     if scripted =>
@@ -193,10 +213,12 @@ fn interact_in_child(
                                         leaf_engine.navigation_initiator(),
                                         &leaf.security_url,
                                         leaf.scripts.forms_allowed,
+                                        context_name.as_deref(),
                                     )
                                 })
                                 .flatten()
                         } else {
+                            output.action = targeted_get;
                             request
                         };
                     }
@@ -215,6 +237,7 @@ fn interact_in_child(
                 children,
                 &doc,
                 &containing.security_url,
+                containing.context_name.as_deref(),
                 &fetch,
                 [Navigation {
                     node: hop.node,
@@ -225,7 +248,7 @@ fn interact_in_child(
             );
             Some(InputResult {
                 focus: result.focus,
-                dirty: result.dirty || changed || revealed,
+                dirty: result.dirty || changed || revealed || fragment_changed,
                 picker: picker.filter(|picker| picker.control().is_current(&result.document)),
             })
         })
@@ -234,13 +257,13 @@ fn interact_in_child(
 
 fn apply_reveal(child: &mut Child, offset: Option<[f64; 2]>, agent: &mut JsEngine) -> bool {
     let Some(offset) = offset else { return false };
-    if child.nested_scroll_offset == Some(offset) { return false; }
+    if child.viewport_offset == Some(offset) { return false; }
     let applied = child.document.with_engine(Some(agent), |engine| {
         if engine.requested_viewport_scroll().is_some() { return false; }
         engine.sync_viewport_scroll(offset, None);
         true
     }).unwrap_or(false);
-    if applied { child.nested_scroll_offset = Some(offset); }
+    if applied { child.viewport_offset = Some(offset); }
     applied
 }
 
@@ -289,8 +312,41 @@ pub(super) fn default_request(
     initiator: NavigationInitiator,
     security_url: &str,
     forms_allowed: bool,
+    context_name: Option<&str>,
 ) -> Option<NavigationRequest> {
-    let (url, target) = match effect {
+    request_for_target(effect, host, initiator, security_url, forms_allowed, |target| {
+        targets_current_context(target, context_name)
+    })
+}
+
+pub(super) fn parent_request(
+    effect: &Effect, host: &DomHost, initiator: NavigationInitiator, security_url: &str,
+    forms_allowed: bool, link_policy: crate::page_runtime::LinkPolicy,
+    source_name: Option<&str>, parent_name: Option<&str>,
+) -> Option<NavigationRequest> {
+    if link_policy != crate::page_runtime::LinkPolicy::Unrestricted { return None; }
+    request_for_target(effect, host, initiator, security_url, forms_allowed, |target| {
+        super::nested_targets::targets_parent_context(target, source_name, parent_name)
+    })
+}
+
+fn request_for_target(
+    effect: &Effect, host: &DomHost, initiator: NavigationInitiator, security_url: &str,
+    forms_allowed: bool, matches_target: impl FnOnce(Option<&str>) -> bool,
+) -> Option<NavigationRequest> {
+    let (url, target) = navigation_destination(effect, host, forms_allowed)?;
+    if !matches_target(target.as_deref()) || !embedded::allowed_from(security_url, &url) {
+        return None;
+    }
+    Some(NavigationRequest::Load {
+        initiator: embedded::is_about_blank(&url).then_some(initiator),
+        url,
+        replace: false,
+    })
+}
+
+fn navigation_destination(effect: &Effect, host: &DomHost, forms_allowed: bool) -> Option<(String, Option<String>)> {
+    Some(match effect {
         Effect::Link(hit) | Effect::ServerMap { image: hit, .. } => {
             let doc = host.doc.borrow();
             let link = std::iter::successors(Some(*hit), |&node| doc.parent(node))
@@ -308,19 +364,18 @@ pub(super) fn default_request(
             target,
         }) if forms_allowed => (url.clone(), target.clone()),
         _ => return None,
-    };
-    if target
-        .as_deref()
-        .is_some_and(|name| !name.is_empty() && !name.eq_ignore_ascii_case("_self"))
-        || !embedded::allowed_from(security_url, &url)
-    {
-        return None;
-    }
-    Some(NavigationRequest::Load {
-        initiator: embedded::is_about_blank(&url).then_some(initiator),
-        url,
-        replace: false,
     })
+}
+
+/// The current context is searched before other browsing context subtrees.
+pub(super) fn current_context_name(doc: &donnatella_dom::Document, owner: NodeId) -> Option<String> {
+    let name = doc.get_attribute(owner, "name")?;
+    (!name.is_empty() && !name.starts_with('_')).then(|| name.to_owned())
+}
+
+pub(super) fn targets_current_context(target: Option<&str>, context_name: Option<&str>) -> bool {
+    target.is_none_or(|target| target.is_empty() || target.eq_ignore_ascii_case("_self")
+        || !target.starts_with('_') && context_name == Some(target))
 }
 
 #[cfg(test)]
@@ -331,6 +386,38 @@ mod tests {
     use crate::frames::{Focus, FrameSlot, InlineTarget};
 
     #[test]
+    fn nested_own_name_is_case_sensitive_and_precedes_other_contexts() {
+        let mut doc = donnatella_html::parse("<object id=a name=content></object><embed id=b name=other>");
+        let object = doc.get_element_by_id("a").unwrap();
+        let embed = doc.get_element_by_id("b").unwrap();
+        let name = current_context_name(&doc, object);
+        assert_eq!(name.as_deref(), Some("content"));
+        assert!(targets_current_context(Some("content"), name.as_deref()));
+        assert!(targets_current_context(Some("_SeLf"), name.as_deref()));
+        assert!(!targets_current_context(Some("Content"), name.as_deref()));
+        assert!(!targets_current_context(Some("_parent"), name.as_deref()));
+        doc.set_attribute(embed, "name", "content");
+        assert_eq!(current_context_name(&doc, object).as_deref(), Some("content"));
+        assert!(targets_current_context(Some("content"), current_context_name(&doc, object).as_deref()));
+    }
+
+    #[test]
+    fn parent_get_requires_parent_target_and_unrestricted_sandbox() {
+        let mut doc = donnatella_html::parse("<a id=a href='/next' target='_parent'>link</a>");
+        doc.set_url(Some("https://example.test/child".into()));
+        let link = doc.get_element_by_id("a").unwrap();
+        let engine = JsEngine::new(doc).unwrap();
+        let effect = Effect::Link(link);
+        let request = |policy| parent_request(&effect, &engine.host, engine.navigation_initiator(),
+            "https://example.test/child", true, policy, None, None);
+        assert!(matches!(request(crate::page_runtime::LinkPolicy::Unrestricted),
+            Some(NavigationRequest::Load { url, .. }) if url == "https://example.test/next"));
+        assert!(request(crate::page_runtime::LinkPolicy::from_sandbox(Some("allow-scripts allow-forms"))).is_none());
+        engine.host.doc.borrow_mut().set_attribute(link, "target", "_top");
+        assert!(request(crate::page_runtime::LinkPolicy::Unrestricted).is_none());
+    }
+
+    #[test]
     fn nested_server_map_uses_live_href_and_self_target_policy() {
         let mut doc = donnatella_html::parse("<a id=a href='/new'><img id=i ismap></a>");
         doc.set_url(Some("https://example.test/child".into()));
@@ -338,10 +425,225 @@ mod tests {
         let anchor = doc.get_element_by_id("a").unwrap();
         let engine = JsEngine::new(doc).unwrap();
         let effect = Effect::ServerMap { image, suffix: "?42,18".into() };
-        let request = || default_request(&effect, &engine.host, engine.navigation_initiator(), "https://example.test/child", true);
+        let request = || default_request(&effect, &engine.host, engine.navigation_initiator(), "https://example.test/child", true, None);
         assert!(matches!(request(), Some(NavigationRequest::Load { url, .. }) if url == "https://example.test/new?42,18"));
         engine.host.doc.borrow_mut().set_attribute(anchor, "target", "_top");
         assert!(request().is_none());
+    }
+
+    #[test]
+    fn sandboxed_nested_fragments_scroll_and_activate_declarations() {
+        // Nested rendering and Boa's debug-build parser need more stack than
+        // the default test thread provides. Browser page workers already
+        // run with a larger stack.
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(verify_sandboxed_nested_fragments)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn verify_sandboxed_nested_fragments() {
+        let root_url = "https://example.test/";
+        let preview_url = "https://example.test/preview";
+        for (tag, attr, xhtml) in [("object", "data", false), ("embed", "src", true)] {
+            let mut root = donnatella_html::parse("<iframe id=outer></iframe>");
+            root.set_url(Some(root_url.into()));
+            let frame = root.get_element_by_id("outer").unwrap();
+            let host = InlineTarget::from_document(&root, frame).unwrap();
+            let mut engine = JsEngine::new(root).unwrap();
+            let fetched = std::cell::Cell::new(0);
+            let markup = r##"<body>
+                <a id="jump" href="#section">Jump</a><div style="height:200px"></div>
+                <div id="section"><a id="show" href="#declared">Activate</a></div>
+                <object id="declared" declare="declare" data="/instance" width="80" height="35"></object>
+                <div style="height:200px"></div></body>"##;
+            let preview = if xhtml {
+                format!(r#"<html xmlns="http://www.w3.org/1999/xhtml">{markup}</html>"#)
+            } else {
+                format!(
+                    r#"<!doctype html public "-//W3C//DTD HTML 4.01 Transitional//EN">{markup}"#
+                )
+            };
+            let fetch = |url: &str| {
+                let (mime, html) = match url.strip_prefix(root_url).unwrap() {
+                    "outer" => (
+                        "text/html",
+                        format!("<{tag} id=owner {attr}=/live width=300 height=160></{tag}>"),
+                    ),
+                    "live" => (
+                        "text/html",
+                        r#"<iframe id=wrapper sandbox=allow-same-origin width=260 height=140 src=/wrapper
+                              onload="listenForJump(this)"></iframe>
+                            <script>
+                            function listenForJump(wrapper) {
+                                const preview = wrapper.contentDocument.getElementById('preview');
+                                const jump = preview.contentDocument.getElementById('jump');
+                                jump.addEventListener('click', event => event.preventDefault(), {once:true});
+                            }
+                            </script>"#
+                            .to_owned(),
+                    ),
+                    "wrapper" => (
+                        "text/html",
+                        "<iframe id=preview width=230 height=120 src=/preview></iframe>".into(),
+                    ),
+                    "preview" => (
+                        if xhtml {
+                            "application/xhtml+xml"
+                        } else {
+                            "text/html"
+                        },
+                        preview.clone(),
+                    ),
+                    "instance" => {
+                        fetched.set(fetched.get() + 1);
+                        ("text/html", "<p id=loaded>Loaded declaration</p>".into())
+                    }
+                    _ => panic!("unexpected document request {url}"),
+                };
+                Some(embedded::EmbeddedResponse {
+                    url: url.to_owned(),
+                    content_type: mime.into(),
+                    body: html.into_bytes(),
+                    refresh_header: None,
+                    default_style: None, referrer_policy: None, image_preloads: Default::default(),
+                })
+            };
+            let render = |children: &mut ChildDocuments, engine: &mut JsEngine| {
+                children
+                    .render_with_agent(
+                        frame,
+                        0,
+                        None,
+                        Source::Url("https://example.test/outer"),
+                        root_url,
+                        None,
+                        ScriptSettings::for_frame(true, None),
+                        [350, 210],
+                        (None, None),
+                        &fetch,
+                        &|_| None,
+                        Some(engine),
+                    )
+                    .unwrap()
+            };
+            let mut children = ChildDocuments::default();
+            let first = render(&mut children, &mut engine);
+            let owner = first.document.get_element_by_id("owner").unwrap();
+            let wrapper = first.nested[&owner].document.get_element_by_id("wrapper").unwrap();
+            let iframe = first.nested[&owner].nested[&wrapper].document.get_element_by_id("preview").unwrap();
+            let make_click = |snapshot: &embedded::EmbeddedDocument, link: &str| {
+                let live = &snapshot.nested[&owner];
+                let wrapper_doc = &live.nested[&wrapper];
+                let preview = &wrapper_doc.nested[&iframe];
+                let node = preview.document.get_element_by_id(link).unwrap();
+                let rect =
+                    crate::link_focus::fragments(&preview.document, &preview.tree.root)[&node][0];
+                let local = preview
+                    .point_to_parent(
+                        &wrapper_doc.tree,
+                        iframe,
+                        [rect.0 + rect.2 / 2.0, rect.1 + rect.3 / 2.0],
+                    )
+                    .unwrap();
+                let local = wrapper_doc.point_to_parent(&live.tree, wrapper, local).unwrap();
+                let point = live.point_to_parent(&snapshot.tree, owner, local).unwrap();
+                let hit = embedded::live_nested_hit(
+                    &snapshot.document,
+                    &snapshot.tree,
+                    &snapshot.nested,
+                    owner,
+                    point,
+                )
+                .unwrap();
+                assert!(hit.node == node || hit.document.document.parent(hit.node) == Some(node));
+                let target = NestedTarget {
+                    outer: Target {
+                        source: Focus::Inline(frame),
+                        host: host.clone(),
+                        token: snapshot.document_token.clone(),
+                    },
+                    path: hit.path,
+                    outer_resource: None,
+                };
+                (target, hit.node)
+            };
+            let action = |hit| Action::Click {
+                input: donnatella_js::PointerClick::default(),
+                hit,
+                focus: None,
+                coordinates: (0, 0),
+                range: None,
+                nested_fragment: None,
+                caret: None,
+            };
+            let (target, jump) = make_click(&first, "jump");
+            children
+                .interact_nested(
+                    &target,
+                    action(jump),
+                    Instant::now(),
+                    &mut engine,
+                )
+                .unwrap();
+            let canceled = render(&mut children, &mut engine);
+            assert_eq!(canceled.nested[&owner].nested[&wrapper].nested[&iframe].url, preview_url);
+            let mut stale = target.clone();
+            stale.path.last_mut().unwrap().token = Arc::new(());
+            assert!(children
+                .interact_nested(&stale, action(jump), Instant::now(), &mut engine)
+                .is_none());
+            assert!(
+                children
+                    .interact_nested(&target, action(jump), Instant::now(), &mut engine)
+                    .unwrap()
+                    .dirty
+            );
+            let scrolled = render(&mut children, &mut engine);
+            let preview = &scrolled.nested[&owner].nested[&wrapper].nested[&iframe];
+            assert_eq!(preview.url, format!("{preview_url}#section"));
+            assert!(preview.viewport_offset()[1] > 100.0);
+            assert_eq!(fetched.get(), 0);
+            let (target, show) = make_click(&scrolled, "show");
+            assert!(
+                children
+                    .interact_nested(
+                        &target,
+                        action(show),
+                        Instant::now(),
+                        &mut engine
+                    )
+                    .unwrap()
+                    .dirty
+            );
+            let activated = render(&mut children, &mut engine);
+            let preview = &activated.nested[&owner].nested[&wrapper].nested[&iframe];
+            let declared = preview.document.get_element_by_id("declared").unwrap();
+            assert_eq!(preview.url, format!("{preview_url}#declared"));
+            assert!(preview.nested[&declared]
+                .document
+                .get_element_by_id("loaded")
+                .is_some());
+            assert_eq!(fetched.get(), 1);
+            children
+                .slots
+                .get_mut(&frame)
+                .unwrap()
+                .document
+                .with_engine(Some(&mut engine), |engine| {
+                    engine
+                        .host
+                        .doc
+                        .borrow_mut()
+                        .set_attribute(owner, attr, "/replacement");
+                })
+                .unwrap();
+            assert!(children
+                .interact_nested(&target, action(show), Instant::now(), &mut engine)
+                .is_none());
+        }
     }
 
     #[test]
@@ -403,7 +705,7 @@ mod tests {
                 content_type: "text/html".into(),
                 body: html.as_bytes().into(),
                 refresh_header: None,
-                default_style: None,
+                default_style: None, referrer_policy: None, image_preloads: Default::default(),
             })
         };
         let mut children = ChildDocuments::default();
@@ -474,6 +776,7 @@ mod tests {
             path: hit.path,
         };
         let click = Action::Click {
+            input: donnatella_js::PointerClick::default(),
             hit: entry,
             focus: Some(entry),
             coordinates: (0, 0),
@@ -591,12 +894,32 @@ mod tests {
             bounds[0] + point[0] * bounds[2] / f64::from(snapshot.image.width),
             bounds[1] + point[1] * bounds[3] / f64::from(snapshot.image.height),
         ];
-        let displayed = snapshot.into_frame(FrameSlot {
+        let mut displayed = snapshot.into_frame(FrameSlot {
             node: frame,
             name: None,
             src: None,
             bounds,
         });
+        let (leaf_document, revision) = {
+            let (leaf, _) = displayed.live_leaf_at(&target.path, None).unwrap();
+            (leaf.document.clone(), leaf.runtime.as_ref().unwrap().revision)
+        };
+        assert!(displayed.install_live_leaf_snapshot(&target.path, revision + 1, leaf_document.clone(), None));
+        assert!(!displayed.install_live_leaf_snapshot(&target.path, revision, leaf_document.clone(), None),
+            "an older feedback snapshot must not overwrite newer leaf state");
+        let queued_stamp = engine.host.validation_stamp();
+        let direct_snapshot = displayed.document.clone();
+        let direct_revision = displayed.revision;
+        engine.eval("document.body.setAttribute('data-timer-update', 'new')").unwrap();
+        assert!(!displayed.install_validation_snapshot(direct_revision, direct_snapshot, &queued_stamp),
+            "a timer mutation rejects an equal-revision direct-child validation snapshot");
+        assert!(!displayed.install_live_leaf_snapshot(
+            &target.path, revision + 1, leaf_document.clone(), Some(&queued_stamp)),
+            "a timer mutation rejects an equal-revision validation snapshot");
+        let mut stale_path = target.path.clone();
+        stale_path.last_mut().unwrap().token = Arc::new(());
+        assert!(!displayed.install_live_leaf_snapshot(&stale_path, revision + 2, leaf_document, None),
+            "a replaced leaf token must reject feedback");
         let projected_anchor = displayed.live_control_anchor(&target.path, select).unwrap();
         assert!((projected_anchor[0] - anchor[0]).abs() < 0.01);
         assert!((projected_anchor[1] - anchor[1]).abs() < 0.01);
@@ -606,6 +929,7 @@ mod tests {
         let (position, thumb_radius) = track.position(projected).unwrap();
         assert!(position > 1.0);
         let press = Action::Click {
+            input: donnatella_js::PointerClick::default(),
             hit: slider,
             focus: Some(slider),
             coordinates: (0, 0),
@@ -649,6 +973,7 @@ mod tests {
                 .unwrap();
         }
         let click_control = |node| Action::Click {
+            input: donnatella_js::PointerClick::default(),
             hit: node,
             focus: Some(node),
             coordinates: (0, 0),

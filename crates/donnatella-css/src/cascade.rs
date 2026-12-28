@@ -103,6 +103,10 @@ pub struct ComputedStyle {
     pub custom: Arc<BTreeMap<String, String>>,
     /// A local author declaration supplies the element's font size.
     pub author_font_size: bool,
+    /// A declaration on this element supplies its vertical alignment.
+    pub vertical_align_declared: bool,
+    /// A local declaration supplies text alignment in place of inheritance.
+    pub text_align_declared: bool,
     /// The original pixel dimensions for the image, before author CSS.
     pub image_attr_size: Option<(f64, f64)>,
 }
@@ -141,7 +145,7 @@ impl ComputedStyle {
     }
 }
 
-const BOX_PSEUDOS: [PseudoElement; 7] = [
+const BOX_PSEUDOS: [PseudoElement; 8] = [
     PseudoElement::Before,
     PseudoElement::After,
     PseudoElement::Marker,
@@ -149,6 +153,7 @@ const BOX_PSEUDOS: [PseudoElement; 7] = [
     PseudoElement::DetailsContent,
     PseudoElement::DetailsContentBefore,
     PseudoElement::DetailsContentAfter,
+    PseudoElement::FileSelectorButton,
 ];
 
 struct OwnedRule {
@@ -599,6 +604,7 @@ impl StyleEngine {
         let mut ruby_inline_flows = BTreeSet::new();
         let mut pseudo_out: BTreeMap<(NodeId, selector::PseudoElement), ComputedStyle> = BTreeMap::new();
         let state = PseudoState::default();
+        let body_link_colors = crate::presentational::BodyLinkColors::new(doc);
         let shadow_dom = doc.has_shadow_roots();
         let shadow_rules = if shadow_dom {
             self.shadow_rules(doc, &doc.shadow_including_elements())
@@ -754,6 +760,8 @@ impl StyleEngine {
                 props: resolve_winners(&matched),
                 custom: Arc::default(),
                 image_attr_size,
+                vertical_align_declared: false,
+                text_align_declared: false,
                 author_font_size: matched.iter()
                     .filter(|declaration| declaration.decl.name == "font-size")
                     .max_by_key(|declaration| declaration.rank())
@@ -789,10 +797,17 @@ impl StyleEngine {
                 ruby_inline_flows.insert(el);
             }
             apply_logical_box_properties(&mut cs, &matched, parent_style);
+            body_link_colors.resolve(&mut cs);
             self.resolve_viewport_lengths(&mut cs);
             // `rem` on the root element itself refers to the initial size.
             let root_px = font_size_px(doc.document_element().and_then(|root| out.get(&root)));
             compute_font_size(&mut cs, parent_style, root_px);
+            cs.text_align_declared = cs.props.contains_key("text-align");
+            if !cs.text_align_declared && doc.is_html_element(el, "th")
+                && parent_style.and_then(|parent| parent.get("text-align")).is_none_or(|value| value == "start")
+            {
+                cs.props.insert("text-align".into(), "center".into());
+            }
             if let Some(parent_cs) = parent_style {
                 for (k, v) in &parent_cs.props {
                     if is_inherited_property(k) && !cs.props.contains_key(k) {
@@ -801,6 +816,7 @@ impl StyleEngine {
                 }
             }
             compute_line_height(&mut cs, root_px);
+            apply_table_alignment_defaults(doc, el, parent_style, &mut cs);
             out.insert(el, cs);
             let root_px = font_size_px(doc.document_element().and_then(|root| out.get(&root)));
             // pseudo-element styles (no inheritance from the element itself,
@@ -834,6 +850,7 @@ impl StyleEngine {
                                 | "font-style" | "font-weight" | "quotes" | "counter-reset" | "counter-increment" | "counter-set"
                         ) && !matches!(value.to_ascii_lowercase().as_str(), "inherit" | "unset")
                     });
+                    body_link_colors.resolve(&mut pcs);
                     self.resolve_viewport_lengths(&mut pcs);
                     pseudo_out.insert((el, pe), pcs);
                     continue;
@@ -843,6 +860,7 @@ impl StyleEngine {
                     resolve_variables(&mut pcs, None);
                     resolve_inherited_keywords(&mut pcs, None);
                     apply_logical_box_properties(&mut pcs, &ms, None);
+                    body_link_colors.resolve(&mut pcs);
                     self.resolve_viewport_lengths(&mut pcs);
                     compute_font_size(&mut pcs, None, root_px);
                     pseudo_out.insert((el, pe), pcs);
@@ -856,6 +874,7 @@ impl StyleEngine {
                 };
                 resolve_variables(&mut pcs, element_style);
                 resolve_inherited_keywords(&mut pcs, element_style);
+                pcs.text_align_declared = pcs.props.contains_key("text-align");
                 let parent_display = element_style.and_then(|style| style.get("display"));
                 resolve_ruby_display(
                     &mut pcs, parent_display,
@@ -863,6 +882,7 @@ impl StyleEngine {
                     false,
                 );
                 apply_logical_box_properties(&mut pcs, &ms, element_style);
+                body_link_colors.resolve(&mut pcs);
                 self.resolve_viewport_lengths(&mut pcs);
                 compute_font_size(&mut pcs, element_style, root_px);
                 if let Some(el_cs) = element_style {
@@ -1112,7 +1132,7 @@ fn winning_declarations<'a>(
         let mut name = declaration.decl.name.as_str();
         if let Some(axes) = axes {
             name = axes.physical(name).unwrap_or(name);
-            if !logical::PHYSICAL_BOX_PROPERTIES.contains(&name) {
+            if !logical::PHYSICAL_BOX_PROPERTIES.contains(&name) && borders::initial(name).is_none() {
                 continue;
             }
         }
@@ -1142,14 +1162,22 @@ fn apply_logical_box_properties(
     parent: Option<&ComputedStyle>,
 ) {
     let is_margin_shorthand = |name: &str| matches!(name, "margin-inline" | "margin-block");
-    if !matched.iter().any(|m| logical::is_box_property(&m.decl.name) || is_margin_shorthand(&m.decl.name)) {
+    let has_logical_border = matched.iter().any(|m| {
+        borders::logical_longhand(&m.decl.name).is_some() || borders::is_logical_shorthand(&m.decl.name)
+    });
+    if !has_logical_border && !matched.iter().any(|m| {
+        logical::is_box_property(&m.decl.name) || is_margin_shorthand(&m.decl.name)
+    }) {
         return;
     }
     let mut lookup = |name: &str| style.custom.get(name).cloned();
-    // A variable can provide both halves of a logical margin shorthand.
-    // Expand it after substitution, then retain the original declaration rank.
+    // Expand shorthands after substitution and preserve declaration rank.
     let mut expanded = None;
-    for m in matched.iter().filter(|m| is_margin_shorthand(&m.decl.name)) {
+    for (index, m) in matched.iter().enumerate().filter(|(_, m)| is_margin_shorthand(&m.decl.name)
+        || has_logical_border && (borders::is_shorthand(&m.decl.name)
+            || borders::initial(&m.decl.name).is_some()
+            || borders::logical_longhand(&m.decl.name).is_some()))
+    {
         let raw = tokens_to_string(&m.decl.value);
         if find_var_function(&raw).is_none() {
             continue;
@@ -1157,19 +1185,30 @@ fn apply_logical_box_properties(
         let value = substitute_vars(&raw, &mut lookup).unwrap_or_else(|| "unset".into());
         let mut declaration = m.decl.as_ref().clone();
         declaration.value = Tokenizer::tokenize(&value);
-        let mut longhands = logical_margin_declarations(declaration.clone());
+        let expand = if is_margin_shorthand(&m.decl.name) {
+            logical_margin_declarations
+        } else {
+            borders::cascade_declarations
+        };
+        let mut longhands = expand(declaration.clone());
         if longhands.is_empty() {
             declaration.value = vec![Token::Ident("unset".into())];
-            longhands = logical_margin_declarations(declaration);
+            longhands = expand(declaration);
         }
-        expanded.get_or_insert_with(|| matched.to_vec()).extend(longhands.into_iter()
-            .map(|decl| MatchedDeclaration { decl: Cow::Owned(decl), ..m.clone() }));
+        let mut computed = longhands.into_iter()
+            .map(|decl| MatchedDeclaration { decl: Cow::Owned(decl), ..m.clone() });
+        let declarations = expanded.get_or_insert_with(|| matched.to_vec());
+        if let Some(first) = computed.next() {
+            declarations[index] = first;
+            declarations.extend(computed);
+        }
     }
     let axes = style.axes(parent);
     let values: Vec<_> = winning_declarations(expanded.as_deref().unwrap_or(matched), Some(axes))
         .into_iter()
+        .filter(|(name, _)| has_logical_border || borders::initial(name).is_none())
         .map(|(name, winner)| {
-            let initial = logical::initial(name);
+            let initial = borders::initial(name).unwrap_or_else(|| logical::initial(name));
             let value = winner.map_or_else(|| initial.into(), |winner| {
                 let raw = tokens_to_string(&winner.decl.value);
                 let value = substitute_vars(&raw, &mut lookup).unwrap_or_else(|| "unset".into());
@@ -1186,9 +1225,36 @@ fn apply_logical_box_properties(
     style.props.extend(values);
 }
 
+fn apply_table_alignment_defaults(
+    doc: &Document, node: NodeId, parent: Option<&ComputedStyle>, style: &mut ComputedStyle,
+) {
+    // On HTML tables the UA applies middle to row groups and inherits that
+    // alignment through rows and cells. Keep this default distinct from a
+    // declaration so that a legacy column can supply the fallback.
+    if style.props.contains_key("vertical-align") {
+        style.vertical_align_declared = true;
+        return;
+    }
+    if doc.element_namespace(node) != Some(&Namespace::Html) {
+        return;
+    }
+    let value = match doc.element_name(node) {
+        Some("thead" | "tbody" | "tfoot") => "middle",
+        Some("tr" | "td" | "th") => {
+            let inherits = doc.parent(node).and_then(|parent| doc.element_name(parent))
+                .is_some_and(|tag| matches!(tag, "tr" | "thead" | "tbody" | "tfoot"));
+            parent.filter(|_| inherits).and_then(|parent| parent.get("vertical-align"))
+                .unwrap_or("middle")
+        }
+        _ => return,
+    };
+    style.props.insert("vertical-align".into(), value.into());
+}
+
 fn has_origin_rank(name: &str) -> bool {
     matches!(name, "color" | "font-family" | "font-size" | "empty-cells" | "visibility" | "min-width"
-        | "contain" | "contain-intrinsic-size")
+        | "contain" | "contain-intrinsic-size" | "border-collapse" | "vertical-align" | "text-align" | "white-space"
+        | "content-visibility" | "object-fit" | "object-position")
         // any author `* { margin: 0 }` beats a more specific built-in rule
         || name.starts_with("margin")
         || name.starts_with("padding")
@@ -1226,10 +1292,21 @@ fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
             ("padding", Token::Number(0.0)),
             ("border", Token::Ident("initial".into())),
             ("min-width", Token::Ident("auto".into())),
+            ("object-fit", Token::Ident("initial".into())),
+            ("object-position", Token::Ident("initial".into())),
         ] {
             expanded.extend(cascade_declarations(Declaration { name: name.into(), value: vec![value], important }));
         }
         return expanded;
+    }
+    if matches!(declaration.name.as_str(), "object-fit" | "object-position") {
+        let css_wide = matches!(declaration.value.as_slice(), [Token::Ident(value)]
+            if crate::values::css_wide(&value.to_ascii_lowercase()));
+        let valid = css_wide || match declaration.name.as_str() {
+            "object-fit" => crate::ObjectFit::parse(&tokens_to_string(&declaration.value)).is_some(),
+            _ => crate::ObjectPosition::valid_syntax(&declaration.value),
+        };
+        return valid.then_some(declaration).into_iter().collect();
     }
     let keywords: &[_] = match declaration.name.as_str() {
         "empty-cells" => &["hide", "show"],
@@ -1680,7 +1757,7 @@ fn is_revert(declaration: &MatchedDeclaration) -> bool {
 fn resolve_inherited_keywords(style: &mut ComputedStyle, parent: Option<&ComputedStyle>) {
     for (name, initial) in LONGHANDS.into_iter().chain([
         ("quotes", "auto"), ("direction", "ltr"), ("writing-mode", "horizontal-tb"),
-        ("ruby-align", "space-around"), ("text-justify", "auto"),
+        ("ruby-align", "space-around"), ("text-align", "start"), ("text-justify", "auto"),
         ("empty-cells", "show"), ("visibility", "visible"),
         ("flex-direction", "row"), ("flex-wrap", "nowrap"), ("row-gap", "normal"), ("column-gap", "normal"),
     ]) {
@@ -1694,10 +1771,13 @@ fn resolve_inherited_keywords(style: &mut ComputedStyle, parent: Option<&Compute
         };
         style.props.insert(name.into(), resolved.into());
     }
-    // Grid longhands are not inherited by default. `inherit` still reads the
+    // These layout properties are not inherited by default. `inherit` still reads the
     // parent's computed value, while `unset` and the revert keywords use the
     // initial value when there is no lower-priority declaration to recover.
     for (name, initial) in [
+        ("vertical-align", "baseline"),
+        ("object-fit", "fill"),
+        ("object-position", "50% 50%"),
         ("grid-template-rows", "none"),
         ("grid-template-columns", "none"),
         ("grid-template-areas", "none"),

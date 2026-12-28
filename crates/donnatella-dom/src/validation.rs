@@ -54,9 +54,61 @@ impl Document {
             && !self.required_value_missing(control)
             && !self.input_type_mismatch(control)
             && !self.input_pattern_mismatch(control)
+            && !self.text_length_too_short(control)
+            && !self.text_length_too_long(control)
             && !self.input_bad_numeric_value(control)
             && !self.input_step_mismatch(control)
             && !self.input_range_validity(control).is_some_and(RangeValidity::out_of_range)
+    }
+
+    fn text_length_limit(&self, control: NodeId, attribute: &str) -> Option<usize> {
+        let value = self.content_attribute(control, attribute)?
+            .trim_start_matches(['\t', '\n', '\x0c', '\r', ' ']);
+        let value = value.strip_prefix('+').unwrap_or(value);
+        let digits: String = value.chars().take_while(char::is_ascii_digit).collect();
+        if digits.is_empty() { return None; }
+        digits.parse::<u32>().ok().and_then(|value| usize::try_from(value).ok())
+    }
+
+    fn user_text_length(&self, control: NodeId) -> Option<usize> {
+        if !self.user_edited_text_controls.contains(&control) { return None; }
+        let value = self.text_control_value(control)?;
+        if value.is_empty() { return None; }
+        Some(value.encode_utf16().count())
+    }
+
+    pub fn text_length_too_short(&self, control: NodeId) -> bool {
+        self.user_text_length(control).zip(self.text_length_limit(control, "minlength"))
+            .is_some_and(|(length, limit)| length < limit)
+    }
+
+    pub fn text_length_too_long(&self, control: NodeId) -> bool {
+        self.user_text_length(control).zip(self.text_length_limit(control, "maxlength"))
+            .is_some_and(|(length, limit)| length > limit)
+    }
+
+    /// Human-readable validation feedback for a candidate control.
+    pub fn validation_message(&self, control: NodeId) -> String {
+        if !self.will_validate(control) { return String::new(); }
+        if let Some(message) = self.custom_form_error(control) { return message.to_owned(); }
+        let message = if self.input_bad_numeric_value(control) {
+            "Please enter a valid value."
+        } else if self.required_value_missing(control) {
+            "Please fill out this field."
+        } else if self.text_length_too_short(control) {
+            "Please lengthen this text."
+        } else if self.text_length_too_long(control) {
+            "Please shorten this text."
+        } else if self.input_type_mismatch(control) {
+            if self.is_input_type(control, "url") { "Please enter a URL." } else { "Please enter an email address." }
+        } else if self.input_range_validity(control).is_some_and(RangeValidity::out_of_range) {
+            "Please enter a value within the allowed range."
+        } else if self.input_pattern_mismatch(control) {
+            "Please match the requested format."
+        } else if self.input_step_mismatch(control) {
+            "Please enter a value that matches the allowed step."
+        } else { "" };
+        message.to_owned()
     }
 
     pub fn input_pattern_mismatch(&self, control: NodeId) -> bool {
@@ -191,7 +243,7 @@ impl Document {
         if self.is_input_type(control, "radio") {
             let mut required = false;
             for radio in self.radio_group(control) {
-                if self.has_attribute(radio, "checked") {
+                if self.input_checked(radio) {
                     return false;
                 }
                 required |= self.has_attribute(radio, "required");
@@ -211,7 +263,7 @@ impl Document {
             }
             Some("textarea") => !self.has_attribute(control, "readonly") && !self.form_control_disabled(control)
                 && self.textarea_value(control).is_empty(),
-            Some("input") if self.is_input_type(control, "checkbox") => !self.has_attribute(control, "checked"),
+            Some("input") if self.is_input_type(control, "checkbox") => !self.input_checked(control),
             Some("input") if self.is_input_type(control, "file") => self.selected_files(control).is_empty(),
             Some("input") => {
                 let kind = self.get_attribute(control, "type").unwrap_or_default().to_ascii_lowercase();

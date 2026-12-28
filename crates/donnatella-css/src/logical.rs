@@ -1,6 +1,9 @@
-//! Physical mappings for logical box sizes and margins.
+//! Physical mappings for logical box sizes, margins and borders.
+
+use crate::borders;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
 pub enum PhysicalSide {
     Top,
     Right,
@@ -46,6 +49,10 @@ impl Axes {
     }
 
     pub(crate) fn physical(self, name: &str) -> Option<&'static str> {
+        if let Some((side, kind)) = borders::logical_longhand(name) {
+            let sides = [self.block[0], self.block[1], self.inline[0], self.inline[1]];
+            return Some(borders::physical_longhand(sides[side] as usize, kind));
+        }
         let horizontal = !self.vertical;
         Some(match name {
             "margin-block-start" => self.block[0].margin(),
@@ -84,7 +91,7 @@ pub(crate) fn initial(name: &str) -> &'static str {
     }
 }
 
-/// Whether a name is a logical box size or a logical margin longhand.
+/// Whether a name is a logical longhand the cascade maps to a physical property.
 pub fn is_box_property(name: &str) -> bool {
     Axes::new("horizontal-tb", "ltr").physical(name).is_some()
 }

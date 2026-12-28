@@ -42,7 +42,7 @@ pub(crate) fn is_useful(doc: &Document) -> bool {
 /// A page as its markup and stylesheets describe it.
 pub(crate) struct Snapshot {
     doc: Document,
-    styles: PageStyles,
+    styles: Arc<PageStyles>,
     viewport: ImageViewport,
     sources: HashMap<NodeId, SelectedImage>,
 }
@@ -53,6 +53,15 @@ pub(crate) struct Loaded {
     images: HashMap<String, Option<Image>>,
     /// Still encoded, as CSS images are looked up.
     backgrounds: HashMap<String, Vec<u8>>,
+}
+
+/// Substitute the authored standby text in a layout-only document copy.
+pub(crate) fn replace_object_fallback(doc: &mut Document, node: NodeId) -> Option<NodeId> {
+    let text = doc.legacy_object_standby(node)?.to_owned();
+    doc.remove_children(node);
+    let text = doc.create_text(&text);
+    doc.append_child(node, text);
+    Some(text)
 }
 
 impl Snapshot {
@@ -67,7 +76,18 @@ impl Snapshot {
         let css = donnatella_render::collect_author_css(&doc, viewport, load_stylesheet);
         let styles = donnatella_layout::style_page_for_layout(&doc, &css, viewport.width, viewport.height, metrics);
         let sources = donnatella_render::select_image_sources(&doc, viewport);
-        Snapshot { doc, styles, viewport, sources }
+        Snapshot { doc, styles: Arc::new(styles), viewport, sources }
+    }
+
+    /// Replace fallback content only in the picture shown during an object fetch.
+    pub(crate) fn object_standby(
+        doc: &Document, styles: &Arc<PageStyles>, viewport: ImageViewport, node: NodeId,
+    ) -> Option<Self> {
+        doc.legacy_object_standby(node)?;
+        let mut doc = doc.clone();
+        replace_object_fallback(&mut doc, node)?;
+        let sources = donnatella_render::select_image_sources(&doc, viewport);
+        Some(Self { doc, styles: Arc::clone(styles), viewport, sources })
     }
 
     /// The CSS background images that the page uses.
@@ -132,6 +152,8 @@ enum Message {
     Image(String, Option<Image>),
     Background(String, Vec<u8>),
     Start(Box<Snapshot>),
+    ObjectStandby(Box<Snapshot>),
+    ObjectFinished,
     Stop,
 }
 
@@ -171,11 +193,12 @@ impl Painter {
         crate::spawn_worker(move || {
             let mut loaded = Loaded::default();
             let mut snapshot = None;
+            let mut standby = None;
             let mut metrics = None;
             // When to paint what has arrived since the last paint.
             let mut due: Option<Instant> = None;
             loop {
-                let message = match due.filter(|_| snapshot.is_some()) {
+                let message = match due.filter(|_| standby.is_some() || snapshot.is_some()) {
                     Some(due) => receiver.recv_timeout(due.saturating_duration_since(Instant::now())),
                     None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
                 };
@@ -189,15 +212,21 @@ impl Painter {
                         due.get_or_insert_with(|| Instant::now() + GATHER);
                     }
                     Ok(Message::Start(page)) => snapshot = Some(page),
+                    Ok(Message::ObjectStandby(page)) => {
+                        standby = Some(page);
+                        due.get_or_insert_with(|| Instant::now() + GATHER);
+                    }
+                    Ok(Message::ObjectFinished) => standby = None,
                     Err(RecvTimeoutError::Timeout) => {
                         due = None;
-                        let Some(page) = &snapshot else { continue };
+                        let Some(page) = standby.as_ref().or(snapshot.as_ref()) else { continue };
                         let stopped = stopped.lock().unwrap();
                         if *stopped {
                             return;
                         }
                         let metrics = metrics.get_or_insert_with(PangoMetrics::new);
-                        if let Some(paint) = page.paint(metrics, &loaded) {
+                        if let Some(mut paint) = page.paint(metrics, &loaded) {
+                            paint.first = false;
                             show(paint);
                         }
                     }
@@ -210,6 +239,14 @@ impl Painter {
 
     pub(crate) fn start(&self, snapshot: Snapshot) {
         let _ = self.sender.send(Message::Start(Box::new(snapshot)));
+    }
+
+    pub(crate) fn show_object_standby(&self, snapshot: Snapshot) {
+        let _ = self.sender.send(Message::ObjectStandby(Box::new(snapshot)));
+    }
+
+    pub(crate) fn finish_object_standby(&self) {
+        let _ = self.sender.send(Message::ObjectFinished);
     }
 
     /// Show nothing more, waiting for a paint that is under way. This also
@@ -265,8 +302,8 @@ mod tests {
         let (sender, receiver) = channel();
         let (painter, reports) = Painter::new(move |paint| sender.send(paint).unwrap());
         // It may finish before the page is ready to be painted.
-        let green = Image { width: 1, height: 1, rgba: vec![0, 255, 0, 255].repeat(1600).into() };
-        reports.report("http://example.test/a.png", Some(Image { width: 40, height: 40, ..green }));
+        let green = Image::from_rgba(1, 1, vec![0, 255, 0, 255].repeat(1600));
+        reports.report("http://example.test/a.png", Some(Image::from_rgba(40, 40, green.rgba)));
         painter.start(snapshot);
         let paint = receiver.recv_timeout(Duration::from_secs(20)).unwrap();
         assert!(!paint.first);
@@ -287,6 +324,21 @@ mod tests {
         loaded.backgrounds.insert("http://example.test/b.gif".into(), gif.to_vec());
         let paint = snapshot.paint(&PangoMetrics::new(), &loaded).unwrap();
         assert_eq!(pixel(&paint, 5, 5), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn standby_substitutes_text_only_in_legacy_paint_snapshots() {
+        let html = "<object data='/resource' standby='Loading &amp; preparing'>Fallback</object>";
+        let doc = donnatella_html::parse_with_mode(html, donnatella_html::ParserMode::Html4);
+        let node = doc.get_elements_by_tag_name("object")[0];
+        let snapshot = Snapshot::new(&doc, VIEWPORT, &PangoMetrics::new(), &|_| None);
+        let standby = Snapshot::object_standby(&doc, &snapshot.styles, VIEWPORT, node).unwrap();
+        assert_eq!(standby.doc.text_content(node), "Loading & preparing");
+        assert_eq!(snapshot.doc.text_content(node), "Fallback");
+        assert_eq!(doc.text_content(node), "Fallback");
+        let modern = donnatella_html::parse_document(html);
+        let node = modern.get_elements_by_tag_name("object")[0];
+        assert!(Snapshot::object_standby(&modern, &snapshot.styles, VIEWPORT, node).is_none());
     }
 
     #[test]

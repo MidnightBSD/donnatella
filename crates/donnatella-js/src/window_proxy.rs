@@ -321,6 +321,13 @@ impl WindowProxy {
         Some((owner.host.upgrade()?, target.container.get()?.0))
     }
 
+    /// The element that embeds this browsing context, for internal layout queries.
+    pub(crate) fn container_element(&self) -> Option<(Rc<DomHost>, NodeId)> {
+        let target = self.target.borrow();
+        let target = target.data();
+        Some((target.owner.as_ref()?.host.upgrade()?, target.container.get()?.0))
+    }
+
     pub(crate) fn is_top_level(&self) -> bool {
         self.target.borrow().data().owner.is_none()
     }

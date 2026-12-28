@@ -716,3 +716,20 @@ fn is_mime_filter(value: &str) -> bool {
                     .iter()
                     .any(|item| kind.eq_ignore_ascii_case(item)))
 }
+
+/// Show the browser's validation feedback beside the invalid control.
+pub(crate) fn show_validation(widget: &WebView, x: f64, y: f64, message: &str) {
+    let popover = gtk4::Popover::new();
+    popover.set_parent(widget);
+    popover.set_autohide(true);
+    popover.set_pointing_to(Some(&gdk::Rectangle::new(x.round() as i32, y.round() as i32, 1, 1)));
+    let label = gtk4::Label::new(Some(message));
+    label.set_wrap(true);
+    label.set_max_width_chars(48);
+    popover.set_child(Some(&label));
+    popover.connect_closed(|popover| {
+        if popover.parent().is_some() { popover.unparent(); }
+    });
+    popover.popup();
+    popover.present();
+}

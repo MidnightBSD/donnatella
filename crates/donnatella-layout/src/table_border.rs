@@ -169,22 +169,13 @@ impl CollapsedGrid {
 
     pub(crate) fn apply_table(&self, table: &mut BoxNode) {
         let winners = self.side_props(0..self.horizontal.len() - 1, 0..self.vertical.len() - 1);
-        Self::apply(table, winners, 1.0);
+        // The grid edge is the border center: the table reserves its outer
+        // half and a cell touching that edge reserves the inner half.
+        Self::apply(table, winners, 0.5);
     }
 
     pub(crate) fn apply_cell(&self, cell: &mut BoxNode, rows: Range<usize>, cols: Range<usize>) {
-        let outer = [
-            rows.start == 0,
-            cols.end == self.vertical.len() - 1,
-            rows.end == self.horizontal.len() - 1,
-            cols.start == 0,
-        ];
-        let mut winners = self.side_props(rows, cols);
-        for (winner, is_outer) in winners.iter_mut().zip(outer) {
-            if is_outer {
-                *winner = None;
-            }
-        }
+        let winners = self.side_props(rows, cols);
         Self::apply(cell, winners, 0.5);
     }
 
@@ -218,13 +209,12 @@ impl CollapsedGrid {
         columns: (&[f64], &[bool]),
         rows: (&[f64], &[bool]),
         origin: [f64; 2],
-        border: [f64; 4],
     ) -> Vec<CollapsedBorderSegment> {
         let (widths, removed_columns) = columns;
         let (heights, removed_rows) = rows;
         let [x, y] = origin;
         if !removed_columns.iter().chain(removed_rows).any(|removed| *removed) {
-            return self.paint_segments(widths, heights, x, y, border);
+            return self.paint_segments(widths, heights, x, y);
         }
 
         // Multiple grid lines can meet at the same edge after collapse.
@@ -276,7 +266,7 @@ impl CollapsedGrid {
             vertical: lines(&self.vertical, removed_columns, removed_rows, false),
             rtl: self.rtl,
         };
-        compacted.paint_segments(&widths, &heights, x, y, border)
+        compacted.paint_segments(&widths, &heights, x, y)
     }
 
     pub(crate) fn paint_segments(
@@ -285,9 +275,8 @@ impl CollapsedGrid {
         rows: &[f64],
         x: f64,
         y: f64,
-        border: [f64; 4],
     ) -> Vec<CollapsedBorderSegment> {
-        fn edges(start: f64, sizes: &[f64], before: f64, after: f64) -> Vec<f64> {
+        fn edges(start: f64, sizes: &[f64]) -> Vec<f64> {
             let mut positions = Vec::with_capacity(sizes.len() + 1);
             positions.push(start);
             let mut position = start;
@@ -295,12 +284,10 @@ impl CollapsedGrid {
                 position += size;
                 positions.push(position);
             }
-            positions[0] -= before / 2.0;
-            positions[sizes.len()] += after / 2.0;
             positions
         }
-        let xs = edges(x, cols, border[3], border[1]);
-        let ys = edges(y, rows, border[0], border[2]);
+        let xs = edges(x, cols);
+        let ys = edges(y, rows);
         let mut segments = Vec::new();
         for (lines, along, across, horizontal) in [
             (&self.horizontal, &xs, &ys, true),

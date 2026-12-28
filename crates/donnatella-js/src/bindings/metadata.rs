@@ -225,6 +225,7 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
     let node_proto = JsObject::from_proto_and_data(object_proto, OrdinaryObject);
     let element_proto = JsObject::from_proto_and_data(node_proto.clone(), OrdinaryObject);
     let html_element_proto = JsObject::from_proto_and_data(element_proto.clone(), OrdinaryObject);
+    super::popover::install(&html_element_proto, ctx)?;
     let character_data = JsObject::from_proto_and_data(node_proto.clone(), OrdinaryObject);
     let text = JsObject::from_proto_and_data(character_data.clone(), OrdinaryObject);
     let processing_instruction = JsObject::from_proto_and_data(character_data.clone(), OrdinaryObject);
@@ -315,7 +316,6 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
         )).name(js_string!(format!("set {attribute}"))).length(1).build();
         super::define_accessor(&html_element_proto, attribute, getter.into(), Some(setter.into()), ctx)?;
     }
-    super::popover::install(&html_element_proto, ctx)?;
     for &event in ["click", "formdata"].iter().chain(crate::events::HANDLER_EVENTS) {
         let property: &'static str = format!("on{event}").leak();
         let get = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_copy_closure(
@@ -424,6 +424,10 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
         "no-referrer", "no-referrer-when-downgrade", "origin", "origin-when-cross-origin",
         "same-origin", "strict-origin", "strict-origin-when-cross-origin", "unsafe-url",
     ], ""));
+    let cross_origin = ("crossOrigin", "crossorigin", EnumeratedDefaults {
+        keywords: &["anonymous", "use-credentials"], missing: None,
+        empty: "anonymous", invalid: "anonymous",
+    });
     let mut media_constructor = None;
     for (interface, name, attributes) in [
         (Interface::Html, "HTMLHtmlElement", &[("version", "version", DomString)][..]),
@@ -440,6 +444,12 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
         ][..]),
         (Interface::Link, "HTMLLinkElement", &[
             ("href", "href", UsvUrl), ("rel", "rel", DomString), media, media_type, disabled,
+            ("as", "as", Enumerated(&[
+                "fetch", "font", "image", "script", "style", "track", "audioworklet",
+                "paintworklet", "serviceworker", "sharedworker", "worker",
+            ], "")),
+            ("imageSrcset", "imagesrcset", UsvString), ("imageSizes", "imagesizes", DomString),
+            ("integrity", "integrity", DomString), cross_origin, referrer_policy,
             ("relList", "rel", TokenList(token_list::LINK_REL)),
             ("sizes", "sizes", TokenList(token_list::LINK_SIZES)),
             ("hreflang", "hreflang", DomString), ("target", "target", DomString),
@@ -473,10 +483,7 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
             src, ("alt", "alt", DomString), ("srcset", "srcset", UsvString),
             ("sizes", "sizes", DomString), ("useMap", "usemap", DomString),
             ("isMap", "ismap", Boolean), ("controls", "controls", Boolean),
-            ("crossOrigin", "crossorigin", EnumeratedDefaults {
-                keywords: &["anonymous", "use-credentials"], missing: None,
-                empty: "anonymous", invalid: "anonymous",
-            }),
+            cross_origin,
             referrer_policy,
             ("decoding", "decoding", Enumerated(&["sync", "async", "auto"], "auto")),
             ("loading", "loading", Enumerated(&["eager", "lazy"], "eager")),
@@ -745,7 +752,7 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
             super::command::install(prototype, ctx)?;
         }
         if matches!(interface, Interface::Button | Interface::Input) {
-            super::popover::install_invoker(prototype, ctx)?;
+            super::popover::install_invoker(prototype, interface, ctx)?;
         }
         if matches!(interface, Interface::Object | Interface::Embed | Interface::IFrame | Interface::Frame) {
             super::child_document::install(prototype, interface, ctx)?;
@@ -765,6 +772,8 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
         } else if interface == Interface::Output {
             super::output::install(prototype, ctx)?;
             super::validation::install_output_prototype(prototype, ctx)?;
+        } else if matches!(interface, Interface::Table | Interface::TableSection | Interface::TableRow | Interface::TableCell) {
+            super::table::install_prototype(prototype, interface, ctx)?;
         } else if interface == Interface::Datalist {
             install_accessors(prototype, interface, &[("options", super::table::datalist_options, None)], ctx)?;
         } else if matches!(interface, Interface::Progress | Interface::Meter) {

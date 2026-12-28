@@ -9,7 +9,7 @@ use donnatella_js::{JsEngine, NavigationRequest};
 use super::ChildDocuments;
 use crate::child_history::{Commit, Entry, Histories, Update};
 use crate::embedded::{
-    self, EmbeddedDocument, EmbeddedKind, EmbeddedResponse, ObjectResourceCache,
+    self, EmbeddedDocument, EmbeddedKind, EmbeddedResponse, LiveSource, ObjectResourceCache,
 };
 use crate::frames::InlineTarget;
 use crate::{ControlAction, Submission};
@@ -18,17 +18,37 @@ use crate::{ControlAction, Submission};
 pub(super) struct NestedNavigation {
     pub(super) history: Histories,
     pub(super) epochs: HashMap<NodeId, u64>,
-    revisions: HashMap<NodeId, u64>,
+    sources: HashMap<NodeId, LiveSource>,
+    context_names: HashMap<NodeId, Option<String>>,
+    parent_request: Option<ParentRequest>,
+    validation: Option<crate::child_events::NestedValidation>,
     posts: HashMap<NodeId, PendingPost>,
     completed_posts: Arc<Mutex<Vec<CompletedPost>>>,
     next_post: u64,
 }
 
+struct ParentRequest {
+    node: NodeId,
+    token: Arc<()>,
+    payload: ParentPayload,
+}
+
+pub(super) enum ParentPayload {
+    Get(NavigationRequest),
+    Post(super::ParentPost),
+}
+
 struct PendingPost {
     ticket: u64,
     token: Arc<()>,
-    revision: u64,
+    owner: LiveSource,
+    source: Option<PostSource>,
 }
+enum PostSource {
+    Descendant(super::ParentPostSource),
+    Sibling(super::ParentPostSource),
+}
+
 struct CompletedPost {
     node: NodeId,
     ticket: u64,
@@ -53,35 +73,47 @@ impl NestedNavigation {
     pub(super) fn restart_declaration(&mut self, node: NodeId, revision: u64) -> u64 {
         self.history.forget_document(node);
         self.posts.remove(&node);
-        self.revisions.insert(node, revision);
+        self.sources.insert(node, LiveSource::Resource(EmbeddedKind::Object, revision));
         let epoch = self.epochs.entry(node).or_default();
         *epoch = epoch.wrapping_add(1);
         *epoch
     }
 
     pub(super) fn has_documents(&self) -> bool {
-        !self.revisions.is_empty()
+        !self.sources.is_empty()
+    }
+
+    pub(super) fn context_name(&self, node: NodeId) -> Option<&str> {
+        self.context_names.get(&node).and_then(Option::as_deref)
+    }
+
+    pub(super) fn has_parent_request(&self) -> bool { self.parent_request.is_some() || self.validation.is_some() }
+
+    pub(super) fn take_validation(&mut self, document: &Document, children: &ChildDocuments) -> Option<crate::child_events::NestedValidation> {
+        let validation = self.validation.take()?;
+        let hop = validation.path.first()?;
+        (self.current(document, hop.node) && hop.matches(document)
+            && children.slots.get(&hop.node).is_some_and(|child| Arc::ptr_eq(&child.token, &hop.token)))
+            .then_some(validation)
+    }
+
+    pub(super) fn queue_parent_request(&mut self, node: NodeId, token: Arc<()>, request: NavigationRequest) {
+        self.parent_request = Some(ParentRequest { node, token, payload: ParentPayload::Get(request) });
+    }
+
+    pub(super) fn take_parent_request(&mut self, document: &Document, children: &ChildDocuments) -> Option<ParentPayload> {
+        let pending = self.parent_request.take()?;
+        (self.current(document, pending.node) && children.slots.get(&pending.node)
+            .is_some_and(|child| Arc::ptr_eq(&child.token, &pending.token))).then_some(pending.payload)
     }
 
     pub(super) fn current(&self, parent: &Document, node: NodeId) -> bool {
-        parent.is_live_node(node)
-            && parent.is_connected(node)
-            && !parent.in_dormant_object_declaration(node)
-            && EmbeddedKind::of(parent, node).is_some_and(|kind| {
-                (kind != EmbeddedKind::Embed || !parent.embed_represents_nothing(node))
-                    && self.revisions.get(&node) == Some(&kind.revision(parent, node))
-            })
+        self.sources.get(&node).is_some_and(|source| source.matches(parent, node))
     }
 
     pub(super) fn retain_sources(&mut self, document: &Document) {
-        self.revisions.retain(|&node, revision| {
-            if !document.is_live_node(node) || !document.is_connected(node) {
-                return false;
-            }
-            let Some(kind) = EmbeddedKind::of(document, node) else {
-                return false;
-            };
-            if kind.revision(document, node) != *revision {
+        self.sources.retain(|&node, source| {
+            if !source.matches(document, node) {
                 return false;
             }
             let Some(host) = InlineTarget::from_document(document, node) else {
@@ -90,12 +122,10 @@ impl NestedNavigation {
             self.history.rebind(node, host);
             true
         });
-        self.history
-            .retain_nodes(|node| self.revisions.contains_key(&node));
-        self.epochs
-            .retain(|node, _| self.revisions.contains_key(node));
-        self.posts
-            .retain(|node, _| self.revisions.contains_key(node));
+        self.context_names.retain(|node, _| self.sources.contains_key(node));
+        self.history.retain_nodes(|node| self.sources.contains_key(&node));
+        self.epochs.retain(|node, _| self.sources.contains_key(&node));
+        self.posts.retain(|node, _| self.sources.contains_key(&node));
     }
 
     pub(super) fn publish(
@@ -105,14 +135,14 @@ impl NestedNavigation {
         mut agent: Option<&mut JsEngine>,
     ) -> Vec<NodeId> {
         let mut loads = Vec::new();
-        self.revisions
+        self.sources
             .retain(|node, _| display.nested.contains_key(node));
         self.history
-            .retain_nodes(|node| self.revisions.contains_key(&node));
+            .retain_nodes(|node| self.sources.contains_key(&node));
         self.epochs
-            .retain(|node, _| self.revisions.contains_key(node));
+            .retain(|node, _| self.sources.contains_key(node));
         for (&node, child) in &display.nested {
-            let Some(kind) = EmbeddedKind::of(&display.document, node) else {
+            let Some(source) = LiveSource::of(&display.document, node) else {
                 continue;
             };
             let Some(entry) = &child.history_entry else {
@@ -121,13 +151,16 @@ impl NestedNavigation {
             let Some(host) = InlineTarget::from_document(&display.document, node) else {
                 continue;
             };
-            self.revisions
-                .insert(node, kind.revision(&display.document, node));
+            self.context_names.entry(node).or_insert_with(|| {
+                super::nested_input::current_context_name(&display.document, node)
+            });
+            let iframe = source.is_iframe();
+            self.sources.insert(node, source);
             if let Some(expected) = self.history.pending_response(node) {
-                if !Arc::ptr_eq(&expected.response, &entry.response) {
+                if child.load_pending || !Arc::ptr_eq(&expected.response, &entry.response) {
                     continue;
                 }
-                loads.push(node);
+                if !iframe { loads.push(node); }
             }
             if let Some(commit) = self.history.publish_entry(node, host, entry) {
                 let already_dirty = agent.as_ref().is_some_and(|engine| engine.host.dirty.get());
@@ -151,22 +184,26 @@ impl NestedNavigation {
         children: &mut ChildDocuments,
         document: &Document,
         security_url: &str,
+        containing_name: Option<&str>,
         fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
         cache: &ObjectResourceCache,
         mut agent: Option<&mut JsEngine>,
     ) -> bool {
         self.retain_sources(document);
-        // A child script may queue navigation while the initial load event
-        // is still waiting for the containing document to finish layout.
+        // A script can navigate away while a resource blocks its document's
+        // load. Retain the usual layout-before-navigation order otherwise.
         let scripted_parent = agent.is_some();
+        let loading: std::collections::HashSet<_> = children.slots.iter().filter_map(|(&node, child)| {
+            child.pending_window_load.then_some(node)
+        }).collect();
         let outputs = children.take_navigations(
             |node, _| {
-                self.revisions.contains_key(&node)
-                    && (!scripted_parent || !cache.completion_pending(node))
+                self.sources.contains_key(&node)
+                    && (!scripted_parent || !cache.completion_pending(node) || loading.contains(&node))
             },
             agent.as_deref_mut(),
         );
-        self.apply_outputs(children, document, security_url, fetch, outputs, agent)
+        self.apply_outputs(children, document, security_url, containing_name, fetch, outputs, agent)
     }
 
     pub(super) fn apply_outputs(
@@ -174,6 +211,7 @@ impl NestedNavigation {
         children: &mut ChildDocuments,
         document: &Document,
         security_url: &str,
+        containing_name: Option<&str>,
         fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
         outputs: impl IntoIterator<Item = super::Navigation>,
         mut agent: Option<&mut JsEngine>,
@@ -194,6 +232,47 @@ impl NestedNavigation {
             {
                 continue;
             }
+            if navigation.output.request.is_none() && matches!(&navigation.output.action,
+                Some(ControlAction::Validation { .. } | ControlAction::NestedValidation(_))) {
+                let action = navigation.output.action.take().expect("validation action checked");
+                let current_doc = agent.as_ref().map_or_else(|| document.clone(), |engine| engine.host.doc.borrow().clone());
+                if let Some(hop) = crate::embedded::LiveHop::from_runtime(&current_doc, node, navigation.token.clone()) {
+                    let validation = match action {
+                        ControlAction::Validation { node } => navigation.output.validation_snapshot.take()
+                            .map(|(revision, document, stamp)| crate::child_events::NestedValidation { path: vec![hop], node, revision, document, stamp }),
+                        ControlAction::NestedValidation(mut validation) => {
+                            validation.path.insert(0, hop);
+                            Some(validation)
+                        }
+                        _ => None,
+                    };
+                    if validation.is_some() { self.validation = validation; changed = true; }
+                }
+            }
+            let mut post_source = None;
+            if navigation.output.request.is_none() && navigation.output.action.is_none() {
+                if let Some(post) = navigation.output.parent_post.take() {
+                    post_source = Some(post.source);
+                    navigation.output.action = Some(ControlAction::Navigate { request: post.request, target: None });
+                }
+            }
+            let sibling = navigation.output.request.is_none().then(|| {
+                let action = navigation.output.action.as_ref()?;
+                let resolve = |doc: &Document| {
+                    super::nested_targets::sibling_target(
+                        self, children, doc, node, security_url, containing_name, action,
+                    )
+                };
+                if let Some(engine) = agent.as_ref() {
+                    resolve(&engine.host.doc.borrow())
+                } else {
+                    resolve(document)
+                }
+            }).flatten();
+            let destination = sibling.as_ref().map_or(node, |target| target.node);
+            let destination_token = sibling.as_ref().map_or(&navigation.token, |target| &target.token);
+            let source_name = self.context_names.get(&node).cloned().flatten();
+            let context_name = sibling.as_ref().map(|target| target.name.as_str()).or(source_name.as_deref());
             // Scripted links and GET forms may originate in a timer or job
             // instead of a native interaction. Use the same leaf policy.
             if navigation.output.request.is_none() {
@@ -216,23 +295,31 @@ impl NestedNavigation {
                     else {
                         continue;
                     };
-                    navigation.output.request = child
-                        .document
-                        .with_engine(agent.as_deref_mut(), |engine| {
-                            super::nested_input::default_request(
-                                &crate::child_events::Effect::Control(action),
-                                &engine.host,
-                                engine.navigation_initiator(),
-                                &child.security_url,
-                                child.scripts.forms_allowed,
-                            )
-                        })
-                        .flatten();
+                    let effect = crate::child_events::Effect::Control(action);
+                    let (request, parent) = child.document.with_engine(agent.as_deref_mut(), |engine| {
+                        (super::nested_input::default_request(
+                            &effect, &engine.host, engine.navigation_initiator(), &child.security_url,
+                            child.scripts.forms_allowed, context_name,
+                        ), super::nested_input::parent_request(
+                            &effect, &engine.host, engine.navigation_initiator(), &child.security_url,
+                            child.scripts.forms_allowed, child.scripts.link_policy,
+                            source_name.as_deref(), containing_name,
+                        ))
+                    }).unwrap_or((None, None));
+                    navigation.output.request = request;
+                    if let Some(parent) = parent {
+                        let allowed = matches!(&parent, NavigationRequest::Load { url, .. }
+                            if embedded::allowed_from(security_url, url));
+                        if allowed {
+                            self.queue_parent_request(node, navigation.token.clone(), parent);
+                            changed = true;
+                        }
+                    }
                 }
             }
             // A later navigation supersedes an outstanding POST response.
             if navigation.output.request.is_some() {
-                self.posts.remove(&node);
+                self.posts.remove(&destination);
             }
             if navigation.output.request.is_none() {
                 if let Some(ControlAction::Navigate {
@@ -245,27 +332,61 @@ impl NestedNavigation {
                     target,
                 }) = navigation.output.action.take()
                 {
-                    let allowed_target = target
-                        .as_deref()
-                        .is_none_or(|name| name.is_empty() || name.eq_ignore_ascii_case("_self"));
-                    let Some(child) = children.slots.get(&node) else {
+                    let allowed_target = super::nested_input::targets_current_context(
+                        target.as_deref(), context_name,
+                    );
+                    let destination_allowed = children.slots.get(&destination)
+                        .is_some_and(|target| embedded::allowed_from(&target.security_url, &url));
+                    let Some(child) = children.slots.get_mut(&node) else {
                         continue;
                     };
-                    if allowed_target
-                        && child.scripts.forms_allowed
+                    if post_source.as_ref().is_some_and(|source| !child.parent_post_source_is_current(source, agent.as_deref_mut())) {
+                        continue;
+                    }
+                    let parent_target = super::nested_targets::targets_parent_context(
+                        target.as_deref(), source_name.as_deref(), containing_name,
+                    );
+                    let Some(initiator) = self.sources.get(&node) else { continue };
+                    let Some(owner) = self.sources.get(&destination).cloned() else { continue };
+                    if parent_target && child.scripts.forms_allowed
+                        && child.scripts.link_policy == crate::page_runtime::LinkPolicy::Unrestricted
                         && embedded::allowed_from(security_url, &url)
                         && embedded::allowed_from(&child.security_url, &url)
                     {
-                        let kind = EmbeddedKind::of(document, node).expect("current embedded node");
-                        let revision = kind.revision(document, node);
+                        let post = super::ParentPost {
+                            request: Submission::Post { url, content_type, body },
+                            source: super::ParentPostSource {
+                                node, token: navigation.token.clone(), owner: initiator.clone(), security_url: child.security_url.clone(),
+                            },
+                        };
+                        self.parent_request = Some(ParentRequest { node, token: navigation.token.clone(), payload: ParentPayload::Post(post) });
+                        changed = true;
+                    } else if allowed_target
+                        && child.scripts.forms_allowed
+                        && embedded::allowed_from(security_url, &url)
+                        && embedded::allowed_from(&child.security_url, &url)
+                        && destination_allowed
+                    {
+                        let reject_http_error = matches!(owner, LiveSource::Resource(EmbeddedKind::Object, _));
+                        let source = if sibling.is_some() {
+                            Some(PostSource::Sibling(super::ParentPostSource {
+                                node,
+                                token: navigation.token.clone(),
+                                owner: initiator.clone(),
+                                security_url: child.security_url.clone(),
+                            }))
+                        } else {
+                            post_source.map(PostSource::Descendant)
+                        };
                         self.next_post = self.next_post.wrapping_add(1);
                         let ticket = self.next_post;
                         self.posts.insert(
-                            node,
+                            destination,
                             PendingPost {
                                 ticket,
-                                token: navigation.token.clone(),
-                                revision,
+                                token: destination_token.clone(),
+                                owner,
+                                source,
                             },
                         );
                         let completed = self.completed_posts.clone();
@@ -275,8 +396,7 @@ impl NestedNavigation {
                                 .ok()
                                 .and_then(|response| {
                                     if matches!(response.status, 204 | 205)
-                                        || kind == EmbeddedKind::Object
-                                            && !(200..300).contains(&response.status)
+                                        || reject_http_error && !(200..300).contains(&response.status)
                                         || !embedded::allowed_from(
                                             &security_url,
                                             &response.final_url.to_string(),
@@ -287,7 +407,7 @@ impl NestedNavigation {
                                     Some(EmbeddedResponse::from_fetch(response, "text/html"))
                                 });
                             completed.lock().unwrap().push(CompletedPost {
-                                node,
+                                node: destination,
                                 ticket,
                                 response,
                             });
@@ -295,7 +415,7 @@ impl NestedNavigation {
                     }
                 }
             }
-            if let Some(edit) = navigation.output.edits.last() {
+            if let Some((edit, _)) = navigation.output.edits.last() {
                 if let Some(child) = children.slots.get_mut(&node) {
                     child.committed_url.clone_from(&edit.url);
                 }
@@ -304,22 +424,41 @@ impl NestedNavigation {
                 self.history.edit(node, edit);
                 changed = true;
             }
+            for (index, mode) in navigation.output.scroll_updates {
+                self.history.update_scroll_restoration(node, index, mode);
+            }
             let Some(request) = navigation.output.request else {
                 continue;
             };
-            self.history.save_viewport_offset(node, children.slots[&node].nested_scroll_offset);
+            let node = destination;
+            let child = children.slots.get_mut(&node).expect("validated navigation destination");
+            self.history.save_viewport_offset(node, child.viewport_offset);
+            if let Some(regions) = child.history_regions(agent.as_deref_mut()) {
+                self.history.save_element_scroll(node, regions);
+            }
             match request {
                 NavigationRequest::Reload => {
                     let Some((_, current, _)) = self.history.traversal(node, 0) else {
                         continue;
                     };
+                    if current.is_srcdoc() {
+                        self.begin_document(node, Update::Reload, current);
+                        changed = true;
+                        continue;
+                    }
                     let child = &children.slots[&node];
+                    let reload_client = children.image_client.as_ref().map(|client| {
+                        navigation.output.refresh_referrer.as_ref().map_or_else(
+                            || donnatella_net::Client { referer: Some(current.url.clone()), ..client.clone() },
+                            |referrer| referrer.client(client),
+                        )
+                    });
                     if let Some(entry) = reload_entry(
                         document,
                         security_url,
                         &child.security_url,
                         current,
-                        children.image_client.as_ref(),
+                        reload_client.as_ref(),
                         fetch,
                     ) {
                         self.begin_document(node, Update::Reload, entry);
@@ -340,15 +479,23 @@ impl NestedNavigation {
                         continue;
                     };
                     let current = &child.committed_url;
+                    if replace && current == &url {
+                        if let Some((_, inline, _)) = self.history.traversal(node, 0).filter(|(_, entry, _)| entry.is_srcdoc()) {
+                            self.begin_document(node, Update::Replace, inline);
+                            changed = true;
+                            continue;
+                        }
+                    }
                     if url.contains('#') && crate::fragment::same_document(current, &url) {
                         let same_url = url == *current;
                         self.history.commit_fragment(node, url.clone(), update);
                         let activated = self.commit_same_document(
                             children,
                             node,
-                            &navigation.token,
+                            destination_token,
                             url,
                             false,
+                            None,
                             agent.as_deref_mut(),
                         );
                         changed |= !same_url || activated;
@@ -357,7 +504,18 @@ impl NestedNavigation {
                         security_url,
                         url,
                         initiator,
-                        fetch,
+                        child.scripts.enabled,
+                        &|url| {
+                            let response = if embedded::is_http_url(url) {
+                                match navigation.output.refresh_referrer.as_ref().zip(children.image_client.as_ref()) {
+                                    Some((referrer, _)) => referrer.fetch(url, &crate::page_client()),
+                                    None => fetch(url),
+                                }
+                            } else {
+                                fetch(url)
+                            }?;
+                            sibling.as_ref().is_none_or(|target| target.allows(&response.url)).then_some(response)
+                        },
                     ) {
                         self.begin_document(node, update, entry);
                         changed = true;
@@ -369,6 +527,11 @@ impl NestedNavigation {
                         continue;
                     };
                     if same_response {
+                        let viewport = if entry.scroll_restoration == donnatella_js::HistoryScrollRestoration::Manual {
+                            children.slots[&node].viewport_offset
+                        } else {
+                            entry.restored_viewport()
+                        };
                         self.history.commit_fragment(
                             node,
                             entry.url.clone(),
@@ -377,13 +540,14 @@ impl NestedNavigation {
                         self.commit_same_document(
                             children,
                             node,
-                            &navigation.token,
-                            entry.url,
+                            destination_token,
+                            entry.url.clone(),
                             true,
+                            entry.restored_regions(),
                             agent.as_deref_mut(),
                         );
                         if let Some(child) = children.slots.get_mut(&node) {
-                            child.nested_scroll_offset = entry.viewport_offset;
+                            child.viewport_offset = viewport;
                         }
                     } else {
                         self.begin_document(node, Update::Traverse(index), entry);
@@ -400,39 +564,63 @@ impl NestedNavigation {
             if pending.ticket != result.ticket {
                 continue;
             }
+            let source_current = match &pending.source {
+                Some(PostSource::Descendant(source)) => children.slots.get_mut(&result.node)
+                    .is_some_and(|child| child.parent_post_source_is_current(source, agent.as_deref_mut())),
+                Some(PostSource::Sibling(source)) => {
+                    let current = |doc: &Document| self.current(doc, source.node)
+                        && source.owner.matches(doc, source.node);
+                    let source_current = if let Some(engine) = agent.as_ref() {
+                        current(&engine.host.doc.borrow())
+                    } else {
+                        current(document)
+                    };
+                    source_current && children.slots.get(&source.node)
+                        .is_some_and(|child| Arc::ptr_eq(&child.token, &source.token))
+                }
+                None => true,
+            };
+            let source_security = pending.source.as_ref().map(|source| match source {
+                PostSource::Descendant(source) | PostSource::Sibling(source) => source.security_url.clone(),
+            });
             let Some(child) = children.slots.get(&result.node) else {
                 self.posts.remove(&result.node);
                 continue;
             };
-            let current = if let Some(engine) = agent.as_ref() {
-                let doc = engine.host.doc.borrow();
-                self.current(&doc, result.node)
-                    && EmbeddedKind::of(&doc, result.node)
-                        .is_some_and(|kind| kind.revision(&doc, result.node) == pending.revision)
+            let current = |doc: &Document| self.current(doc, result.node) && pending.owner.matches(doc, result.node);
+            let owner_current = if let Some(engine) = agent.as_ref() {
+                current(&engine.host.doc.borrow())
             } else {
-                self.current(document, result.node)
-                    && EmbeddedKind::of(document, result.node).is_some_and(|kind| {
-                        kind.revision(document, result.node) == pending.revision
-                    })
+                current(document)
             };
             let token_matches = Arc::ptr_eq(&child.token, &pending.token);
             let child_security = child.security_url.clone();
-            let viewport_offset = child.nested_scroll_offset;
+            let viewport_offset = child.viewport_offset;
+            let scripts = child.scripts;
+            let owner = pending.owner.clone();
             self.posts.remove(&result.node);
             let Some(response) = result.response else {
                 continue;
             };
-            if !current || !token_matches || !embedded::allowed_from(&child_security, &response.url)
+            if !owner_current || !token_matches || !source_current
+                || !embedded::allowed_from(&child_security, &response.url)
+                || source_security.as_deref().is_some_and(|source| !embedded::allowed_from(source, &response.url))
             {
                 continue;
             }
-            let Some(kind) = EmbeddedKind::of(document, result.node) else {
-                continue;
+            let entry = match owner {
+                LiveSource::Resource(kind, _) => embedded::load_nested_post_response(document, security_url, kind, &response),
+                LiveSource::Iframe(_) => Some(embedded::frame_history_response(
+                    document, result.node, response, scripts, false,
+                )),
             };
-            if let Some(entry) =
-                embedded::load_nested_post_response(document, security_url, kind, &response)
-            {
+            if let Some(entry) = entry {
                 self.history.save_viewport_offset(result.node, viewport_offset);
+                if let Some(regions) = children.slots.get_mut(&result.node)
+                    .and_then(|child| child.history_regions(agent.as_deref_mut()))
+                {
+                    self.history.save_element_scroll(result.node, regions);
+                }
                 self.begin_document(result.node, Update::Push, entry);
                 changed = true;
             }
@@ -452,6 +640,7 @@ impl NestedNavigation {
         token: &Arc<()>,
         url: String,
         traversal: bool,
+        restored_regions: Option<Arc<crate::history_regions::ScrollRegions>>,
         agent: Option<&mut JsEngine>,
     ) -> bool {
         let Some(child) = children.slots.get_mut(&node) else {
@@ -469,19 +658,20 @@ impl NestedNavigation {
                 traversal,
                 new_document: false,
                 update_fragment_target,
+                restored_regions,
             },
             agent,
         );
         if update_fragment_target && (!same_url || changed) {
             if let Some(child) = children.slots.get_mut(&node) {
-                child.nested_scroll_offset = None;
+                child.viewport_offset = None;
             }
         }
         changed
     }
 }
 
-fn reload_entry(
+pub(crate) fn reload_entry(
     parent: &Document,
     parent_security: &str,
     child_security: &str,
@@ -489,6 +679,29 @@ fn reload_entry(
     client: Option<&donnatella_net::Client>,
     fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
 ) -> Option<Entry> {
+    let response = reload_response(parent_security, child_security, &current, client, fetch)?;
+    embedded::load_nested_navigation(
+        parent,
+        parent_security,
+        response.url.clone(),
+        None,
+        current.response.document.scripting_enabled,
+        &|_| Some(response.clone()),
+    )
+    .map(|mut entry| {
+        entry.viewport_offset = current.viewport_offset;
+        entry.element_scroll = current.element_scroll;
+        entry
+    })
+}
+
+pub(crate) fn reload_response(
+    parent_security: &str,
+    child_security: &str,
+    current: &Entry,
+    client: Option<&donnatella_net::Client>,
+    fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
+) -> Option<EmbeddedResponse> {
     let allowed = |url: &str| {
         embedded::is_http_url(url)
             && embedded::allowed_from(parent_security, url)
@@ -500,42 +713,26 @@ fn reload_entry(
 
     let mut requested = donnatella_net::Url::parse(&current.url).ok()?;
     let fragment = requested.fragment.take();
-    let fetch_reload = |url: &str| {
-        let mut response = if let Some(client) = client {
-            let client = donnatella_net::Client {
-                revalidate: true,
-                referer: Some(current.url.clone()),
-                ..client.clone()
-            };
-            let response = donnatella_net::fetch_http_with(&client, url).ok()?;
-            if !(200..300).contains(&response.status) || matches!(response.status, 204 | 205) {
-                return None;
-            }
-            EmbeddedResponse::from_fetch(response, "text/html")
-        } else {
-            fetch(url)?
-        };
-        if !allowed(&response.url) {
+    let url = requested.to_string();
+    let mut response = if let Some(client) = client {
+        let client = donnatella_net::Client { revalidate: true, ..client.clone() };
+        let response = donnatella_net::fetch_http_with(&client, &url).ok()?;
+        if !(200..300).contains(&response.status) || matches!(response.status, 204 | 205) {
             return None;
         }
-        let mut final_url = donnatella_net::Url::parse(&response.url).ok()?;
-        if final_url.fragment.is_none() {
-            final_url.fragment.clone_from(&fragment);
-        }
-        response.url = final_url.to_string();
-        Some(response)
+        EmbeddedResponse::from_fetch(response, "text/html")
+    } else {
+        fetch(&url)?
     };
-    embedded::load_nested_navigation(
-        parent,
-        parent_security,
-        requested.to_string(),
-        None,
-        &fetch_reload,
-    )
-    .map(|mut entry| {
-        entry.viewport_offset = current.viewport_offset;
-        entry
-    })
+    if !allowed(&response.url) {
+        return None;
+    }
+    let mut final_url = donnatella_net::Url::parse(&response.url).ok()?;
+    if final_url.fragment.is_none() {
+        final_url.fragment = fragment;
+    }
+    response.url = final_url.to_string();
+    Some(response)
 }
 
 #[cfg(test)]
@@ -550,7 +747,7 @@ mod tests {
             content_type: "text/html".into(),
             body: b"<p>Loaded</p>".to_vec(),
             refresh_header: None,
-            default_style: None,
+            default_style: None, referrer_policy: None, image_preloads: Default::default(),
         };
         let parent = donnatella_html::parse("<object data=/document></object>");
         let posted = embedded::load_nested_post_response(
@@ -565,7 +762,7 @@ mod tests {
         })
         .is_none());
 
-        let loaded = embedded::load_nested_navigation(&parent, url, url.to_owned(), None, &|url| {
+        let loaded = embedded::load_nested_navigation(&parent, url, url.to_owned(), None, true, &|url| {
             Some(make_response(url))
         })
         .unwrap();
@@ -578,18 +775,49 @@ mod tests {
     }
 
     #[test]
+    fn target_name_is_retained_for_the_live_nested_context() {
+        let mut doc = donnatella_html::parse("<object id=o name=original data=/first></object>");
+        let node = doc.get_element_by_id("o").unwrap();
+        let mut navigation = NestedNavigation::default();
+        navigation.context_names.insert(node, Some("original".into()));
+        navigation.sources.insert(node, LiveSource::of(&doc, node).unwrap());
+        doc.set_attribute(node, "name", "new-name");
+        navigation.retain_sources(&doc);
+        assert_eq!(navigation.context_name(node), Some("original"));
+        let parent = doc.parent(node).unwrap();
+        doc.remove_child(parent, node);
+        doc.append_child(parent, node);
+        navigation.retain_sources(&doc);
+        assert_eq!(navigation.context_name(node), None);
+    }
+
+    #[test]
+    fn parent_request_rejects_missing_or_replaced_leaf() {
+        let doc = donnatella_html::parse("<object id=o data=/first></object>");
+        let node = doc.get_element_by_id("o").unwrap();
+        let mut navigation = NestedNavigation::default();
+        navigation.sources.insert(node, LiveSource::of(&doc, node).unwrap());
+        navigation.queue_parent_request(node, Arc::new(()), NavigationRequest::Load {
+            url: "https://example.test/next".into(), replace: false, initiator: None,
+        });
+        assert!(navigation.take_parent_request(&doc, &ChildDocuments::default()).is_none());
+        assert!(!navigation.has_parent_request());
+    }
+
+    #[test]
     fn post_tickets_reject_superseded_and_disconnected_sources() {
         let mut doc = donnatella_html::parse("<object id=o data=/first></object>");
         let node = doc.get_element_by_id("o").unwrap();
         let revision = EmbeddedKind::Object.revision(&doc, node);
         let mut navigation = NestedNavigation::default();
-        navigation.revisions.insert(node, revision);
+        navigation.sources.insert(node, LiveSource::Resource(EmbeddedKind::Object, revision));
         navigation.posts.insert(
             node,
             PendingPost {
                 ticket: 2,
                 token: Arc::new(()),
-                revision,
+                owner: LiveSource::Resource(EmbeddedKind::Object, revision),
+                source: None,
             },
         );
         navigation

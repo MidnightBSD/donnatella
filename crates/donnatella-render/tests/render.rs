@@ -312,11 +312,7 @@ fn list_marker_images_use_distinct_resources_and_fall_back() {
         .override::marker { content: "literal " }
     "#;
     let items = doc.get_elements_by_tag_name("li");
-    let element_images = HashMap::from([(items[1], Image {
-        width: 1,
-        height: 1,
-        rgba: vec![255, 0, 0, 255].into(),
-    })]);
+    let element_images = HashMap::from([(items[1], Image::from_rgba(1, 1, vec![255, 0, 0, 255]))]);
     let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="7"><rect width="12" height="7" fill="blue"/></svg>"#;
     let good_loads = Cell::new(0);
     let bad_loads = Cell::new(0);
@@ -600,6 +596,191 @@ fn fieldset_border_has_a_static_cutout_without_erasing_background() {
     assert_eq!(rgb(38, 30), 0x00ff00, "gap is at the static position and background shows through");
     assert_eq!(rgb(70, 30), 0x0000ff, "relatively positioned legend still paints in its visual position");
     assert_eq!(rgb(70, 82), 0xff0000, "bottom border is intact");
+}
+
+#[test]
+fn rtl_legacy_character_offset_uses_shaped_run_metrics() {
+    fn find(node: &donnatella_layout::BoxNode, id: donnatella_dom::NodeId) -> Option<&donnatella_layout::BoxNode> {
+        if node.element == Some(id) { return Some(node); }
+        node.children.iter().find_map(|child| find(child, id))
+    }
+    fn text<'a>(node: &'a donnatella_layout::BoxNode, value: &str) -> Option<&'a donnatella_layout::BoxNode> {
+        if node.kind == donnatella_layout::BoxKind::TextRun && node.text == value { return Some(node); }
+        node.children.iter().find_map(|child| text(child, value))
+    }
+    let doc = donnatella_html::parse_with_mode("<table dir=rtl><col align=char char='.' charoff=30><tr><td id=c>12.3</td></tr></table>", donnatella_html::ParserMode::Html4);
+    let metrics = PangoMetrics::new();
+    let tree = donnatella_layout::build_and_layout(&doc, "body {margin:0} table {width:160px;border-spacing:0} td {padding:0}", 300.0, &metrics);
+    let cell = find(&tree.root, doc.get_element_by_id("c").unwrap()).unwrap();
+    let run = text(cell, "12.3").unwrap();
+    let wrapped = run.props.resolved_bidi_level.map(|level| {
+        let control = if level % 2 == 0 { '\u{202d}' } else { '\u{202e}' };
+        format!("{control}{}\u{202c}", run.text)
+    });
+    let layout = pango::Layout::new(metrics.context());
+    layout.set_font_description(Some(&donnatella_render::font_description(&run.props.font)));
+    layout.set_text(wrapped.as_deref().unwrap_or(&run.text));
+    let marker = run.x + f64::from(layout.index_to_pos((if wrapped.is_some() { 3 } else { 0 } + run.text.find('.').unwrap()) as i32).x()) / f64::from(pango::SCALE);
+    assert!((marker - (cell.x + cell.width - 30.0)).abs() < 0.1, "RTL offset is measured from the right edge");
+}
+
+#[test]
+fn legacy_side_caption_keeps_table_grid_paint_in_its_wrapper() {
+    fn find(node: &donnatella_layout::BoxNode, id: donnatella_dom::NodeId) -> Option<&donnatella_layout::BoxNode> {
+        if node.element == Some(id) { return Some(node); }
+        node.children.iter().find_map(|child| find(child, id))
+    }
+    for side in ["left", "right"] {
+        for collapse in ["separate", "collapse"] {
+            let markup = format!("<table id=t><caption id=cap align={side}></caption><tr><td></td></tr></table>");
+            let doc = donnatella_html::parse_with_mode(&markup, donnatella_html::ParserMode::Html4);
+            let css = format!("body,table {{ margin:0 }} table {{ width:100px; border:4px solid red; border-spacing:0; border-collapse:{collapse}; background:lime }} caption {{ width:40px; height:30px; padding:0; background:blue }} td {{ height:30px; padding:0; background:lime }}");
+            let tree = donnatella_layout::build_and_layout(&doc, &css, 200.0, &donnatella_layout::MockMetrics);
+            let table = find(&tree.root, doc.get_element_by_id("t").unwrap()).unwrap();
+            let cap = find(&tree.root, doc.get_element_by_id("cap").unwrap()).unwrap();
+            let [gx, gy, gw, _] = table.table_grid_rect.unwrap();
+            let (grid_x, grid_y) = (table.x + gx, table.y + gy);
+            let mut surface = donnatella_render::render_to_surface(200, 100, &tree).unwrap();
+            let stride = surface.stride() as usize;
+            let data = surface.data().unwrap();
+            let rgb = |x: f64, y: f64| {
+                let i = y as usize * stride + x as usize * 4;
+                u32::from_ne_bytes(data[i..i + 4].try_into().unwrap()) & 0x00ff_ffff
+            };
+            assert_eq!(rgb(cap.x + cap.width / 2.0, cap.y + 10.0), 0x0000ff, "{side} {collapse}: caption");
+            assert_eq!(rgb(grid_x + gw / 2.0, grid_y + 1.0), 0xff0000, "{side} {collapse}: grid border");
+            assert_eq!(rgb(grid_x + gw / 2.0, grid_y + 10.0), 0x00ff00, "{side} {collapse}: grid background");
+        }
+    }
+}
+
+#[test]
+fn legacy_side_caption_does_not_receive_grid_overflow() {
+    let markup = "<table id=t><caption id=cap align=right></caption><tr><td><div></div></td></tr></table>";
+    let doc = donnatella_html::parse_with_mode(markup, donnatella_html::ParserMode::Html4);
+    let css = "body,table { margin:0 } table { width:100px; table-layout:fixed; border-spacing:0; overflow:hidden } caption { width:40px; height:30px; padding:0 } td { height:30px; padding:0 } td div { width:200px; height:30px; background:red }";
+    let tree = donnatella_layout::build_and_layout(&doc, css, 300.0, &donnatella_layout::MockMetrics);
+    fn find(node: &donnatella_layout::BoxNode, id: donnatella_dom::NodeId) -> Option<&donnatella_layout::BoxNode> {
+        if node.element == Some(id) { return Some(node); }
+        node.children.iter().find_map(|child| find(child, id))
+    }
+    let cap = find(&tree.root, doc.get_element_by_id("cap").unwrap()).unwrap();
+    let (x, y) = (cap.x as usize + 5, cap.y as usize + 10);
+    let mut surface = donnatella_render::render_to_surface(300, 80, &tree).unwrap();
+    let stride = surface.stride() as usize;
+    let data = surface.data().unwrap();
+    let i = y * stride + x * 4;
+    let pixel = u32::from_ne_bytes(data[i..i + 4].try_into().unwrap()) & 0x00ff_ffff;
+    assert_eq!(pixel, 0xffffff, "the grid's overflowing child must not paint through a transparent caption");
+}
+
+#[test]
+fn legacy_side_caption_keeps_column_gradient_origin_on_grid() {
+    let markup = "<table id=t><caption align=left></caption><col style='background:linear-gradient(to right, red, blue)'><tr><td></td></tr></table>";
+    let doc = donnatella_html::parse_with_mode(markup, donnatella_html::ParserMode::Html4);
+    let css = "body,table { margin:0 } table { width:100px; border-spacing:0 } caption { width:40px; height:30px; padding:0; background:gray } td { height:30px; padding:0 }";
+    let tree = donnatella_layout::build_and_layout(&doc, css, 200.0, &donnatella_layout::MockMetrics);
+    fn find(node: &donnatella_layout::BoxNode, id: donnatella_dom::NodeId) -> Option<&donnatella_layout::BoxNode> {
+        if node.element == Some(id) { return Some(node); }
+        node.children.iter().find_map(|child| find(child, id))
+    }
+    let table = find(&tree.root, doc.get_element_by_id("t").unwrap()).unwrap();
+    let [gx, gy, gw, _] = table.table_grid_rect.unwrap();
+    let (grid_x, grid_y) = (table.x + gx, table.y + gy);
+    let mut surface = donnatella_render::render_to_surface(200, 80, &tree).unwrap();
+    let stride = surface.stride() as usize;
+    let data = surface.data().unwrap();
+    let rgb = |x: f64, y: f64| {
+        let i = y as usize * stride + x as usize * 4;
+        u32::from_ne_bytes(data[i..i + 4].try_into().unwrap()) & 0x00ff_ffff
+    };
+    let left = rgb(grid_x + gw / 4.0, grid_y + 10.0);
+    let right = rgb(grid_x + gw * 3.0 / 4.0, grid_y + 10.0);
+    assert!((left >> 16) > (left & 255), "left grid sample is red-biased: {left:06x}");
+    assert!((right & 255) > (right >> 16), "right grid sample is blue-biased: {right:06x}");
+}
+
+#[test]
+fn table_grid_border_and_background_do_not_enclose_caption() {
+    for side in ["top", "bottom"] {
+        let doc = donnatella_html::parse("<table><caption></caption><tr><td></td></tr></table>");
+        let css = format!("body, table {{ margin:0 }} table {{ width:80px; border:4px solid red; border-spacing:0; background:lime }} caption {{ caption-side:{side}; height:20px; padding:0; background:blue }} td {{ height:30px; padding:0 }}");
+        let tree = donnatella_layout::build_and_layout(&doc, &css, 120.0, &donnatella_layout::MockMetrics);
+        let mut surface = donnatella_render::render_to_surface(120, 90, &tree).unwrap();
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        let rgb = |x: usize, y: usize| {
+            let i = y * stride + x * 4;
+            u32::from_ne_bytes(data[i..i + 4].try_into().unwrap()) & 0x00ff_ffff
+        };
+        if side == "top" {
+            assert_eq!(rgb(1, 5), 0x0000ff, "caption reaches wrapper edge");
+            assert_eq!(rgb(1, 21), 0xff0000, "grid starts after the caption");
+            assert_eq!(rgb(6, 25), 0x00ff00);
+        } else {
+            assert_eq!(rgb(1, 1), 0xff0000, "grid border starts at wrapper top");
+            assert_eq!(rgb(6, 5), 0x00ff00);
+            assert_eq!(rgb(1, 40), 0x0000ff, "caption follows the grid border");
+        }
+    }
+}
+
+#[test]
+fn transparent_caption_does_not_show_the_table_background() {
+    let doc = donnatella_html::parse("<table><caption></caption><tr><td></td></tr></table>");
+    let tree = donnatella_layout::build_and_layout(&doc,
+        "body,table { margin:0 } table { width:80px; border:4px solid red; border-spacing:0; background:lime } caption { height:20px; padding:0 } td { height:30px; padding:0 }",
+        120.0, &donnatella_layout::MockMetrics);
+    let mut surface = donnatella_render::render_to_surface(120, 90, &tree).unwrap();
+    let stride = surface.stride() as usize;
+    let data = surface.data().unwrap();
+    let rgb = |x: usize, y: usize| {
+        let i = y * stride + x * 4;
+        u32::from_ne_bytes(data[i..i + 4].try_into().unwrap()) & 0x00ff_ffff
+    };
+    assert_eq!(rgb(6, 5), 0xffffff, "transparent caption leaves the canvas visible");
+    assert_eq!(rgb(6, 25), 0x00ff00, "table background begins at the grid");
+}
+
+#[test]
+fn legacy_bottom_legend_cuts_the_bottom_border() {
+    let doc = donnatella_html::parse_with_mode("<fieldset><legend align=bottom></legend><div></div></fieldset>", donnatella_html::ParserMode::Html4);
+    let tree = donnatella_layout::build_and_layout(&doc,
+        "body, fieldset { margin:0 } fieldset { width:100px; padding:0; border:4px solid red; background:lime } legend { width:20px; height:20px; padding:0; position:relative; left:35px; background:blue } div { height:30px }",
+        150.0, &donnatella_layout::MockMetrics);
+    let mut surface = donnatella_render::render_to_surface(150, 80, &tree).unwrap();
+    let stride = surface.stride() as usize;
+    let data = surface.data().unwrap();
+    let rgb = |x: usize, y: usize| {
+        let i = y * stride + x * 4;
+        u32::from_ne_bytes(data[i..i + 4].try_into().unwrap()) & 0x00ff_ffff
+    };
+    assert_eq!(rgb(50, 1), 0xff0000, "top border remains intact");
+    assert_eq!(rgb(10, 43), 0x00ff00, "the static bottom cutout exposes the background");
+    assert_eq!(rgb(50, 43), 0x0000ff, "the relative legend paints at its visual position");
+    assert_eq!(rgb(80, 43), 0xff0000, "bottom border remains visible outside the legend");
+    assert_eq!(rgb(80, 50), 0xffffff, "space below the border stays clear");
+}
+
+#[test]
+fn legacy_side_legend_cuts_only_the_static_side_border() {
+    for (side, shift, side_x, legend_x) in [("left", 20, 9, 29), ("right", -20, 98, 75)] {
+        let markup = format!("<fieldset><legend align={side}></legend><div></div></fieldset>");
+        let doc = donnatella_html::parse_with_mode(&markup, donnatella_html::ParserMode::Html4);
+        let css = format!("body,fieldset {{ margin:0 }} fieldset {{ width:100px; padding:0; border:4px solid red; background:lime }} legend {{ width:20px; height:20px; padding:0; position:relative; left:{shift}px; top:8px; background:blue }} div {{ height:40px }}");
+        let tree = donnatella_layout::build_and_layout(&doc, &css, 150.0, &donnatella_layout::MockMetrics);
+        let mut surface = donnatella_render::render_to_surface(150, 80, &tree).unwrap();
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        let rgb = |x: usize, y: usize| {
+            let i = y * stride + x * 4;
+            u32::from_ne_bytes(data[i..i + 4].try_into().unwrap()) & 0x00ff_ffff
+        };
+        assert_eq!(rgb(50, 1), 0xff0000, "{side}: top border remains intact");
+        assert_eq!(rgb(side_x, 10), 0x00ff00, "{side}: static cutout exposes the background");
+        assert_eq!(rgb(legend_x, 16), 0x0000ff, "{side}: relative legend paints at its visual position");
+        assert_eq!(rgb(side_x, 30), 0xff0000, "{side}: border remains below the legend");
+    }
 }
 
 #[test]
@@ -944,4 +1125,212 @@ fn hostile_svg_transforms_and_sizes_do_not_break_the_page() {
     // what follows the pictures is still painted
     assert!(has_color(&path, 255, 0, 0));
     std::fs::remove_file(path).ok();
+}
+
+#[test]
+fn legacy_character_alignment_uses_shaped_positions_in_mixed_direction_text() {
+    fn find(node: &donnatella_layout::BoxNode, id: donnatella_dom::NodeId) -> Option<&donnatella_layout::BoxNode> {
+        if node.element == Some(id) { return Some(node); }
+        node.children.iter().find_map(|child| find(child, id))
+    }
+    fn run(node: &donnatella_layout::BoxNode) -> Option<&donnatella_layout::BoxNode> {
+        if node.kind == donnatella_layout::BoxKind::TextRun && node.text.contains('ل') { return Some(node); }
+        node.children.iter().find_map(run)
+    }
+    let doc = donnatella_html::parse_with_mode("<table><col align=char char='ل' charoff=90><tr><td id=a>abc سلام</td></tr><tr><td id=b>xyz قلم</td></tr></table>", donnatella_html::ParserMode::Html4);
+    let metrics = PangoMetrics::new();
+    let tree = donnatella_layout::build_and_layout(&doc, "body {margin:0} table {width:240px;border-spacing:0} td {padding:0;font: 32px sans-serif}", 300.0, &metrics);
+    for id in ["a", "b"] {
+        let cell = find(&tree.root, doc.get_element_by_id(id).unwrap()).unwrap();
+        let run = run(cell).unwrap();
+        let index = run.text.find('ل').unwrap();
+        let wrapped = run.props.resolved_bidi_level.map(|level| {
+            let control = if level % 2 == 0 { '\u{202d}' } else { '\u{202e}' };
+            format!("{control}{}\u{202c}", run.text)
+        });
+        let layout = pango::Layout::new(metrics.context());
+        layout.set_font_description(Some(&donnatella_render::font_description(&run.props.font)));
+        layout.set_text(wrapped.as_deref().unwrap_or(&run.text));
+        let expected = run.x + f64::from(layout.index_to_pos((index + if wrapped.is_some() { 3 } else { 0 }) as i32).x()) / f64::from(pango::SCALE);
+        assert!((expected - (cell.x + 90.0)).abs() < 0.01, "{id}: marker {expected}, target {}", cell.x + 90.0);
+        let old = run.x + metrics.text_width(&run.text[..index], &run.props.font);
+        if id == "b" { assert!((old - expected).abs() > 1.0, "prefix-only measurement misses the shaped position"); }
+    }
+}
+
+#[test]
+fn legacy_character_intrinsic_width_contains_shaped_prefix_and_suffix() {
+    fn find(node: &donnatella_layout::BoxNode, id: donnatella_dom::NodeId) -> Option<&donnatella_layout::BoxNode> {
+        if node.element == Some(id) { return Some(node); }
+        node.children.iter().find_map(|child| find(child, id))
+    }
+    fn run(node: &donnatella_layout::BoxNode) -> Option<&donnatella_layout::BoxNode> {
+        if node.kind == donnatella_layout::BoxKind::TextRun && node.text.contains('.') { return Some(node); }
+        node.children.iter().find_map(run)
+    }
+    let doc = donnatella_html::parse_with_mode("<table align=char><tr><td id=a>111111.1</td></tr><tr><td id=b>1.WWWWWW</td></tr></table>", donnatella_html::ParserMode::Html4);
+    let metrics = PangoMetrics::new();
+    let tree = donnatella_layout::build_and_layout(&doc, "body {margin:0} table {width:max-content;border-spacing:0} td {padding:0;font:32px sans-serif}", 700.0, &metrics);
+    let mut markers = Vec::new();
+    for id in ["a", "b"] {
+        let cell = find(&tree.root, doc.get_element_by_id(id).unwrap()).unwrap();
+        let text = run(cell).unwrap();
+        let marker = metrics.character_position(&text.text, text.text.find('.').unwrap(), &text.props.font,
+            0.0, 0.0, text.props.resolved_bidi_level, None, false);
+        markers.push(text.x + marker);
+        assert!(text.x >= cell.x - 0.01 && text.x + text.width <= cell.x + cell.width + 0.01,
+            "{id} painted run must fit its intrinsic cell width");
+    }
+    assert!((markers[0] - markers[1]).abs() < 0.01);
+}
+
+#[test]
+fn legacy_character_intrinsic_spans_contain_shaped_prefix_and_suffix() {
+    fn find(node: &donnatella_layout::BoxNode, id: donnatella_dom::NodeId) -> Option<&donnatella_layout::BoxNode> {
+        if node.element == Some(id) { return Some(node); }
+        node.children.iter().find_map(|child| find(child, id))
+    }
+    fn run(node: &donnatella_layout::BoxNode) -> Option<&donnatella_layout::BoxNode> {
+        if node.kind == donnatella_layout::BoxKind::TextRun && node.text.contains('.') { return Some(node); }
+        node.children.iter().find_map(run)
+    }
+    let doc = donnatella_html::parse_with_mode("<table><col align=char><col><tr><td id=a>111111.1</td><td>X</td></tr><tr><td id=b colspan=2>1.WWWWWW</td></tr></table>", donnatella_html::ParserMode::Html4);
+    let metrics = PangoMetrics::new();
+    let tree = donnatella_layout::build_and_layout(&doc, "body {margin:0} table {width:max-content;border-spacing:0} td {padding:0;font:32px sans-serif}", 700.0, &metrics);
+    let mut markers = Vec::new();
+    for id in ["a", "b"] {
+        let cell = find(&tree.root, doc.get_element_by_id(id).unwrap()).unwrap();
+        let text = run(cell).unwrap();
+        let marker = metrics.character_position(&text.text, text.text.find('.').unwrap(), &text.props.font,
+            0.0, 0.0, text.props.resolved_bidi_level, None, false);
+        markers.push(text.x + marker);
+        assert!(text.x >= cell.x - 0.01 && text.x + text.width <= cell.x + cell.width + 0.01,
+            "{id} painted run must fit its intrinsic cell width");
+    }
+    assert!((markers[0] - markers[1]).abs() < 0.01);
+}
+
+#[test]
+fn relative_legacy_side_caption_paints_at_wrapper_percentage_offset() {
+    let doc = donnatella_html::parse_with_mode("<table><caption align=right></caption><tr><td></td></tr></table>", donnatella_html::ParserMode::Html4);
+    let css = "body,table {margin:0} table {width:100px;border-spacing:0} caption {width:40px;height:30px;padding:0;background:blue;position:relative;left:10%} td {height:30px;padding:0}";
+    let tree = donnatella_layout::build_and_layout(&doc, css, 250.0, &PangoMetrics::new());
+    let mut surface = donnatella_render::render_to_surface(250, 60, &tree).unwrap();
+    let stride = surface.stride() as usize;
+    let data = surface.data().unwrap();
+    let pixel = |x: usize| {
+        let i = 10 * stride + x * 4;
+        u32::from_ne_bytes(data[i..i + 4].try_into().unwrap()) & 0x00ff_ffff
+    };
+    assert_eq!(pixel(150), 0x0000ff, "caption shifts 14px using the 140px wrapper");
+    assert_eq!(pixel(108), 0xffffff, "its old position is uncovered");
+}
+
+#[test]
+fn inline_table_first_row_shares_pango_baseline_with_surrounding_text() {
+    fn find<'a>(node: &'a donnatella_layout::BoxNode, text: &str) -> Option<&'a donnatella_layout::BoxNode> {
+        if node.kind == donnatella_layout::BoxKind::TextRun && node.text == text { return Some(node); }
+        node.children.iter().find_map(|child| find(child, text))
+    }
+    let doc = donnatella_html::parse("<div>OUTER<table><caption>CAPTION</caption><tr><td>FIRST</td></tr><tr><td>SECOND</td></tr></table></div>");
+    let metrics = PangoMetrics::new();
+    let tree = donnatella_layout::build_and_layout(&doc, "body,div {margin:0} div {font:24px sans-serif} table {display:inline-table;border-spacing:0;border:2px solid} caption {font-size:12px} td {vertical-align:baseline;padding:2px;font-size:36px}", 500.0, &metrics);
+    let outer = find(&tree.root, "OUTER").unwrap();
+    let first = find(&tree.root, "FIRST").unwrap();
+    let second = find(&tree.root, "SECOND").unwrap();
+    let baseline = |text: &donnatella_layout::BoxNode| text.y + metrics.text_baseline(&text.text, &text.props.font);
+    assert!((baseline(outer) - baseline(first)).abs() < 0.01);
+    assert!(baseline(second) > baseline(first));
+}
+
+#[test]
+fn inline_table_and_mixed_neighbors_share_pango_baseline() {
+    fn find<'a>(node: &'a donnatella_layout::BoxNode, pred: &impl Fn(&donnatella_layout::BoxNode) -> bool) -> Option<&'a donnatella_layout::BoxNode> {
+        if pred(node) { return Some(node); }
+        node.children.iter().find_map(|child| find(child, pred))
+    }
+    let doc = donnatella_html::parse("<div>OUTER<table><tr><td style='vertical-align:baseline'>TABLE</td></tr></table><img id=i width=20 height=32><span id=b>FIRST<br>LAST</span></div>");
+    let css = "body,div {margin:0} div {font:24px sans-serif} table {display:inline-table;border-spacing:0} td {padding:2px;font-size:36px} img {margin:4px 0 6px} #b {display:inline-block;font-size:18px;margin:3px 0 5px;height:65px}";
+    let metrics = PangoMetrics::new();
+    let tree = donnatella_layout::build_and_layout(&doc, css, 900.0, &metrics);
+    let run = |text| find(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::TextRun && b.text == text).unwrap();
+    let image = find(&tree.root, &|b| b.element == doc.get_element_by_id("i")).unwrap();
+    let baseline = |run: &donnatella_layout::BoxNode| run.y + metrics.text_baseline(&run.text, &run.props.font);
+    let shared = baseline(run("OUTER"));
+    for text in ["TABLE", "LAST"] { assert!((baseline(run(text)) - shared).abs() < 0.01, "{text}"); }
+    assert!((image.y + image.height + 6.0 - shared).abs() < 0.01);
+}
+
+#[test]
+fn fit_content_table_preserves_pango_min_content_in_a_narrow_container() {
+    fn find(node: &donnatella_layout::BoxNode, id: donnatella_dom::NodeId) -> Option<&donnatella_layout::BoxNode> {
+        if node.element == Some(id) { return Some(node); }
+        node.children.iter().find_map(|child| find(child, id))
+    }
+    let doc = donnatella_html::parse("<div><table id=t><tr><td>WIDEWORD</td></tr></table></div>");
+    let metrics = PangoMetrics::new();
+    let tree = donnatella_layout::build_and_layout(&doc, "body,div,table {margin:0} div {width:20px} table {width:fit-content;border-spacing:0;font:28px sans-serif} td {padding:0}", 300.0, &metrics);
+    let table = find(&tree.root, doc.get_element_by_id("t").unwrap()).unwrap();
+    let content = metrics.text_width("WIDEWORD", &table.props.font);
+    assert!(table.width >= content - 0.1, "table {} must fit shaped word {content}", table.width);
+    assert!(table.width > 20.0);
+}
+
+#[test]
+fn rowspan_growth_paints_proportional_row_boundary() {
+    let html = "<table><tr><td class=a><div style='height:45px;width:30px'></div></td><td rowspan=2><div style='height:100px;width:20px'></div></td></tr><tr><td class=b><div style='height:15px;width:30px'></div></td></tr></table>";
+    let doc = donnatella_html::parse(html);
+    let css = "body,table {margin:0} table {border-collapse:collapse} td {padding:0} .a {background:red} .b {background:blue}";
+    let tree = donnatella_layout::build_and_layout(&doc, css, 200.0, &PangoMetrics::new());
+    let mut surface = donnatella_render::render_to_surface(200, 120, &tree).unwrap();
+    let stride = surface.stride() as usize;
+    let data = surface.data().unwrap();
+    let pixel = |y: usize| {
+        let offset = y * stride + 5 * 4;
+        u32::from_ne_bytes(data[offset..offset + 4].try_into().unwrap()) & 0x00ff_ffff
+    };
+    assert_eq!(pixel(74), 0xff0000, "first row remains red up to the 75px boundary");
+    assert_eq!(pixel(75), 0x0000ff, "second row begins at the 75px boundary");
+}
+
+#[test]
+fn file_selector_button_paints_its_own_background_and_focus_ring() {
+    use donnatella_css::PseudoElement;
+    fn find<'a>(node: &'a donnatella_layout::BoxNode, pred: &impl Fn(&donnatella_layout::BoxNode) -> bool) -> Option<&'a donnatella_layout::BoxNode> {
+        if pred(node) { return Some(node); }
+        node.children.iter().find_map(|child| find(child, pred))
+    }
+    for focused in [false, true] {
+        let doc = donnatella_html::parse(&format!("<input id=f type=file {}>", if focused { "focused" } else { "" }));
+        let input = doc.get_element_by_id("f").unwrap();
+        let css = "body {margin:0} input::file-selector-button {width:140px;height:30px;background:red;color:white;border:0}";
+        let tree = donnatella_layout::build_and_layout(&doc, css, 400.0, &PangoMetrics::new());
+        let button = find(&tree.root, &|b| b.generated_pseudo() == Some((input, &PseudoElement::FileSelectorButton))).unwrap();
+        let (x,y) = (button.x as usize, button.y as usize);
+        let mut surface = donnatella_render::render_to_surface(400, 80, &tree).unwrap();
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        let rgb = |px: usize, py: usize| {
+            let i = py * stride + px * 4;
+            u32::from_ne_bytes(data[i..i + 4].try_into().unwrap()) & 0x00ff_ffff
+        };
+        assert_eq!(rgb(x + 130, y + 15), 0xff0000, "button owns red background");
+        if focused { assert_ne!(rgb(x + 1, y + 15), 0xff0000, "focused selector paints a ring"); }
+    }
+}
+
+#[test]
+fn trailing_definite_table_columns_extend_painted_table_background() {
+    let doc = donnatella_html::parse("<table><col span=4 style='width:100px'><tr><td>1</td><td>2</td></tr></table>");
+    let css = "body,table {margin:0} table {background:red;border-spacing:10px} td {padding:0}";
+    let tree = donnatella_layout::build_and_layout(&doc, css, 800.0, &PangoMetrics::new());
+    let mut surface = donnatella_render::render_to_surface(800, 60, &tree).unwrap();
+    let stride = surface.stride() as usize;
+    let data = surface.data().unwrap();
+    let pixel = |x: usize| {
+        let i = 5 * stride + x * 4;
+        u32::from_ne_bytes(data[i..i + 4].try_into().unwrap()) & 0x00ff_ffff
+    };
+    assert_eq!(pixel(440), 0xff0000, "table background reaches the trailing definite columns");
+    assert_eq!(pixel(460), 0xffffff, "the table still ends after its fourth column");
 }

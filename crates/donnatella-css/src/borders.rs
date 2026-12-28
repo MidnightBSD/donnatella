@@ -1,4 +1,4 @@
-//! Physical border shorthand parsing and expansion before cascade ranking.
+//! Border shorthand parsing and expansion before cascade ranking.
 
 use crate::parse::{expand_box, parse_color, parse_length_raw};
 use crate::values::{css_wide, top_level_components};
@@ -24,7 +24,43 @@ const SIDE_LONGHANDS: [[&str; 3]; 4] = [
         "border-left-color",
     ],
 ];
+const LOGICAL_SIDES: [&str; 4] = [
+    "border-block-start", "border-block-end", "border-inline-start", "border-inline-end",
+];
+const LOGICAL_LONGHANDS: [[&str; 3]; 4] = [
+    ["border-block-start-width", "border-block-start-style", "border-block-start-color"],
+    ["border-block-end-width", "border-block-end-style", "border-block-end-color"],
+    ["border-inline-start-width", "border-inline-start-style", "border-inline-start-color"],
+    ["border-inline-end-width", "border-inline-end-style", "border-inline-end-color"],
+];
+const LOGICAL_FAMILIES: [[&str; 3]; 2] = [
+    ["border-block-width", "border-block-style", "border-block-color"],
+    ["border-inline-width", "border-inline-style", "border-inline-color"],
+];
 const INITIAL: [&str; 3] = ["3px", "none", "currentcolor"];
+
+pub(crate) fn logical_longhand(name: &str) -> Option<(usize, usize)> {
+    if !name.starts_with("border-block-") && !name.starts_with("border-inline-") {
+        return None;
+    }
+    LOGICAL_LONGHANDS.iter().enumerate().find_map(|(side, names)| {
+        names.iter().position(|property| *property == name).map(|kind| (side, kind))
+    })
+}
+
+pub(crate) fn physical_longhand(side: usize, kind: usize) -> &'static str {
+    SIDE_LONGHANDS[side][kind]
+}
+
+pub(crate) fn is_shorthand(name: &str) -> bool {
+    name == "border" || SIDES.contains(&name) || FAMILIES.contains(&name)
+        || is_logical_shorthand(name)
+}
+
+pub(crate) fn is_logical_shorthand(name: &str) -> bool {
+    LOGICAL_SIDES.contains(&name) || LOGICAL_FAMILIES.iter().any(|family| family.contains(&name))
+        || matches!(name, "border-inline" | "border-block")
+}
 
 pub(crate) fn initial(name: &str) -> Option<&'static str> {
     SIDE_LONGHANDS.iter().find_map(|side| {
@@ -108,10 +144,9 @@ fn expand(decl: &Declaration) -> Option<Vec<Declaration>> {
     let name = decl.name.as_str();
     let side = SIDES.iter().position(|shorthand| *shorthand == name);
     let family = FAMILIES.iter().position(|shorthand| *shorthand == name);
-    let longhand = SIDE_LONGHANDS
-        .iter()
+    let longhand = SIDE_LONGHANDS.iter().chain(&LOGICAL_LONGHANDS)
         .find_map(|side| side.iter().position(|key| *key == name));
-    if name != "border" && side.is_none() && family.is_none() && longhand.is_none() {
+    if !is_shorthand(name) && longhand.is_none() {
         return Some(vec![decl.clone()]);
     }
 
@@ -158,17 +193,36 @@ fn expand(decl: &Declaration) -> Option<Vec<Declaration>> {
         for (longhands, value) in SIDE_LONGHANDS.iter().zip(expand_box(&values)) {
             declarations.push(make(longhands[kind], value));
         }
+    } else if let Some((axis, kind)) = LOGICAL_FAMILIES.iter().enumerate().find_map(|(axis, keys)| {
+        keys.iter().position(|key| *key == name).map(|kind| (axis, kind))
+    }) {
+        if parts.len() > 2 {
+            return None;
+        }
+        for (side, part) in [parts[0], parts[parts.len() - 1]].into_iter().enumerate() {
+            declarations.push(make(LOGICAL_LONGHANDS[axis * 2 + side][kind], parse(kind, part)?));
+        }
     } else {
         let values = if wide {
             std::array::from_fn(|_| parts[0].to_vec())
         } else {
             border_value(&parts)?
         };
-        for (index, longhands) in SIDE_LONGHANDS.iter().enumerate() {
-            if side.is_none_or(|side| side == index) {
-                for (&longhand, value) in longhands.iter().zip(&values) {
-                    declarations.push(make(longhand, value.clone()));
+        let longhands = match name {
+            "border" => &SIDE_LONGHANDS[..],
+            "border-block" => &LOGICAL_LONGHANDS[..2],
+            "border-inline" => &LOGICAL_LONGHANDS[2..],
+            _ => match side {
+                Some(index) => &SIDE_LONGHANDS[index..index + 1],
+                None => {
+                    let index = LOGICAL_SIDES.iter().position(|side| *side == name)?;
+                    &LOGICAL_LONGHANDS[index..index + 1]
                 }
+            },
+        };
+        for side in longhands {
+            for (&longhand, value) in side.iter().zip(&values) {
+                declarations.push(make(longhand, value.clone()));
             }
         }
     }

@@ -1,7 +1,7 @@
 //! Layout tests with deterministic mock font metrics (char = size/2 wide,
 //! line = size*1.2 high).
 
-use donnatella_layout::{build_and_layout, BoxKind, BoxNode, MockMetrics};
+use donnatella_layout::{build_and_layout, BoxKind, BoxNode, FontMetrics, MockMetrics};
 
 fn layout(html: &str, css: &str, width: f64) -> donnatella_layout::BoxTree {
     let doc = donnatella_html::parse(html);
@@ -26,6 +26,27 @@ fn search_and_hgroup_are_blocks_with_overridable_ua_styles() {
             assert_eq!(author[&node].get("display"), Some("inline"));
             assert_eq!(author[&node].get("unicode-bidi"), Some("normal"));
         }
+    }
+}
+
+#[test]
+fn pre_wrap_attribute_soft_wraps_preserved_text_and_respects_author_css() {
+    let markup = "<body><pre id='sample' wrap='false'>alpha  beta gamma\nend</pre></body>";
+    let xhtml = format!("<html xmlns='http://www.w3.org/1999/xhtml'>{markup}</html>");
+    for doc in [
+        donnatella_html::parse(markup),
+        donnatella_html::parse_with_mode(markup, donnatella_html::ParserMode::Html4),
+        donnatella_xml::parse(&xhtml).unwrap(),
+    ] {
+        let node = doc.get_element_by_id("sample").unwrap();
+        let css = "body, pre { margin: 0 } pre { width: 70px }";
+        let wrapped = build_and_layout(&doc, css, 180.0, &MockMetrics);
+        let unwrapped = build_and_layout(&doc, &format!("{css} * {{ white-space: pre }}"), 180.0, &MockMetrics);
+        let wrapped = find(&wrapped.root, &|b| b.element == Some(node)).unwrap();
+        let unwrapped = find(&unwrapped.root, &|b| b.element == Some(node)).unwrap();
+        assert!(wrapped.height > unwrapped.height);
+        assert_eq!(wrapped.props.white_space, donnatella_layout::box_tree::WhiteSpace::PreWrap);
+        assert_eq!(unwrapped.props.white_space, donnatella_layout::box_tree::WhiteSpace::Pre);
     }
 }
 
@@ -77,6 +98,55 @@ fn applet_renders_authored_fallback_then_alternate_text_in_legacy_modes() {
     ).unwrap();
     let tree = build_and_layout(&xhtml, "", 500.0, &MockMetrics);
     assert!(find(&tree.root, &|node| node.text == "description").is_some());
+}
+
+#[test]
+fn legacy_applet_fallback_hints_are_overridable_and_positioned() {
+    let markup = "<body><iframe id=frame></iframe><applet id=alt align=absbottom hspace=4 vspace=3 alt=ALT><param name=x></applet><applet id=fallback align=left hspace=6 vspace=2><a href='/help'>HELP</a></applet></body>";
+    let xhtml_body = "<body><iframe id='frame'></iframe><applet id='alt' align='absbottom' hspace='4' vspace='3' alt='ALT'><param name='x'/></applet><applet id='fallback' align='left' hspace='6' vspace='2'><a href='/help'>HELP</a></applet></body>";
+    let xhtml = format!("<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Transitional//EN' 'http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd'><html xmlns='http://www.w3.org/1999/xhtml'>{xhtml_body}</html>");
+    let frameset = xhtml.replace("XHTML 1.0 Transitional", "XHTML 1.0 Frameset");
+    for doc in [
+        donnatella_html::parse_with_mode(markup, donnatella_html::ParserMode::Html4),
+        donnatella_xml::parse(&xhtml).unwrap(),
+        donnatella_xml::parse(&frameset).unwrap(),
+    ] {
+        let css = "body { margin:0 } iframe { width:40px; height:40px; border:0 } applet { line-height:10px }";
+        let styles = donnatella_layout::style_document(&doc, css);
+        let alt_id = doc.get_element_by_id("alt").unwrap();
+        let fallback_id = doc.get_element_by_id("fallback").unwrap();
+        assert_eq!(styles[&alt_id].get("vertical-align"), Some("bottom"));
+        assert_eq!(styles[&alt_id].get("margin-left"), Some("4px"));
+        assert_eq!(styles[&alt_id].get("margin-top"), Some("3px"));
+        assert_eq!(styles[&fallback_id].get("float"), Some("left"));
+        let tree = build_and_layout(&doc, css, 400.0, &MockMetrics);
+        let frame = find(&tree.root, &|b| b.element == doc.get_element_by_id("frame")).unwrap();
+        let alt = find(&tree.root, &|b| b.element == Some(alt_id) && b.kind == BoxKind::InlineBlock).unwrap();
+        let fallback = find(&tree.root, &|b| b.element == Some(fallback_id) && b.kind == BoxKind::InlineBlock).unwrap();
+        assert_eq!(alt.x, frame.x + frame.width + 4.0);
+        assert_eq!(alt.y + alt.height + 3.0, frame.y + frame.height);
+        assert!(find(alt, &|b| b.text == "ALT").is_some());
+        assert!(find(fallback, &|b| b.text == "HELP").is_some());
+        assert_eq!(fallback.x, 6.0, "the left float includes its hspace");
+        let overrides = donnatella_layout::style_document(&doc, "applet { float:none; vertical-align:top; margin-left:1px; margin-bottom:0 }");
+        assert_eq!(overrides[&fallback_id].get("float"), Some("none"));
+        assert_eq!(overrides[&alt_id].get("vertical-align"), Some("top"));
+        assert_eq!(overrides[&alt_id].get("margin-left"), Some("1px"));
+        assert_eq!(overrides[&alt_id].get("margin-right"), Some("4px"));
+        assert_eq!(overrides[&alt_id].get("margin-bottom"), Some("0"));
+        let styled_tree = build_and_layout(&doc, "#fallback { display:block; float:none; margin:0 }", 400.0, &MockMetrics);
+        let styled_fallback = find(&styled_tree.root, &|b| b.element == Some(fallback_id)).unwrap();
+        assert_eq!(styled_fallback.kind, BoxKind::Block, "author display overrides the legacy fallback default");
+    }
+    let strict = format!("<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Strict//EN' 'http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd'><html xmlns='http://www.w3.org/1999/xhtml'>{xhtml_body}</html>");
+    for modern in [donnatella_html::parse(markup), donnatella_xml::parse(&strict).unwrap()] {
+        let styles = donnatella_layout::style_document(&modern, "");
+        for id in ["alt", "fallback"] {
+            let style = &styles[&modern.get_element_by_id(id).unwrap()];
+            assert_eq!(style.get("margin-left"), None);
+            assert_ne!(style.get("float"), Some("left"));
+        }
+    }
 }
 
 fn find<'a>(b: &'a BoxNode, pred: &dyn Fn(&BoxNode) -> bool) -> Option<&'a BoxNode> {
@@ -628,6 +698,47 @@ fn image_legacy_absolute_bottom_aligns_margin_box_to_line_bottom() {
 }
 
 #[test]
+fn embedded_alignment_and_spacing_place_the_margin_box_on_the_line() {
+    let doc = donnatella_html::parse(concat!(
+        "<!doctype html><body><iframe id=frame width=40 height=40 align=top></iframe>",
+        "<embed id=embedded src='empty.png' width=20 height=10 align=absbottom hspace=5 vspace=2>",
+        "<object id=fallback align=absbottom hspace=4 vspace=3 border=2>X</object></body>",
+    ));
+    let tree = build_and_layout(
+        &doc,
+        "body { margin: 0 } iframe { border: 0 } object { line-height: 10px }",
+        400.0,
+        &MockMetrics,
+    );
+    let by_id = |id| {
+        let element = doc.get_element_by_id(id).unwrap();
+        find(&tree.root, &|b| b.element == Some(element)).unwrap()
+    };
+    let frame = by_id("frame");
+    let embedded = by_id("embedded");
+    let fallback = by_id("fallback");
+    assert_eq!((frame.x, frame.y, frame.width, frame.height), (0.0, 0.0, 40.0, 40.0));
+    assert_eq!((embedded.x, embedded.y, embedded.width, embedded.height), (45.0, 28.0, 20.0, 10.0));
+    assert_eq!(fallback.x, 74.0);
+    assert_eq!(fallback.y + fallback.height + 3.0, 40.0);
+    let fallback_line = find(fallback, &|b| b.kind == BoxKind::Line).unwrap();
+    assert_eq!(fallback_line.y, fallback.y + 2.0);
+}
+
+#[test]
+fn embedded_presentational_hints_are_overridden_by_author_css() {
+    let doc = donnatella_html::parse(
+        "<!doctype html><body><iframe id=frame align=right></iframe><object id=obj align=middle border=5>Fallback</object>",
+    );
+    let styles = donnatella_layout::style_document(&doc, "iframe { float: none } object { border: 0 }");
+    let frame = &styles[&doc.get_element_by_id("frame").unwrap()];
+    let object = &styles[&doc.get_element_by_id("obj").unwrap()];
+    assert_eq!(frame.get("float"), Some("none"));
+    assert_eq!(object.get("vertical-align"), Some("-webkit-baseline-middle"));
+    assert_eq!(object.get("border-left-width"), Some("0"));
+}
+
+#[test]
 fn img_natural_size_and_aspect() {
     let doc = donnatella_html::parse("<body><img src=\"x.png\"></body>");
     let el = img_element(&doc);
@@ -1012,11 +1123,11 @@ fn table_border_collapse_halves_shared_edges() {
     // shared vertical line: max(4, 2) = 4, halved onto each cell
     assert_eq!(cells[0].props.border_width[1], donnatella_css::Length::Px(2.0), "left cell right = half of 4");
     assert_eq!(cells[1].props.border_width[3], donnatella_css::Length::Px(2.0), "right cell left = half of 4");
-    // outer left line: max(table 0, cell 4) = 4, assigned to the table box
-    assert_eq!(cells[0].props.border_width[3], donnatella_css::Length::Px(0.0), "outer edge moved to table");
+    // The outer edge straddles the cell and table boundaries.
+    assert_eq!(cells[0].props.border_width[3], donnatella_css::Length::Px(2.0), "cell reserves the inner half");
     let mut table = Vec::new();
     collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::Table, &mut table);
-    assert_eq!(table[0].props.border_width[3], donnatella_css::Length::Px(4.0), "table owns outer border");
+    assert_eq!(table[0].props.border_width[3], donnatella_css::Length::Px(2.0), "table reserves the outer half");
 }
 
 #[test]
@@ -1118,19 +1229,90 @@ fn table_layout_fixed_ignores_content_width() {
 }
 
 #[test]
-fn table_layout_fixed_auto_width_fills_containing_block() {
-    let doc = donnatella_html::parse(
-        "<body><table style=\"table-layout: fixed\"><tr><td>a</td><td>b</td></tr></table></body>",
-    );
-    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
-    let mut table = Vec::new();
-    collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::Table, &mut table);
-    // body margin 8px each side -> containing width 384
-    assert!((table[0].width - 384.0).abs() < 0.01, "fixed+auto table fills 384, got {}", table[0].width);
+fn table_layout_fixed_splits_first_row_spans_into_column_hints() {
+    let cases = [
+        ("", "240px", "", "80px", 0, 400.0, [150.0, 150.0, 100.0]),
+        ("<col style='width:60px'>", "240px", "", "auto", 0, 400.0, [60.0, 120.0, 220.0]),
+        ("<col style='width:260px'>", "240px", "", "auto", 0, 400.0, [260.0, 120.0, 20.0]),
+        ("", "210px", "padding:8px;border:2px solid", "auto", 10, 400.0, [110.0, 110.0, 140.0]),
+        ("", "50%", "padding:8px", "100px", 10, 400.0, [90.0, 90.0, 180.0]),
+        ("", "0px", "", "auto", 0, 400.0, [0.0, 0.0, 400.0]),
+        ("", "500px", "", "auto", 0, 500.0, [250.0, 250.0, 0.0]),
+    ];
+    for (cols, span, edges, trailing, gap, table_width, expected) in cases {
+        let html = format!(concat!(
+            "<!doctype html><table id=table style='table-layout:fixed;width:400px;border-spacing:{4}px'>",
+            "{0}<tr><td colspan=2 style='width:{1};{2}'></td><td style='width:{3}'></td></tr>",
+            "<tr><td id=a style='width:300px'></td><td id=b></td><td id=c></td></tr></table>",
+        ), cols, span, edges, trailing, gap);
+        let doc = donnatella_html::parse(&html);
+        let tree = build_and_layout(&doc, "td { padding:0 }", 800.0, &MockMetrics);
+        let width = |id| {
+            let node = doc.get_element_by_id(id).unwrap();
+            find(&tree.root, &|b| b.element == Some(node)).unwrap().width
+        };
+        assert_eq!(width("table"), table_width, "{cols} {span}");
+        assert_eq!([width("a"), width("b"), width("c")], expected, "{cols} {span} {edges}");
+    }
+}
+
+#[test]
+fn table_layout_fixed_excess_goes_to_absolute_widths_before_percentages() {
+    let tree = layout(concat!(
+        "<!doctype html><table style='table-layout:fixed;width:300px;border-collapse:collapse'>",
+        "<tr><td style='width:20px'></td><td style='width:10px'></td>",
+        "<td style='width:10%'></td></tr></table>",
+    ), "td { padding: 0 }", 800.0);
     let mut cells = Vec::new();
-    collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::TableCell, &mut cells);
-    assert!((cells[0].width - 192.0).abs() < 0.01, "cols split evenly: {}, {}", cells[0].width, cells[1].width);
-    assert!((cells[1].width - 192.0).abs() < 0.01);
+    collect(&tree.root, &|b| b.kind == BoxKind::TableCell, &mut cells);
+    let widths: Vec<_> = cells.iter().map(|b| b.width).collect();
+    assert_eq!(widths, [180.0, 90.0, 30.0]);
+}
+
+#[test]
+fn table_layout_fixed_uses_the_algorithm_for_its_width() {
+    let cases = [
+        ("", 800.0, 324.0, [200.0, 100.0]),
+        ("width:auto", 800.0, 324.0, [200.0, 100.0]),
+        ("width:max-content", 160.0, 324.0, [200.0, 100.0]),
+        ("width:min-content", 800.0, 224.0, [200.0, 0.0]),
+        ("width:min-content;min-width:350px", 800.0, 350.0, [200.0, 126.0]),
+    ];
+    for display in ["table", "inline-table"] {
+        for (width, viewport, expected_table, expected_cells) in cases {
+            let html = format!(
+                concat!(
+                    "<!doctype html><table style='display:{};table-layout:fixed;border-spacing:8px;{}'>",
+                    "<tr><td style='width:200px'></td><td><div style='width:100px'></div></td></tr></table>",
+                ),
+                display,
+                width,
+            );
+            let tree = layout(&html, "body { margin:0 } td { padding:0 }", viewport);
+            let table = find(&tree.root, &|b| {
+                use donnatella_layout::Display;
+                matches!(b.props.display, Display::Table | Display::InlineTable)
+            }).unwrap();
+            let mut cells = Vec::new();
+            collect(table, &|b| b.kind == BoxKind::TableCell, &mut cells);
+            assert_eq!(table.width, expected_table, "{display} {width}");
+            assert_eq!([cells[0].width, cells[1].width], expected_cells, "{display} {width}");
+        }
+    }
+}
+
+#[test]
+fn table_intrinsic_width_includes_column_hints_and_definite_cell_contents() {
+    let tree = layout(concat!(
+        "<!doctype html><table id=cols style='table-layout:fixed;border-collapse:collapse'>",
+        "<col style='width:50px'><tr><td colspan=2></td></tr></table>",
+        "<table id=minimum style='width:min-content;border-spacing:8px'>",
+        "<tr><td style='width:200px'></td><td><div style='width:100px'></div></td></tr></table>",
+    ), "td { padding:0 } #cols td { border:10px solid green }", 800.0);
+    let mut tables = Vec::new();
+    collect(&tree.root, &|b| b.kind == BoxKind::Table, &mut tables);
+    assert_eq!(tables[0].width, 60.0);
+    assert_eq!(tables[1].width, 124.0);
 }
 
 #[test]
@@ -1163,6 +1345,81 @@ fn table_cell_vertical_align_top_middle_bottom() {
 }
 
 #[test]
+fn html4_character_alignment_shares_column_axis_and_handles_missing_characters() {
+    let markup = "<table><col align=char char='.'><tr><td id=a>1.2</td></tr><tr><td id=b>100.30</td></tr><tr><td id=c>9</td></tr></table>";
+    let doc = donnatella_html::parse_with_mode(markup, donnatella_html::ParserMode::Html4);
+    let tree = build_and_layout(&doc, "body {margin:0} table {width:160px;border-spacing:0} td {padding:0}", 300.0, &MockMetrics);
+    let run = |text| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == text).unwrap();
+    let a = run("1.2");
+    let b = run("100.30");
+    let c = run("9");
+    assert!((a.x + 8.0 - b.x - 24.0).abs() < 0.01, "decimal points share an axis");
+    assert!((c.x + c.width - (b.x + 24.0)).abs() < 0.01, "missing character aligns the line end");
+}
+
+#[test]
+fn html4_character_offsets_and_css_override_are_applied_per_cell() {
+    let markup = "<table><col align=char char='.'><tr><td id=a charoff='25%'>1.2</td></tr><tr><td id=b charoff='40'>12.3</td></tr><tr><td id=c style='text-align:right'>9.9</td></tr></table>";
+    let doc = donnatella_html::parse_with_mode(markup, donnatella_html::ParserMode::Html4);
+    let tree = build_and_layout(&doc, "body {margin:0} table {width:160px;border-spacing:0} td {padding:0}", 300.0, &MockMetrics);
+    let cell = |id| find(&tree.root, &|b| b.element == doc.get_element_by_id(id)).unwrap();
+    let run = |text| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == text).unwrap();
+    let (a,b,c) = (cell("a"),cell("b"),cell("c"));
+    assert!((run("1.2").x + 8.0 - (a.x + a.width * 0.25)).abs() < 0.01);
+    assert!((run("12.3").x + 16.0 - (b.x + 40.0)).abs() < 0.01);
+    assert!((run("9.9").x + run("9.9").width - (c.x + c.width)).abs() < 0.01, "author text-align wins");
+}
+
+#[test]
+fn html4_character_hints_follow_cell_column_row_and_table_precedence() {
+    let markup = "<table align=char char='?' charoff=90><colgroup align=char char=':' charoff=60><col align=char char='.' charoff=40></colgroup><tbody align=char char=';' charoff=25><tr align=char char=',' charoff=30><td id=a>1.2</td></tr><tr><td id=b char=':' charoff=20>2:3</td></tr><tr><td id=c align=right>4.5</td></tr></tbody></table>";
+    let doc = donnatella_html::parse_with_mode(markup, donnatella_html::ParserMode::Html4);
+    let tree = build_and_layout(&doc, "body {margin:0} table {width:160px;border-spacing:0} td {padding:0}", 300.0, &MockMetrics);
+    let cell = |id| find(&tree.root, &|b| b.element == doc.get_element_by_id(id)).unwrap();
+    let run = |text| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == text).unwrap();
+    assert!((run("1.2").x + 8.0 - (cell("a").x + 40.0)).abs() < 0.01, "column overrides group and row");
+    assert!((run("2:3").x + 8.0 - (cell("b").x + 20.0)).abs() < 0.01, "cell overrides column");
+    assert!((run("4.5").x + run("4.5").width - (cell("c").x + cell("c").width)).abs() < 0.01, "cell align overrides column char");
+}
+
+#[test]
+fn html4_character_alignment_uses_group_hints_and_per_line_fallback() {
+    let markup = "<table align=char char='?' charoff=90><colgroup align=char char=':' charoff=50><col></colgroup><tbody align=char char=';' charoff=30><tr align=char char=',' charoff=20><td id=a><span>12</span><b>:3</b><br>4</td></tr></tbody></table>";
+    let doc = donnatella_html::parse_with_mode(markup, donnatella_html::ParserMode::Html4);
+    let tree = build_and_layout(&doc, "body {margin:0} table {width:160px;border-spacing:0} td {padding:0}", 300.0, &MockMetrics);
+    let cell = find(&tree.root, &|b| b.element == doc.get_element_by_id("a")).unwrap();
+    let run = |text| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == text).unwrap();
+    assert!((run(":3").x - (cell.x + 50.0)).abs() < 0.01, "column group character and offset override row hints");
+    assert!((run("4").x + run("4").width - (cell.x + 50.0)).abs() < 0.01, "each line without the character ends at the axis");
+}
+
+#[test]
+fn html4_character_alignment_preserves_descendant_css_alignment() {
+    let markup = "<table align=char><tr><td><p id=p style='text-align:right'>1.2</p></td></tr><tr><td>100.3</td></tr></table>";
+    let doc = donnatella_html::parse_with_mode(markup, donnatella_html::ParserMode::Html4);
+    let tree = build_and_layout(&doc, "body,p {margin:0} table {width:160px;border-spacing:0} td {padding:0}", 300.0, &MockMetrics);
+    let p = find(&tree.root, &|b| b.element == doc.get_element_by_id("p")).unwrap();
+    let run = find(p, &|b| b.kind == BoxKind::TextRun && b.text == "1.2").unwrap();
+    assert!((run.x + run.width - (p.x + p.width)).abs() < 0.01, "descendant author CSS wins");
+}
+
+#[test]
+fn html4_character_alignment_uses_language_decimal_and_legacy_modes() {
+    let markup = "<table lang=fr align=char><tr><td>1,2</td></tr><tr><td>12,3</td></tr></table>";
+    let xhtml = "<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Transitional//EN' 'http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd'><html xmlns='http://www.w3.org/1999/xhtml'><body><table lang='fr' align='char'><tr><td>1,2</td></tr><tr><td>12,3</td></tr></table></body></html>";
+    for (doc, aligned) in [
+        (donnatella_html::parse_with_mode(markup, donnatella_html::ParserMode::Html4), true),
+        (donnatella_xml::parse(xhtml).unwrap(), true),
+        (donnatella_html::parse(markup), false),
+    ] {
+        let tree = build_and_layout(&doc, "body {margin:0} table {width:160px;border-spacing:0} td {padding:0}", 300.0, &MockMetrics);
+        let run = |text| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == text).unwrap();
+        let delta = (run("1,2").x + 8.0) - (run("12,3").x + 16.0);
+        assert_eq!(delta.abs() < 0.01, aligned);
+    }
+}
+
+#[test]
 fn table_caption_top_and_bottom() {
     let doc = donnatella_html::parse(
         "<body><table><caption>cap</caption><tr><td>a</td></tr></table></body>",
@@ -1190,6 +1447,185 @@ fn table_caption_top_and_bottom() {
 }
 
 #[test]
+fn legacy_side_captions_share_a_wrapper_and_respect_css_override() {
+    for (side, dir) in [("left", "ltr"), ("left", "rtl"), ("right", "ltr"), ("right", "rtl")] {
+        let markup = format!("<table id='t' dir='{dir}'><caption id='cap' align='{side}'>CAP</caption><tr><td id='cell'>X</td></tr></table><p id='after'>after</p>");
+        let xhtml = format!("<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Transitional//EN' 'http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd'><html xmlns='http://www.w3.org/1999/xhtml'><body>{markup}</body></html>");
+        let frameset = xhtml.replace("XHTML 1.0 Transitional", "XHTML 1.0 Frameset");
+        for (doc, legacy) in [
+            (donnatella_html::parse_with_mode(&markup, donnatella_html::ParserMode::Html4), true),
+            (donnatella_xml::parse(&xhtml).unwrap(), true),
+            (donnatella_xml::parse(&frameset).unwrap(), true),
+            (donnatella_html::parse(&markup), false),
+        ] {
+            let css = "body,table,p { margin:0 } table { width:100px; border:2px solid; border-spacing:0 } caption { width:40px; height:30px; padding:0 } td { height:20px; padding:0 }";
+            let tree = build_and_layout(&doc, css, 400.0, &MockMetrics);
+            let element = |name| find(&tree.root, &|b| b.element == doc.get_element_by_id(name)).unwrap();
+            let (table, cap, cell, after) = (element("t"), element("cap"), element("cell"), element("after"));
+            let [gx, gy, gw, gh] = table.table_grid_rect.unwrap();
+            if legacy {
+                assert_eq!(cap.width, 40.0, "{side} {dir}");
+                if side == "left" { assert_eq!(cap.x + cap.width, table.x + gx); }
+                else { assert_eq!(cap.x, table.x + gx + gw); }
+                assert_eq!(cap.y, table.y + gy);
+                assert!(cell.x >= table.x + gx && cell.x + cell.width <= table.x + gx + gw);
+                assert!(table.width >= gw + cap.width);
+                assert!(table.height >= gh.max(cap.height));
+                assert!(after.y >= table.y + table.height);
+            } else {
+                assert!(cap.y + cap.height <= table.y + gy, "modern hint remains a top caption");
+                assert_eq!(gx, 0.0);
+            }
+            let override_tree = build_and_layout(&doc, &format!("{css} caption {{ caption-side:bottom }}"), 400.0, &MockMetrics);
+            let table = find(&override_tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+            let cap = find(&override_tree.root, &|b| b.element == doc.get_element_by_id("cap")).unwrap();
+            let [gx, gy, _, gh] = table.table_grid_rect.unwrap();
+            assert_eq!(gx, 0.0, "author caption-side overrides the hint");
+            assert!(cap.y >= table.y + gy + gh);
+        }
+    }
+}
+
+#[test]
+fn legacy_side_captions_contribute_to_inline_centered_and_empty_tables() {
+    for markup in [
+        "<table id=t><caption id=cap align=left>CAP</caption><tr><td>X</td></tr></table>",
+        "<table id=t><caption id=cap align=right>CAP</caption></table>",
+    ] {
+        let doc = donnatella_html::parse_with_mode(markup, donnatella_html::ParserMode::Html4);
+        let css = "body,table { margin:0 } table { width:100px; margin-left:auto; margin-right:auto; border:2px solid; border-spacing:0 } caption { width:40px; height:30px; padding:0 } td { padding:0 }";
+        let tree = build_and_layout(&doc, css, 400.0, &MockMetrics);
+        let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+        let caption = find(&tree.root, &|b| b.element == doc.get_element_by_id("cap")).unwrap();
+        assert!((table.x - (400.0 - table.width) / 2.0).abs() < 0.01);
+        assert!(table.width >= 140.0);
+        assert!(table.height >= caption.height);
+    }
+    let doc = donnatella_html::parse_with_mode("A<table id=t><caption align=left>CAP</caption><tr><td>X</td></tr></table><span id=after>B</span>", donnatella_html::ParserMode::Html4);
+    let tree = build_and_layout(&doc, "body { margin:0 } table { display:inline-table; width:100px; border-spacing:0 } caption { width:40px; height:20px; padding:0 } td { padding:0 }", 400.0, &MockMetrics);
+    let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+    let after = find(&tree.root, &|b| b.text == "B").unwrap();
+    assert!(table.width >= 140.0);
+    assert!(after.x >= table.x + table.width, "following inline text does not overlap the caption wrapper");
+}
+
+#[test]
+fn legacy_auto_width_inline_table_reserves_side_caption_intrinsically() {
+    let doc = donnatella_html::parse_with_mode("A<table id=t><caption align=left>CAPTION</caption><tr><td>GRID TEXT</td></tr></table>B", donnatella_html::ParserMode::Html4);
+    let tree = build_and_layout(&doc, "body { margin:0 } table { display:inline-table; width:auto; border-spacing:0 } caption,td { padding:0 }", 400.0, &MockMetrics);
+    let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+    let after = find(&tree.root, &|b| b.text == "B").unwrap();
+    let [gx, _, gw, _] = table.table_grid_rect.unwrap();
+    assert!(gx > 0.0 && gw > 0.0);
+    assert!(after.x >= table.x + table.width - 0.01, "inline allocation must include the whole side-caption wrapper");
+}
+
+#[test]
+fn legacy_side_caption_auto_width_margins_and_float_do_not_overlap_content() {
+    for extra in ["", "table { float:left }"] {
+        let markup = "<table id=t><caption id=cap align=left>Caption text</caption><tr><td>GRID</td></tr></table><span id=after>AFTER</span>";
+        let doc = donnatella_html::parse_with_mode(markup, donnatella_html::ParserMode::Html4);
+        let css = format!("body,table {{ margin:0 }} table {{ border-spacing:0 }} caption {{ margin:0 7px 0 5px; padding:0 }} td {{ padding:0 }} {extra}");
+        let tree = build_and_layout(&doc, &css, 400.0, &MockMetrics);
+        let element = |name| find(&tree.root, &|b| b.element == doc.get_element_by_id(name)).unwrap();
+        let (table, cap) = (element("t"), element("cap"));
+        let [grid_x, _, grid_width, _] = table.table_grid_rect.unwrap();
+        assert!(cap.width > 0.0);
+        assert_eq!(cap.x, table.x + 5.0);
+        assert!((cap.x + cap.width + 7.0 - (table.x + grid_x)).abs() < 0.01, "extra={extra} cap=({}, {}) table=({}, {})", cap.x, cap.width, table.x, grid_x);
+        assert!((table.width - grid_x - grid_width).abs() < 0.01);
+        if !extra.is_empty() {
+            let after = find(&tree.root, &|b| b.text == "AFTER").unwrap();
+            if after.y < table.y + table.height {
+                assert!(after.x >= table.x + table.width, "float includes its side caption");
+            }
+        }
+    }
+}
+
+#[test]
+fn legacy_side_caption_wraps_to_space_left_by_a_fixed_grid() {
+    let doc = donnatella_html::parse_with_mode("<table id=t><caption id=cap align=left>Long caption words wrap beside table</caption><tr><td>GRID</td></tr></table>", donnatella_html::ParserMode::Html4);
+    let tree = build_and_layout(&doc, "body,table { margin:0 } table { width:300px; border-spacing:0 } caption,td { padding:0 }", 400.0, &MockMetrics);
+    let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+    let cap = find(&tree.root, &|b| b.element == doc.get_element_by_id("cap")).unwrap();
+    assert!(cap.width <= 100.0);
+    assert!(table.width <= 400.0);
+    assert!(cap.height > 20.0, "caption wraps instead of overflowing a fixed grid");
+}
+
+#[test]
+fn legacy_side_caption_respects_minimum_and_maximum_width() {
+    for (rule, expected) in [("max-width:40px", 40.0), ("min-width:120px", 120.0), ("width:100px;max-width:20px", 20.0)] {
+        let doc = donnatella_html::parse_with_mode("<table id=t><caption id=cap align=left>CAPTION WORDS</caption><tr><td>X</td></tr></table>", donnatella_html::ParserMode::Html4);
+        let css = format!("body,table {{ margin:0 }} table {{ width:100px; border-spacing:0 }} caption {{ padding:0; {rule} }} td {{ padding:0 }}");
+        let tree = build_and_layout(&doc, &css, 400.0, &MockMetrics);
+        let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+        let cap = find(&tree.root, &|b| b.element == doc.get_element_by_id("cap")).unwrap();
+        let [gx, _, _, _] = table.table_grid_rect.unwrap();
+        assert!((cap.width - expected).abs() < 0.01, "{rule}: {}", cap.width);
+        assert!((gx - expected).abs() < 0.01, "{rule}: grid begins at {gx}");
+    }
+}
+
+#[test]
+fn legacy_side_caption_percentage_spacing_has_one_layout_basis() {
+    let doc = donnatella_html::parse_with_mode("<table id=t><caption id=cap align=left>CAP</caption><tr><td>X</td></tr></table>", donnatella_html::ParserMode::Html4);
+    let css = "body,table { margin:0 } table { width:100px; border-spacing:0 } caption { width:40px; padding:1% 0 0 2%; margin:0 0 0 5%; text-align:left } td { padding:0 }";
+    let tree = build_and_layout(&doc, css, 400.0, &MockMetrics);
+    let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+    let cap = find(&tree.root, &|b| b.element == doc.get_element_by_id("cap")).unwrap();
+    let text = find(cap, &|b| b.text == "CAP").unwrap();
+    let [gx, _, _, _] = table.table_grid_rect.unwrap();
+    assert!((cap.x - table.x - 20.0).abs() < 0.01);
+    assert!((cap.width - 48.0).abs() < 0.01);
+    assert!((text.x - cap.x - 8.0).abs() < 0.01, "text.x={} cap.x={} cap.width={}", text.x, cap.x, cap.width);
+    assert!((text.y - cap.y - 4.0).abs() < 0.01);
+    assert!((gx - 68.0).abs() < 0.01, "grid follows the used margin and padding");
+}
+
+#[test]
+fn legacy_side_caption_grid_overflow_is_not_hit_through_caption() {
+    let doc = donnatella_html::parse_with_mode("<table id=t><caption id=cap align=right></caption><tr><td><div id=overflow></div></td></tr></table>", donnatella_html::ParserMode::Html4);
+    let css = "body,table { margin:0 } table { width:100px; table-layout:fixed; border-spacing:0; overflow:hidden } caption { width:40px; height:30px; padding:0; visibility:hidden } td { height:30px; padding:0 } td div { width:200px; height:30px }";
+    let tree = build_and_layout(&doc, css, 300.0, &MockMetrics);
+    let cap = find(&tree.root, &|b| b.element == doc.get_element_by_id("cap")).unwrap();
+    let hit = donnatella_layout::hit_test_visible_overflow(&tree.root, cap.x + 5.0, cap.y + 10.0);
+    assert_ne!(hit, doc.get_element_by_id("overflow"), "clipped grid overflow must not receive caption-area hits");
+}
+
+#[test]
+fn table_caption_boxes_stay_outside_grid_decoration() {
+    for (markup, css) in [
+        ("<table id=t><caption id=c></caption><tr><td></td></tr></table>", "caption { margin-bottom:5px }"),
+        ("<table id=t><caption id=c></caption><tr><td></td></tr></table>", "caption { caption-side:bottom; margin-top:5px }"),
+        ("<table id=t><caption id=c></caption></table>", "caption { caption-side:bottom; margin-top:5px }"),
+        ("<table id=t><caption id=c></caption><tr><td></td></tr></table>", "table { display:inline-table } caption { margin-bottom:5px }"),
+        ("<table id=t><caption id=c></caption><tr><td></td></tr></table>", "table { border-collapse:collapse } caption { margin-bottom:5px }"),
+        ("<table id=t><caption id=c></caption><tr><td></td></tr></table>", "table { border-collapse:collapse } caption { caption-side:bottom; margin-top:5px }"),
+    ] {
+        let doc = donnatella_html::parse(markup);
+        let css = format!("body,table {{ margin:0 }} table {{ width:100px; height:30px; border:4px solid red; border-spacing:0; padding:2px }} caption {{ height:20px; padding:0 }} td {{ padding:0; height:30px }} {css}");
+        let tree = build_and_layout(&doc, &css, 300.0, &MockMetrics);
+        let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+        let caption = find(&tree.root, &|b| b.element == doc.get_element_by_id("c")).unwrap();
+        let [x, y, width, height] = table.table_grid_rect.expect("caption has distinct table grid");
+        assert_eq!((x, width), (0.0, table.width));
+        if css.contains("caption-side:bottom") {
+            assert!(caption.y >= table.y + y + height, "bottom caption outside grid");
+        } else {
+            assert!(caption.y + caption.height <= table.y + y, "top caption outside grid");
+        }
+        assert!(table.height >= y + height);
+        if css.contains("border-collapse:collapse") {
+            assert!(!table.collapsed_borders.is_empty());
+            assert!(table.collapsed_borders.iter().filter(|edge| edge.horizontal)
+                .all(|edge| edge.center >= y - edge.width));
+        }
+    }
+}
+
+#[test]
 fn table_cellpadding_attr_and_css_wins() {
     let doc = donnatella_html::parse(
         "<body><table cellpadding=\"10\"><tr><td>a</td><td style=\"padding: 4px\">b</td></tr></table></body>",
@@ -1207,43 +1643,195 @@ fn table_cellpadding_attr_and_css_wins() {
 fn table_rules_all_rows_cols_and_border_attr() {
     use donnatella_css::Length;
     let one = Length::Px(1.0);
-    // rules=all: every cell gets 1px on all sides
-    let doc = donnatella_html::parse("<body><table rules=\"all\"><tr><td>a</td><td>b</td></tr></table></body>");
-    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
-    let mut cells = Vec::new();
-    collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::TableCell, &mut cells);
-    for c in &cells {
-        assert_eq!(c.props.border_width, [one; 4], "rules=all gives 1px all sides");
+    // The outer hidden border suppresses the rules at the grid perimeter;
+    // only the internal winning segments are painted.
+    for (rules, rows, columns, horizontal, vertical) in [
+        ("all", 2, 2, 1, 1), ("rows", 2, 2, 1, 0), ("cols", 2, 2, 0, 1),
+    ] {
+        let row = format!("<tr>{}</tr>", "<td>a</td>".repeat(columns));
+        let html = format!("<table rules='{rules}'>{}</table>", row.repeat(rows));
+        let doc = donnatella_html::parse(&html);
+        let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
+        let table = find(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::Table).unwrap();
+        assert!(table.props.border_collapse, "{rules} uses collapsed borders");
+        let h = table.collapsed_borders.iter().filter(|edge| edge.horizontal).count();
+        let v = table.collapsed_borders.iter().filter(|edge| !edge.horizontal).count();
+        assert_eq!((h, v), (horizontal, vertical), "{rules} internal segments");
     }
-    // rules=rows: line between rows only (top border of rows after the first)
-    let doc = donnatella_html::parse("<body><table rules=\"rows\"><tr><td>a</td></tr><tr><td>b</td></tr></table></body>");
-    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
-    let mut rows = Vec::new();
-    collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::TableRow, &mut rows);
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0].children[0].props.border_width[0], Length::Px(0.0), "first row no top line");
-    assert_eq!(rows[1].children[0].props.border_width[0], one, "second row gets the line");
-    // rules=cols: vertical line between columns (left border of col>0 cells)
-    let doc = donnatella_html::parse("<body><table rules=\"cols\"><tr><td>a</td><td>b</td></tr></table></body>");
-    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
-    let mut cells = Vec::new();
-    collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::TableCell, &mut cells);
-    assert_eq!(cells[0].props.border_width[3], Length::Px(0.0), "first col no left line");
-    assert_eq!(cells[1].props.border_width[3], one, "second col gets the line");
     // border attr > 0 implies rules=all
     let doc = donnatella_html::parse("<body><table border=\"1\"><tr><td>a</td></tr></table></body>");
     let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
     let mut cells = Vec::new();
     collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::TableCell, &mut cells);
     assert_eq!(cells[0].props.border_width, [one; 4], "border=1 implies rules=all");
-    // CSS border on a cell wins over rules
-    let doc = donnatella_html::parse(
-        "<body><table rules=\"all\"><tr><td style=\"border: 3px solid\">a</td></tr></table></body>",
-    );
+    // Author CSS wins at an internal edge even when the rules hint is present.
+    let doc = donnatella_html::parse("<table rules='all'><tr><td>a</td><td>b</td></tr></table>");
+    let tree = donnatella_layout::build_and_layout(&doc, "td {border-right:3px solid}", 400.0, &donnatella_layout::MockMetrics);
+    let table = find(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::Table).unwrap();
+    assert!(table.collapsed_borders.iter().any(|edge| !edge.horizontal && edge.width == 3.0));
+
+    let doc = donnatella_html::parse("<table rules='all' border='0'><tr><td>a</td><td>b</td></tr></table>");
     let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
-    let mut cells = Vec::new();
-    collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::TableCell, &mut cells);
-    assert_eq!(cells[0].props.border_width, [Length::Px(3.0); 4], "CSS border beats rules");
+    let table = find(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::Table).unwrap();
+    assert_eq!(table.collapsed_borders.iter().filter(|edge| !edge.horizontal).count(), 1,
+        "a zero border suppresses outer edges");
+
+    let doc = donnatella_html::parse("<table rules='all' style='border:4px solid; border-collapse:separate'><tr><td>a</td></tr></table>");
+    let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
+    let table = find(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::Table).unwrap();
+    assert!(!table.props.border_collapse, "author border-collapse overrides the rules hint");
+    assert_eq!(table.props.border_width, [Length::Px(4.0); 4], "author table border wins");
+
+}
+
+#[test]
+fn table_rules_mutation_rebuilds_collapsed_edges() {
+    let mut doc = donnatella_html::parse("<table id=t rules='none'><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></table>");
+    let node = doc.get_element_by_id("t").unwrap();
+    for (rules, horizontal, vertical) in [("none", 0, 0), ("rows", 1, 0), ("cols", 0, 1), ("all", 1, 1), ("none", 0, 0)] {
+        doc.set_attribute(node, "rules", rules);
+        let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
+        let table = find(&tree.root, &|b| b.element == Some(node)).unwrap();
+        let h = table.collapsed_borders.iter().filter(|edge| edge.horizontal).count();
+        let v = table.collapsed_borders.iter().filter(|edge| !edge.horizontal).count();
+        assert_eq!((h, v), (horizontal, vertical), "{rules}");
+    }
+}
+
+#[test]
+fn table_vertical_alignment_uses_cell_row_and_group_precedence() {
+    let doc = donnatella_html::parse(concat!(
+        "<!doctype html><table><thead valign='bottom'><tr><th id=head>Heading</th></tr></thead>",
+        "<tbody valign='bottom'><tr style='vertical-align:top'><td id=row>Row</td></tr>",
+        "<tr><td id=group>Group</td></tr><tr><td id=cell valign='ToP'>Cell</td></tr>",
+        "<tr><td id=css valign='bottom'>CSS</td></tr></tbody>",
+        "<tbody valign='bottom' style='vertical-align:inherit'><tr><td id=inherit>Inherit</td></tr></tbody>",
+        "<tfoot><tr><td id=invalid valign='baſeline'>Default</td></tr></tfoot></table>",
+    ));
+    let tree = build_and_layout(&doc, "td, th {height:60px;padding:0} #css {vertical-align:middle}", 400.0, &MockMetrics);
+    use donnatella_layout::VAlign::{Baseline, Bottom, Middle, Top};
+    for (id, expected) in [
+        ("head", Bottom), ("row", Top), ("group", Bottom),
+        ("cell", Top), ("css", Middle), ("inherit", Baseline), ("invalid", Middle),
+    ] {
+        let node = doc.get_element_by_id(id).unwrap();
+        let cell = find(&tree.root, &|b| b.element == Some(node) && b.kind == BoxKind::TableCell).unwrap();
+        assert_eq!(cell.props.vertical_align, expected, "{id}");
+        let line = find(cell, &|b| b.kind == BoxKind::Line).unwrap();
+        let free = cell.height - line.height;
+        let offset = match expected {
+            Top | Baseline => 0.0,
+            Middle => free / 2.0,
+            Bottom => free,
+            _ => unreachable!(),
+        };
+        assert!((line.y - cell.y - offset).abs() < 0.01, "{id}");
+    }
+}
+
+#[test]
+fn table_alignment_positions_block_descendants_and_respects_auto_margins() {
+    let doc = donnatella_html::parse(concat!(
+        "<!doctype html><table><tbody align='middle'>",
+        "<tr><th id='header'><div id='empty'></div><div id='centered'>Header</div></th></tr>",
+        "<tr align='right'><td id='row'><div id='right'>Right</div><div id='auto'>Auto</div></td></tr>",
+        "<tr><td id='cell' align='left'><div id='own' align='right'><div id='descendant'>Nested</div></div></td></tr>",
+        "</tbody></table>",
+    ));
+    let css = "td, th {width:100px;padding:0} div {width:40px} \
+               #auto {margin-right:auto} #own {width:60px} #centered {text-align:left}";
+    let tree = build_and_layout(&doc, css, 400.0, &MockMetrics);
+    let node = |id| {
+        let id = doc.get_element_by_id(id).unwrap();
+        find(&tree.root, &|b| b.element == Some(id)).unwrap()
+    };
+    assert_eq!(node("empty").x - node("header").x, 30.0);
+    assert_eq!(node("centered").x - node("header").x, 30.0);
+    assert_eq!(node("centered").props.text_align, donnatella_layout::TextAlign::Left);
+    assert_eq!(node("right").x - node("row").x, 60.0);
+    assert_eq!(node("auto").x, node("row").x);
+    assert_eq!(node("own").x, node("cell").x);
+    assert_eq!(node("descendant").x - node("own").x, 20.0);
+}
+
+#[test]
+fn table_cell_nowrap_respects_author_styles_and_the_fixed_width_quirk() {
+    let markup = "<table><tr><td id=hint width=10 nowrap>Text</td><th id=css nowrap>Text</th></tr></table>";
+    let standards = donnatella_html::parse(&format!("<!doctype html>{markup}"));
+    let quirks = donnatella_html::parse(markup);
+    for (doc, expected) in [(&standards, "nowrap"), (&quirks, "normal")] {
+        let styles = donnatella_layout::style_document(doc, "#css { white-space: normal }");
+        let style = |id| &styles[&doc.get_element_by_id(id).unwrap()];
+        assert_eq!(style("hint").get("white-space"), Some(expected));
+        assert_eq!(style("css").get("white-space"), Some("normal"));
+    }
+}
+
+#[test]
+fn legacy_horizontal_alignment_follows_the_first_column_of_a_span() {
+    let html = concat!(
+        "<table dir='rtl'><colgroup align='right'><col align='center'/><col /></colgroup>",
+        "<tbody align='left'><tr><td rowspan='2'>Occupied</td>",
+        "<td id='spanned' colspan='2'><div id='inner'>Spanned</div></td></tr>",
+        "<tr><td id='cell' align='center'>Cell</td><td>Other</td></tr>",
+        "<tr><td id='column'>Column</td><td id='row'>Group</td><td>Other</td></tr></tbody></table>",
+    );
+    let xhtml = format!(
+        "<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Transitional//EN' \
+         'http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd'>\
+         <html xmlns='http://www.w3.org/1999/xhtml'><body>{html}</body></html>",
+    );
+    use donnatella_layout::TextAlign::{Center, Left, Right};
+    for (doc, legacy) in [
+        (donnatella_html::parse(html), false),
+        (donnatella_html::parse_with_mode(html, donnatella_html::ParserMode::Html4), true),
+        (donnatella_xml::parse(&xhtml).unwrap(), true),
+    ] {
+        let css = "td {width:100px;padding:0} #inner {width:40px;text-align:left}";
+        let tree = build_and_layout(&doc, css, 600.0, &MockMetrics);
+        let node = |id| {
+            let id = doc.get_element_by_id(id).unwrap();
+            find(&tree.root, &|b| b.element == Some(id)).unwrap()
+        };
+        assert_eq!(node("spanned").props.text_align, if legacy { Right } else { Left });
+        assert_eq!(node("cell").props.text_align, Center);
+        assert_eq!(node("column").props.text_align, if legacy { Center } else { Left });
+        assert_eq!(node("row").props.text_align, if legacy { Right } else { Left });
+        assert_eq!(node("inner").props.text_align, Left);
+        let spanned = node("spanned");
+        let inner = node("inner");
+        assert_eq!(inner.x - spanned.x, if legacy { spanned.width - inner.width } else { 0.0 });
+    }
+}
+
+#[test]
+fn legacy_table_vertical_alignment_uses_the_first_column_of_the_cell() {
+    let html = concat!(
+        "<table dir='rtl' valign='bottom'><colgroup valign='top'><col valign='middle' /><col /></colgroup>",
+        "<colgroup span='1' valign='bottom'></colgroup><tbody>",
+        "<tr><td rowspan='2'>Occupied</td><td id='spanned' colspan='2'>Spanned</td><td id='table'>Table</td></tr>",
+        "<tr><td id='group'>Group</td><td id='column'>Column</td><td>Other</td></tr>",
+        "<tr valign='top'><td>First</td><td>Second</td><td id='row'>Row</td></tr></tbody></table>",
+    );
+    let xhtml = format!(
+        "<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Transitional//EN' \
+         'http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd'>\
+         <html xmlns='http://www.w3.org/1999/xhtml'><body>{html}</body></html>",
+    );
+    use donnatella_layout::VAlign::{Bottom, Middle, Top};
+    for (doc, legacy) in [
+        (donnatella_html::parse(html), false),
+        (donnatella_html::parse_with_mode(html, donnatella_html::ParserMode::Html4), true),
+        (donnatella_xml::parse(&xhtml).unwrap(), true),
+    ] {
+        let tree = build_and_layout(&doc, "", 400.0, &MockMetrics);
+        for (id, expected) in [("spanned", Top), ("table", Bottom), ("group", Top), ("column", Bottom), ("row", Top)] {
+            let node = doc.get_element_by_id(id).unwrap();
+            let cell = find(&tree.root, &|b| b.element == Some(node) && b.kind == BoxKind::TableCell).unwrap();
+            let expected = if legacy || id == "row" { expected } else { Middle };
+            assert_eq!(cell.props.vertical_align, expected, "{id}, legacy={legacy}");
+        }
+    }
 }
 
 #[test]
@@ -2694,6 +3282,126 @@ fn fieldset_moves_only_the_first_eligible_direct_legend_to_the_border() {
 }
 
 #[test]
+fn legacy_bottom_legend_reserves_space_at_the_bottom_border() {
+    let markup = "<fieldset id='field'><legend id='cap' align='bottom'></legend><div id='inside'></div></fieldset>";
+    let xhtml = format!("<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Transitional//EN' 'http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd'><html xmlns='http://www.w3.org/1999/xhtml'><body>{markup}</body></html>");
+    for (doc, bottom) in [
+        (donnatella_html::parse_with_mode(markup, donnatella_html::ParserMode::Html4), true),
+        (donnatella_xml::parse(&xhtml).unwrap(), true),
+        (donnatella_html::parse(markup), false),
+    ] {
+        let tree = build_and_layout(&doc, "body, fieldset { margin: 0 } fieldset { width:100px; border:4px solid; padding:0 } legend { width:20px; height:20px; padding:0 } #inside { height:30px }", 200.0, &MockMetrics);
+        let element = |name| find(&tree.root, &|b| b.element == doc.get_element_by_id(name)).unwrap();
+        let (field, cap, inside) = (element("field"), element("cap"), element("inside"));
+        assert_eq!(field.height, 54.0);
+        let decoration = field.fieldset.as_ref().unwrap();
+        if bottom {
+            assert_eq!(inside.y - field.y, 4.0);
+            assert_eq!(cap.y - field.y, 34.0);
+            assert_eq!(decoration.border_offset, 0.0);
+            assert_eq!(decoration.border_bottom_offset, 8.0);
+            assert_eq!(decoration.legend_gap, Some([4.0, 34.0, 20.0, 20.0]));
+        } else {
+            assert_eq!(inside.y - field.y, 20.0);
+            assert_eq!(cap.y - field.y, 0.0);
+            assert_eq!(decoration.border_offset, 8.0);
+            assert_eq!(decoration.border_bottom_offset, 0.0);
+        }
+    }
+}
+
+#[test]
+fn legacy_bottom_legend_relative_offset_does_not_move_the_cutout() {
+    let doc = donnatella_html::parse_with_mode(
+        "<fieldset id=field><legend id=cap align=BOTTOM></legend><div></div></fieldset>",
+        donnatella_html::ParserMode::Html4,
+    );
+    let css = "body,fieldset { margin:0 } fieldset { width:100px; border:4px solid; border-bottom-width:8px; padding:0 } legend { width:20px; height:20px; padding:0; margin:3px 0 5px } div { height:30px }";
+    let plain = build_and_layout(&doc, css, 200.0, &MockMetrics);
+    let shifted = build_and_layout(&doc, &format!("{css} legend {{ position:relative; top:7px }}"), 200.0, &MockMetrics);
+    let elem = |tree: &donnatella_layout::BoxTree, name| {
+        find(&tree.root, &|b| b.element == doc.get_element_by_id(name)).unwrap().clone()
+    };
+    let (field, moved_field) = (elem(&plain, "field"), elem(&shifted, "field"));
+    assert_eq!(elem(&shifted, "cap").y - elem(&plain, "cap").y, 7.0);
+    assert_eq!(field.height, moved_field.height);
+    assert_eq!(field.fieldset.unwrap().legend_gap, moved_field.fieldset.unwrap().legend_gap);
+}
+
+#[test]
+fn legacy_side_legends_use_side_borders_without_changing_modern_alignment() {
+    for side in ["left", "right"] {
+        let markup = format!("<fieldset id='field'><legend id='cap' align='{side}'></legend><div id='inside'></div></fieldset>");
+        let xhtml = format!("<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Transitional//EN' 'http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd'><html xmlns='http://www.w3.org/1999/xhtml'><body>{markup}</body></html>");
+        let frameset = format!("<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Frameset//EN' 'http://www.w3.org/TR/xhtml1/DTD/xhtml1-frameset.dtd'><html xmlns='http://www.w3.org/1999/xhtml'><body>{markup}</body></html>");
+        for (doc, legacy) in [
+            (donnatella_html::parse_with_mode(&markup, donnatella_html::ParserMode::Html4), true),
+            (donnatella_xml::parse(&xhtml).unwrap(), true),
+            (donnatella_xml::parse(&frameset).unwrap(), true),
+            (donnatella_html::parse(&markup), false),
+        ] {
+            let tree = build_and_layout(&doc, "body,fieldset { margin:0 } fieldset { width:100px; border:4px solid; padding:0 } legend { width:20px; height:20px; padding:0 } #inside { height:30px }", 200.0, &MockMetrics);
+            let element = |name| find(&tree.root, &|b| b.element == doc.get_element_by_id(name)).unwrap();
+            let (field, cap, inside) = (element("field"), element("cap"), element("inside"));
+            let decoration = field.fieldset.as_ref().unwrap();
+            if legacy {
+                assert_eq!(field.height, 38.0);
+                assert_eq!(cap.y - field.y, 4.0);
+                assert_eq!(inside.y - field.y, 4.0);
+                assert_eq!(inside.width, 84.0);
+                if side == "left" {
+                    assert_eq!(cap.x - field.x, 0.0);
+                    assert_eq!(inside.x - field.x, 20.0);
+                    assert_eq!(decoration.border_left_offset, 8.0);
+                    assert_eq!(decoration.legend_gap, Some([0.0, 4.0, 20.0, 20.0]));
+                } else {
+                    assert_eq!(cap.x - field.x, 88.0);
+                    assert_eq!(inside.x - field.x, 4.0);
+                    assert_eq!(decoration.border_right_offset, 8.0);
+                    assert_eq!(decoration.legend_gap, Some([88.0, 4.0, 20.0, 20.0]));
+                }
+            } else {
+                assert_eq!(cap.y - field.y, 0.0);
+                assert_eq!(inside.y - field.y, 20.0);
+                assert_eq!(cap.x - field.x, if side == "left" { 4.0 } else { 84.0 });
+                assert_eq!(decoration.border_left_offset, 0.0);
+                assert_eq!(decoration.border_right_offset, 0.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn legacy_side_legend_margins_reserve_both_edges() {
+    for (side, expected_x, expected_inset) in [("left", 5.0, 13.0), ("right", 79.0, 17.0)] {
+        let doc = donnatella_html::parse_with_mode(&format!("<fieldset id=field><legend id=cap align={side}></legend><div id=inside></div></fieldset>"), donnatella_html::ParserMode::Html4);
+        let tree = build_and_layout(&doc, "body,fieldset { margin:0 } fieldset { width:100px; border:4px solid; padding:0 } legend { width:20px; height:20px; padding:0; margin:0 9px 0 5px } div { height:30px }", 200.0, &MockMetrics);
+        let element = |name| find(&tree.root, &|b| b.element == doc.get_element_by_id(name)).unwrap();
+        let (field, cap, inside) = (element("field"), element("cap"), element("inside"));
+        let decoration = field.fieldset.as_ref().unwrap();
+        assert_eq!(cap.x - field.x, expected_x);
+        assert_eq!(inside.width, 70.0);
+        assert_eq!(if side == "left" { decoration.border_left_offset } else { decoration.border_right_offset }, expected_inset);
+    }
+}
+
+#[test]
+fn legacy_side_legend_reserves_height_and_relative_offset_keeps_static_gap() {
+    let doc = donnatella_html::parse_with_mode("<fieldset id=field><legend id=cap align=LEFT></legend><div></div></fieldset>", donnatella_html::ParserMode::Html4);
+    let css = "body,fieldset { margin:0 } fieldset { width:100px; border:4px solid; padding:0 } legend { width:20px; height:20px; padding:0 } div { height:5px }";
+    let plain = build_and_layout(&doc, css, 200.0, &MockMetrics);
+    let shifted = build_and_layout(&doc, &format!("{css} legend {{ position:relative; left:6px; top:7px }}"), 200.0, &MockMetrics);
+    let elem = |tree: &donnatella_layout::BoxTree, name| find(&tree.root, &|b| b.element == doc.get_element_by_id(name)).unwrap().clone();
+    let (field, moved_field) = (elem(&plain, "field"), elem(&shifted, "field"));
+    assert_eq!(field.height, 28.0);
+    assert_eq!(elem(&shifted, "cap").x - elem(&plain, "cap").x, 6.0);
+    assert_eq!(elem(&shifted, "cap").y - elem(&plain, "cap").y, 7.0);
+    assert_eq!(field.fieldset.unwrap().legend_gap, moved_field.fieldset.unwrap().legend_gap);
+    let percent = build_and_layout(&doc, &format!("{css} legend {{ position:relative; left:10% }}"), 200.0, &MockMetrics);
+    assert!((elem(&percent, "cap").x - elem(&plain, "cap").x - 8.4).abs() < 0.001);
+}
+
+#[test]
 fn fieldset_fits_legend_content_and_isolates_floats() {
     let doc = donnatella_html::parse(
         "<fieldset id=field dir=rtl><legend id=cap align=left>ABC</legend>
@@ -3479,5 +4187,570 @@ fn percent_heights_of_pictures_resolve_in_a_flex_container() {
         );
         let svg = find(&tree.root, &|b| b.inline_svg.is_some()).unwrap();
         assert_eq!((svg.width.round(), svg.height), (157.0, 44.0), "{display}");
+    }
+}
+
+#[test]
+fn closed_popover_has_no_box_and_open_popover_is_positioned_in_the_viewport() {
+    use donnatella_dom::PopoverMode;
+    let mut doc = donnatella_html::parse(concat!(
+        "<!doctype html><div id=container style='margin-top:180px'>",
+        "<div id=popup popover>Popup</div></div><dialog id=dialog></dialog>",
+    ));
+    let popup = doc.get_element_by_id("popup").unwrap();
+    let css = "#popup { width: 80px; height: 40px; padding: 0; border: 0; background: red; }";
+    let closed = build_and_layout(&doc, css, 500.0, &MockMetrics);
+    assert!(find(&closed.root, &|node| node.element == Some(popup)).is_none());
+    doc.show_popover(popup, None, PopoverMode::Auto);
+    let opened = donnatella_layout::build_and_layout_vh(&doc, css, 500.0, Some(300.0), &MockMetrics);
+    let popup_box = opened.root.children.iter().find(|node| node.element == Some(popup)).unwrap();
+    assert_eq!(popup_box.width, 80.0);
+    assert_eq!(popup_box.x, 210.0);
+    assert_eq!(popup_box.height, 40.0);
+    assert_eq!(popup_box.y, 130.0);
+    assert_eq!(popup_box.props.background, Some(donnatella_css::Color { r: 255, g: 0, b: 0, a: 1.0 }));
+    assert!(find(popup_box, &|node| node.text == "Popup").is_some());
+}
+
+#[test]
+fn html4_character_alignment_reserves_combined_intrinsic_width() {
+    let doc = donnatella_html::parse_with_mode(
+        "<table align=char><tr><td>12345.1</td></tr><tr><td>1.12345</td></tr><tr><td style='text-align:right'>1234567</td></tr></table>",
+        donnatella_html::ParserMode::Html4);
+    for width in ["max-content", "min-content"] {
+        let css = format!("body {{margin:0}} table {{width:{width};border-spacing:0}} td {{padding:0}}");
+        let tree = build_and_layout(&doc, &css, 300.0, &MockMetrics);
+        let table = find(&tree.root, &|b| b.kind == BoxKind::Table).unwrap();
+        let a = find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == "12345.1").unwrap();
+        let b = find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == "1.12345").unwrap();
+        assert!((table.width - 88.0).abs() < 0.01, "{width}: {}", table.width);
+        assert!((a.x + 40.0 - b.x - 8.0).abs() < 0.01);
+        assert!(b.x + b.width <= table.x + table.width + 0.01, "aligned suffix fits");
+    }
+}
+
+#[test]
+fn html4_character_fixed_offset_contributes_to_intrinsic_width() {
+    let doc = donnatella_html::parse_with_mode("<table align=char charoff=64><tr><td>1.12345</td></tr></table>", donnatella_html::ParserMode::Html4);
+    let tree = build_and_layout(&doc, "body {margin:0} table {width:max-content;border-spacing:0} td {padding:0}", 300.0, &MockMetrics);
+    let table = find(&tree.root, &|b| b.kind == BoxKind::Table).unwrap();
+    let run = find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == "1.12345").unwrap();
+    assert!((table.width - 112.0).abs() < 0.01, "width {}", table.width);
+    assert!((run.x + 8.0 - table.x - 64.0).abs() < 0.01);
+    assert!(run.x + run.width <= table.x + table.width + 0.01);
+}
+
+#[test]
+fn html4_character_intrinsic_spans_share_start_column_axis_in_both_directions() {
+    for direction in ["ltr", "rtl"] {
+        for width in ["min-content", "max-content"] {
+            let html = format!("<table dir='{direction}'><col align=char><col><tr><td id=a>12345.1</td><td>X</td></tr><tr><td id=b colspan=2>1.123456789</td></tr></table>");
+            let doc = donnatella_html::parse_with_mode(&html, donnatella_html::ParserMode::Html4);
+            let css = format!("body {{margin:0}} table {{width:{width};border-spacing:2px}} td {{padding:0}}");
+            let tree = build_and_layout(&doc, &css, 500.0, &MockMetrics);
+            let cell = |id| find(&tree.root, &|b| b.element == doc.get_element_by_id(id)).unwrap();
+            let run = |text| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == text).unwrap();
+            let a = run("12345.1");
+            let b = run("1.123456789");
+            let (am, bm) = if direction == "rtl" {
+                (a.x + a.width - 40.0, b.x + b.width - 8.0)
+            } else { (a.x + 40.0, b.x + 8.0) };
+            assert!((am - bm).abs() < 0.01, "{direction} {width}: markers {am} {bm}");
+            for (id, text) in [("a", a), ("b", b)] {
+                let bounds = cell(id);
+                assert!(text.x >= bounds.x - 0.01 && text.x + text.width <= bounds.x + bounds.width + 0.01,
+                    "{direction} {width} {id}: text [{},{}], cell [{},{}]", text.x, text.x + text.width, bounds.x, bounds.x + bounds.width);
+            }
+        }
+    }
+}
+
+#[test]
+fn html4_character_intrinsic_spans_honor_fixed_offsets_and_start_columns() {
+    let html = "<table><col><col align=char><col><tr><td>X</td><td id=a>12345.1</td><td>X</td></tr><tr><td>X</td><td id=b colspan=2>1.123456789</td></tr><tr><td>X</td><td id=c colspan=2 charoff=80>1.123456</td></tr></table>";
+    let doc = donnatella_html::parse_with_mode(html, donnatella_html::ParserMode::Html4);
+    let tree = build_and_layout(&doc, "body {margin:0} table {width:max-content;border-spacing:2px} td {padding:0}", 500.0, &MockMetrics);
+    let cell = |id| find(&tree.root, &|b| b.element == doc.get_element_by_id(id)).unwrap();
+    let run = |text| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == text).unwrap();
+    let a = run("12345.1");
+    let b = run("1.123456789");
+    let c = run("1.123456");
+    assert!((a.x + 40.0 - b.x - 8.0).abs() < 0.01);
+    assert!((c.x + 8.0 - cell("c").x - 80.0).abs() < 0.01);
+    for (id, text) in [("a", a), ("b", b), ("c", c)] {
+        assert!(text.x >= cell(id).x - 0.01 && text.x + text.width <= cell(id).x + cell(id).width + 0.01, "{id} fits");
+    }
+}
+
+#[test]
+fn html4_character_intrinsic_overlapping_spans_all_fit() {
+    let html = "<table><col align=char><col><col><tr><td id=a>12345.1</td><td>X</td><td>X</td></tr><tr><td id=b colspan=2>1.123456</td><td>X</td></tr><tr><td id=c colspan=3>1.123456789012</td></tr></table>";
+    let doc = donnatella_html::parse_with_mode(html, donnatella_html::ParserMode::Html4);
+    let tree = build_and_layout(&doc, "body {margin:0} table {width:min-content;border-spacing:2px} td {padding:0}", 500.0, &MockMetrics);
+    let cell = |id| find(&tree.root, &|b| b.element == doc.get_element_by_id(id)).unwrap();
+    let run = |text| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == text).unwrap();
+    let a = run("12345.1");
+    for (id, text) in [("a", a), ("b", run("1.123456")), ("c", run("1.123456789012"))] {
+        let prefix = if id == "a" { 40.0 } else { 8.0 };
+        assert!((a.x + 40.0 - text.x - prefix).abs() < 0.01, "{id} aligns");
+        assert!(text.x >= cell(id).x - 0.01 && text.x + text.width <= cell(id).x + cell(id).width + 0.01, "{id} fits");
+    }
+}
+
+#[test]
+fn legacy_relative_side_caption_percentages_use_the_table_wrapper() {
+    for side in ["left", "right"] {
+        for direction in ["ltr", "rtl"] {
+            for empty in [false, true] {
+                for inset in ["left:10%", "right:10%"] {
+                    let row = if empty { "" } else { "<tr><td>GRID</td></tr>" };
+                    let html = format!("<table id=t dir='{direction}'><caption id=cap align={side}>CAP</caption>{row}</table><p id=after>AFTER</p>");
+                    let doc = donnatella_html::parse_with_mode(&html, donnatella_html::ParserMode::Html4);
+                    let css = "body,table,p {margin:0} table {width:100px;border-spacing:0} caption {width:40px;height:30px;padding:0} td {padding:0}";
+                    let base = build_and_layout(&doc, css, 400.0, &MockMetrics);
+                    let moved = build_and_layout(&doc, &format!("{css} caption {{position:relative;{inset}}}"), 400.0, &MockMetrics);
+                    let find_id = |tree: &donnatella_layout::BoxTree, id| find(&tree.root, &|b| b.element == doc.get_element_by_id(id)).unwrap().clone();
+                    let (table, original, caption) = (find_id(&moved, "t"), find_id(&base, "cap"), find_id(&moved, "cap"));
+                    let dx = if inset.starts_with("left") { table.width * 0.1 } else { -table.width * 0.1 };
+                    assert!((caption.x - original.x - dx).abs() < 0.01, "{side} {direction} {empty} {inset}: moved {} expected {dx}", caption.x - original.x);
+                    assert_eq!(find_id(&base, "after").y, find_id(&moved, "after").y, "relative offset does not change flow");
+                    let point = caption.x + caption.width / 2.0;
+                    let mut hit = donnatella_layout::hit_test(&moved.root, point, caption.y + 1.0);
+                    while hit.is_some() && hit != doc.get_element_by_id("cap") {
+                        hit = hit.and_then(|node| doc.parent(node));
+                    }
+                    assert_eq!(hit, doc.get_element_by_id("cap"), "{side} {direction} {empty} {inset}: hit follows relative caption");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn legacy_xhtml_side_caption_relative_percent_uses_wrapper_width() {
+    for kind in ["Transitional", "Frameset"] {
+        let html = format!("<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 {kind}//EN' 'http://www.w3.org/TR/xhtml1/DTD/xhtml1-{kind}.dtd'><html xmlns='http://www.w3.org/1999/xhtml'><body><table id='t'><caption id='cap' align='right'>CAP</caption><tr><td>X</td></tr></table></body></html>");
+        let doc = donnatella_xml::parse(&html).unwrap();
+        let css = "body,table {margin:0} table {width:100px;border-spacing:0} caption {width:40px;padding:0;position:relative;left:10%} td {padding:0}";
+        let tree = build_and_layout(&doc, css, 400.0, &MockMetrics);
+        let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+        let caption = find(&tree.root, &|b| b.element == doc.get_element_by_id("cap")).unwrap();
+        let [grid_x, _, grid_width, _] = table.table_grid_rect.unwrap();
+        assert!((caption.x - (table.x + grid_x + grid_width + table.width * 0.1)).abs() < 0.01, "{kind}");
+    }
+}
+
+#[test]
+fn inline_table_baseline_tracks_first_row_not_caption_or_last_row() {
+    for caption in ["", "<caption>CAPTION</caption>"] {
+        let html = format!("<div id=p><span>OUTER</span><table id=t>{caption}<tr><td style='vertical-align:baseline'>FIRST</td></tr><tr><td>SECOND</td></tr></table><span>AFTER</span></div><div id=next>NEXT</div>");
+        let doc = donnatella_html::parse(&html);
+        let css = "body,p {margin:0} table {display:inline-table;border-spacing:0;border:3px solid;padding:0} td {padding:2px} caption {padding:0}";
+        let tree = build_and_layout(&doc, css, 500.0, &MockMetrics);
+        let run = |text| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == text).unwrap();
+        let outer = run("OUTER");
+        let first = run("FIRST");
+        let second = run("SECOND");
+        let next = find(&tree.root, &|b| b.element == doc.get_element_by_id("next")).unwrap();
+        let baseline = |run: &donnatella_layout::BoxNode| run.y + MockMetrics.text_baseline(&run.text, &run.props.font);
+        assert!((baseline(outer) - baseline(first)).abs() < 0.01, "{caption:?}: outer {} first {}", baseline(outer), baseline(first));
+        assert!(baseline(second) > baseline(first));
+        let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+        assert!(next.y >= table.y + table.height - 0.01, "next line clears table");
+    }
+}
+
+#[test]
+fn empty_inline_table_uses_bottom_border_baseline() {
+    let doc = donnatella_html::parse("<div>OUTER<table id=t></table></div>");
+    let tree = build_and_layout(&doc, "body,p {margin:0} table {display:inline-table;width:30px;height:30px;border:3px solid}", 300.0, &MockMetrics);
+    let outer = find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == "OUTER").unwrap();
+    let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+    assert!((outer.y + MockMetrics.text_baseline(&outer.text, &outer.props.font) - table.y - table.height).abs() < 0.01);
+}
+
+#[test]
+fn inline_table_baseline_uses_first_row_without_baseline_cells() {
+    for row in ["<tr id=r style='height:20px'></tr>", "<tr id=r><td id=c style='vertical-align:middle;height:40px;padding:4px'>MID</td></tr>"] {
+        let html = format!("<div>OUTER<table id=t>{row}<tr><td>SECOND</td></tr></table></div>");
+        let doc = donnatella_html::parse(&html);
+        let tree = build_and_layout(&doc, "body,div {margin:0} table {display:inline-table;border-spacing:0;border:2px solid} td {padding:0}", 500.0, &MockMetrics);
+        let outer = find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == "OUTER").unwrap();
+        let first = find(&tree.root, &|b| b.element == doc.get_element_by_id("r")).unwrap();
+        let expected = if let Some(id) = doc.get_element_by_id("c") {
+            let cell = find(&tree.root, &|b| b.element == Some(id)).unwrap();
+            cell.y + cell.height - 4.0
+        } else { first.y + first.height / 2.0 };
+        assert!((outer.y + MockMetrics.text_baseline(&outer.text, &outer.props.font) - expected).abs() < 0.01, "{row}");
+    }
+}
+
+#[test]
+fn body_defines_link_system_colors_and_pointer_active_selectors() {
+    let html = concat!(
+        "<body link='#13579b' alink='#d02468' vlink='#2468ac'>",
+        "<a id='first' href='#first'><span id='label'>First</span></a>",
+        "<a id='second' href='#second'>Second</a>",
+        "<a id='placeholder'>Named anchor</a><p id='custom'>Custom</p></body>",
+    );
+    let xml = format!("<html xmlns='http://www.w3.org/1999/xhtml'>{html}</html>");
+    for mut doc in [
+        donnatella_html::parse(html),
+        donnatella_html::parse_with_mode(html, donnatella_html::ParserMode::Html4),
+        donnatella_xml::parse(&xml).unwrap(),
+    ] {
+        let [first, label, second, placeholder, custom] =
+            ["first", "label", "second", "placeholder", "custom"].map(|id| doc.get_element_by_id(id).unwrap());
+        let css = concat!(
+            "a:active span { background-color: VisitedText; }",
+            "#second { color: green; }",
+            "#custom { --ink: ActiveText; color: var(--ink); background-color: LinkText; }",
+        );
+        let styles = donnatella_layout::style_document(&doc, css);
+        assert_eq!(styles[&first].get("color"), Some("#13579b"));
+        assert_eq!(styles[&label].get("background-color"), None);
+        assert_eq!(styles[&placeholder].get("color"), None);
+        assert_eq!(styles[&custom].get("color"), Some("#d02468"));
+        assert_eq!(styles[&custom].get("background-color"), Some("#13579b"));
+
+        let label_text = doc.children(label)[0];
+        assert!(doc.set_pointer_active(Some(label_text)));
+        let styles = donnatella_layout::style_document(&doc, css);
+        assert_eq!(styles[&first].get("color"), Some("#d02468"));
+        assert_eq!(styles[&label].get("color"), Some("#d02468"));
+        assert_eq!(styles[&label].get("background-color"), Some("#2468ac"));
+        assert_eq!(styles[&second].get("color"), Some("green"));
+        assert!(doc.set_pointer_active(Some(second)));
+        assert_eq!(
+            donnatella_layout::style_document(&doc, css)[&second].get("color"),
+            Some("green")
+        );
+
+        assert!(doc.set_pointer_active(None));
+        let styles = donnatella_layout::style_document(&doc, css);
+        assert_eq!(styles[&first].get("color"), Some("#13579b"));
+        assert_eq!(styles[&label].get("background-color"), None);
+    }
+}
+
+#[test]
+fn inline_table_baseline_aligns_replaced_and_inline_block_neighbors() {
+    let html = "<div>OUTER<table id=t><tr><td style='vertical-align:baseline'>TABLE</td></tr></table><img id=img width=20 height=30><span id=visible>FIRST<br>LAST</span><span id=empty></span><span id=clip>CLIPPED</span></div><div id=after>AFTER</div>";
+    let doc = donnatella_html::parse(html);
+    let css = "body,div {margin:0} table {display:inline-table;border-spacing:0} td {padding:0} img {margin:5px 0 7px} #visible,#empty,#clip {display:inline-block;margin:3px 0 6px;height:50px} #empty {width:20px} #clip {overflow:hidden}";
+    let tree = build_and_layout(&doc, css, 800.0, &MockMetrics);
+    let element = |id| find(&tree.root, &|b| b.element == doc.get_element_by_id(id)).unwrap();
+    let run = |text| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == text).unwrap();
+    let baseline = |run: &BoxNode| run.y + MockMetrics.text_baseline(&run.text, &run.props.font);
+    let shared = baseline(run("OUTER"));
+    assert!((baseline(run("TABLE")) - shared).abs() < 0.01);
+    assert!((baseline(run("LAST")) - shared).abs() < 0.01, "visible inline-block last line");
+    assert!((element("img").y + element("img").height + 7.0 - shared).abs() < 0.01, "replaced bottom margin edge");
+    for id in ["empty", "clip"] {
+        let b = element(id);
+        assert!((b.y + b.height + 6.0 - shared).abs() < 0.01, "{id} bottom margin edge");
+    }
+    let after = element("after");
+    for id in ["t", "img", "visible", "empty", "clip"] {
+        let b = element(id);
+        let bottom_margin = if id == "img" { 7.0 } else if id == "t" { 0.0 } else { 6.0 };
+        assert!(after.y + 0.01 >= b.y + b.height + bottom_margin, "line clears {id}");
+    }
+}
+
+#[test]
+fn inline_block_with_block_table_uses_its_bottom_baseline() {
+    let html = "<div>OUTER<table><tr><td style='vertical-align:baseline'>TABLE</td></tr></table><span id=block><table style='display:table'><tr><td>INNER</td></tr></table></span></div>";
+    let doc = donnatella_html::parse(html);
+    let css = "body,div {margin:0} table {display:inline-table;border-spacing:0} td {padding:0} #block {display:inline-block;height:60px;margin-bottom:5px}";
+    let tree = build_and_layout(&doc, css, 800.0, &MockMetrics);
+    let outer = find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == "OUTER").unwrap();
+    let block = find(&tree.root, &|b| b.element == doc.get_element_by_id("block")).unwrap();
+    let shared = outer.y + MockMetrics.text_baseline(&outer.text, &outer.props.font);
+    assert!((shared - block.y - block.height - 5.0).abs() < 0.01, "block table does not supply inline-block baseline");
+}
+
+#[test]
+fn inline_block_with_inline_table_uses_its_first_row_baseline() {
+    let html = "<div>OUTER<table><tr><td style='vertical-align:baseline'>TABLE</td></tr></table><span id=block><table><caption>CAPTION</caption><tr><td style='vertical-align:baseline'>INNER</td></tr></table></span></div>";
+    let doc = donnatella_html::parse(html);
+    let css = "body,div {margin:0} table {display:inline-table;border-spacing:0} td,caption {padding:0} #block {display:inline-block;height:80px}";
+    let tree = build_and_layout(&doc, css, 800.0, &MockMetrics);
+    let run = |text| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == text).unwrap();
+    let baseline = |run: &BoxNode| run.y + MockMetrics.text_baseline(&run.text, &run.props.font);
+    assert!((baseline(run("OUTER")) - baseline(run("INNER"))).abs() < 0.01);
+}
+
+#[test]
+fn inline_table_bottom_margin_remains_in_line_after_baseline_shift() {
+    let html = "<div>TEXT<table id=t><tr><td style='vertical-align:baseline'>TABLE</td></tr></table><img width=10 height=70></div><div id=after>AFTER</div>";
+    let doc = donnatella_html::parse(html);
+    let css = "body,div {margin:0} table {display:inline-table;border-spacing:0;margin-bottom:30px} td {padding:0}";
+    let tree = build_and_layout(&doc, css, 600.0, &MockMetrics);
+    let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+    let after = find(&tree.root, &|b| b.element == doc.get_element_by_id("after")).unwrap();
+    assert!(after.y + 0.01 >= table.y + table.height + 30.0, "line includes the shifted table's bottom margin");
+}
+
+#[test]
+fn table_fit_content_clamps_available_width_to_intrinsic_bounds() {
+    let html = "<div><table id=t><tr><td>12345 12345</td></tr></table></div>";
+    let doc = donnatella_html::parse(html);
+    for (available, expected) in [(24, 40.0), (60, 60.0), (200, 88.0)] {
+        let css = format!("body,div,table {{margin:0}} div {{width:{available}px}} table {{width:fit-content;border-spacing:0}} td {{padding:0}}");
+        let tree = build_and_layout(&doc, &css, 400.0, &MockMetrics);
+        let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+        assert!((table.width - expected).abs() < 0.01, "available {available}: {}", table.width);
+    }
+}
+
+#[test]
+fn table_fit_content_activates_fixed_layout_with_available_width() {
+    let doc = donnatella_html::parse("<div><table id=t><tr><td><div></div></td><td></td></tr></table></div>");
+    for (available, expected) in [(0, 50.0), (50, 50.0), (80, 80.0), (200, 200.0), (500, 500.0)] {
+        let css = format!("body,div,table {{margin:0}} body > div {{width:{available}px}} table {{table-layout:fixed;width:fit-content;border-spacing:0}} td {{padding:0}} td:first-child {{width:50px}} td div {{width:100px}}");
+        let tree = build_and_layout(&doc, &css, 600.0, &MockMetrics);
+        let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+        assert!((table.width - expected).abs() < 0.01, "available {available}: {}", table.width);
+    }
+}
+
+#[test]
+fn table_fit_content_accounts_for_available_space_and_edges() {
+    let doc = donnatella_html::parse("<div><table id=t><tr><td>12345 12345</td></tr></table></div>");
+    for display in ["table", "inline-table"] {
+        for (available, expected) in [(30, 50.0), (90, 80.0), (200, 98.0)] {
+            let css = format!("body,div,table {{margin:0}} div {{width:{available}px}} table {{display:{display};width:fit-content;margin:0 5px;border:2px solid;padding:3px;border-spacing:0}} td {{padding:0}}");
+            let tree = build_and_layout(&doc, &css, 400.0, &MockMetrics);
+            let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+            assert!((table.width - expected).abs() < 0.01, "{display} available {available}: {}", table.width);
+        }
+    }
+}
+
+#[test]
+fn table_fit_content_author_css_overrides_legacy_width_attribute() {
+    let doc = donnatella_html::parse_with_mode("<div><table id=t width=500><tr><td>12345 12345</td></tr></table></div>", donnatella_html::ParserMode::Html4);
+    let css = "body,div,table {margin:0} div {width:60px} table {width:fit-content;border-spacing:0} td {padding:0}";
+    let tree = build_and_layout(&doc, css, 400.0, &MockMetrics);
+    let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+    assert!((table.width - 60.0).abs() < 0.01, "author fit-content overrides width attribute, got {}", table.width);
+}
+
+#[test]
+fn table_fit_content_respects_explicit_minimum_and_maximum_width() {
+    let doc = donnatella_html::parse("<div><table id=t><tr><td>12345 12345</td></tr></table></div>");
+    for (rule, expected) in [("max-width:50px", 50.0), ("min-width:100px", 100.0)] {
+        let css = format!("body,div,table {{margin:0}} div {{width:200px}} table {{width:fit-content;{rule};border-spacing:0}} td {{padding:0}}");
+        let tree = build_and_layout(&doc, &css, 400.0, &MockMetrics);
+        let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+        assert!((table.width - expected).abs() < 0.01, "{rule}: {}", table.width);
+    }
+}
+
+#[test]
+fn table_fit_content_minimum_includes_definite_descendant_boxes() {
+    let doc = donnatella_html::parse("<div><table id=t><tr><td><div style='width:100px'></div></td></tr></table></div>");
+    let css = "body,div,table {margin:0} body > div {width:30px} table {width:fit-content;border-spacing:0} td {padding:0}";
+    let tree = build_and_layout(&doc, css, 400.0, &MockMetrics);
+    let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+    assert!((table.width - 100.0).abs() < 0.01, "definite descendant establishes intrinsic minimum, got {}", table.width);
+}
+
+
+#[test]
+fn rowspan_extra_height_is_proportional_for_unconstrained_nonempty_rows() {
+    for (collapse, spacing, expected) in [("collapse", 0, [75.0,25.0]), ("separate", 4, [72.0,24.0])] {
+        let html = "<table id=t><tr id=a><td><div style='height:45px'></div></td><td rowspan=2><div style='height:100px'></div></td></tr><tr id=b><td><div style='height:15px'></div></td></tr></table>";
+        let doc = donnatella_html::parse(html);
+        let css = format!("body,table {{margin:0}} table {{border-collapse:{collapse};border-spacing:{spacing}px}} td {{padding:0}}");
+        let tree = build_and_layout(&doc, &css, 400.0, &MockMetrics);
+        for (id, height) in [("a", expected[0]), ("b", expected[1])] {
+            let row = find(&tree.root, &|b| b.element == doc.get_element_by_id(id)).unwrap();
+            assert!((row.height - height).abs() < 0.01, "{collapse} {id}: got {} expected {height}", row.height);
+        }
+    }
+}
+
+#[test]
+fn rowspan_proportional_growth_preserves_constrained_and_empty_row_fallback() {
+    let cases = [
+        ("<table><tr id=a style='height:45px'><td><div style='height:45px'></div></td><td rowspan=2><div style='height:100px'></div></td></tr><tr id=b><td><div style='height:15px'></div></td></tr></table>", [65.0,35.0]),
+        ("<table><tbody style='height:1px'><tr><td></td></tr><tr id=a><td><div style='height:45px'></div></td><td rowspan=2><div style='height:100px'></div></td></tr><tr id=b><td><div style='height:15px'></div></td></tr></tbody></table>", [65.0,35.0]),
+        ("<table><tr id=a><td><div style='height:45px'></div></td><td rowspan=2><div style='height:100px'></div></td></tr><tr id=b></tr></table>", [72.5,27.5]),
+    ];
+    for (html, expected) in cases {
+        let doc = donnatella_html::parse(html);
+        let tree = build_and_layout(&doc, "body,table {margin:0} table {border-collapse:collapse} td {padding:0}", 400.0, &MockMetrics);
+        for (id, height) in [("a", expected[0]), ("b", expected[1])] {
+            let row = find(&tree.root, &|b| b.element == doc.get_element_by_id(id)).unwrap();
+            assert!((row.height - height).abs() < 0.01, "{id} got {} expected {height}: {html}", row.height);
+        }
+    }
+}
+
+#[test]
+fn file_selector_button_has_separate_styled_geometry_and_summary() {
+    use donnatella_css::PseudoElement;
+    let mut doc = donnatella_html::parse("<div><input id=f type=file><span>AFTER</span></div>");
+    let input = doc.get_element_by_id("f").unwrap();
+    let css = "body,div {margin:0} input {color:black} input::file-selector-button {width:140px;height:30px;color:green;background:red;border:2px solid blue}";
+    let check = |doc: &donnatella_dom::Document, expected: &str| {
+        let tree = build_and_layout(doc, css, 500.0, &MockMetrics);
+        let control = find(&tree.root, &|b| b.element == Some(input) && b.kind == BoxKind::InlineBlock).unwrap();
+        let button = find(control, &|b| b.generated_pseudo() == Some((input, &PseudoElement::FileSelectorButton))).unwrap();
+        let label = find(button, &|b| b.kind == BoxKind::TextRun && b.text == "Choose").unwrap();
+        let summary = find(control, &|b| b.kind == BoxKind::TextRun && b.text == expected).unwrap();
+        assert!((button.width - 140.0).abs() < 0.01, "button width {}", button.width);
+        assert!((button.height - 30.0).abs() < 0.01, "button height {}", button.height);
+        assert!(summary.x >= button.x + button.width, "filename follows selector");
+        assert!(label.props.color.g > label.props.color.r, "pseudo color reaches button label");
+        assert_eq!(donnatella_layout::hit_test(&tree.root, button.x + 3.0, button.y + 3.0), Some(input));
+    };
+    check(&doc, "No");
+    let file = donnatella_dom::FormFile { name: "example.txt".into(), content_type: "text/plain".into(), bytes: std::sync::Arc::from(&b"x"[..]), last_modified: 0 };
+    doc.set_selected_files(input, std::sync::Arc::from([file.clone()]));
+    check(&doc, "example.txt");
+    doc.set_attribute(input, "multiple", "");
+    doc.set_selected_files(input, std::sync::Arc::from([file.clone(), file]));
+    check(&doc, "2");
+}
+
+#[test]
+fn file_selector_button_supports_hidden_pseudo_and_rtl_input() {
+    use donnatella_css::PseudoElement;
+    for direction in ["ltr", "rtl"] {
+        let html = format!("<input id=f type=FILE dir={direction}>");
+        let doc = donnatella_html::parse(&html);
+        let input = doc.get_element_by_id("f").unwrap();
+        let css = "body {margin:0} input {width:220px} input::file-selector-button {width:80px;height:30px}";
+        let tree = build_and_layout(&doc, css, 400.0, &MockMetrics);
+        let control = find(&tree.root, &|b| b.element == Some(input) && b.kind == BoxKind::InlineBlock).unwrap();
+        let button = find(control, &|b| b.generated_pseudo() == Some((input, &PseudoElement::FileSelectorButton))).unwrap();
+        let label = find(control, &|b| b.kind == BoxKind::TextRun && b.text == "No").unwrap();
+        if direction == "rtl" { assert!(button.x >= label.x + label.width, "RTL button {} {} label {} {}", button.x, button.width, label.x, label.width); }
+        else { assert!(label.x >= button.x + button.width, "LTR button is at inline start"); }
+        let hidden_css = format!("{css} input::file-selector-button {{display:none}}");
+        let hidden = build_and_layout(&doc, &hidden_css, 400.0, &MockMetrics);
+        assert!(find(&hidden.root, &|b| b.generated_pseudo() == Some((input, &PseudoElement::FileSelectorButton))).is_none());
+        assert!(find(&hidden.root, &|b| b.kind == BoxKind::TextRun && b.text == "No").is_some());
+    }
+}
+
+#[test]
+fn table_definite_trailing_columns_create_grid_tracks() {
+    for (columns, extra, expected) in [
+        ("<col style='width:100px'><col style='width:100px'><col style='width:100px'><col style='width:100px'>", true, 450.0),
+        ("<col span=4 style='width:100px'>", true, 450.0),
+        ("<col style='width:100px'><col style='width:100px'><col style='width:50%'><col style='width:0'>", false, 230.0),
+        ("<col style='width:100px'><col style='width:100px'><col style='width:100px;max-width:0'><col style='width:100px;max-width:0'>", false, 230.0),
+        ("<col style='width:100px'><col style='width:100px'><col style='width:100px;max-width:40px'><col style='width:100px;max-width:40px'>", false, 230.0),
+    ] {
+        for dir in ["ltr", "rtl"] {
+            let html = format!("<table id=t dir={dir} cellspacing=10>{columns}<tr><td id=a>1</td><td>2</td></tr></table>");
+            let doc = donnatella_html::parse(&html);
+            let tree = build_and_layout(&doc, "body,table {margin:0} td {padding:0}", 800.0, &MockMetrics);
+            let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+            let cell = find(&tree.root, &|b| b.element == doc.get_element_by_id("a")).unwrap();
+            assert!((table.width - expected).abs() < 0.01, "{dir} {columns}: {}", table.width);
+            if extra && dir == "rtl" { assert!((cell.x - table.x - 340.0).abs() < 0.01, "RTL starts at the rightmost track"); }
+        }
+    }
+}
+
+#[test]
+fn fixed_table_definite_trailing_columns_share_the_grid_width() {
+    let doc = donnatella_html::parse("<table id=t><col span=4 style='width:100px'><tr><td id=a>1</td><td>2</td></tr></table>");
+    let css = "body,table {margin:0} table {width:450px;table-layout:fixed;border-spacing:10px} td {padding:0}";
+    let tree = build_and_layout(&doc, css, 800.0, &MockMetrics);
+    let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+    let cell = find(&tree.root, &|b| b.element == doc.get_element_by_id("a")).unwrap();
+    assert!((table.width - 450.0).abs() < 0.01);
+    assert!((cell.width - 100.0).abs() < 0.01, "first cell uses one of four tracks: {}", cell.width);
+}
+
+#[test]
+fn borderless_collapsed_table_definite_columns_extend_the_grid() {
+    for dir in ["ltr", "rtl"] {
+        let html = format!("<!doctype html><table id=t dir={dir}><col span=4 style='width:100px'><tr><td id=a>1</td><td>2</td></tr></table>");
+        let doc = donnatella_html::parse(&html);
+        let css = "body,table {margin:0} table {border-collapse:collapse} td {padding:0}";
+        let tree = build_and_layout(&doc, css, 800.0, &MockMetrics);
+        let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+        let cell = find(&tree.root, &|b| b.element == doc.get_element_by_id("a")).unwrap();
+        assert_eq!(table.width, 400.0, "{dir} table width");
+        assert_eq!(cell.width, 100.0, "{dir} first track width");
+        if dir == "rtl" {
+            assert_eq!(cell.x - table.x, 300.0, "RTL starts at the rightmost track");
+        }
+    }
+}
+
+#[test]
+fn collapsed_table_ignores_used_padding_but_separate_table_keeps_it() {
+    for display in ["table", "inline-table"] {
+        for collapse in ["collapse", "separate"] {
+            let mut geometry = Vec::new();
+            for pad in [0, 10] {
+                let doc = donnatella_html::parse("<!doctype html><table id=t><tr><td id=c></td></tr></table>");
+                let css = format!("body,table {{margin:0}} table {{display:{display};border-collapse:{collapse};border-spacing:0;padding:{pad}px}} td {{width:40px;height:30px;padding:0}}");
+                let tree = build_and_layout(&doc, &css, 300.0, &MockMetrics);
+                let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+                let cell = find(&tree.root, &|b| b.element == doc.get_element_by_id("c")).unwrap();
+                assert_eq!(table.props.padding[0], donnatella_css::Length::Px(pad as f64));
+                geometry.push((table.width, table.height, cell.x - table.x, cell.y - table.y));
+            }
+            if collapse == "collapse" {
+                assert_eq!(geometry[0], geometry[1], "{display} collapsed padding");
+            } else {
+                assert_eq!(geometry[1].0 - geometry[0].0, 20.0, "{display} separate width");
+                assert_eq!(geometry[1].1 - geometry[0].1, 20.0, "{display} separate height");
+                assert_eq!(geometry[1].2 - geometry[0].2, 10.0, "{display} separate x");
+                assert_eq!(geometry[1].3 - geometry[0].3, 10.0, "{display} separate y");
+            }
+        }
+    }
+}
+
+#[test]
+fn collapsed_table_outer_border_and_trailing_column_geometry() {
+    // These table and cell rectangles agree with Firefox for both sources of
+    // a 10px winning outer edge, with and without empty trailing tracks.
+    for (kind, table_width, cell_width, cell_offset) in [
+        ("", 40.0, 40.0, 0.0),
+        ("table", 60.0, 50.0, 5.0),
+        ("cell", 60.0, 50.0, 5.0),
+        ("both", 60.0, 50.0, 5.0),
+    ] {
+        for trailing in [false, true] {
+            let cols = if trailing { "<col span=3 style='width:50px'>" } else { "" };
+            let width = if trailing { "" } else { "width:40px;" };
+            let html = format!("<!doctype html><table id=t>{cols}<tr><td id=c style='{width}'></td></tr></table>");
+            let doc = donnatella_html::parse(&html);
+            let table_border = if matches!(kind, "table" | "both") { "border:10px solid green;" } else { "" };
+            let cell_border = if matches!(kind, "cell" | "both") { "border:10px solid green;" } else { "" };
+            let css = format!("body,table {{margin:0}} table {{border-collapse:collapse;{table_border}}} td {{padding:0;{cell_border}}}");
+            let tree = build_and_layout(&doc, &css, 800.0, &MockMetrics);
+            let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+            let cell = find(&tree.root, &|b| b.element == doc.get_element_by_id("c")).unwrap();
+            let expected_table = if trailing { match kind { "" => 150.0, "cell" => 155.0, _ => 160.0 } } else { table_width };
+            let expected_cell = if trailing { 50.0 } else { cell_width };
+            assert_eq!(table.width, expected_table, "{kind} trailing={trailing} table");
+            assert_eq!(cell.width, expected_cell, "{kind} trailing={trailing} cell");
+            assert_eq!(cell.x - table.x, cell_offset, "{kind} trailing={trailing} cell offset");
+
+            let fixed_css = format!("{css} table {{width:200px}}");
+            let fixed_tree = build_and_layout(&doc, &fixed_css, 800.0, &MockMetrics);
+            let fixed_table = find(&fixed_tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+            let fixed_cell = find(&fixed_tree.root, &|b| b.element == doc.get_element_by_id("c")).unwrap();
+            assert_eq!(fixed_table.width, 200.0, "{kind} trailing={trailing} specified table width");
+            if !trailing {
+                let expected = if kind.is_empty() { 200.0 } else { 190.0 };
+                assert_eq!(fixed_cell.width, expected, "{kind} specified cell width");
+            } else {
+                let expected = match kind { "" => 200.0 / 3.0, "cell" => 65.0, _ => 190.0 / 3.0 };
+                assert!((fixed_cell.width - expected).abs() < 0.01, "{kind} specified first track: {}", fixed_cell.width);
+            }
+        }
     }
 }

@@ -5,7 +5,10 @@ mod ruby;
 
 use crate::counter_style::CounterStyles;
 use donnatella_css::logical::PhysicalSide;
-use donnatella_css::{parse_length_raw, Color, ComputedStyle, FontSpec, Length, PseudoElement, Token, Tokenizer};
+use donnatella_css::{
+    parse_length_raw, Color, ComputedStyle, FontSpec, Length, ObjectFit, ObjectPosition,
+    PseudoElement, Token, Tokenizer,
+};
 use donnatella_dom::{Document, MeterRegion, NodeId, NodeKind, TemporalInputKind, DOCUMENT_NODE};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -671,11 +674,22 @@ pub enum TableLayout {
     Fixed,
 }
 
+/// Intrinsic width keyword on a table grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IntrinsicTableWidth {
+    MinContent,
+    MaxContent,
+    FitContent,
+}
+
 /// `caption-side`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptionSide {
     Top,
     Bottom,
+    /// HTML4/XHTML legacy presentational hints, not CSS caption-side values.
+    Left,
+    Right,
 }
 
 /// HTML `rules` attribute on `<table>` (interior border lines in the
@@ -897,6 +911,11 @@ pub struct ResolvedProps {
     pub aspect_ratio: Option<donnatella_css::AspectRatio>,
     /// Physical content insets for an HTML image or image-backed object.
     pub image_insets: Option<[f64; 4]>,
+    pub is_html_image: bool,
+    /// Local magnification of an iframe's box in its containing document.
+    pub iframe_zoom: f64,
+    /// Embedded boxes use their margin box for inline vertical alignment.
+    pub(crate) inline_embedded_alignment: bool,
     pub size_containment: bool,
     /// The contents do not contribute to the intrinsic width.
     pub inline_size_containment: bool,
@@ -914,6 +933,14 @@ pub struct ResolvedProps {
     pub font: FontSpec,
     pub line_height: LineHeight,
     pub text_align: TextAlign,
+    pub(crate) text_align_declared: bool,
+    /// Legacy HTML alignment that also positions over-constrained blocks.
+    pub(crate) html_align_hint: Option<TextAlign>,
+    pub(crate) html_align_char: bool,
+    pub(crate) html_char: Option<char>,
+    pub(crate) html_charoff: Option<Length>,
+    pub(crate) html_default_char: char,
+    pub(crate) table_char_alignment: Option<TableCharAlignment>,
     /// `text-align-last` (None = auto: like start, except justify stays un-justified)
     pub text_align_last: Option<TextAlign>,
     pub direction: Direction,
@@ -956,8 +983,11 @@ pub struct ResolvedProps {
     pub border_spacing: [Length; 2],
     /// `vertical-align` (table cells)
     pub vertical_align: VAlign,
+    /// A table alignment specified on this cell, track, or group.
+    pub(crate) table_vertical_align: Option<VAlign>,
     /// `table-layout` (table boxes)
     pub table_layout: TableLayout,
+    pub(crate) intrinsic_table_width: Option<IntrinsicTableWidth>,
     /// `caption-side` (caption boxes)
     pub caption_side: CaptionSide,
     /// `text-decoration` flags
@@ -1048,6 +1078,9 @@ impl Default for ResolvedProps {
             height_auto: false,
             aspect_ratio: None,
             image_insets: None,
+            is_html_image: false,
+            iframe_zoom: 1.0,
+            inline_embedded_alignment: false,
             size_containment: false,
             inline_size_containment: false,
             contain_intrinsic_size: [None; 2],
@@ -1062,6 +1095,13 @@ impl Default for ResolvedProps {
             font: FontSpec::default(),
             line_height: LineHeight::Normal,
             text_align: TextAlign::Start,
+            text_align_declared: false,
+            html_align_hint: None,
+            html_align_char: false,
+            html_char: None,
+            html_charoff: None,
+            html_default_char: '.',
+            table_char_alignment: None,
             text_align_last: None,
             direction: Direction::Ltr,
             bidi_overrides: Vec::new(),
@@ -1091,7 +1131,9 @@ impl Default for ResolvedProps {
             empty_cells_hide: false,
             border_spacing: [Length::Px(0.0); 2],
             vertical_align: VAlign::Baseline,
+            table_vertical_align: None,
             table_layout: TableLayout::Auto,
+            intrinsic_table_width: None,
             caption_side: CaptionSide::Top,
             text_decoration: TextDecoration::default(),
             text_indent: Length::Px(0.0),
@@ -1207,7 +1249,7 @@ pub enum ControlKind {
     ImageButtonFallback,
     /// A single-line text field, `size` characters wide.
     Field { size: u32 },
-    Checkbox { checked: bool },
+    Checkbox { checked: bool, indeterminate: bool },
     Radio { checked: bool },
     Range,
     ColorWell,
@@ -1286,6 +1328,12 @@ impl TableRowGroupKind {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TableCharAlignment {
+    pub(crate) character: char,
+    pub(crate) offset: Option<Length>,
+}
+
 /// Style of a table track or group that does not have its own paint box.
 #[derive(Clone, Debug)]
 pub(crate) struct TableTrackStyle {
@@ -1361,6 +1409,7 @@ pub(crate) struct TableBorderStyle {
 pub(crate) enum DialogBox {
     Modeless,
     Modal,
+    Popover,
     Backdrop,
 }
 
@@ -1379,10 +1428,20 @@ pub(crate) enum LegendAlignment {
     Stretch,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LegacyLegendSide { Left, Right }
+
 #[derive(Clone, Debug)]
 pub struct FieldsetLayout {
     /// Paint origin below the fieldset's flow position, relative to its top.
     pub border_offset: f64,
+    /// Reserve space below the bottom border for a legacy bottom legend.
+    pub border_bottom_offset: f64,
+    pub(crate) legend_at_bottom: bool,
+    /// Horizontal insets for a legend centered on a legacy side border.
+    pub border_left_offset: f64,
+    pub border_right_offset: f64,
+    pub(crate) legend_side: Option<LegacyLegendSide>,
     /// Border cutout [left, top, width, height] relative to the fieldset box.
     pub legend_gap: Option<[f64; 4]>,
     /// The first child is the rendered legend when this is present.
@@ -1405,6 +1464,7 @@ pub struct BoxNode {
     pub element: Option<NodeId>,
     /// Originating element for generated boxes that have no DOM node of their own.
     pub(crate) generated_from: Option<NodeId>,
+    generated_pseudo: Option<PseudoElement>,
     pub children: Vec<BoxNode>,
     /// absolute position/size, filled in by layout
     pub x: f64,
@@ -1420,8 +1480,10 @@ pub struct BoxNode {
     pub(crate) soft_break: bool,
     /// An outside marker sits beside the item and takes no space in its flow.
     pub outside_marker: Option<Box<BoxNode>>,
-    /// intrinsic (natural) size of replaced content, e.g. an <img>'s pixels
+    /// CSS natural size of replaced content, including responsive density.
     pub natural_size: Option<(f64, f64)>,
+    /// Fitting and positioning affect image painting without changing layout.
+    pub image_object_style: Option<Arc<ImageObjectStyle>>,
     /// An `<svg>` element inside HTML, copied into a document of its own with
     /// the page's computed paint on each element, and its root in that copy.
     pub inline_svg: Option<std::sync::Arc<(Document, NodeId)>>,
@@ -1445,9 +1507,13 @@ pub struct BoxNode {
     pub(crate) table_row_group_kind: TableRowGroupKind,
     pub(crate) table_row_group_start: bool,
     pub(crate) table_row_group_style: Option<std::sync::Arc<TableTrackStyle>>,
+    pub(crate) table_block_align: Option<TextAlign>,
     pub(crate) table_columns: Vec<TableColumnStyle>,
     /// Solid-color backgrounds beneath the cells of a laid-out table.
     pub table_cell_backgrounds: Vec<TableCellBackground>,
+    /// Painted table grid [x, y, width, height] relative to the wrapper box.
+    /// Captions are siblings of this grid inside the wrapper.
+    pub table_grid_rect: Option<[f64; 4]>,
     /// The table has already located this row's color under its origin cells.
     pub table_paints_row_color: bool,
     /// `<col>`/`<colgroup>` widths collected on a table box
@@ -1552,6 +1618,10 @@ impl BoxNode {
         self.element.or(self.generated_from)
     }
 
+    pub fn generated_pseudo(&self) -> Option<(NodeId, &PseudoElement)> {
+        self.generated_from.zip(self.generated_pseudo.as_ref())
+    }
+
     pub fn is_dialog_backdrop(&self) -> bool {
         self.dialog_box == Some(DialogBox::Backdrop)
     }
@@ -1566,6 +1636,7 @@ impl BoxNode {
             ruby_track_row: false,
             element,
             generated_from: None,
+            generated_pseudo: None,
             children: Vec::new(),
             x: 0.0,
             y: 0.0,
@@ -1577,6 +1648,7 @@ impl BoxNode {
             soft_break: false,
             outside_marker: None,
             natural_size: None,
+            image_object_style: None,
             inline_svg: None,
             attr_size: None,
             alt_text: None,
@@ -1590,8 +1662,10 @@ impl BoxNode {
             table_row_group_kind: TableRowGroupKind::Body,
             table_row_group_start: false,
             table_row_group_style: None,
+            table_block_align: None,
             table_columns: Vec::new(),
             table_cell_backgrounds: Vec::new(),
+            table_grid_rect: None,
             table_paints_row_color: false,
             col_widths: Vec::new(),
             css_border: false,
@@ -1613,6 +1687,13 @@ impl BoxNode {
 
 pub struct BoxTree {
     pub root: BoxNode,
+}
+
+#[derive(Debug)]
+pub struct ImageObjectStyle {
+    pub fit: ObjectFit,
+    pub position: ObjectPosition,
+    pub root_font_size: f64,
 }
 
 /// Elements that are replaced content.
@@ -2186,6 +2267,16 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
     p.width_auto = width == Some(Length::Auto);
     p.height_auto = height == Some(Length::Auto);
     p.width = width.filter(|width| *width != Length::Auto);
+    if matches!(p.display, Display::Table | Display::InlineTable) {
+        p.intrinsic_table_width = get("width").and_then(|value| {
+            match value.to_ascii_lowercase().as_str() {
+                "min-content" => Some(IntrinsicTableWidth::MinContent),
+                "max-content" => Some(IntrinsicTableWidth::MaxContent),
+                "fit-content" => Some(IntrinsicTableWidth::FitContent),
+                _ => None,
+            }
+        });
+    }
     p.height = height.filter(|height| *height != Length::Auto);
     p.aspect_ratio = get("aspect-ratio")
         .and_then(|value| donnatella_css::parse_aspect_ratio(&Tokenizer::tokenize(value)));
@@ -2306,6 +2397,7 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
         matches!(value.to_ascii_lowercase().as_str(), "vertical-rl" | "vertical-lr" | "sideways-rl" | "sideways-lr")
     });
     p.text_align = parse_align(get("text-align")).unwrap_or(TextAlign::Start);
+    p.text_align_declared = style.text_align_declared;
     p.text_align_last = get("text-align-last").and_then(|v| parse_align(Some(v)));
     p.white_space = match get("white-space").unwrap_or("normal") {
         "nowrap" => WhiteSpace::Nowrap,
@@ -2347,10 +2439,13 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
     p.max_height = offset_len("max-height");
     p.vertical_align = match get("vertical-align").unwrap_or("baseline") {
         "top" => VAlign::Top,
+        "text-top" => VAlign::TextTop,
         "middle" => VAlign::Middle,
+        "-webkit-baseline-middle" => VAlign::BaselineMiddle,
         "bottom" => VAlign::Bottom,
         _ => VAlign::Baseline,
     };
+    p.table_vertical_align = style.vertical_align_declared.then_some(p.vertical_align);
     p.table_layout = if get("table-layout") == Some("fixed") {
         TableLayout::Fixed
     } else {
@@ -2993,11 +3088,11 @@ pub(crate) fn build_box_tree_full_with_counter_styles(
             root.children = vec![b];
         }
     }
-    if !doc.modal_dialogs().is_empty() {
-        let mut dialogs = BTreeMap::new();
-        take_modal_boxes(doc, &mut root, &mut dialogs);
-        for &node in doc.modal_dialogs() {
-            let Some(mut dialog) = dialogs.remove(&node) else { continue };
+    if !doc.top_layer().is_empty() {
+        let mut boxes = BTreeMap::new();
+        take_top_layer_boxes(doc, &mut root, &mut boxes);
+        for &node in doc.top_layer() {
+            let Some(mut top_box) = boxes.remove(&node) else { continue };
             if let Some(style) = pseudo.get(&(node, PseudoElement::Backdrop)) {
                 if style.get("display") != Some("none") {
                     let mut backdrop = BoxNode::new(
@@ -3006,6 +3101,7 @@ pub(crate) fn build_box_tree_full_with_counter_styles(
                         resolve_props(style, &FontSpec::default(), Color::BLACK),
                     );
                     backdrop.generated_from = Some(node);
+                    backdrop.generated_pseudo = Some(PseudoElement::Backdrop);
                     backdrop.dialog_box = Some(DialogBox::Backdrop);
                     backdrop.props.display = Display::Block;
                     backdrop.props.position = Position::Fixed;
@@ -3013,20 +3109,20 @@ pub(crate) fn build_box_tree_full_with_counter_styles(
                     root.children.push(backdrop);
                 }
             }
-            dialog.dialog_box = Some(DialogBox::Modal);
-            dialog.props.position = Position::Fixed;
-            dialog.props.z_index = Some(i32::MAX);
-            root.children.push(dialog);
+            top_box.dialog_box = Some(if doc.is_modal_dialog(node) { DialogBox::Modal } else { DialogBox::Popover });
+            top_box.props.position = Position::Fixed;
+            top_box.props.z_index = Some(i32::MAX);
+            root.children.push(top_box);
         }
     }
     BoxTree { root }
 }
 
-fn take_modal_boxes(doc: &Document, parent: &mut BoxNode, dialogs: &mut BTreeMap<NodeId, BoxNode>) {
+fn take_top_layer_boxes(doc: &Document, parent: &mut BoxNode, boxes: &mut BTreeMap<NodeId, BoxNode>) {
     for mut child in std::mem::take(&mut parent.children) {
-        take_modal_boxes(doc, &mut child, dialogs);
-        if let Some(node) = child.element.filter(|&node| child.dialog_box.is_some() && doc.is_modal_dialog(node)) {
-            dialogs.insert(node, child);
+        take_top_layer_boxes(doc, &mut child, boxes);
+        if let Some(node) = child.element.filter(|node| child.dialog_box.is_some() && doc.top_layer().contains(node)) {
+            boxes.insert(node, child);
         } else {
             parent.children.push(child);
         }
@@ -3104,12 +3200,14 @@ fn generated_box(
     counters: &crate::counters::CounterResults,
 ) -> Option<BoxNode> {
     let key = (node, element);
-    pseudo_box(
+    let mut generated = pseudo_box(
         node,
         pseudo.get(&key)?,
         props,
         counters.generated_content.get(&key).map(String::as_str),
-    )
+    )?;
+    generated.generated_pseudo = Some(key.1);
+    Some(generated)
 }
 
 fn marker_font(style: &ComputedStyle, parent: &FontSpec) -> FontSpec {
@@ -3283,9 +3381,9 @@ fn apply_control_appearance(doc: &Document, node: NodeId, name: &str, b: &mut Bo
             let text = doc.text_control_value(node);
             let value = numeric.as_deref().or(text.as_deref())
                 .or_else(|| doc.get_attribute(node, "value")).unwrap_or("");
-            let checked = doc.has_attribute(node, "checked");
+            let checked = doc.input_checked(node);
             match doc.get_attribute(node, "type").unwrap_or("").to_ascii_lowercase().as_str() {
-                "checkbox" => (ControlKind::Checkbox { checked }, String::new()),
+                "checkbox" => (ControlKind::Checkbox { checked, indeterminate: doc.input_indeterminate(node) }, String::new()),
                 "radio" => (ControlKind::Radio { checked }, String::new()),
                 "range" => (ControlKind::Range, String::new()),
                 "color" => (ControlKind::ColorWell, String::new()),
@@ -3369,6 +3467,46 @@ fn apply_control_appearance(doc: &Document, node: NodeId, name: &str, b: &mut Bo
         image_insets: None,
         color_swatch: if kind == ControlKind::ColorWell { donnatella_css::color_input_color(doc, node) } else { None },
     };
+}
+
+/// A file input renders an independently styled selector button and a file
+/// summary. Both remain part of the input for focus and activation.
+fn file_control_content(doc: &Document, node: NodeId, b: &mut BoxNode, pseudo: &PseudoStyles) {
+    b.kind = if b.props.display == Display::Block { BoxKind::Block } else { BoxKind::InlineBlock };
+    if b.kind == BoxKind::InlineBlock { b.props.display = Display::InlineBlock; }
+    b.control_label = None;
+    let mut children = Vec::new();
+    let key = (node, PseudoElement::FileSelectorButton);
+    let fallback = ComputedStyle::default();
+    let style = pseudo.get(&key).unwrap_or(&fallback);
+    let mut props = resolve_props_inherited(style, &b.props);
+    if props.display != Display::None {
+        props.display = Display::InlineBlock;
+        button_defaults(&mut props, style);
+        let mut button = BoxNode::new(BoxKind::InlineBlock, None, props);
+        button.generated_from = Some(node);
+        button.generated_pseudo = Some(PseudoElement::FileSelectorButton);
+        button.button = true;
+        button.focused = b.focused;
+        let mut label = BoxNode::new(BoxKind::TextRun, None, button.props.clone());
+        label.generated_from = Some(node);
+        label.text = "Choose file".to_owned();
+        button.children.push(label);
+        children.push(button);
+    }
+    let files = doc.selected_files(node);
+    let mut summary = BoxNode::new(BoxKind::TextRun, None, b.props.clone());
+    summary.generated_from = Some(node);
+    summary.text = match files.len() {
+        0 => "No file chosen".to_owned(),
+        1 => files[0].name.clone(),
+        count => format!("{count} files"),
+    };
+    children.push(summary);
+    // The inline formatter currently keeps these atomic control pieces in
+    // source order in an RTL paragraph; place the selector at inline-start.
+    if b.props.direction_rtl { children.reverse(); }
+    b.children = children;
 }
 
 /// XHTML isindex has a generated prompt and text field, but remains one XML
@@ -3540,6 +3678,7 @@ fn build_children_with(
         .map(|props| {
             let mut box_node = BoxNode::new(generated_box_kind(props.display), None, props);
             box_node.generated_from = Some(node);
+            box_node.generated_pseudo = Some(PseudoElement::DetailsContent);
             box_node
         });
     let skip_details_content = details && details_content_skipped(doc, node, details_style);
@@ -3607,6 +3746,8 @@ fn build_children_with(
                 let style = styles.get(&child).cloned().unwrap_or_default();
                 let style = legacy_basefont_style(style, legacy_basefonts.get(&child));
                 let mut props = resolve_props_inherited(&style, parent);
+                props.html_align_hint = table_horizontal_alignment(doc, child);
+                set_table_character_hints(&mut props, doc, child);
                 if doc.is_legacy_xhtml_isindex(child) {
                     if props.display != Display::None {
                         out.extend(legacy_isindex_boxes(doc, child, &props));
@@ -3644,6 +3785,10 @@ fn build_children_with(
                 } else if doc.is_html_element(child, "bdi")
                     && style.get("unicode-bidi").is_none_or(|value| value.eq_ignore_ascii_case("isolate")) {
                     props.bidi_scopes.push(BidiScope { node: child, direction: props.direction, kind: BidiScopeKind::Isolate });
+                }
+                let legacy_applet = doc.legacy_html_compatibility && doc.is_html_element(child, "applet");
+                if legacy_applet && props.display == Display::Inline && style.get("display").is_none() {
+                    props.display = Display::InlineBlock;
                 }
                 let fieldset = doc.is_html_element(child, "fieldset");
                 if fieldset && props.display == Display::Inline {
@@ -3760,7 +3905,9 @@ fn build_children_with(
                         });
                     }
                 }
-                if doc.is_html_element(child, "dialog") {
+                if doc.is_popover_open(child) {
+                    b.dialog_box = Some(DialogBox::Popover);
+                } else if doc.is_html_element(child, "dialog") {
                     b.dialog_box = Some(DialogBox::Modeless);
                 }
 
@@ -3817,32 +3964,6 @@ fn build_children_with(
                     if let Some(rs) = doc.get_attribute(child, "rowspan") {
                         b.rowspan = parse_table_span(rs, 65534);
                     }
-                    // HTML4 presentational attributes on cells (CSS wins);
-                    // td/th default to valign=middle (applied here, not in
-                    // the UA sheet, so the valign attr can tell author CSS
-                    // apart from the default)
-                    if style.get("vertical-align").is_none() {
-                        if let Some(v) = doc.get_attribute(child, "valign") {
-                            b.props.vertical_align = match v.to_ascii_lowercase().as_str() {
-                                "top" => VAlign::Top,
-                                "middle" => VAlign::Middle,
-                                "bottom" => VAlign::Bottom,
-                                _ => VAlign::Baseline,
-                            };
-                        } else if name == "td" || name == "th" {
-                            b.props.vertical_align = VAlign::Middle;
-                        }
-                    }
-                    if style.get("text-align").is_none() {
-                        if let Some(a) = doc.get_attribute(child, "align") {
-                            b.props.text_align = match a.to_ascii_lowercase().as_str() {
-                                "center" => TextAlign::Center,
-                                "right" => TextAlign::Right,
-                                "justify" => TextAlign::Justify,
-                                _ => TextAlign::Left,
-                            };
-                        }
-                    }
                     if style.get("width").is_none() {
                         if let Some(w) = doc.get_attribute(child, "width").and_then(|a| parse_html_length(&a)) {
                             b.props.width = Some(w);
@@ -3862,6 +3983,8 @@ fn build_children_with(
                     }
                 }
                 let image_button = b.kind == BoxKind::Replaced && doc.is_input_type(child, "image");
+                b.props.inline_embedded_alignment = is_img || image_button || embed
+                    || doc.is_html_element(child, "iframe") || doc.is_html_element(child, "object") || legacy_applet;
                 if image_button && !images.unavailable.contains(&child) {
                     b.natural_size = images.replaced.get(&child).map(|&(w, h)| (f64::from(w), f64::from(h)));
                     b.attr_size = style.image_attr_size;
@@ -3917,14 +4040,25 @@ fn build_children_with(
                     let dimension = |name| doc.get_attribute(child, name)
                         .and_then(|value| value.trim().parse::<u32>().ok()).map_or(0.0, f64::from);
                     b.attr_size = Some((dimension("width"), dimension("height")));
+                    if !embed {
+                        b.props.iframe_zoom = style.get("zoom")
+                            .and_then(|value| donnatella_css::parse::parse_zoom(&Tokenizer::tokenize(value)))
+                            .unwrap_or(1.0);
+                    }
                 }
                 if is_img {
                     b.props.image_insets = Some([0.0; 4]);
-                    b.props.vertical_align = match style.get("vertical-align") {
-                        Some("text-top") => VAlign::TextTop,
-                        Some("-webkit-baseline-middle") => VAlign::BaselineMiddle,
-                        _ => b.props.vertical_align,
-                    };
+                    b.props.is_html_image = true;
+                    let fit = style.get("object-fit").and_then(ObjectFit::parse);
+                    let position = style.get("object-position")
+                        .and_then(|value| ObjectPosition::parse(&Tokenizer::tokenize(value)));
+                    if fit.is_some() || position.is_some() {
+                        b.image_object_style = Some(Arc::new(ImageObjectStyle {
+                            fit: fit.unwrap_or_default(),
+                            position: position.unwrap_or_default(),
+                            root_font_size: doc.document_element().and_then(css_size_px).unwrap_or(16.0),
+                        }));
+                    }
                     if let Some(&(nw, nh)) = images.replaced.get(&child) {
                         b.natural_size = Some((nw as f64, nh as f64));
                     } else if fallback == Some("") {
@@ -3936,18 +4070,6 @@ fn build_children_with(
                         if !alt.is_empty() {
                             b.alt_text = Some(alt.to_string());
                         }
-                    }
-                }
-                if is_row && style.get("text-align").is_none() {
-                    // row align, applied before children are built so cells
-                    // and their text runs inherit it
-                    if let Some(a) = doc.get_attribute(child, "align") {
-                        b.props.text_align = match a.to_ascii_lowercase().as_str() {
-                            "center" => TextAlign::Center,
-                            "right" => TextAlign::Right,
-                            "justify" => TextAlign::Justify,
-                            _ => TextAlign::Left,
-                        };
                     }
                 }
                 let mut inside_marker = None;
@@ -3992,6 +4114,21 @@ fn build_children_with(
                     let legend = take_rendered_legend(doc, child, &mut b.children);
                     b.fieldset = Some(FieldsetLayout {
                         border_offset: 0.0,
+                        border_bottom_offset: 0.0,
+                        legend_at_bottom: legend.as_ref().is_some_and(|(node, _)| {
+                            doc.legacy_html_compatibility && doc.get_attribute(*node, "align")
+                                .is_some_and(|value| value.eq_ignore_ascii_case("bottom"))
+                        }),
+                        border_left_offset: 0.0,
+                        border_right_offset: 0.0,
+                        legend_side: legend.as_ref().and_then(|(node, _)| {
+                            if !doc.legacy_html_compatibility { return None; }
+                            match doc.get_attribute(*node, "align")?.to_ascii_lowercase().as_str() {
+                                "left" => Some(LegacyLegendSide::Left),
+                                "right" => Some(LegacyLegendSide::Right),
+                                _ => None,
+                            }
+                        }),
                         legend_gap: None,
                         legend_alignment: legend.as_ref().map(|(node, legend)| {
                             let style = styles.get(node).and_then(|style| style.get("justify-self"));
@@ -4005,6 +4142,9 @@ fn build_children_with(
                     }
                 } else {
                     b.children = fixup_children(b.children, b.props.display, &b.props);
+                }
+                if doc.is_input_type(child, "file") {
+                    file_control_content(doc, child, &mut b, pseudo);
                 }
                 if is_cell && b.props.empty_cells_hide {
                     b.table_cell_empty = cell_is_empty(&b);
@@ -4031,24 +4171,7 @@ fn build_children_with(
                     b.props.display = Display::Block;
                 }
                 if is_row {
-                    // HTML4 presentational attributes on rows (CSS wins);
-                    // `valign` is inherited by cells that don't set their own
-                    if style.get("text-align").is_none() && b.props.text_align != TextAlign::Start {
-                        for c in &mut b.children {
-                            if c.kind == BoxKind::TableCell {
-                                let own = match c.element {
-                                    Some(e) => {
-                                        doc.get_attribute(e, "align").is_some()
-                                            || styles.get(&e).map(|s| s.get("text-align").is_some()).unwrap_or(false)
-                                    }
-                                    None => false,
-                                };
-                                if !own {
-                                    c.props.text_align = b.props.text_align;
-                                }
-                            }
-                        }
-                    }
+                    // HTML4 presentational attributes on rows (CSS wins).
                     if style.get("background-color").is_none() && style.get("background").is_none() {
                         if let Some(bg) = doc.get_attribute(child, "bgcolor") {
                             if let Some(c) = donnatella_css::parse_color(&donnatella_css::Tokenizer::tokenize(&bg)) {
@@ -4061,40 +4184,28 @@ fn build_children_with(
                             .get_attribute(child, "height")
                             .and_then(|value| parse_html_length(&value));
                     }
-                    let row_align = if style.get("vertical-align").is_some() {
-                        Some(b.props.vertical_align)
-                    } else {
-                        doc.get_attribute(child, "valign").map(|value| {
-                            match value.to_ascii_lowercase().as_str() {
-                                "top" => VAlign::Top,
-                                "middle" => VAlign::Middle,
-                                "bottom" => VAlign::Bottom,
-                                _ => VAlign::Baseline,
-                            }
-                        })
-                    };
-                    if let Some(align) = row_align {
-                        for cell in b.children.iter_mut().filter(|cell| cell.kind == BoxKind::TableCell) {
-                            let own = cell.element.is_some_and(|element| {
-                                doc.get_attribute(element, "valign").is_some()
-                                    || styles.get(&element)
-                                        .is_some_and(|style| style.get("vertical-align").is_some())
-                            });
-                            if !own {
-                                cell.props.vertical_align = align;
-                            }
-                        }
-                    }
                 }
                 if name == "caption"
                     && doc.element_namespace(child) == Some(&donnatella_dom::Namespace::Html)
                     && style.get("caption-side").is_none()
-                    && doc.get_attribute(child, "align").is_some_and(|value| value.eq_ignore_ascii_case("bottom"))
                 {
-                    b.props.caption_side = CaptionSide::Bottom;
+                    if let Some(align) = doc.get_attribute(child, "align") {
+                        let hint = match align.to_ascii_lowercase().as_str() {
+                            "bottom" => Some(CaptionSide::Bottom),
+                            "left" if doc.legacy_html_compatibility => Some(CaptionSide::Left),
+                            "right" if doc.legacy_html_compatibility => Some(CaptionSide::Right),
+                            _ => None,
+                        };
+                        if let Some(hint) = hint { b.props.caption_side = hint; }
+                    }
                 }
                 if is_table {
                     (b.col_widths, b.table_columns) = collect_table_columns(doc, child, styles, &b.props);
+                    b.props.table_vertical_align = if doc.is_html_element(child, "table") {
+                        legacy_table_vertical_align(doc, child)
+                    } else {
+                        None
+                    };
                     // HTML presentational attrs (CSS wins when present)
                     if style.get("border-spacing").is_none() {
                         if let Some(sp) = doc.get_attribute(child, "cellspacing") {
@@ -4107,6 +4218,16 @@ fn build_children_with(
                         .get_attribute(child, "border")
                         .and_then(|v| v.trim().parse::<f64>().ok())
                         .unwrap_or(0.0);
+                    // A positive border with no rules attribute implies rules=all.
+                    let rules = doc.get_attribute(child, "rules").map(|value| value.to_ascii_lowercase());
+                    b.table_rules = match rules.as_deref() {
+                        Some("groups") => TableRules::Groups,
+                        Some("rows") => TableRules::Rows,
+                        Some("cols") => TableRules::Cols,
+                        Some("all") => TableRules::All,
+                        None if border_attr > 0.0 => TableRules::All,
+                        _ => TableRules::None,
+                    };
                     if ["border", "border-width", "border-style"].iter().all(|property| style.get(property).is_none()) {
                         // `frame` picks which outer edges get the border
                         // (default: all of them when border > 0)
@@ -4126,12 +4247,12 @@ fn build_children_with(
                         }
                         let w = if border_attr > 0.0 { border_attr } else { 1.0 };
                         for (i, side) in ["top", "right", "bottom", "left"].into_iter().enumerate() {
-                            if sides[i]
+                            if (sides[i] || matches!(rules.as_deref(), Some("none" | "groups" | "rows" | "cols" | "all")))
                                 && style.get(&format!("border-{side}-width")).is_none()
                                 && style.get(&format!("border-{side}-style")).is_none()
                             {
                                 b.props.border_width[i] = Length::Px(w);
-                                b.props.border_style[i] = BorderStyle::Solid;
+                                b.props.border_style[i] = if sides[i] { BorderStyle::Solid } else { BorderStyle::Hidden };
                             }
                         }
                     }
@@ -4164,23 +4285,6 @@ fn build_children_with(
                             }
                         }
                     }
-                    // rules: absent + border>0 implies rules=all (HTML 4)
-                    b.table_rules = match doc.get_attribute(child, "rules").map(|r| r.to_ascii_lowercase()) {
-                        Some(r) => match r.as_str() {
-                            "groups" => TableRules::Groups,
-                            "rows" => TableRules::Rows,
-                            "cols" => TableRules::Cols,
-                            "all" => TableRules::All,
-                            _ => TableRules::None,
-                        },
-                        None => {
-                            if border_attr > 0.0 {
-                                TableRules::All
-                            } else {
-                                TableRules::None
-                            }
-                        }
-                    };
                 }
                 out.push(b);
             }
@@ -4392,6 +4496,58 @@ fn parse_html_length(a: &str) -> Option<Length> {
     t.trim_end_matches("px").parse::<f64>().ok().map(Length::Px)
 }
 
+fn legacy_table_vertical_align(doc: &Document, node: NodeId) -> Option<VAlign> {
+    if !doc.legacy_html_compatibility {
+        return None;
+    }
+    match doc.content_attribute(node, "valign")?.to_ascii_lowercase().as_str() {
+        "top" => Some(VAlign::Top),
+        "middle" => Some(VAlign::Middle),
+        "bottom" => Some(VAlign::Bottom),
+        "baseline" => Some(VAlign::Baseline),
+        _ => None,
+    }
+}
+
+fn set_table_character_hints(props: &mut ResolvedProps, doc: &Document, node: NodeId) {
+    if !doc.legacy_html_compatibility || doc.element_namespace(node) != Some(&donnatella_dom::Namespace::Html) {
+        return;
+    }
+    if !matches!(doc.element_name(node), Some("table" | "col" | "colgroup" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th" | "p" | "div")) { return; }
+    props.html_align_char = doc.content_attribute(node, "align").is_some_and(|value| value.eq_ignore_ascii_case("char"));
+    props.html_char = doc.content_attribute(node, "char").and_then(|value| value.chars().next());
+    props.html_charoff = doc.content_attribute(node, "charoff").and_then(parse_html_length).filter(|length| match length {
+        Length::Px(value) | Length::Percent(value) => value.is_finite() && *value >= 0.0,
+        _ => false,
+    });
+    let language = std::iter::successors(Some(node), |&id| doc.parent(id)).find_map(|id| {
+        doc.attributes(id)?.iter().find(|attr| {
+            (attr.name == "lang" && (attr.namespace.is_none() || attr.namespace == Some(donnatella_dom::Namespace::Xml))) || attr.name == "xml:lang"
+        }).map(|attr| attr.value.as_str())
+    }).unwrap_or("");
+    let primary = language.split(['-', '_']).next().unwrap_or("").to_ascii_lowercase();
+    props.html_default_char = if matches!(primary.as_str(), "fr" | "de" | "es" | "it" | "pt" | "nl" | "ru") { ',' } else { '.' };
+}
+
+fn table_horizontal_alignment(doc: &Document, node: NodeId) -> Option<TextAlign> {
+    if doc.element_namespace(node) != Some(&donnatella_dom::Namespace::Html) {
+        return None;
+    }
+    match doc.element_name(node) {
+        Some("center") => return Some(TextAlign::Center),
+        Some("td" | "th" | "tr" | "thead" | "tbody" | "tfoot" | "div") => {}
+        Some("table" | "col" | "colgroup") if doc.legacy_html_compatibility => {}
+        _ => return None,
+    }
+    match donnatella_css::html_align_keyword(doc.content_attribute(node, "align")?)? {
+        "left" => Some(TextAlign::Left),
+        "center" => Some(TextAlign::Center),
+        "right" => Some(TextAlign::Right),
+        "justify" => Some(TextAlign::Justify),
+        _ => None,
+    }
+}
+
 /// Collect the width hints and paint styles of explicit table columns.
 fn collect_table_columns(
     doc: &Document,
@@ -4424,9 +4580,16 @@ fn collect_table_columns(
             .clamp(1, 1000)
     };
     let track_style = |node| {
-        let props = styles.get(&node)
+        let mut props = styles.get(&node)
             .map(|style| resolve_props_inherited(style, table_props))
             .unwrap_or_default();
+        props.table_vertical_align = if legacy_track(node) {
+            legacy_table_vertical_align(doc, node)
+        } else {
+            None
+        };
+        props.html_align_hint = table_horizontal_alignment(doc, node);
+        set_table_character_hints(&mut props, doc, node);
         Arc::new(TableTrackStyle { node: Some(node), props })
     };
     let mut widths = Vec::new();

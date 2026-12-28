@@ -66,20 +66,11 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.1); }
 [popover]:not(:popover-open):not(dialog[open]) { display: none }
 dialog:popover-open { display: block }
 [popover] {
-    position: fixed;
-    top: 0;
-    right: 0;
-    bottom: 0;
-    left: 0;
-    margin: auto;
-    width: fit-content;
-    height: fit-content;
-    padding: 0.25em;
-    border: 3px solid;
-    overflow: auto;
-    background: white;
-    color: black;
+    position: fixed; top: 0; right: 0; bottom: 0; left: 0; width: fit-content; height: fit-content; margin: auto;
+    border: solid; padding: 0.25em; overflow: auto; color: CanvasText; background: Canvas;
 }
+:popover-open::backdrop { position: fixed; top: 0; right: 0; bottom: 0; left: 0; pointer-events: none !important; background: transparent }
+
 details > summary:first-of-type {
     display: list-item;
     counter-increment: list-item 0;
@@ -95,9 +86,38 @@ tbody { display: table-row-group }
 tfoot { display: table-footer-group }
 tr { display: table-row }
 td, th { display: table-cell }
-th { font-weight: bold; text-align: center }
+th { font-weight: bold }
 col { display: table-column }
 colgroup { display: table-column-group }
+table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i]) {
+    border-collapse: collapse; border-color: black;
+}
+table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i]):not([border]):not([frame]) { border-style: hidden }
+table:is([rules="none" i], [rules="groups" i], [rules="rows" i]) > :is(thead, tbody, tfoot) > tr > :is(td, th),
+table:is([rules="none" i], [rules="groups" i], [rules="rows" i]) > tr > :is(td, th) {
+    border-width: 1px; border-style: none; border-color: black;
+}
+table[rules="cols" i] > :is(thead, tbody, tfoot) > tr > :is(td, th),
+table[rules="cols" i] > tr > :is(td, th) {
+    border-width: 1px; border-block-style: none; border-inline-style: solid; border-color: black;
+}
+table[rules="all" i] > :is(thead, tbody, tfoot) > tr > :is(td, th),
+table[rules="all" i] > tr > :is(td, th) {
+    border: 1px solid black;
+}
+table[rules="rows" i] > :is(thead, tbody, tfoot) > tr,
+table[rules="rows" i] > tr {
+    border-block-width: 1px; border-block-style: solid; border-color: inherit;
+}
+table[rules="groups" i] > colgroup {
+    border-inline-width: 1px;
+    border-inline-style: solid;
+}
+table[rules="groups" i] > :is(thead, tbody, tfoot) {
+    border-block-width: 1px;
+    border-block-style: solid;
+    border-color: inherit;
+}
 head, title, script, style, meta, link, base, basefont, template, source, datalist, param { display: none }
 img[sizes="auto" i], img[sizes^="auto," i] {
     contain: size !important;
@@ -120,6 +140,7 @@ rt, rtc { font-size: 50% }
 rtc rt { font-size: inherit }
 ruby rp { display: none }
 input, select, textarea, button, iframe, audio, video, canvas, embed, object { display: inline-block }
+input[type=file i]::file-selector-button { padding: 2px 6px; margin-inline-end: 4px }
 slot { display: contents }
 selectedcontent > option:not(:checked) { display: none }
 progress, meter { display: inline-block; width: 10em; height: 1em; vertical-align: -0.2em }
@@ -151,7 +172,8 @@ small { font-size: smaller }
 big { font-size: larger }
 u, ins { text-decoration: underline }
 s, strike, del { text-decoration: line-through }
-a { color: blue }
+a:link, area:link { color: LinkText }
+a:link:active, area:link:active { color: ActiveText }
 "#;
 
 /// Compute styles with the UA sheet plus author CSS.
@@ -213,7 +235,7 @@ fn document_style_engine(
 /// Computed styles and active counter style definitions for a single document.
 pub struct PageStyles {
     pub elements: BTreeMap<NodeId, ComputedStyle>,
-    pseudo: box_tree::PseudoStyles,
+    pub pseudo: box_tree::PseudoStyles,
     counter_styles: counter_style::CounterStyles,
 }
 
@@ -484,9 +506,22 @@ fn hit_test_box(b: &BoxNode, x: f64, y: f64, visible_overflow: bool) -> Option<N
     }) {
         return None;
     }
+    // A side caption is part of the wrapper, while grid overflow is clipped
+    // to the grid itself. Mirror the renderer when hit-testing row children.
+    let side_grid = b.table_grid_rect.filter(|_| b.children.iter().any(|caption| {
+        matches!(caption.props.caption_side, CaptionSide::Left | CaptionSide::Right)
+    }));
+    let [grid_clip_x, grid_clip_y] = b.overflow_clip_axes();
     // later children paint on top, so the last matching descendant wins
     let mut found = None;
     for c in paint_order(b) {
+        if c.kind == BoxKind::TableRow {
+            if let Some([gx, gy, width, height]) = side_grid {
+                let outside_x = x < b.x + gx || x > b.x + gx + width;
+                let outside_y = y < b.y + gy || y > b.y + gy + height;
+                if (grid_clip_x && outside_x) || (grid_clip_y && outside_y) { continue; }
+            }
+        }
         if let Some(n) = hit_test_box(c, x, y, visible_overflow) {
             found = Some(n);
         }

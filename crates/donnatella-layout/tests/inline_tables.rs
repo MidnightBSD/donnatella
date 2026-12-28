@@ -1,5 +1,5 @@
 use donnatella_dom::{Document, NodeId};
-use donnatella_layout::{build_and_layout, BoxKind, BoxNode, Display, MockMetrics};
+use donnatella_layout::{build_and_layout, BoxKind, BoxNode, Display, FontMetrics, MockMetrics};
 
 fn find<'a>(node: &'a BoxNode, predicate: &impl Fn(&BoxNode) -> bool) -> Option<&'a BoxNode> {
     if predicate(node) {
@@ -45,7 +45,10 @@ fn inline_table_uses_its_cell_widths_beside_text() {
     assert_eq!(before.x + before.width + 4.0, table.x);
     assert_eq!(after.x, table.x + table.width + 4.0);
     assert_eq!(before.y, after.y);
-    assert_eq!(table.y, before.y);
+    // With no baseline-aligned cells, the row baseline is the bottom
+    // content edge of its lowest cell.
+    let baseline = before.y + MockMetrics.text_baseline(&before.text, &before.props.font);
+    assert!((baseline - left_cell.y - left_cell.height).abs() < 0.01);
 }
 
 #[test]

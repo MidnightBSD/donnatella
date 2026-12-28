@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use donnatella_css::logical::PhysicalSide;
 use donnatella_dom::{Document, NodeId, TemporalInputKind};
-use donnatella_js::{JsEngine, UiEvent};
+use donnatella_js::{JsEngine, PointerClick, UiEvent};
 use gtk4::gdk::Key;
 
 use crate::form_state::{FormState, hit_control, input_type, node_path, text_like};
@@ -37,7 +37,16 @@ pub(crate) struct NestedFocus {
     pub sequential: bool,
 }
 
+pub(crate) struct NestedValidation {
+    pub path: Vec<crate::embedded::LiveHop>,
+    pub node: NodeId,
+    pub revision: u64,
+    pub document: Document,
+    pub stamp: donnatella_js::ValidationStamp,
+}
+
 pub(crate) enum NestedPicker {
+    Validation { node: NodeId, revision: u64, document: Document, stamp: donnatella_js::ValidationStamp },
     Select { node: NodeId, choices: Vec<crate::forms::SelectOption>, multiple: bool },
     Color { node: NodeId, color: donnatella_css::Color, alpha: bool },
     Files { node: NodeId, accept: Option<String>, multiple: bool },
@@ -47,6 +56,7 @@ pub(crate) enum NestedPicker {
 
 #[derive(Clone, Copy)]
 pub(crate) enum PickerControl {
+    Validation { node: NodeId },
     Select { node: NodeId, multiple: bool },
     Color { node: NodeId, alpha: bool },
     Files { node: NodeId, multiple: bool },
@@ -57,6 +67,7 @@ pub(crate) enum PickerControl {
 impl NestedPicker {
     pub(crate) fn control(&self) -> PickerControl {
         match *self {
+            Self::Validation { node, .. } => PickerControl::Validation { node },
             Self::Select { node, multiple, .. } => PickerControl::Select { node, multiple },
             Self::Color { node, alpha, .. } => PickerControl::Color { node, alpha },
             Self::Files { node, multiple, .. } => PickerControl::Files { node, multiple },
@@ -69,10 +80,11 @@ impl NestedPicker {
 impl PickerControl {
     pub(crate) fn is_current(self, doc: &Document) -> bool {
         let node = match self {
-            Self::Select { node, .. } | Self::Color { node, .. }
+            Self::Validation { node } | Self::Select { node, .. } | Self::Color { node, .. }
             | Self::Files { node, .. } | Self::Temporal { node, .. } | Self::Datalist { node } => node,
         };
         interactive(doc, node) && !is_disabled(doc, node) && match self {
+            Self::Validation { .. } => doc.control_validation_fails(node),
             Self::Select { multiple, .. } => doc.is_html_element(node, "select")
                 && doc.has_attribute(node, "multiple") == multiple,
             Self::Color { alpha, .. } => doc.is_input_type(node, "color")
@@ -88,9 +100,11 @@ impl PickerControl {
 
 pub(crate) enum Action {
     Focus(Option<NodeId>),
+    PointerRelease,
     FocusReveal { node: NodeId, offsets: Vec<[f64; 2]> },
     Click {
         hit: NodeId,
+        input: PointerClick,
         focus: Option<NodeId>,
         coordinates: (i32, i32),
         range: Option<RangePress>,
@@ -99,6 +113,7 @@ pub(crate) enum Action {
     },
     ServerMapClick {
         image: NodeId,
+        input: PointerClick,
         focus: Option<NodeId>,
         point: (f64, f64),
         rect: (f64, f64, f64, f64),
@@ -189,26 +204,34 @@ impl State {
         self.sync_script_values(engine);
         let mut suggest = false;
         let mut datalist_changed = false;
+        let mut pointer_changed = false;
         let mut focus_update = None;
         let effect = match action {
             Action::FocusReveal { .. } => Effect::None,
+            Action::PointerRelease => {
+                pointer_changed = engine.set_pointer_active(None);
+                Effect::None
+            }
             Action::Focus(node) => {
                 self.focus(engine, node);
                 Effect::None
             }
             Action::Click {
                 hit,
+                input,
                 focus,
                 coordinates,
                 range,
                 nested_fragment,
                 caret,
             } => {
+                let _ = engine.dismiss_popovers_at(Some(hit));
                 self.range_drag = None;
                 if interactive(&engine.host.doc.borrow(), hit) {
+                    pointer_changed = engine.set_pointer_active(Some(hit));
                     engine.notify_user_activation(input_time);
                 }
-                let effect = self.click(engine, hit, coordinates, range, nested_fragment);
+                let effect = self.click(engine, hit, coordinates, range, nested_fragment, input);
                 if effect.is_some() {
                     self.focus(engine, focus);
                     focus_update = Some(focus);
@@ -218,12 +241,13 @@ impl State {
                 }
                 effect.unwrap_or(Effect::None)
             }
-            Action::ServerMapClick { image, focus, point, rect } => {
+            Action::ServerMapClick { image, focus, point, rect, input } => {
                 self.range_drag = None;
                 if interactive(&engine.host.doc.borrow(), image) {
+                    pointer_changed = engine.set_pointer_active(Some(image));
                     engine.notify_user_activation(input_time);
                 }
-                match self.click(engine, image, (0, 0), None, None) {
+                match self.click(engine, image, (0, 0), None, None, input) {
                     None => Effect::None,
                     Some(effect) => {
                         let focus = if matches!(effect, Effect::Link(_)) {
@@ -249,6 +273,7 @@ impl State {
                         && crate::image_map::area_at(doc, image, point, rect) == Some(area)
                 };
                 if current(&engine.host.doc.borrow()) {
+                    pointer_changed = engine.set_pointer_active(Some(area));
                     engine.notify_user_activation(input_time);
                     if !send(engine, area, "click") && current(&engine.host.doc.borrow()) {
                         let link = crate::image_map::area_href(&engine.host.doc.borrow(), image, area).is_some();
@@ -271,7 +296,7 @@ impl State {
                     .dispatch_modified_keyboard_event(node, UiEvent::cancelable("keydown"), &name, shift, control)
                     .unwrap_or(false);
                 self.sync_script_values(engine);
-                let effect = if canceled {
+                let effect = if canceled || (key == Key::Escape && engine.request_popover_close().unwrap_or(false)) {
                     Effect::None
                 } else if !shift && !control && matches!(key, Key::Down | Key::Up)
                     && engine.focused_node() == Some(node)
@@ -371,7 +396,7 @@ impl State {
             document: engine.host.doc.borrow().clone(),
             forms: self.forms.clone(),
             effect,
-            dirty: engine.take_dirty() || datalist_changed,
+            dirty: engine.take_dirty() || datalist_changed || pointer_changed,
             suggest,
             focus: focus_update,
         }
@@ -411,28 +436,31 @@ impl State {
         coordinates: (i32, i32),
         range: Option<RangePress>,
         nested_fragment: Option<frames::NestedFragment>,
+        input: PointerClick,
     ) -> Option<Effect> {
         {
             let doc = engine.host.doc.borrow();
             if !interactive(&doc, hit)
-                || hit_control(&doc, hit).is_some_and(|node| is_disabled(&doc, node))
+                || (doc.label_click_target(hit).is_none()
+                    && hit_control(&doc, hit).is_some_and(|node| is_disabled(&doc, node)))
             {
                 return Some(Effect::None);
             }
         }
-        if send(engine, hit, "click") {
-            return None;
-        }
+        let click = engine.dispatch_native_click(hit, input).ok().filter(|click| click.allowed)?;
         let node = {
             let doc = engine.host.doc.borrow();
-            if !interactive(&doc, hit) {
-                return Some(Effect::None);
-            }
-            hit_control(&doc, hit)
+            crate::page_runtime::click_control(&doc, hit, click.label_control)
+                .filter(|&node| interactive(&doc, node))
         };
         let Some(node) = node else {
-            return Some(nested_fragment.map_or(Effect::Link(hit), Effect::NestedFragment));
+            return if click.label_control.is_some() || !interactive(&engine.host.doc.borrow(), hit) {
+                Some(Effect::None)
+            } else {
+                Some(nested_fragment.map_or(Effect::Link(hit), Effect::NestedFragment))
+            };
         };
+        let coordinates = if click.label_control.is_some() { (0, 0) } else { coordinates };
         if self.cancel_form_default(engine, node) {
             return Some(Effect::None);
         }
@@ -463,7 +491,8 @@ impl State {
             self.range_drag = start_range_drag(&mut doc, &mut self.forms, node, press.position,
                 press.position, press.thumb_radius).map(|drag| (press.id, drag));
         }
-        Some(Effect::Control(activate_control(&mut doc, &mut self.forms, node, coordinates)))
+        let action = activate_control(&mut doc, &mut self.forms, node, coordinates, click.checkable_default);
+        Some(Effect::Control(action))
     }
 
     fn move_range(&mut self, engine: &JsEngine, id: u64, position: Option<f64>, released: bool) -> Effect {
@@ -556,7 +585,7 @@ impl State {
                     crate::image_map::allows_focus(&doc, image)
                         && crate::image_map::area_href(&doc, image, node).is_some()
                 })).flatten();
-            let effect = self.click(engine, node, (0, 0), None, None).unwrap_or(Effect::None);
+            let effect = self.click(engine, node, (0, 0), None, None, PointerClick::default()).unwrap_or(Effect::None);
             if doc.is_html_element(node, "area") && mapped_image.is_none() {
                 return (Effect::None, false);
             }
@@ -707,7 +736,7 @@ mod tests {
         let link = doc.get_element_by_id("link").unwrap();
         let mut engine = JsEngine::new(doc).unwrap();
         let mut state = State::default();
-        let click = || Action::ServerMapClick { image, focus: Some(link), point: (52., 28.), rect: (10., 10., 100., 100.) };
+        let click = || Action::ServerMapClick { image, focus: Some(link), point: (52., 28.), rect: (10., 10., 100., 100.), input: PointerClick::default() };
         engine.eval("var target = ''; document.getElementById('image').onclick = e => { target = e.target.id; e.preventDefault() }").unwrap();
         assert!(matches!(state.interact(&mut engine, click()).effect, Effect::None));
         assert!(engine.eval("target === 'image'").unwrap().to_boolean());
@@ -774,6 +803,7 @@ mod tests {
             let result = state.interact(&mut engine, Action::Click {
                 hit: button,
                 focus: Some(button),
+                input: PointerClick::default(),
                 coordinates: (0, 0),
                 range: None,
                 nested_fragment: None,
@@ -845,6 +875,7 @@ mod tests {
         let click = |hit| Action::Click {
             hit,
             focus: Some(hit),
+            input: PointerClick::default(),
             coordinates: (0, 0),
             range: None,
             nested_fragment: None,
@@ -867,6 +898,40 @@ mod tests {
     }
 
     #[test]
+    fn live_child_checkbox_uses_native_pre_activation_and_cancel_rollback() {
+        let doc = donnatella_html::parse("<input id=c type=checkbox>");
+        let node = doc.get_element_by_id("c").unwrap();
+        let mut engine = JsEngine::new(doc).unwrap();
+        engine.eval(r#"
+            var c = document.getElementById('c'), seen = [];
+            c.indeterminate = true;
+            c.addEventListener('click', e => seen.push('click:' + c.checked + ':' + c.indeterminate + ':' + e.isTrusted));
+            for (const type of ['input', 'change']) c.addEventListener(type, e => seen.push(type + ':' + c.checked + ':' + e.isTrusted));
+        "#).unwrap();
+        let mut state = State::default();
+        let click = || Action::Click {
+            hit: node,
+            focus: Some(node),
+            input: PointerClick::default(),
+            coordinates: (0, 0),
+            range: None,
+            nested_fragment: None,
+            caret: None,
+        };
+        let result = state.interact(&mut engine, click());
+        assert!(matches!(result.effect, Effect::Control(ControlAction::Refresh)));
+        assert!(result.document.input_checked(node));
+        assert!(engine.eval("seen.join('|') === 'click:true:false:true|input:true:true|change:true:true'").unwrap().to_boolean());
+
+        engine.eval("seen = []; c.checked = false; c.indeterminate = true; c.onclick = e => { seen.push('click:' + c.checked); e.preventDefault(); }").unwrap();
+        let result = state.interact(&mut engine, click());
+        assert!(matches!(result.effect, Effect::None));
+        assert!(!result.document.input_checked(node));
+        assert!(result.document.input_indeterminate(node));
+        assert!(engine.eval("seen.join('|') === 'click:true:false:true|click:true'").unwrap().to_boolean());
+    }
+
+    #[test]
     fn scripted_child_click_can_cancel_a_nested_fragment_default() {
         let doc = donnatella_html::parse(
             r#"<iframe id=inner srcdoc="<a href='#target'>jump</a>"></iframe>
@@ -884,7 +949,8 @@ mod tests {
         let fragment = frames::NestedFragment {
             path: vec![iframe],
             url: "https://example.test/child#target".into(),
-            declaration_route: None,
+            preview_ids: Vec::new(),
+            activates_declaration: false,
             sources: vec![crate::embedded::NestedSource {
                 src: None,
                 srcdoc: Some("<a href='#target'>jump</a>".into()),
@@ -896,6 +962,7 @@ mod tests {
         let click = || Action::Click {
             hit: iframe,
             focus: None,
+            input: PointerClick::default(),
             coordinates: (0, 0),
             range: None,
             nested_fragment: Some(fragment.clone()),
@@ -907,6 +974,34 @@ mod tests {
         let result = state.interact(&mut engine, click());
         assert!(matches!(result.effect, Effect::None));
         assert!(engine.eval("clicks === 2").unwrap().to_boolean());
+    }
+
+    #[test]
+    fn child_label_and_control_are_active_only_while_held() {
+        let doc = donnatella_html::parse("<label id=l for=c>Toggle</label><input id=c type=checkbox>");
+        let label = doc.get_element_by_id("l").unwrap();
+        let checkbox = doc.get_element_by_id("c").unwrap();
+        let mut engine = JsEngine::new(doc).unwrap();
+        let mut state = State::default();
+        let click = || Action::Click {
+            hit: label,
+            focus: Some(checkbox),
+            input: PointerClick::default(),
+            coordinates: (0, 0),
+            range: None,
+            nested_fragment: None,
+            caret: None,
+        };
+        for _ in 0..2 {
+            let pressed = state.interact(&mut engine, click());
+            assert!(pressed.dirty);
+            assert!(pressed.document.is_pointer_active(label));
+            assert!(pressed.document.is_pointer_active(checkbox));
+            let released = state.interact(&mut engine, Action::PointerRelease);
+            assert!(released.dirty);
+            assert!(!released.document.is_pointer_active(label));
+            assert!(!released.document.is_pointer_active(checkbox));
+        }
     }
 
     #[test]
@@ -924,6 +1019,7 @@ mod tests {
         let click = |id| Action::Click {
             hit: node,
             focus: Some(node),
+            input: PointerClick::default(),
             coordinates: (0, 0),
             range: Some(RangePress { id, position: 0.79, thumb_radius: 0.04 }),
             nested_fragment: None,

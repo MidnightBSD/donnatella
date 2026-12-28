@@ -1,10 +1,12 @@
 //! Navigation state for the retained renderer's recursive iframe slots.
 
-use std::collections::{HashMap, HashSet};
+use std::{collections::{HashMap, HashSet}, sync::Arc, time::Duration};
 
-use donnatella_dom::NodeId;
+use donnatella_dom::{Document, NodeId};
+use donnatella_js::DeclarativeRefresh;
 
-use crate::embedded::NestedSource;
+use crate::embedded::{EmbeddedResponse, NestedSource, PreviewPolicy, MAX_NESTED_RESPONSE_CACHE_BYTES};
+use crate::refresh_referrer::RefreshReferrer;
 
 type Slot = (Option<u64>, NodeId);
 
@@ -20,18 +22,35 @@ pub(crate) struct NestedIframes {
 #[derive(Clone)]
 pub(crate) struct Request {
     pub(crate) id: u64,
+    authored_id: u64,
     pub(crate) source: NestedSource,
+    pub(crate) response: Option<Arc<EmbeddedResponse>>,
+}
+
+pub(crate) struct RefreshTarget {
+    pub(crate) url: String,
+    pub(crate) document_url: String,
+    pub(crate) security_url: String,
+    pub(crate) referrer: RefreshReferrer,
+}
+
+struct Refresh {
+    directive: DeclarativeRefresh,
+    document_url: String,
+    security_url: String,
+    referrer: RefreshReferrer,
 }
 
 struct Navigation {
     requested: Request,
     current: Option<Request>,
     reported: Option<u64>,
-    declarations: Option<Declarations>,
+    fragments: Option<Fragments>,
+    refresh: Option<Refresh>,
 }
 
-pub(crate) struct Declarations {
-    pub(crate) active: HashSet<String>,
+pub(crate) struct Fragments {
+    pub(crate) declarations: HashSet<String>,
     pub(crate) latest: String,
 }
 
@@ -64,11 +83,14 @@ impl NestedIframes {
             Navigation {
                 requested: Request {
                     id: self.next_id,
+                    authored_id: self.next_id,
                     source: source.clone(),
+                    response: None,
                 },
                 current: None,
                 reported: None,
-                declarations: None,
+                fragments: None,
+                refresh: None,
             }
         });
         // Changing the base does not retarget a navigation that was already
@@ -77,14 +99,17 @@ impl NestedIframes {
             self.next_id += 1;
             navigation.requested = Request {
                 id: self.next_id,
+                authored_id: self.next_id,
                 source,
+                response: None,
             };
+            navigation.refresh = None;
         }
         let requested = &navigation.requested;
         let already_current = navigation
             .current
             .as_ref()
-            .is_some_and(|request| request.id == requested.id);
+            .is_some_and(|request| request.authored_id == requested.id);
         if lazy && !already_current && !self.visible.contains(&requested.id) {
             return Selection {
                 render: navigation.current.clone(),
@@ -92,22 +117,109 @@ impl NestedIframes {
             };
         }
         if !already_current {
-            navigation.declarations = None;
+            navigation.fragments = None;
+            navigation.refresh = None;
+            navigation.current = Some(requested.clone());
         }
-        navigation.current = Some(requested.clone());
         Selection {
             render: navigation.current.clone(),
             deferred: None,
         }
     }
 
-    pub(crate) fn activate_declaration(
-        &mut self,
-        nodes: &[NodeId],
-        ids: &[u64],
-        sources: &[NestedSource],
-        url: &str,
-    ) -> bool {
+    pub(crate) fn next_refresh_delay(&self) -> Option<Duration> {
+        self.slots.values().filter_map(|nav| nav.refresh.as_ref()?.directive.next_delay()).min()
+    }
+
+    pub(crate) fn observe_refresh(
+        &mut self, owner: Option<u64>, node: NodeId, id: u64, doc: &Document,
+        security_url: &str, header: Option<&str>, policy: PreviewPolicy, inline_base: Option<&str>,
+    ) {
+        let Some(navigation) = self.active_request(owner, node, id) else { return };
+        if navigation.refresh.is_some() {
+            return;
+        }
+        let referrer = RefreshReferrer::capture(doc, policy.opaque_origin);
+        let inline_document = inline_base.map(|base| {
+            let mut doc = doc.clone();
+            doc.set_url(Some("about:srcdoc".to_owned()));
+            doc.inherited_base_url = Some(base.to_owned());
+            doc
+        });
+        let doc = inline_document.as_ref().unwrap_or(doc);
+        let Some(document_url) = doc.url.clone() else { return };
+        let mut directive = DeclarativeRefresh::default();
+        if let Some(header) = header {
+            directive.observe_header(doc, header);
+        }
+        if policy.allow_meta_refresh {
+            directive.observe_document(doc);
+        }
+        directive.document_loaded();
+        navigation.refresh = Some(Refresh { directive, document_url, security_url: security_url.to_owned(), referrer });
+    }
+
+    pub(crate) fn take_refresh(
+        &mut self, owner: Option<u64>, node: NodeId, id: u64,
+    ) -> Option<RefreshTarget> {
+        let pending = self.active_request(owner, node, id)?.refresh.as_mut()?;
+        Some(RefreshTarget {
+            url: pending.directive.take_due()?,
+            document_url: pending.document_url.clone(),
+            security_url: pending.security_url.clone(),
+            referrer: pending.referrer.clone(),
+        })
+    }
+
+    /// Commit only while this is still the selected authored preview.
+    pub(crate) fn commit_refresh(
+        &mut self, owner: Option<u64>, node: NodeId, id: u64, response: Option<EmbeddedResponse>,
+    ) -> Option<Request> {
+        if let Some(response) = &response {
+            let retained_bytes: usize = self.slots.iter()
+                .filter(|(slot, _)| **slot != (owner, node))
+                .filter_map(|(_, nav)| Some(nav.current.as_ref()?.response.as_ref()?.body.len()))
+                .sum();
+            if retained_bytes.saturating_add(response.body.len()) > MAX_NESTED_RESPONSE_CACHE_BYTES {
+                return None;
+            }
+        }
+        self.active_request(owner, node, id)?;
+        self.next_id += 1;
+        let next_id = self.next_id;
+        let navigation = self.slots.get_mut(&(owner, node))?;
+        let current = navigation.current.as_mut()?;
+        current.id = next_id;
+        current.response = response.map(Arc::new);
+        navigation.fragments = None;
+        navigation.refresh = None;
+        Some(current.clone())
+    }
+
+    pub(crate) fn refresh_fragment(
+        &mut self, owner: Option<u64>, node: NodeId, id: u64, url: String,
+    ) {
+        if let Some(navigation) = self.active_request(owner, node, id) {
+            let fragments = navigation.fragments.get_or_insert_with(|| Fragments {
+                declarations: HashSet::new(),
+                latest: String::new(),
+            });
+            fragments.declarations.insert(url.clone());
+            fragments.latest = url;
+        }
+    }
+
+    fn active_request(&mut self, owner: Option<u64>, node: NodeId, id: u64) -> Option<&mut Navigation> {
+        let navigation = self.slots.get_mut(&(owner, node))?;
+        navigation.current.as_ref()
+            .is_some_and(|current| current.id == id && current.authored_id == navigation.requested.id)
+            .then_some(navigation)
+    }
+
+    pub(crate) fn navigate_fragment(&mut self, fragment: &crate::frames::NestedFragment) -> bool {
+        let nodes = &fragment.path;
+        let ids = &fragment.preview_ids;
+        let sources = &fragment.sources;
         if nodes.is_empty() || nodes.len() != ids.len() || nodes.len() != sources.len() {
             return false;
         }
@@ -125,23 +237,25 @@ impl NestedIframes {
         let Some(navigation) = selected.and_then(|slot| self.slots.get_mut(&slot)) else {
             return false;
         };
-        let declarations = navigation.declarations.get_or_insert_with(|| Declarations {
-            active: HashSet::new(),
+        let fragments = navigation.fragments.get_or_insert_with(|| Fragments {
+            declarations: HashSet::new(),
             latest: String::new(),
         });
-        declarations.active.insert(url.to_owned());
-        url.clone_into(&mut declarations.latest);
+        if fragment.activates_declaration {
+            fragments.declarations.insert(fragment.url.clone());
+        }
+        fragments.latest.clone_from(&fragment.url);
         true
     }
 
-    pub(crate) fn declarations(
+    pub(crate) fn fragments(
         &self,
         owner: Option<u64>,
         node: NodeId,
         id: u64,
-    ) -> Option<&Declarations> {
+    ) -> Option<&Fragments> {
         let navigation = self.slots.get(&(owner, node))?;
-        (navigation.current.as_ref()?.id == id).then_some(navigation.declarations.as_ref()?)
+        (navigation.current.as_ref()?.id == id).then_some(navigation.fragments.as_ref()?)
     }
 
     pub(crate) fn complete(&mut self, owner: Option<u64>, node: NodeId, id: u64) {
@@ -171,6 +285,36 @@ impl NestedIframes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacing_an_authored_preview_discards_its_refresh() {
+        let source = |src: &str| NestedSource {
+            src: Some(src.into()), srcdoc: None, base_url: "https://example.test/".into(), sandbox: None,
+        };
+        let mut doc = donnatella_html::parse("<meta http-equiv=refresh content='0; url=next'>");
+        doc.set_url(Some("https://example.test/old".into()));
+        let mut frames = NestedIframes::default();
+        let old = frames.select(None, 1, source("old"), false).render.unwrap();
+        frames.observe_refresh(None, 1, old.id, &doc, "https://example.test/", None, Default::default(), None);
+        assert_eq!(frames.next_refresh_delay(), Some(Duration::ZERO));
+        let changed = frames.select(None, 1, source("changed"), false).render.unwrap();
+        assert_ne!(old.id, changed.id);
+        assert!(frames.take_refresh(None, 1, old.id).is_none());
+        assert_eq!(frames.next_refresh_delay(), None);
+
+        frames.observe_refresh(None, 1, changed.id, &doc, "https://example.test/", Some("0; url=header"), PreviewPolicy { allow_meta_refresh: false, opaque_origin: true }, None);
+        let due = frames.take_refresh(None, 1, changed.id).unwrap();
+        assert_eq!(due.url, "https://example.test/header");
+        let new = frames.commit_refresh(None, 1, changed.id, Some(EmbeddedResponse {
+            url: due.url, content_type: "text/html".into(), body: b"<p>new</p>".to_vec(),
+            refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(),
+        })).unwrap();
+        assert_ne!(changed.id, new.id);
+        let repainted = frames.select(None, 1, source("changed"), false).render.unwrap();
+        assert_eq!(repainted.id, new.id);
+        assert_eq!(repainted.response.unwrap().body, b"<p>new</p>");
+        assert!(frames.take_refresh(None, 1, changed.id).is_none());
+    }
 
     #[test]
     fn nested_visibility_is_bound_to_both_the_ancestor_and_the_request() {

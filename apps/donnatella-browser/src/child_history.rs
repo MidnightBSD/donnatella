@@ -4,9 +4,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use donnatella_dom::{Document, NodeId};
-use donnatella_js::{HistoryEdit, HistoryPosition, HistoryState, NavigationInitiator};
+use donnatella_js::{HistoryEdit, HistoryPosition, HistoryScrollRestoration, HistoryState, NavigationInitiator};
 
-use crate::frames::{FrameContent, InlinePosts, InlineTarget};
+use crate::{frames::{FrameContent, InlinePosts, InlineTarget}, history_regions::ScrollRegions};
+
+pub(crate) type ScriptEdit = (HistoryEdit, Arc<ScrollRegions>);
 
 #[derive(Clone, Copy)]
 pub(crate) enum Update {
@@ -22,9 +24,12 @@ pub(crate) struct Response {
     pub document: Document,
     pub markup: Arc<str>,
     pub refresh_header: Option<String>,
+    pub image_preloads: donnatella_render::ResponseImagePreloads,
     pub inherited_origin: bool,
     pub blank_initiator: Option<NavigationInitiator>,
     pub network_get: bool,
+    pub initial_blank: bool,
+    pub navigation_image: Option<(String, donnatella_render::DecodedImageResource)>,
 }
 
 #[derive(Clone)]
@@ -33,6 +38,29 @@ pub(crate) struct Entry {
     pub url: String,
     pub state: Option<HistoryState>,
     pub viewport_offset: Option<[f64; 2]>,
+    pub element_scroll: Option<Arc<ScrollRegions>>,
+    pub scroll_restoration: HistoryScrollRestoration,
+}
+
+impl Entry {
+    pub fn is_srcdoc(&self) -> bool {
+        self.response.inherited_origin && !self.response.network_get
+            && self.response.document.url.as_deref() == Some("about:srcdoc")
+            && crate::fragment::same_document(&self.url, "about:srcdoc")
+    }
+
+    pub fn restored_viewport(&self) -> Option<[f64; 2]> {
+        (self.scroll_restoration == HistoryScrollRestoration::Auto)
+            .then_some(self.viewport_offset).flatten()
+    }
+
+    pub fn restored_regions(&self) -> Option<Arc<ScrollRegions>> {
+        if self.scroll_restoration == HistoryScrollRestoration::Auto {
+            self.element_scroll.clone()
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -41,6 +69,7 @@ pub(crate) struct RenderHistory {
     pub restored: Option<Entry>,
     pub blank_initiator: Option<NavigationInitiator>,
     pub position: HistoryPosition,
+    pub refresh_referrer: Option<crate::refresh_referrer::RefreshReferrer>,
 }
 
 pub(crate) struct Commit {
@@ -49,6 +78,7 @@ pub(crate) struct Commit {
     pub traversal: bool,
     pub new_document: bool,
     pub update_fragment_target: bool,
+    pub restored_regions: Option<Arc<ScrollRegions>>,
 }
 
 struct Timeline {
@@ -58,6 +88,7 @@ struct Timeline {
     pending: Option<Update>,
     restored: Option<Entry>,
     blank_initiator: Option<NavigationInitiator>,
+    refresh_referrer: Option<crate::refresh_referrer::RefreshReferrer>,
 }
 
 impl Timeline {
@@ -66,6 +97,7 @@ impl Timeline {
             length: self.entries.len(),
             index: self.current,
             state: self.entries[self.current].state.clone(),
+            scroll_restoration: self.entries[self.current].scroll_restoration,
         }
     }
 
@@ -90,8 +122,11 @@ impl Timeline {
                         }
                     }
                 }
-                let state = self.entries[self.current].state.clone();
-                self.entries[self.current] = Entry { state, ..entry };
+                let current = &self.entries[self.current];
+                self.entries[self.current] = Entry {
+                    state: current.state.clone(), element_scroll: current.element_scroll.clone(),
+                    scroll_restoration: current.scroll_restoration, ..entry
+                };
             }
         }
     }
@@ -131,7 +166,13 @@ impl Histories {
     ) -> Option<Commit> {
         if let Some(timeline) = self.slots.get_mut(&node) {
             timeline.host = host;
-            let update = timeline.pending.take()?;
+            let update = timeline.pending.take().or_else(|| {
+                // The placeholder of a deferred frame shares its host with
+                // the eventual authored document but is replaced on commit.
+                let current = &timeline.entries[timeline.current];
+                (current.response.initial_blank && !entry.response.initial_blank).then_some(Update::Replace)
+            })?;
+            timeline.refresh_referrer = None;
             timeline.update(entry.clone(), update);
             return matches!(update, Update::Traverse(_)).then(|| Commit {
                 url: entry.url.clone(),
@@ -139,6 +180,7 @@ impl Histories {
                 traversal: true,
                 new_document: true,
                 update_fragment_target: false,
+                restored_regions: None,
             });
         }
         self.slots.insert(node, Timeline {
@@ -148,6 +190,7 @@ impl Histories {
             pending: None,
             restored: None,
             blank_initiator: None,
+            refresh_referrer: None,
         });
         None
     }
@@ -168,6 +211,13 @@ impl Histories {
             timeline.pending = Some(update);
             timeline.restored = restored;
             timeline.blank_initiator = blank_initiator;
+            timeline.refresh_referrer = None;
+        }
+    }
+
+    pub fn set_refresh_referrer(&mut self, node: NodeId, referrer: Option<crate::refresh_referrer::RefreshReferrer>) {
+        if let Some(timeline) = self.slots.get_mut(&node) {
+            timeline.refresh_referrer = referrer;
         }
     }
 
@@ -198,6 +248,8 @@ impl Histories {
             url,
             state: None,
             viewport_offset: None,
+            element_scroll: current.element_scroll.clone(),
+            scroll_restoration: current.scroll_restoration,
         };
         timeline.update(entry, update);
     }
@@ -205,6 +257,22 @@ impl Histories {
     pub fn save_viewport_offset(&mut self, node: NodeId, offset: Option<[f64; 2]>) {
         if let Some(timeline) = self.slots.get_mut(&node) {
             timeline.entries[timeline.current].viewport_offset = offset;
+        }
+    }
+
+    pub fn save_element_scroll(&mut self, node: NodeId, regions: Arc<ScrollRegions>) {
+        if let Some(timeline) = self.slots.get_mut(&node) {
+            timeline.entries[timeline.current].element_scroll = Some(regions);
+        }
+    }
+
+    pub fn entry_at(&self, node: NodeId, index: usize) -> Option<&Entry> {
+        self.slots.get(&node)?.entries.get(index)
+    }
+
+    pub fn update_scroll_restoration(&mut self, node: NodeId, index: usize, mode: HistoryScrollRestoration) {
+        if let Some(entry) = self.slots.get_mut(&node).and_then(|timeline| timeline.entries.get_mut(index)) {
+            entry.scroll_restoration = mode;
         }
     }
 
@@ -229,17 +297,20 @@ impl Histories {
         )
     }
 
-    pub fn edit(&mut self, node: NodeId, edit: HistoryEdit) {
+    pub fn edit(&mut self, node: NodeId, (edit, regions): ScriptEdit) {
         let Some(timeline) = self.slots.get_mut(&node) else {
             return;
         };
         let current = &mut timeline.entries[timeline.current];
         current.viewport_offset = Some(edit.viewport_offset);
+        current.element_scroll = Some(regions.clone());
         let entry = Entry {
             response: current.response.clone(),
             url: edit.url,
             state: Some(edit.state),
             viewport_offset: Some(edit.viewport_offset),
+            element_scroll: Some(regions),
+            scroll_restoration: edit.scroll_restoration.unwrap_or(current.scroll_restoration),
         };
         timeline.update(
             entry,
@@ -260,15 +331,18 @@ impl Histories {
                         length: timeline.current + 2,
                         index: timeline.current + 1,
                         state: None,
+                        scroll_restoration: HistoryScrollRestoration::Auto,
                     },
                     Some(Update::Replace) => HistoryPosition {
                         state: None,
+                        scroll_restoration: HistoryScrollRestoration::Auto,
                         ..timeline.position()
                     },
                     Some(Update::Traverse(index)) => HistoryPosition {
                         index,
                         length: timeline.entries.len(),
                         state: timeline.entries[index].state.clone(),
+                        scroll_restoration: timeline.entries[index].scroll_restoration,
                     },
                     Some(Update::Reload) | None => timeline.position(),
                 };
@@ -279,6 +353,7 @@ impl Histories {
                         restored: timeline.restored.clone(),
                         blank_initiator: timeline.blank_initiator.clone(),
                         position,
+                        refresh_referrer: timeline.refresh_referrer.clone(),
                     },
                 )
             })

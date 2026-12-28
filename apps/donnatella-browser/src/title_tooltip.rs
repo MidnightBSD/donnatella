@@ -109,7 +109,7 @@ fn focused_title(page: &Rc<RefCell<PageState>>) -> Option<(String, [f64; 4])> {
     let title = interactive_title(doc, node)?;
     let bounds = {
         let tree = page_ref.tree.lock().unwrap();
-        crate::focus_rects(&page_ref.forms, doc, tree.as_ref()?).into_iter().next()
+        crate::focus_outlines(&page_ref.forms, doc, tree.as_ref()?).iter().find_map(crate::image_map::FocusOutline::bounds)
     };
     let (x, y, width, height) = bounds.or_else(|| crate::control_rect(page, node))?;
     (width > 0.0 && height > 0.0).then_some((title, [x, y, width, height]))

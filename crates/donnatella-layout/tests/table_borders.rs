@@ -122,6 +122,42 @@ fn collapsed_row_group_beats_column_group_and_hidden_suppresses_a_segment() {
 }
 
 #[test]
+fn legacy_group_rules_follow_row_and_column_groups_and_the_author_cascade() {
+    let html = concat!(
+        "<table rules='GrOuPs'><colgroup span='2'></colgroup><colgroup></colgroup>",
+        "<tbody><tr><td></td><td></td><td></td></tr><tr><td></td><td colspan='2'></td></tr></tbody>",
+        "<tbody><tr><td></td><td></td><td></td></tr></tbody></table>",
+    );
+    let css = concat!(
+        "td { width: 40px; height: 20px; padding: 0 }",
+        "tbody { border-block-start: none; border-block-end: 5px solid blue }",
+    );
+    let xhtml = format!("<html xmlns='http://www.w3.org/1999/xhtml'><body>{html}</body></html>");
+    for doc in [
+        donnatella_html::parse(html),
+        donnatella_html::parse_with_mode(html, donnatella_html::ParserMode::Html4),
+        donnatella_xml::parse(&xhtml).unwrap(),
+    ] {
+        let tree = build_and_layout(&doc, css, 400.0, &MockMetrics);
+        let table = table(&tree.root);
+        let borders = &table.collapsed_borders;
+        let horizontal: Vec<_> = borders.iter().filter(|border| border.horizontal).collect();
+        assert_eq!(horizontal.len(), 1);
+        assert_eq!(horizontal[0].color, Color { r: 0, g: 0, b: 255, a: 1.0 });
+        assert_eq!(horizontal[0].width, 5.0);
+        let vertical: Vec<_> = borders.iter().filter(|border| !border.horizontal).collect();
+        assert_eq!(vertical.len(), 2);
+        assert_eq!(vertical[0].center, vertical[1].center);
+        assert!(vertical[0].end < vertical[1].start);
+        assert!(vertical.iter().all(|border| border.width == 1.0));
+    }
+    let separate = layout(html, "table { border-collapse: separate }");
+    let table = table(&separate.root);
+    assert!(!table.props.border_collapse);
+    assert!(table.collapsed_borders.is_empty());
+}
+
+#[test]
 fn collapsed_table_side_shorthand_overrides_only_its_html_frame_edge() {
     let tree = layout(
         "<table border=6><tr><td></td></tr></table>",
@@ -133,7 +169,7 @@ fn collapsed_table_side_shorthand_overrides_only_its_html_frame_edge() {
     use donnatella_css::Length::Px;
     assert_eq!(
         [top, right, bottom, left],
-        [Px(4.0), Px(0.0), Px(6.0), Px(6.0)]
+        [Px(2.0), Px(0.0), Px(3.0), Px(3.0)]
     );
     assert_eq!(
         table.props.border_color[0],

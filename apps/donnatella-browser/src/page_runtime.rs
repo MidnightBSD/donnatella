@@ -8,10 +8,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use donnatella_dom::{Document, NodeId};
-use donnatella_js::{JsEngine, UiEvent};
+use donnatella_js::{JsEngine, PointerClick, UiEvent};
 
 use crate::form_state::{
-    disclosure_visible, hit_control, initial_value as value_of, input_type, keeps_live_value,
+    disclosure_visible, hit_control, initial_value as value_of, input_type, keeps_live_value, labelable,
     node_path, path_to_node, FormState, NodePath,
 };
 use crate::forms::{form_owner, is_disabled, is_submit_button};
@@ -32,6 +32,24 @@ impl LinkPolicy {
             top_with_activation: allows("allow-top-navigation-by-user-activation"),
             escaping_popups: allows("allow-popups") && allows("allow-popups-to-escape-sandbox"),
             downloads: allows("allow-downloads"),
+        }
+    }
+
+    pub(crate) fn intersect(self, child: Self) -> Self {
+        match (self, child) {
+            (Self::Unrestricted, policy) | (policy, Self::Unrestricted) => policy,
+            (
+                Self::Sandboxed { top, top_with_activation, escaping_popups, downloads },
+                Self::Sandboxed {
+                    top: child_top, top_with_activation: child_activation,
+                    escaping_popups: child_popups, downloads: child_downloads,
+                },
+            ) => Self::Sandboxed {
+                top: top && child_top,
+                top_with_activation: (top || top_with_activation) && (child_top || child_activation),
+                escaping_popups: escaping_popups && child_popups,
+                downloads: downloads && child_downloads,
+            },
         }
     }
 
@@ -132,7 +150,7 @@ impl MapClick {
 /// What the user did, so the default action can follow the page's handlers.
 #[derive(Debug, Clone)]
 pub(crate) enum Activation {
-    Click { hit: NodeId, x: f64, y: f64, pointer: u64 },
+    Click { hit: NodeId, x: f64, y: f64, pointer: u64, input: PointerClick },
     MapClick(MapClick),
     Keyboard { path: NodePath },
     ImplicitSubmit { path: NodePath },
@@ -144,82 +162,111 @@ pub(crate) enum Activation {
 
 /// Report an activation to the page. Returns whether its default was canceled.
 pub(crate) fn activate_at(engine: &mut JsEngine, activation: &Activation, input_time: Instant) -> bool {
+    activate_at_with_outcome(engine, activation, input_time).canceled
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ActivationOutcome {
+    pub(crate) canceled: bool,
+    pub(crate) label_control: Option<NodeId>,
+    /// A checkbox/radio activation was already committed by the JS
+    /// click algorithm; the UI default must only focus/sync this control.
+    pub(crate) checkable_default: Option<NodeId>,
+}
+
+fn outcome(canceled: bool) -> ActivationOutcome {
+    ActivationOutcome { canceled, ..ActivationOutcome::default() }
+}
+
+pub(crate) fn activate_at_with_outcome(
+    engine: &mut JsEngine,
+    activation: &Activation,
+    input_time: Instant,
+) -> ActivationOutcome {
     if let Activation::KeyDown { path, key, shift, control } | Activation::KeyUp { path, key, shift, control } = activation {
         let node = path_to_node(&engine.host.doc.borrow(), path);
         let Some(node) = node.filter(|&node| {
             let doc = engine.host.doc.borrow();
             visible_target(&doc, node) && !is_disabled(&doc, node)
         }) else {
-            return false;
+            return outcome(false);
         };
         let name = crate::child_events::key_value(*key);
         if matches!(activation, Activation::KeyUp { .. }) {
             let _ = engine.dispatch_modified_keyboard_event(node, UiEvent::cancelable("keyup"), &name, *shift, *control);
-            return true;
+            return outcome(true);
         }
         if *key != gtk4::gdk::Key::Escape {
             engine.notify_user_activation(input_time);
         }
-        let canceled = engine
+        return outcome(engine
             .dispatch_modified_keyboard_event(node, UiEvent::cancelable("keydown"), &name, *shift, *control)
-            .unwrap_or(false);
-        return canceled
-            || (*key == gtk4::gdk::Key::Escape && engine.close_top_popover().unwrap_or(false));
+            .unwrap_or(false));
     }
     if let Activation::MapClick(click) = activation {
         if !click.is_current(&engine.host.doc.borrow()) {
-            return true;
+            return outcome(true);
         }
         engine.notify_user_activation(input_time);
-        return engine.dispatch_ui_event(click.area, UiEvent::cancelable("click")).unwrap_or(false)
-            || !click.is_current(&engine.host.doc.borrow());
+        return outcome(engine.dispatch_ui_event(click.area, UiEvent::cancelable("click")).unwrap_or(false)
+            || !click.is_current(&engine.host.doc.borrow()));
     }
     let (target, implicit) = {
         let doc = engine.host.doc.borrow();
         match activation {
             Activation::Click { hit, .. } => {
                 if !visible_target(&doc, *hit)
-                    || hit_control(&doc, *hit).is_some_and(|node| is_disabled(&doc, node))
+                    || (doc.label_click_target(*hit).is_none()
+                        && hit_control(&doc, *hit).is_some_and(|node| is_disabled(&doc, node)))
                 {
-                    return true;
+                    return outcome(true);
                 }
                 (Some(*hit), None)
             }
             Activation::Keyboard { path } => {
                 let node = path_to_node(&doc, path)
                     .filter(|&node| visible_target(&doc, node) && !is_disabled(&doc, node));
-                let Some(node) = node else { return true };
+                let Some(node) = node else { return outcome(true) };
                 (Some(node), None)
             }
-            Activation::MapClick(_) | Activation::KeyDown { .. } | Activation::KeyUp { .. } => return false,
+            Activation::MapClick(_) | Activation::KeyDown { .. } | Activation::KeyUp { .. } => return outcome(false),
             Activation::ImplicitSubmit { path } => {
                 let Some(field) = path_to_node(&doc, path).filter(|&node| visible_target(&doc, node)) else {
-                    return true;
+                    return outcome(true);
                 };
-                let Some((form, button)) = implicit_submission(&doc, field) else { return true };
+                let Some((form, button)) = implicit_submission(&doc, field) else { return outcome(true) };
                 (button, Some((field, (form, button))))
             }
         }
     };
     engine.notify_user_activation(input_time);
-    if target.is_some_and(|node| engine.dispatch_ui_event(node, UiEvent::cancelable("click")).unwrap_or(false)) {
-        return true;
-    }
-    if let Activation::Click { hit, .. } = activation {
-        let _ = engine.dismiss_popovers(*hit);
-    }
+    let click = if let Some(node) = target {
+        let input = match activation {
+            Activation::Click { input, .. } => *input,
+            _ => PointerClick::default(),
+        };
+        let Ok(click) = engine.dispatch_native_click(node, input) else { return outcome(true) };
+        if !click.allowed { return outcome(true); }
+        click
+    } else {
+        donnatella_js::NativeClick::default()
+    };
+    let default_control = |doc: &Document| {
+        target.and_then(|node| click_control(doc, node, click.label_control))
+            .filter(|&node| visible_target(doc, node))
+    };
     let submission = |doc: &Document| {
         if let Some((field, _)) = implicit {
             return implicit_submission(doc, field);
         }
-        let node = target.filter(|&node| visible_target(doc, node)).and_then(|node| hit_control(doc, node))?;
+        let node = default_control(doc)?;
         if is_disabled(doc, node) || !is_submit_button(doc, node) {
             return None;
         }
         form_owner(doc, node).map(|form| (form, Some(node)))
     };
     let reset_form = |doc: &Document| {
-        let node = target.filter(|&node| visible_target(doc, node)).and_then(|node| hit_control(doc, node))?;
+        let node = default_control(doc)?;
         if !matches!(doc.element_name(node), Some("input" | "button"))
             || is_disabled(doc, node) || input_type(doc, node) != "reset"
         {
@@ -229,31 +276,44 @@ pub(crate) fn activate_at(engine: &mut JsEngine, activation: &Activation, input_
     };
     let reset = reset_form(&engine.host.doc.borrow());
     if let Some(form) = reset {
-        return engine.dispatch_ui_event(form, UiEvent::cancelable("reset")).unwrap_or(true)
+        let canceled = engine.dispatch_ui_event(form, UiEvent::cancelable("reset")).unwrap_or(true)
             || reset_form(&engine.host.doc.borrow()) != reset;
+        return ActivationOutcome { canceled, label_control: click.label_control, checkable_default: None };
     }
     let before = submission(&engine.host.doc.borrow());
     if implicit.is_none() && before.is_none() {
         let control = {
             let doc = engine.host.doc.borrow();
-            target.filter(|&node| visible_target(&doc, node)).and_then(|node| hit_control(&doc, node))
+            default_control(&doc)
         };
         if let Some(control) = control {
             let _ = engine.activate_button_command(control);
         }
     }
     if implicit.is_some_and(|(_, expected)| before != Some(expected)) {
-        return true;
+        return outcome(true);
     }
-    before.is_some_and(|(form, button)| {
+    let canceled = before.is_some_and(|(form, button)| {
         engine.dispatch_submit_event(form, button).unwrap_or(true)
             || submission(&engine.host.doc.borrow()) != before
-    })
+    });
+    ActivationOutcome {
+        canceled,
+        label_control: click.label_control,
+        checkable_default: click.checkable_default,
+    }
 }
 
-pub(crate) fn picker_is_default_target(doc: &Document, activation: &Activation, node: NodeId) -> bool {
+pub(crate) fn click_control(doc: &Document, hit: NodeId, label_control: Option<NodeId>) -> Option<NodeId> {
+    match label_control {
+        Some(node) => (visible_target(doc, node) && labelable(doc, node)).then_some(node),
+        None => visible_target(doc, hit).then(|| hit_control(doc, hit)).flatten(),
+    }
+}
+
+pub(crate) fn picker_is_default_target(doc: &Document, activation: &Activation, label_control: Option<NodeId>, node: NodeId) -> bool {
     let target = match activation {
-        Activation::Click { hit, .. } => hit_control(doc, *hit),
+        Activation::Click { hit, .. } => click_control(doc, *hit, label_control),
         Activation::Keyboard { path } => path_to_node(doc, path),
         Activation::MapClick(_) | Activation::ImplicitSubmit { .. } | Activation::KeyDown { .. } | Activation::KeyUp { .. } => None,
     };
@@ -261,13 +321,13 @@ pub(crate) fn picker_is_default_target(doc: &Document, activation: &Activation, 
 }
 
 /// Resolve an accepted native activation against the live document.
-pub(crate) fn native_submission(doc: &Document, activation: &Activation) -> Option<(NodeId, Option<NodeId>)> {
+pub(crate) fn native_submission(doc: &Document, activation: &Activation, label_control: Option<NodeId>) -> Option<(NodeId, Option<NodeId>)> {
     match activation {
         // Key events submit nothing themselves; their default action does.
         Activation::MapClick(_) | Activation::KeyDown { .. } | Activation::KeyUp { .. } => None,
         Activation::ImplicitSubmit { path } => implicit_submission(doc, path_to_node(doc, path)?),
         Activation::Click { hit, .. } => {
-            let node = hit_control(doc, *hit)?;
+            let node = click_control(doc, *hit, label_control)?;
             (visible_target(doc, node) && !is_disabled(doc, node) && is_submit_button(doc, node))
                 .then(|| form_owner(doc, node).map(|form| (form, Some(node))))
                 .flatten()
@@ -322,7 +382,6 @@ fn implicit_submission(doc: &Document, field: NodeId) -> Option<(NodeId, Option<
 pub(crate) struct LiveForms {
     applied: FormState,
     values: HashMap<NodePath, String>,
-    checked: HashMap<NodePath, bool>,
     toggles: HashSet<u64>,
 }
 
@@ -413,11 +472,6 @@ impl LiveForms {
                     }
                 }
             }
-            for path in self.applied.checked.keys().filter(|path| !forms.checked.contains_key(*path)) {
-                if let (Some(node), Some(checked)) = (path_to_node(&doc, path), self.checked.remove(path)) {
-                    set_flag(&mut doc, node, "checked", checked);
-                }
-            }
             for &node in self.applied.files.keys().filter(|node| !forms.files.contains_key(*node)) {
                 doc.clear_selected_files(node);
             }
@@ -434,7 +488,10 @@ impl LiveForms {
                     self.applied.values.get(path) != Some(value)
                 }
             });
-            delta.checked.retain(|path, checked| self.applied.checked.get(path) != Some(checked));
+            delta.checked.retain(|path, checked| {
+                self.applied.checked.get(path) != Some(checked)
+                    || self.applied.live_value_edits.get(path) != delta.live_value_edits.get(path)
+            });
             delta.selections.retain(|path, chosen| self.applied.selections.get(path) != Some(chosen));
             delta.files.retain(|node, files| !self.applied.files.get(node).is_some_and(|old| Arc::ptr_eq(old, files)));
             delta.closed_dialogs.clear();
@@ -466,12 +523,17 @@ impl LiveForms {
                     }
                 }
             }
-            for (path, _) in &delta.checked {
+            for (path, &checked) in &delta.checked {
                 if let Some(node) = path_to_node(&doc, path) {
-                    let before = doc.has_attribute(node, "checked");
-                    self.checked.entry(path.clone()).or_insert(before);
-                    events.push((node, UiEvent::notification("input")));
-                    events.push((node, UiEvent::notification("change")));
+                    let notify = if doc.is_input_type(node, "checkbox") {
+                        checked != doc.input_checked(node) || doc.input_indeterminate(node)
+                    } else {
+                        checked && doc.is_input_type(node, "radio") && !doc.input_checked(node)
+                    };
+                    if notify {
+                        events.push((node, UiEvent::notification("input")));
+                        events.push((node, UiEvent::notification("change")));
+                    }
                 }
             }
             for path in delta.selections.keys() {
@@ -540,14 +602,6 @@ impl LiveForms {
     }
 }
 
-fn set_flag(doc: &mut Document, node: NodeId, name: &str, on: bool) {
-    if on {
-        doc.set_attribute(node, name, "");
-    } else {
-        doc.remove_attribute(node, name);
-    }
-}
-
 fn committed_input_type(doc: &Document, node: NodeId) -> bool {
     doc.is_input_type(node, "color") || doc.is_input_type(node, "range") || doc.temporal_input_kind(node).is_some()
 }
@@ -573,7 +627,7 @@ mod tests {
     }
 
     fn click(engine: &JsEngine, id: &str) -> Activation {
-        Activation::Click { hit: engine.host.doc.borrow().get_element_by_id(id).unwrap(), x: 0.0, y: 0.0, pointer: 0 }
+        Activation::Click { hit: engine.host.doc.borrow().get_element_by_id(id).unwrap(), x: 0.0, y: 0.0, pointer: 0, input: PointerClick::default() }
     }
 
     const FORM: &str = "<form id=f><input id=u name=u><input id=p type=password name=p>
@@ -622,6 +676,153 @@ mod tests {
         assert!(actions.has_navigation());
         assert!(matches!(actions.take(), Some(ControlAction::Navigate { request: crate::forms::Submission::Post { .. }, .. })));
         assert!(!actions.has_navigation());
+    }
+
+    #[test]
+    fn native_label_click_uses_the_control_that_received_the_trusted_click() {
+        let mut engine = engine(
+            "<label id=l for=a><span id=hit>Toggle</span></label>
+             <input id=a type=checkbox><input id=b type=checkbox>",
+            "var log = [], l = document.getElementById('l'), b = document.getElementById('b');
+             l.onclick = e => { log.push(e.target.id, b.checked); l.htmlFor = 'b'; };
+             b.onclick = e => { log.push(e.target.id, e.isTrusted, b.checked); l.htmlFor = 'a'; };
+             b.oninput = e => log.push(e.type);
+             b.onchange = e => log.push(e.type);",
+        );
+        let activation = click(&engine, "hit");
+        let forwarded = engine.host.doc.borrow().get_element_by_id("b");
+        let outcome = activate_at_with_outcome(&mut engine, &activation, Instant::now());
+        assert!(!outcome.canceled);
+        assert_eq!(outcome.label_control, forwarded);
+        assert_eq!(outcome.checkable_default, forwarded);
+        assert_eq!(text(&mut engine, "log.join(',')"), "hit,false,b,true,true,input,change");
+    }
+
+    #[test]
+    fn native_label_forwards_branded_pointer_input_and_modifiers() {
+        let mut engine = engine(
+            "<label id=l for=c>Toggle</label><input id=c type=checkbox>",
+            "var seen = [], l = document.getElementById('l'), c = document.getElementById('c');
+             for (const target of [l, c]) target.onclick = e => {
+               seen.push([e.target.id, e instanceof PointerEvent, e instanceof MouseEvent,
+                   e.isTrusted, e.pointerType, e.pointerId, e.isPrimary, e.detail,
+                   e.clientX, e.clientY, e.shiftKey, e.getModifierState('Alt')].join(':'));
+             };",
+        );
+        let hit = {
+            let doc = engine.host.doc.borrow();
+            let label = doc.get_element_by_id("l").unwrap();
+            doc.first_child(label).unwrap()
+        };
+        let input = PointerClick {
+            pointer_type: "mouse", pointer_id: 1, detail: 2, client: [21, 33],
+            shift: true, alt: true, ..PointerClick::default()
+        };
+        let activation = Activation::Click { hit, x: 21.0, y: 33.0, pointer: 0, input };
+        assert!(!activate(&mut engine, &activation));
+        assert_eq!(text(&mut engine, "seen.join('|')"),
+            "l:true:true:true:mouse:1:true:2:21:33:true:true|c:true:true:true:mouse:1:true:2:21:33:true:true");
+
+        engine.eval("seen = []; l.click()").unwrap();
+        assert_eq!(text(&mut engine, "seen.join('|')"),
+            "l:true:true:false::-1:false:0:0:0:false:false|c:true:true:false::-1:false:0:0:0:false:false");
+    }
+
+    #[test]
+    fn native_label_click_cancellation_and_interactive_descendants() {
+        let mut engine = engine(
+            "<label id=l for=c><span id=hit>Toggle</span><a id=link href=/link>Link</a></label>
+             <input id=c type=checkbox disabled>",
+            "var log = [], l = document.getElementById('l'), c = document.getElementById('c');
+             l.onclick = e => log.push(e.target.id);
+             c.onclick = e => { log.push(e.target.id, c.checked); e.preventDefault(); };",
+        );
+        let activation = click(&engine, "hit");
+        assert!(activate(&mut engine, &activation));
+        assert_eq!(text(&mut engine, "log.join(',')"), "hit");
+        engine.eval("log = []; c.disabled = false;").unwrap();
+        assert!(activate(&mut engine, &activation));
+        assert_eq!(text(&mut engine, "[...log, c.checked].join(',')"), "hit,c,true,false");
+
+        engine.eval("log = []; l.onclick = e => { log.push(e.target.id); e.preventDefault(); };").unwrap();
+        assert!(activate(&mut engine, &activation));
+        assert_eq!(text(&mut engine, "log.join(',')"), "hit");
+
+        engine.eval("log = []; l.onclick = e => log.push(e.target.id);").unwrap();
+        let link = click(&engine, "link");
+        assert!(!activate(&mut engine, &link));
+        assert_eq!(text(&mut engine, "[...log, c.checked].join(',')"), "link,false");
+    }
+
+    #[test]
+    fn native_label_inside_modal_does_not_forward_to_inert_control() {
+        let mut engine = engine(
+            "<dialog id=d><label id=l for=c>Toggle</label></dialog><input id=c type=checkbox>",
+            "var seen = [], c = document.getElementById('c');
+             c.onclick = () => seen.push('control');
+             document.getElementById('l').onclick = () => seen.push('label');
+             document.getElementById('d').showModal();",
+        );
+        let activation = click(&engine, "l");
+        assert!(activate(&mut engine, &activation));
+        assert_eq!(text(&mut engine, "[...seen, c.checked].join(',')"), "label,false");
+    }
+
+    #[test]
+    fn native_checkable_click_pre_activates_and_rolls_back_when_canceled() {
+        let mut page = engine(
+            "<input id=c type=checkbox>",
+            "var c = document.getElementById('c'), seen = []; c.indeterminate = true;\
+             c.addEventListener('click', e => seen.push('click:' + c.checked + ':' + c.indeterminate + ':' + e.isTrusted));\
+             for (const type of ['input', 'change']) c.addEventListener(type, e => seen.push(type + ':' + c.checked + ':' + e.isTrusted));",
+        );
+        let node = page.host.doc.borrow().get_element_by_id("c").unwrap();
+        let stale_document = page.host.doc.borrow().clone();
+        let activation = click(&page, "c");
+        let accepted = activate_at_with_outcome(&mut page, &activation, Instant::now());
+        assert!(!accepted.canceled);
+        assert_eq!(accepted.checkable_default, Some(node));
+        assert!(page.host.doc.borrow().input_checked(node));
+        assert_eq!(text(&mut page, "seen.join('|')"),
+            "click:true:false:true|input:true:true|change:true:true");
+        let mut stale_forms = FormState::default();
+        stale_forms.checked.insert(node_path(&stale_document, node), false);
+        stale_forms.accept_native_checkable(&stale_document, node);
+        let mut transferred = page.host.doc.borrow().clone();
+        stale_forms.apply_to_snapshot(&mut transferred, false);
+        assert!(transferred.input_checked(node), "UI transfer must preserve the worker's committed value");
+
+        page.eval("seen = []; c.checked = false; c.indeterminate = true; c.onclick = e => { seen.push('click:' + c.checked); e.preventDefault(); }").unwrap();
+        let canceled = activate_at_with_outcome(&mut page, &activation, Instant::now());
+        assert!(canceled.canceled);
+        assert_eq!(canceled.checkable_default, None);
+        assert!(!page.host.doc.borrow().input_checked(node));
+        assert!(page.host.doc.borrow().input_indeterminate(node));
+        assert_eq!(text(&mut page, "seen.join('|')"), "click:true:false:true|click:true");
+    }
+
+    #[test]
+    fn native_keyboard_radio_click_commits_the_shared_group_once() {
+        let mut page = engine(
+            "<input id=a type=radio name=g checked><input id=b type=radio name=g>",
+            "var a = document.getElementById('a'), b = document.getElementById('b'), seen = [];\
+             b.addEventListener('click', e => seen.push('click:' + b.checked + ':' + e.isTrusted));\
+             b.addEventListener('input', () => seen.push('input')); b.addEventListener('change', () => seen.push('change'));",
+        );
+        let node = page.host.doc.borrow().get_element_by_id("b").unwrap();
+        let path = node_path(&page.host.doc.borrow(), node);
+        let result = activate_at_with_outcome(
+            &mut page,
+            &Activation::Keyboard { path },
+            Instant::now(),
+        );
+        assert!(!result.canceled);
+        assert_eq!(result.checkable_default, Some(node));
+        let doc = page.host.doc.borrow();
+        assert!(!doc.input_checked(doc.get_element_by_id("a").unwrap()));
+        assert!(doc.input_checked(node));
+        drop(doc);
+        assert_eq!(text(&mut page, "seen.join('|')"), "click:true:true|input|change");
     }
 
     #[test]
@@ -899,6 +1100,57 @@ mod tests {
         forms.reset(&page.host.doc.borrow(), form);
         live.apply(&mut page, &forms);
         assert_eq!(text(&mut page, "input.value"), "latest");
+    }
+
+    #[test]
+    fn native_checkbox_edits_preserve_scripted_state_and_reset_to_the_default() {
+        let mut page = engine(
+            "<form id=f><input type=checkbox id=c></form>",
+            "var c = document.getElementById('c'), seen = [];
+             c.onchange = () => seen.push(c.checked);",
+        );
+        let (form, checkbox) = {
+            let doc = page.host.doc.borrow();
+            (doc.get_element_by_id("f").unwrap(), doc.get_element_by_id("c").unwrap())
+        };
+        let mut forms = FormState::default();
+        let mut live = LiveForms::default();
+
+        forms.toggle(&mut page.host.doc.borrow().clone(), checkbox);
+        live.apply(&mut page, &forms);
+        assert_eq!(text(&mut page, "seen.join()"), "true");
+        page.eval("c.checked = false;").unwrap();
+        live.apply(&mut page, &forms);
+        let mut snapshot = page.host.doc.borrow().clone();
+        forms.apply_to_snapshot(&mut snapshot, true);
+        assert!(!snapshot.input_checked(checkbox));
+
+        forms.toggle(&mut snapshot, checkbox);
+        assert!(snapshot.input_checked(checkbox));
+        live.apply(&mut page, &forms);
+        assert_eq!(text(&mut page, "seen.join()"), "true,true");
+        assert_eq!(text(&mut page, "c.defaultChecked"), "false");
+
+        forms.reset(&page.host.doc.borrow(), form);
+        live.apply(&mut page, &forms);
+        assert_eq!(text(&mut page, "c.checked"), "false");
+    }
+
+    #[test]
+    fn native_textarea_input_exposes_length_validity_and_script_value_clears_it() {
+        let mut page = engine(
+            "<textarea id=t minlength=4></textarea>",
+            "var t = document.getElementById('t'), seen = []; \
+             t.addEventListener('input', () => { t.defaultValue = t.value; \
+               seen.push(t.validity.tooShort && !t.checkValidity()); });",
+        );
+        let node = page.host.doc.borrow().get_element_by_id("t").unwrap();
+        let mut forms = LiveForms::default();
+        assert_eq!(forms.edit_text(&mut page, node, crate::text_edit::Action::Insert("x".into())), Some(true));
+        assert_eq!(text(&mut page, "seen.join()"), "true");
+        assert_eq!(text(&mut page, "t.validity.tooShort"), "true");
+        page.eval("t.value = 'a'").unwrap();
+        assert_eq!(text(&mut page, "t.validity.tooShort"), "false");
     }
 
     #[test]

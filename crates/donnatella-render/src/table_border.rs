@@ -205,7 +205,8 @@ mod tests {
     #[test]
     fn intersecting_cell_edges_can_form_an_internal_miter() {
         let pixels = sample_pixels(
-            "<table><tr><td class=corner></td><td></td></tr>
+            "<table><colgroup><col span=2 style='width:36px'></colgroup>
+             <tr><td class=corner></td><td></td></tr>
              <tr><td></td><td></td></tr></table>",
             "table {table-layout:fixed; width:72px}
              .corner {border-bottom:10px solid blue; border-right:10px solid red}",

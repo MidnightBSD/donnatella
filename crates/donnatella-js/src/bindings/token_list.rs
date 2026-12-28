@@ -36,7 +36,7 @@ pub(super) const MEDIA_CONTROLS: Metadata = Metadata {
 
 pub(super) const LINK_REL: Metadata = Metadata {
     name: "rel",
-    supported: Some(&["alternate", "icon", "stylesheet"]),
+    supported: Some(&["alternate", "icon", "preload", "stylesheet"]),
 };
 
 pub(super) const HYPERLINK_REL: Metadata = Metadata {

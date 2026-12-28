@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 
-pub use donnatella_css::ImageViewport;
-use donnatella_css::{allows_auto_sizes, select_image_candidate_with_width};
+pub use donnatella_css::{ImageSourceSize, ImageViewport};
+use donnatella_css::{allows_auto_sizes, select_image_candidate_with_size, select_image_preload_candidate};
 use donnatella_dom::{Document, Namespace, NodeId};
 use donnatella_layout::{BoxKind, BoxNode, FontMetrics, Layout};
 use donnatella_net::Url;
@@ -48,6 +48,31 @@ pub fn select_image_sources(
     select_image_requests(doc, viewport, &[])
 }
 
+/// Select the URL of a connected image preload that can use the regular image loader.
+pub fn image_preload_url(doc: &Document, node: NodeId, viewport: ImageViewport) -> Option<String> {
+    if !doc.is_connected(node) || doc.in_dormant_object_declaration(node)
+        || doc.has_attribute(node, "crossorigin")
+        || ["integrity", "referrerpolicy"].into_iter().any(|name| {
+            doc.get_attribute(node, name).is_some_and(|value| !value.trim().is_empty())
+        })
+    {
+        return None;
+    }
+    let url = select_image_preload_candidate(doc, node, viewport)?;
+    let document_url = doc.url.as_deref().and_then(|url| Url::parse(url).ok());
+    let base = resolve_document_base(doc, document_url.as_ref());
+    let url = Url::parse_with_base(url, base.as_ref()).ok()?;
+    matches!(url.scheme(), "http" | "https" | "file" | "data").then(|| url.to_string())
+}
+
+/// Image preload links in document order, including links in a connected shadow tree.
+pub fn image_preloads(doc: &Document, viewport: ImageViewport) -> Vec<(NodeId, String)> {
+    doc.shadow_including_elements().into_iter()
+        .filter(|&node| doc.is_html_element(node, "link"))
+        .filter_map(|node| Some((node, image_preload_url(doc, node, viewport)?)))
+        .collect()
+}
+
 /// Select both document images and detached elements tracked by the script engine.
 pub fn select_image_requests(
     doc: &Document,
@@ -57,12 +82,12 @@ pub fn select_image_requests(
     select_sized_image_requests(doc, viewport, script_images, &HashMap::new())
 }
 
-/// Resolve the source list with content widths measured by layout.
+/// Resolve the source list with content sizes measured by layout.
 pub fn select_sized_image_requests(
     doc: &Document,
     viewport: ImageViewport,
     script_images: &[NodeId],
-    auto_widths: &HashMap<NodeId, f64>,
+    auto_sizes: &HashMap<NodeId, ImageSourceSize>,
 ) -> HashMap<NodeId, SelectedImage> {
     let document_url = doc.url.as_deref().and_then(|url| Url::parse(url).ok());
     let base = resolve_document_base(doc, document_url.as_ref());
@@ -75,7 +100,7 @@ pub fn select_sized_image_requests(
         .chain(script_images.iter().copied().filter(|&node| !doc.in_dormant_object_declaration(node)))
     {
         let candidate = if is_html(doc, node, "img") {
-            select_image_candidate_with_width(doc, node, viewport, auto_widths.get(&node).copied())
+            select_image_candidate_with_size(doc, node, viewport, auto_sizes.get(&node).copied())
         } else if doc.is_input_type(node, "image") {
             doc.get_attribute(node, "src").map(str::trim).filter(|src| !src.is_empty())
                 .map(|src| (src, 1.0))
@@ -110,24 +135,32 @@ pub fn select_sized_image_requests(
 
 /// Measure auto-sized images without fetching their candidates. Size
 /// containment keeps the measurement independent of the chosen bitmap.
-pub fn auto_image_widths(
+pub fn auto_image_sizes(
     doc: &Document,
     css: &str,
     viewport: ImageViewport,
     metrics: &dyn FontMetrics,
     natural_sizes: &HashMap<NodeId, (u32, u32)>,
-) -> HashMap<NodeId, f64> {
-    fn collect(doc: &Document, node: &BoxNode, widths: &mut HashMap<NodeId, f64>) {
+) -> HashMap<NodeId, ImageSourceSize> {
+    fn collect(
+        doc: &Document,
+        page: &donnatella_layout::PageStyles,
+        node: &BoxNode,
+        sizes: &mut HashMap<NodeId, ImageSourceSize>,
+    ) {
         if node.kind == BoxKind::Replaced {
             if let Some(id) = node.element.filter(|&id| allows_auto_sizes(doc, id)) {
-                widths.insert(id, node.width);
+                let [_, _, width, height] = node.image_content_rect()
+                    .unwrap_or([node.x, node.y, node.width, node.height]);
+                let object_fit = page.elements.get(&id).and_then(|style| style.get("object-fit"));
+                sizes.insert(id, ImageSourceSize::from_content_box(width, height, object_fit));
             }
         }
         for child in &node.children {
-            collect(doc, child, widths);
+            collect(doc, page, child, sizes);
         }
     }
-    let page = donnatella_layout::style_page(doc, css, Some(viewport.width), viewport.height);
+    let page = donnatella_layout::style_page_for_layout(doc, css, viewport.width, viewport.height, metrics);
     let sizes = donnatella_layout::box_tree::ImageSizes {
         replaced: natural_sizes,
         unavailable: &Default::default(),
@@ -137,9 +170,9 @@ pub fn auto_image_widths(
     };
     let mut tree = page.build_box_tree(doc, sizes);
     Layout::new(metrics).run_with_viewport(&mut tree, viewport.width, viewport.height);
-    let mut widths = HashMap::new();
-    collect(doc, &tree.root, &mut widths);
-    widths
+    let mut auto_sizes = HashMap::new();
+    collect(doc, &page, &tree.root, &mut auto_sizes);
+    auto_sizes
 }
 
 pub fn has_auto_sized_images(doc: &Document) -> bool {
@@ -157,8 +190,31 @@ pub fn select_images_for_layout(
     if !has_auto_sized_images(doc) {
         return select_image_sources(doc, viewport);
     }
-    let widths = auto_image_widths(doc, css, viewport, metrics, &HashMap::new());
-    select_sized_image_requests(doc, viewport, &[], &widths)
+    let sizes = auto_image_sizes(doc, css, viewport, metrics, &HashMap::new());
+    select_sized_image_requests(doc, viewport, &[], &sizes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_sizes_uses_unrounded_content_edges_and_cascaded_fit() {
+        let doc = donnatella_html::parse(
+            "<img id=target loading=lazy sizes='auto, 1px'
+                  srcset='small.png 100w 1h, large.png 1000w 10h'>",
+        );
+        let node = doc.get_element_by_id("target").unwrap();
+        let viewport = ImageViewport { width: 800.0, height: Some(600.0), device_pixel_ratio: 1.0 };
+        // The 9px border box leaves a 1px content width and a 1.25px height.
+        let css = "img { box-sizing: border-box; width: 9px; height: 9.25px; padding: 2px; border: 2px solid; }";
+        let cases = [("contain", "small.png", 100.0), ("cover", "large.png", 8.0)];
+        for (fit, url, density) in cases {
+            let css = format!("{css} #target {{ object-fit: {fit} }}");
+            let selected = select_images_for_layout(&doc, &css, viewport, &donnatella_layout::MockMetrics);
+            assert_eq!(selected[&node], SelectedImage { url: url.to_owned(), density });
+        }
+    }
 }
 
 /// Resolve the first HTML base href, or keep the caller's fallback URL.
