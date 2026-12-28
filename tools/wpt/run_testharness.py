@@ -35,7 +35,7 @@ add_completion_callback(function (tests, status) {
 
 WRAPPED = (".any.js", ".window.js")
 TIMEOUT = 8
-LONG_TIMEOUT = 90  # tests that declare <meta name=timeout content=long>
+LONG_TIMEOUT = 30  # tests that declare <meta name=timeout content=long>
 
 
 def wrapper(script):
