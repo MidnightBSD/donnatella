@@ -565,12 +565,13 @@ Most recent recorded score per directory. Rows were measured at different times 
 | `css/css-position` | 35/167 |
 | `css/css-ruby` | 53/141 |
 | `css/css-shadow` (scripts on) | 22/69 |
-| `css/css-tables` | 84/188 |
+| `css/css-tables` | 85/188 |
 | `css/css-text` | 382/1292 |
 | `css/css-ui` | 867/908 |
 | `css/css-values` | 35/106 |
 | `css/css-variables` | 125/179 |
 | `css/css-writing-modes` | 71/214 |
+| `html/rendering/non-replaced-elements/tables` | 31/37 |
 | `shadow-dom` (scripts on) | 7/23 |
 
 The fixed-viewport static runner (800×600, per-test fuzz tolerances, includes mismatch references) is not comparable with the table above: `css/css-lists` 125/160, `css/css-tables` 62/155, CSS2 tables 43/250.
