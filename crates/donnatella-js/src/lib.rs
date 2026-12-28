@@ -966,7 +966,21 @@ impl JsEngine {
     /// Run a button's command behavior after a native click is accepted.
     pub fn activate_button_command(&mut self, node: NodeId) -> JsResult<()> {
         let cap = bindings::ElCap::new(self.host.clone(), node);
+        if bindings::popover::activate(&cap, &mut self.ctx)? {
+            return Ok(());
+        }
         bindings::command::activate(&cap, &mut self.ctx)
+    }
+
+    /// Close the automatic popovers a native click on `node` landed outside.
+    pub fn dismiss_popovers(&mut self, node: NodeId) -> JsResult<()> {
+        let cap = bindings::ElCap::new(self.host.clone(), node);
+        bindings::popover::light_dismiss(&cap, &mut self.ctx)
+    }
+
+    /// Close the latest automatic popover, as Escape does; false if none is open.
+    pub fn close_top_popover(&mut self) -> JsResult<bool> {
+        bindings::popover::close_top(&self.host, &mut self.ctx)
     }
 
     /// Record activation from a native input event.

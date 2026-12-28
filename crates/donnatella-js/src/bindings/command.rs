@@ -191,7 +191,7 @@ pub(crate) fn activate(cap: &ElCap, ctx: &mut Context) -> JsResult<()> {
             if cap.host.doc.borrow().element_namespace(target)
                 == Some(&donnatella_dom::Namespace::Html) =>
         {
-            false
+            true
         }
         custom if custom.starts_with("--") => false,
         _ => return Ok(()),
@@ -218,6 +218,9 @@ pub(crate) fn activate(cap: &ElCap, ctx: &mut Context) -> JsResult<()> {
         "close" => {
             super::close_dialog_from(&target, result, Some(&source), ctx)?;
         }
+        "show-popover" => super::popover::change(&target, Some(true), Some(&source), false, ctx)?,
+        "hide-popover" => super::popover::change(&target, Some(false), Some(&source), false, ctx)?,
+        "toggle-popover" => super::popover::change(&target, None, Some(&source), false, ctx)?,
         "request-close" => {
             super::request_dialog_close_from(&target.host, target.node, result, Some(&source), ctx)?;
         }

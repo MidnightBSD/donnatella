@@ -63,6 +63,22 @@ dialog:modal {
     bottom: 0;
 }
 dialog::backdrop { background: rgba(0, 0, 0, 0.1); }
+[popover]:not(:popover-open):not(dialog[open]) { display: none }
+[popover] {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    margin: auto;
+    width: fit-content;
+    height: fit-content;
+    padding: 0.25em;
+    border: 3px solid;
+    overflow: auto;
+    background: white;
+    color: black;
+}
 details > summary:first-of-type {
     display: list-item;
     counter-increment: list-item 0;

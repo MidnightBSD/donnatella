@@ -5,6 +5,7 @@ pub(crate) mod metadata;
 mod output;
 mod hyperlink;
 pub(crate) mod command;
+pub(crate) mod popover;
 pub(crate) mod command_event;
 mod token_list;
 pub(crate) mod table;
@@ -75,6 +76,8 @@ pub(crate) struct NodeIdentity {
     click_in_progress: Cell<bool>,
     pub(crate) dialog_toggle_source: RefCell<Option<ElementCapture>>,
     pub(crate) command_target: RefCell<Option<(u64, std::rc::Weak<NodeIdentity>)>>,
+    /// Set by `popoverTargetElement`.
+    pub(crate) popover_target: RefCell<Option<std::rc::Weak<NodeIdentity>>>,
 }
 
 #[derive(Clone)]
@@ -85,7 +88,7 @@ pub(crate) struct NodeLocation {
 
 impl NodeIdentity {
     pub(crate) fn new(host: Rc<DomHost>, node: NodeId) -> Self {
-        Self { location: RefCell::new(NodeLocation { host, node }), constructing_entry_list: Default::default(), click_in_progress: Cell::new(false), dialog_toggle_source: RefCell::new(None), command_target: RefCell::new(None) }
+        Self { location: RefCell::new(NodeLocation { host, node }), constructing_entry_list: Default::default(), click_in_progress: Cell::new(false), dialog_toggle_source: RefCell::new(None), command_target: RefCell::new(None), popover_target: RefCell::new(None) }
     }
     pub(crate) fn relocate(&self, host: Rc<DomHost>, node: NodeId) {
         *self.location.borrow_mut() = NodeLocation { host, node };
@@ -1388,8 +1391,8 @@ fn dom_selectors(text: &str) -> Vec<donnatella_css::Selector> {
 fn selector_arg(args: &[JsValue], ctx: &mut Context) -> JsResult2<String> {
     let text = required_string(args, ctx)?;
     // valid selectors the parser does not know yet match nothing instead
-    const UNSUPPORTED: [&str; 14] = [
-        ":has(", ":focus-", ":scope", ":host", ":popover-open", ":fullscreen", ":-webkit-", ":-moz-",
+    const UNSUPPORTED: [&str; 13] = [
+        ":has(", ":focus-", ":scope", ":host", ":fullscreen", ":-webkit-", ":-moz-",
         "::-webkit-", "::-moz-", "::placeholder", "::part(", "::slotted(", "|",
     ];
     if donnatella_css::parse_selector_list(&donnatella_css::Tokenizer::tokenize(&text)).is_err()
@@ -1894,6 +1897,9 @@ fn activate_click(cap: &ElCap, event: Option<&JsObject>, ctx: &mut Context) -> J
         if let Some(control) = control {
             el_click(&JsValue::undefined(), &[], &ElCap::new(cap.host.clone(), control), ctx)?;
         }
+        return Ok(true);
+    }
+    if popover::activate(cap, ctx)? {
         return Ok(true);
     }
     let submit_form = {

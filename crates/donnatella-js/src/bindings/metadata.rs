@@ -315,6 +315,7 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
         )).name(js_string!(format!("set {attribute}"))).length(1).build();
         super::define_accessor(&html_element_proto, attribute, getter.into(), Some(setter.into()), ctx)?;
     }
+    super::popover::install(&html_element_proto, ctx)?;
     for &event in ["click", "formdata"].iter().chain(crate::events::HANDLER_EVENTS) {
         let property: &'static str = format!("on{event}").leak();
         let get = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_copy_closure(
@@ -742,6 +743,9 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
         let prototype = &prototypes[interface as usize];
         if interface == Interface::Button {
             super::command::install(prototype, ctx)?;
+        }
+        if matches!(interface, Interface::Button | Interface::Input) {
+            super::popover::install_invoker(prototype, ctx)?;
         }
         if matches!(interface, Interface::Object | Interface::Embed | Interface::IFrame | Interface::Frame) {
             super::child_document::install(prototype, interface, ctx)?;

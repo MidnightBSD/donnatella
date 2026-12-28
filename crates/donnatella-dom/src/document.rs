@@ -90,6 +90,8 @@ pub struct Document {
     pub(crate) pending_toggle_tasks: VecDeque<(NodeId, bool, bool)>,
     pub(crate) open_dialogs: Vec<NodeId>,
     pub(crate) modal_dialogs: Vec<NodeId>,
+    /// Popovers that are showing, oldest first.
+    pub(crate) open_popovers: Vec<NodeId>,
     pub(crate) textarea_values: BTreeMap<NodeId, crate::forms::TextareaValue>,
     pub(crate) text_selections: BTreeMap<NodeId, crate::text_selection::TextSelection>,
     pub(crate) live_input_values: BTreeMap<NodeId, String>,
@@ -190,6 +192,7 @@ impl Document {
             pending_toggle_tasks: VecDeque::new(),
             open_dialogs: Vec::new(),
             modal_dialogs: Vec::new(),
+            open_popovers: Vec::new(),
             textarea_values: BTreeMap::new(),
             text_selections: BTreeMap::new(),
             live_input_values: BTreeMap::new(),
@@ -301,7 +304,7 @@ impl Document {
         self.tree_version
     }
 
-    fn touch_tree(&mut self) {
+    pub(crate) fn touch_tree(&mut self) {
         self.tree_version = self.tree_version.wrapping_add(1);
     }
 
@@ -1244,6 +1247,7 @@ impl Document {
             assigned.retain(|node| !seen.contains(node));
         }
         source.modal_dialogs.retain(|id| !seen.contains(id));
+        source.open_popovers.retain(|id| !seen.contains(id));
         if source.fragment_target.is_some_and(|id| seen.contains(&id)) { source.fragment_target = None; }
         source.pending_slot_changes.retain(|id| {
             if let Some(&mapped) = nodes.get(id) {

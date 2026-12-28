@@ -69,6 +69,42 @@ impl Document {
     pub(crate) fn forget_open_dialog(&mut self, node: NodeId) {
         self.open_dialogs.retain(|&dialog| dialog != node);
         self.modal_dialogs.retain(|&dialog| dialog != node);
+        if self.open_popovers.contains(&node) {
+            self.open_popovers.retain(|&popover| popover != node);
+            self.touch_tree();
+        }
+    }
+
+    /// The state of an HTML element's `popover` attribute.
+    pub fn popover_kind(&self, node: NodeId) -> Option<&'static str> {
+        if self.element_namespace(node) != Some(&crate::Namespace::Html) {
+            return None;
+        }
+        let value = self.get_attribute(node, "popover")?;
+        Some(if value.is_empty() || value.eq_ignore_ascii_case("auto") {
+            "auto"
+        } else if value.eq_ignore_ascii_case("hint") {
+            "hint"
+        } else {
+            "manual"
+        })
+    }
+
+    pub fn is_popover_open(&self, node: NodeId) -> bool {
+        self.open_popovers.contains(&node) && self.popover_kind(node).is_some()
+    }
+
+    /// Showing popovers, oldest first.
+    pub fn open_popovers(&self) -> &[NodeId] {
+        &self.open_popovers
+    }
+
+    pub fn set_popover_open(&mut self, node: NodeId, open: bool) {
+        self.open_popovers.retain(|&popover| popover != node);
+        if open {
+            self.open_popovers.push(node);
+        }
+        self.touch_tree();
     }
 
     /// The top modal makes the rest of the document inert.

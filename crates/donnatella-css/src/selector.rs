@@ -81,6 +81,7 @@ pub enum PseudoClass {
     Root,
     Defined,
     Modal,
+    PopoverOpen,
     Open,
     Not(Vec<Selector>),
     Is(Vec<Selector>),
@@ -571,6 +572,7 @@ fn parse_pseudo_class(p: &mut SelParser) -> Result<PseudoClass, SelectorError> {
         "defined" => PseudoClass::Defined,
         "host" => PseudoClass::Host(None),
         "modal" => PseudoClass::Modal,
+        "popover-open" => PseudoClass::PopoverOpen,
         "open" => PseudoClass::Open,
         "hover" => PseudoClass::Hover,
         "active" => PseudoClass::Active,
@@ -991,6 +993,7 @@ fn match_pseudo(doc: &Document, el: NodeId, pc: &PseudoClass, state: &PseudoStat
         PseudoClass::Host(argument) => scope.is_some_and(|scope| scope.host == el)
             && argument.as_ref().is_none_or(|argument| match_compound(doc, el, argument, state, None)),
         PseudoClass::Modal => doc.is_modal_dialog(el),
+        PseudoClass::PopoverOpen => doc.is_popover_open(el),
         PseudoClass::Open => (doc.is_html_element(el, "details") || doc.is_html_element(el, "dialog"))
             && doc.has_attribute(el, "open"),
         PseudoClass::Not(sels) => !sels

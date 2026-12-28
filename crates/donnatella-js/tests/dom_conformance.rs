@@ -237,3 +237,28 @@ fn legacy_character_encodings() {
         if (new TextDecoder('utf-16le').decode(new Uint8Array([0xff, 0xfe, 65, 0])) !== 'A') throw new Error('utf-16');
     "#).unwrap();
 }
+
+#[test]
+fn popovers_show_and_hide() {
+    holds(
+        "<button id=b popovertarget=a>x</button><div popover id=a>a</div><div popover id=c>c</div><div popover=manual id=m>m</div><p id=p></p>",
+        r#"
+        const [a, b, c, m, p] = ['a', 'b', 'c', 'm', 'p'].map(id => document.getElementById(id));
+        const open = e => e.matches(':popover-open');
+        check('reflect', a.popover === 'auto' && p.popover === null && b.popoverTargetElement === a && b.popoverTargetAction === 'toggle');
+        check('hidden', getComputedStyle(a).display === 'none' && !open(a));
+        b.click();
+        check('invoked', open(a) && getComputedStyle(a).display === 'block');
+        m.showPopover();
+        check('light', open(a) && open(m));
+        c.showPopover();
+        check('auto', !open(a) && open(c) && open(m));
+        c.addEventListener('beforetoggle', e => check('states', e.oldState === 'open' && e.newState === 'closed'));
+        check('toggle', c.togglePopover() === false && !open(c));
+        check('errors', throws('p', () => p.showPopover()) === 'NotSupportedError');
+        a.onbeforetoggle = e => e.preventDefault();
+        b.click();
+        check('canceled', !open(a));
+        "#,
+    );
+}

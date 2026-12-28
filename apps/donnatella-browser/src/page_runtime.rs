@@ -160,9 +160,11 @@ pub(crate) fn activate_at(engine: &mut JsEngine, activation: &Activation, input_
         if *key != gtk4::gdk::Key::Escape {
             engine.notify_user_activation(input_time);
         }
-        return engine
+        let canceled = engine
             .dispatch_modified_keyboard_event(node, UiEvent::cancelable("keydown"), &name, *shift, *control)
             .unwrap_or(false);
+        return canceled
+            || (*key == gtk4::gdk::Key::Escape && engine.close_top_popover().unwrap_or(false));
     }
     if let Activation::MapClick(click) = activation {
         if !click.is_current(&engine.host.doc.borrow()) {
@@ -202,6 +204,9 @@ pub(crate) fn activate_at(engine: &mut JsEngine, activation: &Activation, input_
     engine.notify_user_activation(input_time);
     if target.is_some_and(|node| engine.dispatch_ui_event(node, UiEvent::cancelable("click")).unwrap_or(false)) {
         return true;
+    }
+    if let Activation::Click { hit, .. } = activation {
+        let _ = engine.dismiss_popovers(*hit);
     }
     let submission = |doc: &Document| {
         if let Some((field, _)) = implicit {

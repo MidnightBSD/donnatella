@@ -622,6 +622,7 @@ pub(crate) const HANDLER_EVENTS: &[&str] = &[
     "beforeinput",
     "beforematch",
     "beforepaste",
+    "beforetoggle",
     "blur",
     "cancel",
     "canplay",
