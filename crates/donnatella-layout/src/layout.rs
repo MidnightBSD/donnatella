@@ -3927,8 +3927,6 @@ fn layout_table_f(
         }
     }
     let captions = ordinary_captions;
-    let avail = (containing_width - margin[1] - margin[3] - padding[1] - padding[3]
-        - border[1] - border[3] - side_left - side_right).max(0.0);
     let group_starts: Vec<_> = groups.iter().map(|group| group.start).collect();
     if collapse {
         for cell in rows.iter_mut().flat_map(|row| &mut row.children) {
@@ -4083,38 +4081,18 @@ fn layout_table_f(
         }
     }
 
-    // A collapsed grid with painted borders still needs shared outer-edge
-    // sizing before extending it can preserve border geometry. Borderless
-    // collapsed grids have no such ambiguity.
-    let borderless = |style: &ResolvedProps| (0..4).all(|side| {
-        style.border_style[side] == BorderStyle::None
-            || l.resolve_len(&style.border_width[side], style, None) <= 0.0
-    });
-    let extend_collapsed = collapse && borderless(&props)
-        && b.table_columns.iter().all(|column| {
-            column.column.as_ref().is_none_or(|style| borderless(&style.props))
-                && column.group.as_ref().is_none_or(|style| borderless(&style.props))
-        })
-        && rows.iter().all(|row| {
-            borderless(&row.props)
-                && row.table_row_group_style.as_ref().is_none_or(|style| borderless(&style.props))
-                && row.children.iter().all(|cell| borderless(&cell.props))
-        });
-
     // A definite positive explicit column can extend the grid beyond the
     // cells present in the rows. Percentage and zero-sized trailing tracks
     // do not establish an intrinsic grid extent.
-    if !collapse || extend_collapsed {
-        for (index, width) in b.col_widths.iter().enumerate() {
-            if *width == Length::Auto || width.has_percent() { continue; }
-            let style = b.table_columns.get(index).and_then(|column| {
-                column.column.as_ref().or(column.group.as_ref())
-            }).map_or(&props, |style| &style.props);
-            // Constrained column min/max widths need a separate sizing pass;
-            // do not add tracks whose actual width cannot yet honor them.
-            if style.min_width.is_some() || style.max_width.is_some() { continue; }
-            if l.resolve_len(width, style, None) > 0.0 { ncols = ncols.max(index + 1); }
-        }
+    for (index, width) in b.col_widths.iter().enumerate() {
+        if *width == Length::Auto || width.has_percent() { continue; }
+        let style = b.table_columns.get(index).and_then(|column| {
+            column.column.as_ref().or(column.group.as_ref())
+        }).map_or(&props, |style| &style.props);
+        // Constrained column min/max widths need a separate sizing pass;
+        // do not add tracks whose actual width cannot yet honor them.
+        if style.min_width.is_some() || style.max_width.is_some() { continue; }
+        if l.resolve_len(width, style, None) > 0.0 { ncols = ncols.max(index + 1); }
     }
 
     // Resolve collapsed edges before measuring cell widths. Only winning
@@ -4173,6 +4151,16 @@ fn layout_table_f(
     } else {
         None
     };
+
+    // Conflict resolution determines the used collapsed outer edges. Track
+    // budgets must use those edges too, not the table's authored candidates.
+    let border = if collapse {
+        std::array::from_fn(|side| l.resolve_len(&b.props.border_width[side], &b.props, None))
+    } else {
+        border
+    };
+    let avail = (containing_width - margin[1] - margin[3] - padding[1] - padding[3]
+        - border[1] - border[3] - side_left - side_right).max(0.0);
 
     // pass 2: column widths
     let spacing_total = (ncols + 1) as f64 * hs;
@@ -4253,19 +4241,21 @@ fn layout_table_f(
         let mut minw = vec![0.0f64; ncols];
         let intrinsic_sizing = specified.is_none()
             && (intrinsic_width.is_some() || props.table_layout == TableLayout::Fixed);
-        for (r, (row, placement)) in rows.iter().zip(&placements).enumerate() {
-            for (cell, &(col, span, row_span)) in row.children.iter().zip(placement) {
+        for (row, placement) in rows.iter().zip(&placements) {
+            for (cell, &(col, span, _)) in row.children.iter().zip(placement) {
                 if span != 1 {
                     continue;
                 }
                 let mut maximum = max_content_width(cell, l);
-                if intrinsic_sizing && fixed_width(&cell.props).is_some()
-                    && cell.props.box_sizing != BoxSizing::BorderBox
-                {
-                    maximum += inline_padding_and_border(&cell.props, l);
-                    if let Some(grid) = &collapsed_grid {
-                        let physical_col = if props.direction_rtl { ncols - col - 1 } else { col };
-                        maximum += grid.outer_inline_insets(r..r + row_span, physical_col..physical_col + 1);
+                if fixed_width(&cell.props).is_some() && cell.props.box_sizing != BoxSizing::BorderBox {
+                    if intrinsic_sizing {
+                        maximum += inline_padding_and_border(&cell.props, l);
+                    } else if collapse {
+                        // Fixed-width cells must include their winning half
+                        // borders even in the ordinary auto table algorithm.
+                        maximum += [1, 3].into_iter().map(|side| {
+                            l.resolve_len(&cell.props.border_width[side], &cell.props, None)
+                        }).sum::<f64>();
                     }
                 }
                 pref[col] = pref[col].max(maximum);
@@ -4796,7 +4786,6 @@ fn layout_table_f(
             (&column_tracks.sizes, &column_tracks.removed),
             (&row_tracks.sizes, &row_tracks.removed),
             [content_x - b.x, content_y - b.y],
-            border,
         );
     }
     // bottom captions below the grid

@@ -1123,11 +1123,11 @@ fn table_border_collapse_halves_shared_edges() {
     // shared vertical line: max(4, 2) = 4, halved onto each cell
     assert_eq!(cells[0].props.border_width[1], donnatella_css::Length::Px(2.0), "left cell right = half of 4");
     assert_eq!(cells[1].props.border_width[3], donnatella_css::Length::Px(2.0), "right cell left = half of 4");
-    // outer left line: max(table 0, cell 4) = 4, assigned to the table box
-    assert_eq!(cells[0].props.border_width[3], donnatella_css::Length::Px(0.0), "outer edge moved to table");
+    // The outer edge straddles the cell and table boundaries.
+    assert_eq!(cells[0].props.border_width[3], donnatella_css::Length::Px(2.0), "cell reserves the inner half");
     let mut table = Vec::new();
     collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::Table, &mut table);
-    assert_eq!(table[0].props.border_width[3], donnatella_css::Length::Px(4.0), "table owns outer border");
+    assert_eq!(table[0].props.border_width[3], donnatella_css::Length::Px(2.0), "table reserves the outer half");
 }
 
 #[test]
@@ -1311,7 +1311,7 @@ fn table_intrinsic_width_includes_column_hints_and_definite_cell_contents() {
     ), "td { padding:0 } #cols td { border:10px solid green }", 800.0);
     let mut tables = Vec::new();
     collect(&tree.root, &|b| b.kind == BoxKind::Table, &mut tables);
-    assert_eq!(tables[0].width, 70.0);
+    assert_eq!(tables[0].width, 60.0);
     assert_eq!(tables[1].width, 124.0);
 }
 
@@ -4666,6 +4666,49 @@ fn borderless_collapsed_table_definite_columns_extend_the_grid() {
         assert_eq!(cell.width, 100.0, "{dir} first track width");
         if dir == "rtl" {
             assert_eq!(cell.x - table.x, 300.0, "RTL starts at the rightmost track");
+        }
+    }
+}
+
+#[test]
+fn collapsed_table_outer_border_and_trailing_column_geometry() {
+    // These table and cell rectangles agree with Firefox for both sources of
+    // a 10px winning outer edge, with and without empty trailing tracks.
+    for (kind, table_width, cell_width, cell_offset) in [
+        ("", 40.0, 40.0, 0.0),
+        ("table", 60.0, 50.0, 5.0),
+        ("cell", 60.0, 50.0, 5.0),
+        ("both", 60.0, 50.0, 5.0),
+    ] {
+        for trailing in [false, true] {
+            let cols = if trailing { "<col span=3 style='width:50px'>" } else { "" };
+            let width = if trailing { "" } else { "width:40px;" };
+            let html = format!("<!doctype html><table id=t>{cols}<tr><td id=c style='{width}'></td></tr></table>");
+            let doc = donnatella_html::parse(&html);
+            let table_border = if matches!(kind, "table" | "both") { "border:10px solid green;" } else { "" };
+            let cell_border = if matches!(kind, "cell" | "both") { "border:10px solid green;" } else { "" };
+            let css = format!("body,table {{margin:0}} table {{border-collapse:collapse;{table_border}}} td {{padding:0;{cell_border}}}");
+            let tree = build_and_layout(&doc, &css, 800.0, &MockMetrics);
+            let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+            let cell = find(&tree.root, &|b| b.element == doc.get_element_by_id("c")).unwrap();
+            let expected_table = if trailing { match kind { "" => 150.0, "cell" => 155.0, _ => 160.0 } } else { table_width };
+            let expected_cell = if trailing { 50.0 } else { cell_width };
+            assert_eq!(table.width, expected_table, "{kind} trailing={trailing} table");
+            assert_eq!(cell.width, expected_cell, "{kind} trailing={trailing} cell");
+            assert_eq!(cell.x - table.x, cell_offset, "{kind} trailing={trailing} cell offset");
+
+            let fixed_css = format!("{css} table {{width:200px}}");
+            let fixed_tree = build_and_layout(&doc, &fixed_css, 800.0, &MockMetrics);
+            let fixed_table = find(&fixed_tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+            let fixed_cell = find(&fixed_tree.root, &|b| b.element == doc.get_element_by_id("c")).unwrap();
+            assert_eq!(fixed_table.width, 200.0, "{kind} trailing={trailing} specified table width");
+            if !trailing {
+                let expected = if kind.is_empty() { 200.0 } else { 190.0 };
+                assert_eq!(fixed_cell.width, expected, "{kind} specified cell width");
+            } else {
+                let expected = match kind { "" => 200.0 / 3.0, "cell" => 65.0, _ => 190.0 / 3.0 };
+                assert!((fixed_cell.width - expected).abs() < 0.01, "{kind} specified first track: {}", fixed_cell.width);
+            }
         }
     }
 }

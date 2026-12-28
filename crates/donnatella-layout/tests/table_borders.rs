@@ -169,7 +169,7 @@ fn collapsed_table_side_shorthand_overrides_only_its_html_frame_edge() {
     use donnatella_css::Length::Px;
     assert_eq!(
         [top, right, bottom, left],
-        [Px(4.0), Px(0.0), Px(6.0), Px(6.0)]
+        [Px(2.0), Px(0.0), Px(3.0), Px(3.0)]
     );
     assert_eq!(
         table.props.border_color[0],
