@@ -247,7 +247,7 @@ pub fn collect_entries<'a>(
                 ));
             }
             Some("textarea") if !name.is_empty() => {
-                entries.push(FormEntry::text(name, doc.textarea_value(node)));
+                entries.push(FormEntry::text(name, doc.textarea_submission_value(node)));
                 append_direction(doc, node, &mut entries);
             }
             Some("select") if !name.is_empty() => {

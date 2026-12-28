@@ -36,6 +36,30 @@ impl Document {
         if raw.contains('\r') { raw.replace("\r\n", "\n").replace('\r', "\n") } else { raw }
     }
 
+    /// The submitted value applies hard wrapping to the LF-normalized live value.
+    pub fn textarea_submission_value(&self, node: NodeId) -> String {
+        let value = self.textarea_value(node);
+        if !self.get_attribute(node, "wrap").is_some_and(|wrap| wrap.eq_ignore_ascii_case("hard")) {
+            return value;
+        }
+        let cols = self.textarea_dimension(node, "cols", 20);
+        let mut wrapped = String::with_capacity(value.len());
+        let mut column = 0;
+        for ch in value.chars() {
+            if ch == '\n' {
+                column = 0;
+            } else {
+                if column == cols {
+                    wrapped.push('\n');
+                    column = 0;
+                }
+                column += 1;
+            }
+            wrapped.push(ch);
+        }
+        wrapped
+    }
+
     /// Setting the live value leaves the element's children intact, even when
     /// the new value is identical to the default.
     pub fn set_textarea_value(&mut self, node: NodeId, raw: &str) {

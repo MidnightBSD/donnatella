@@ -725,6 +725,26 @@ mod tests {
     }
 
     #[test]
+    fn native_submission_hard_wraps_the_live_textarea_value() {
+        let (mut doc, form) = document(
+            "<form method=post><textarea id=field name=field wrap=HARD cols=2>default</textarea>
+             <textarea name=soft cols=2>unchanged</textarea></form>",
+        );
+        let field = doc.get_element_by_id("field").unwrap();
+        doc.set_textarea_value(field, "😀aбc\r\n\rZ");
+        assert_eq!(
+            build_submission(&doc, form, None),
+            Some(Submission::Post {
+                url: "https://example.test/start?existing=1#document".into(),
+                content_type: "application/x-www-form-urlencoded".into(),
+                body: b"field=%F0%9F%98%80a%0D%0A%D0%B1c%0D%0A%0D%0AZ&soft=unchanged".to_vec(),
+            })
+        );
+        assert_eq!(doc.textarea_value(field), "😀aбc\n\nZ");
+        assert_eq!(doc.textarea_default_value(field), "default");
+    }
+
+    #[test]
     fn multipart_encodes_binary_files_and_empty_file_parts_in_order() {
         let (doc, form) = document(
             r#"

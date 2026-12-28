@@ -1814,6 +1814,13 @@ matched 23. Both new matches cover border gaps.
   Local HTML 4 and XHTML tests covered markup defaults and reset, including
   parsed CDATA in XHTML. GTK verified typing, canceled reset, native and
   scripted reset, and the submitted value on a page and inside an iframe.
+- `wrap=hard` inserts LF breaks at the `cols` character limit in
+  `FormData` and browser submissions. The live value and markup default
+  retain their existing text. Native submission encoders convert the
+  breaks to CRLF. Missing and invalid wrap values use soft wrapping.
+  All eight assertions in the pinned `wrapping-transformation.window.js`
+  fixture passed with the local assertion shim.
+  [HTML textarea wrapping transformation](https://html.spec.whatwg.org/multipage/form-elements.html#textarea-wrapping-transformation).
 - Textareas and text, search, telephone, URL, and password inputs expose
   `selectionStart`, `selectionEnd`, `selectionDirection`, `select()`,
   `setSelectionRange()`, and `setRangeText()`. Offsets count UTF-16 code

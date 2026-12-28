@@ -48,7 +48,7 @@ fn reset_restores_the_latest_default_and_resumes_clean_tracking() {
 
 #[test]
 #[ignore = "set DONNATELLA_WPT_TEXTAREA_DIR to the pinned the-textarea-element directory"]
-fn pinned_wpt_textarea_value_and_cloning() {
+fn pinned_wpt_textarea_value_cloning_and_wrapping() {
     let directory =
         std::path::PathBuf::from(std::env::var_os("DONNATELLA_WPT_TEXTAREA_DIR").unwrap());
     for (file, expected) in [
@@ -56,20 +56,31 @@ fn pinned_wpt_textarea_value_and_cloning() {
         ("cloning-steps.html", 2),
         ("textarea-textLength.html", 1),
         ("textarea-type.html", 1),
+        ("wrapping-transformation.window.js", 8),
     ] {
-        let markup = std::fs::read_to_string(directory.join(file)).unwrap();
-        let mut js = JsEngine::new(parse(&markup)).unwrap();
+        let contents = std::fs::read_to_string(directory.join(file)).unwrap();
+        let script_only = file.ends_with(".js");
+        let mut js = JsEngine::new(parse(if script_only { "<!doctype html><body></body>" } else { &contents })).unwrap();
         js.eval(r#"
             var checked = 0, assertionFailures = [];
             function test(fn, name) {
-              try { fn(); checked++; }
+              const cleanups = [];
+              try { fn({add_cleanup(fn) { cleanups.push(fn); }}); checked++; }
               catch (error) { assertionFailures.push(name + ': ' + error); }
+              finally { for (const cleanup of cleanups.reverse()) cleanup(); }
+            }
+            function assert_true(actual, message) {
+              assert_equals(actual, true, message);
             }
             function assert_equals(actual, expected, message) {
               if (!Object.is(actual, expected)) throw Error((message || '') + ' actual: ' + actual + ' expected: ' + expected);
             }
         "#).unwrap();
-        js.run_document_scripts().unwrap();
+        if script_only {
+            js.eval(&contents).unwrap();
+        } else {
+            js.run_document_scripts().unwrap();
+        }
         let failures = js.eval("assertionFailures.join('\\n')").unwrap();
         assert_eq!(
             failures.as_string().unwrap().to_std_string_lossy(),
