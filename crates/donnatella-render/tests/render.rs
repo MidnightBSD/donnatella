@@ -1213,3 +1213,19 @@ fn legacy_character_intrinsic_spans_contain_shaped_prefix_and_suffix() {
     }
     assert!((markers[0] - markers[1]).abs() < 0.01);
 }
+
+#[test]
+fn relative_legacy_side_caption_paints_at_wrapper_percentage_offset() {
+    let doc = donnatella_html::parse_with_mode("<table><caption align=right></caption><tr><td></td></tr></table>", donnatella_html::ParserMode::Html4);
+    let css = "body,table {margin:0} table {width:100px;border-spacing:0} caption {width:40px;height:30px;padding:0;background:blue;position:relative;left:10%} td {height:30px;padding:0}";
+    let tree = donnatella_layout::build_and_layout(&doc, css, 250.0, &PangoMetrics::new());
+    let mut surface = donnatella_render::render_to_surface(250, 60, &tree).unwrap();
+    let stride = surface.stride() as usize;
+    let data = surface.data().unwrap();
+    let pixel = |x: usize| {
+        let i = 10 * stride + x * 4;
+        u32::from_ne_bytes(data[i..i + 4].try_into().unwrap()) & 0x00ff_ffff
+    };
+    assert_eq!(pixel(150), 0x0000ff, "caption shifts 14px using the 140px wrapper");
+    assert_eq!(pixel(108), 0xffffff, "its old position is uncovered");
+}

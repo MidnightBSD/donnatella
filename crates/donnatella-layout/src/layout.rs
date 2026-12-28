@@ -3712,6 +3712,9 @@ fn layout_side_captions(
     captions: Vec<SideCaption>, wrapper_x: f64, grid_x: f64, grid_width: f64,
     y: f64, containing_width: f64, l: &Layout, cb: Cb,
 ) -> (Vec<BoxNode>, f64) {
+    // The captions and grid share the wrapper as their containing block.
+    // Relative inset percentages use its width, not the individual caption's.
+    let wrapper_width = grid_width + captions.iter().map(|caption| caption.outer_width).sum::<f64>();
     let mut left = wrapper_x;
     let mut right = grid_x + grid_width;
     let mut end = y;
@@ -3747,7 +3750,7 @@ fn layout_side_captions(
         box_node.props.margin = original_margin;
         box_node.props.padding = original_padding;
         if box_node.props.position == Position::Relative {
-            let (dx, dy) = relative_offset(&box_node.props, l, outer_width);
+            let (dx, dy) = relative_offset(&box_node.props, l, wrapper_width);
             translate(&mut box_node, dx, dy);
         }
         end = end.max(y + h);

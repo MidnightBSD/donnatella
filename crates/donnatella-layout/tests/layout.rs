@@ -4259,3 +4259,46 @@ fn html4_character_intrinsic_overlapping_spans_all_fit() {
         assert!(text.x >= cell(id).x - 0.01 && text.x + text.width <= cell(id).x + cell(id).width + 0.01, "{id} fits");
     }
 }
+
+#[test]
+fn legacy_relative_side_caption_percentages_use_the_table_wrapper() {
+    for side in ["left", "right"] {
+        for direction in ["ltr", "rtl"] {
+            for empty in [false, true] {
+                for inset in ["left:10%", "right:10%"] {
+                    let row = if empty { "" } else { "<tr><td>GRID</td></tr>" };
+                    let html = format!("<table id=t dir='{direction}'><caption id=cap align={side}>CAP</caption>{row}</table><p id=after>AFTER</p>");
+                    let doc = donnatella_html::parse_with_mode(&html, donnatella_html::ParserMode::Html4);
+                    let css = "body,table,p {margin:0} table {width:100px;border-spacing:0} caption {width:40px;height:30px;padding:0} td {padding:0}";
+                    let base = build_and_layout(&doc, css, 400.0, &MockMetrics);
+                    let moved = build_and_layout(&doc, &format!("{css} caption {{position:relative;{inset}}}"), 400.0, &MockMetrics);
+                    let find_id = |tree: &donnatella_layout::BoxTree, id| find(&tree.root, &|b| b.element == doc.get_element_by_id(id)).unwrap().clone();
+                    let (table, original, caption) = (find_id(&moved, "t"), find_id(&base, "cap"), find_id(&moved, "cap"));
+                    let dx = if inset.starts_with("left") { table.width * 0.1 } else { -table.width * 0.1 };
+                    assert!((caption.x - original.x - dx).abs() < 0.01, "{side} {direction} {empty} {inset}: moved {} expected {dx}", caption.x - original.x);
+                    assert_eq!(find_id(&base, "after").y, find_id(&moved, "after").y, "relative offset does not change flow");
+                    let point = caption.x + caption.width / 2.0;
+                    let mut hit = donnatella_layout::hit_test(&moved.root, point, caption.y + 1.0);
+                    while hit.is_some() && hit != doc.get_element_by_id("cap") {
+                        hit = hit.and_then(|node| doc.parent(node));
+                    }
+                    assert_eq!(hit, doc.get_element_by_id("cap"), "{side} {direction} {empty} {inset}: hit follows relative caption");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn legacy_xhtml_side_caption_relative_percent_uses_wrapper_width() {
+    for kind in ["Transitional", "Frameset"] {
+        let html = format!("<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 {kind}//EN' 'http://www.w3.org/TR/xhtml1/DTD/xhtml1-{kind}.dtd'><html xmlns='http://www.w3.org/1999/xhtml'><body><table id='t'><caption id='cap' align='right'>CAP</caption><tr><td>X</td></tr></table></body></html>");
+        let doc = donnatella_xml::parse(&html).unwrap();
+        let css = "body,table {margin:0} table {width:100px;border-spacing:0} caption {width:40px;padding:0;position:relative;left:10%} td {padding:0}";
+        let tree = build_and_layout(&doc, css, 400.0, &MockMetrics);
+        let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
+        let caption = find(&tree.root, &|b| b.element == doc.get_element_by_id("cap")).unwrap();
+        let [grid_x, _, grid_width, _] = table.table_grid_rect.unwrap();
+        assert!((caption.x - (table.x + grid_x + grid_width + table.width * 0.1)).abs() < 0.01, "{kind}");
+    }
+}
