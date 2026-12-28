@@ -55,6 +55,15 @@ impl NonBlock for rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStr
     }
 }
 
+/// Move the first `n` queued bytes into `buf`.
+fn take_pending(pending: &mut VecDeque<u8>, buf: &mut tokio::io::ReadBuf<'_>, n: usize) {
+    let (front, back) = pending.as_slices();
+    let head = n.min(front.len());
+    buf.put_slice(&front[..head]);
+    buf.put_slice(&back[..n - head]);
+    pending.drain(..n);
+}
+
 pub struct BlockingIo<S> {
     _marker: std::marker::PhantomData<S>,
     ops: Sender<Op>,
@@ -82,7 +91,7 @@ impl<S: NonBlock + Send + 'static> BlockingIo<S> {
         std::thread::spawn(move || {
             let mut stream = stream;
             let _ = stream.set_nonblocking(true);
-            let mut buf = vec![0u8; 8192];
+            let mut buf = vec![0u8; 64 * 1024];
             loop {
                 // service pending write/flush ops first
                 loop {
@@ -163,11 +172,7 @@ impl<S: NonBlock + Send + 'static> tokio::io::AsyncRead for BlockingIo<S> {
     ) -> Poll<io::Result<()>> {
         if !self.pending.is_empty() {
             let n = self.pending.len().min(buf.remaining());
-            let unfilled = buf.initialize_unfilled();
-            for i in 0..n {
-                unfilled[i] = self.pending.pop_front().unwrap();
-            }
-            buf.advance(n);
+            take_pending(&mut self.pending, buf, n);
             return Poll::Ready(Ok(()));
         }
         match self.read_rx.try_recv() {
@@ -177,11 +182,7 @@ impl<S: NonBlock + Send + 'static> tokio::io::AsyncRead for BlockingIo<S> {
                 }
                 self.pending.extend(data);
                 let n = self.pending.len().min(buf.remaining());
-                let unfilled = buf.initialize_unfilled();
-                for i in 0..n {
-                    unfilled[i] = self.pending.pop_front().unwrap();
-                }
-                buf.advance(n);
+                take_pending(&mut self.pending, buf, n);
                 Poll::Ready(Ok(()))
             }
             Ok(Err(e)) => Poll::Ready(Err(e)),
@@ -198,11 +199,7 @@ impl<S: NonBlock + Send + 'static> tokio::io::AsyncRead for BlockingIo<S> {
                         }
                         self.pending.extend(data);
                         let n = self.pending.len().min(buf.remaining());
-                        let unfilled = buf.initialize_unfilled();
-                        for i in 0..n {
-                            unfilled[i] = self.pending.pop_front().unwrap();
-                        }
-                        buf.advance(n);
+                        take_pending(&mut self.pending, buf, n);
                         Poll::Ready(Ok(()))
                     }
                     Ok(Err(e)) => Poll::Ready(Err(e)),

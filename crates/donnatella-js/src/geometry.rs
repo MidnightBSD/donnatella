@@ -195,8 +195,14 @@ impl DomHost {
     /// Set the viewport that script measurements are made against.
     pub fn set_viewport(&self, width: f64, height: Option<f64>) {
         let mut geometry = self.geometry.borrow_mut();
+        let height = height.unwrap_or(600.0);
+        // Every render reports the viewport; keep the measurements unless
+        // it or the document changed since they were taken.
+        if [geometry.width, geometry.height] == [width, height] && !self.layout_stale.get() {
+            return;
+        }
         geometry.width = width;
-        geometry.height = height.unwrap_or(600.0);
+        geometry.height = height;
         geometry.cache = None;
     }
 

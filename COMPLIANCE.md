@@ -3574,7 +3574,9 @@ customElements and MouseEvent/KeyboardEvent constructors.
 - `Origin` is sent on POST, derived from the page URL.
 - `Content-Encoding: gzip`/`deflate` response bodies are decoded
   (flate2), so servers that compress anyway no longer corrupt CSS, fonts
-  or images. `Accept-Encoding` is still not sent (identity requested).
+  or images. Requests send `Accept-Encoding: gzip, deflate`
+  (no brotli decoder). CSS background images now use the page's own computed
+  styles, so `@media` height conditions select them like any other property.
 - Deliberately not sent: `Sec-Fetch-*` (bot-scoring speculative; wrong
   values are riskier than none), `Upgrade-Insecure-Requests`,
   `Connection: keep-alive` (we send `close`; connections are not reused).

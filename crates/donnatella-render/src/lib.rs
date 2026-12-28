@@ -25,6 +25,7 @@ use donnatella_layout::{
 };
 use pango::prelude::*;
 use pango::{FontDescription, SCALE};
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 pub mod webvtt;
@@ -42,7 +43,7 @@ pub use responsive_image::{hydrate_lazy_pictures, ImageViewport, SelectedImage, 
 pub mod webfont;
 pub mod fontdecode;
 
-pub use image::{DecodedImageResource, fetch_decoded_image, collect_background_images, collect_images, image_intrinsic_sizes, load_selected_images, decode_favicon, decode_image, fetch_paint_resource, image_dimensions, paint_background, paint_image, Image, MarkerImages};
+pub use image::{DecodedImageResource, fetch_decoded_image, collect_background_images, collect_styled_background_images, collect_images, image_intrinsic_sizes, load_selected_images, decode_favicon, decode_image, fetch_paint_resource, image_dimensions, paint_background, paint_image, Image, MarkerImages};
 
 // ---------------------------------------------------------------- metrics
 
@@ -57,17 +58,76 @@ pub struct PangoMetrics {
     #[allow(dead_code)]
     fontmap: pango::FontMap,
     context: pango::Context,
+    /// Shaping is by far the most expensive part of layout, and pages keep
+    /// asking about the same words. The fontmap never changes, so neither
+    /// do the answers.
+    measured: RefCell<Vec<(FontSpec, FontCache)>>,
+}
+
+/// What has been measured in one font.
+#[derive(Default)]
+struct FontCache {
+    widths: HashMap<WidthKind, HashMap<Box<str>, f64>>,
+    baselines: HashMap<Box<str>, f64>,
+    line_height: Option<f64>,
+}
+
+/// Letter spacing, word spacing and direction handling of a measured width.
+type WidthKind = (u64, u64, Shaping);
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Shaping {
+    Plain,
+    Level(u8),
+    Override(bool),
+}
+
+/// Longer runs rarely repeat; do not keep them.
+const MAX_CACHED_TEXT: usize = 128;
+/// Start over beyond this many entries for one font and kind.
+const MAX_CACHED_ENTRIES: usize = 50_000;
+
+fn cached(entries: &mut HashMap<Box<str>, f64>, text: &str, measure: impl FnOnce() -> f64) -> f64 {
+    if text.len() > MAX_CACHED_TEXT {
+        return measure();
+    }
+    if let Some(&value) = entries.get(text) {
+        return value;
+    }
+    if entries.len() >= MAX_CACHED_ENTRIES {
+        entries.clear();
+    }
+    let value = measure();
+    entries.insert(text.into(), value);
+    value
 }
 
 impl PangoMetrics {
     pub fn new() -> Self {
         let fontmap = pangocairo::FontMap::new();
         let context = fontmap.create_context();
-        PangoMetrics { fontmap, context }
+        PangoMetrics { fontmap, context, measured: RefCell::default() }
     }
 
     pub fn context(&self) -> &pango::Context {
         &self.context
+    }
+
+    fn with_cache<T>(&self, font: &FontSpec, action: impl FnOnce(&mut FontCache) -> T) -> T {
+        let mut fonts = self.measured.borrow_mut();
+        let position = fonts.iter().position(|(known, _)| known == font).unwrap_or_else(|| {
+            fonts.push((font.clone(), FontCache::default()));
+            fonts.len() - 1
+        });
+        action(&mut fonts[position].1)
+    }
+
+    fn cached_width(
+        &self, text: &str, font: &FontSpec, letter: f64, word: f64, shaping: Shaping, measure: impl FnOnce() -> f64,
+    ) -> f64 {
+        self.with_cache(font, |cache| {
+            cached(cache.widths.entry((letter.to_bits(), word.to_bits(), shaping)).or_default(), text, measure)
+        })
     }
 
     /// Is `family` resolvable by this fontmap? (diagnostics/tests)
@@ -132,60 +192,71 @@ impl FontMetrics for PangoMetrics {
     }
 
     fn text_width_bidi_level(&self, text: &str, font: &FontSpec, letter: f64, word: f64, level: u8) -> f64 {
-        let wrapped = bidi_level_text(text, level);
-        let layout = self.layout_for(&wrapped, font);
-        if letter != 0.0 { set_override_letter_spacing(&layout, &wrapped, letter); }
-        (f64::from(layout.pixel_size().0) - if text.is_empty() { 0.0 } else { letter }).max(0.0)
-            + word * text.matches(' ').count() as f64
+        self.cached_width(text, font, letter, word, Shaping::Level(level), || {
+            let wrapped = bidi_level_text(text, level);
+            let layout = self.layout_for(&wrapped, font);
+            if letter != 0.0 { set_override_letter_spacing(&layout, &wrapped, letter); }
+            (f64::from(layout.pixel_size().0) - if text.is_empty() { 0.0 } else { letter }).max(0.0)
+                + word * text.matches(' ').count() as f64
+        })
     }
 
     fn text_width(&self, text: &str, font: &FontSpec) -> f64 {
-        let layout = self.layout_for(text, font);
-        let (w, _) = layout.pixel_size();
-        w as f64
+        self.cached_width(text, font, 0.0, 0.0, Shaping::Plain, || {
+            f64::from(self.layout_for(text, font).pixel_size().0)
+        })
     }
 
     fn text_width_spacing(&self, text: &str, font: &FontSpec, letter_spacing: f64, word_spacing: f64) -> f64 {
         if letter_spacing == 0.0 && word_spacing == 0.0 {
             return self.text_width(text, font);
         }
-        let layout = self.layout_for(text, font);
-        if letter_spacing != 0.0 {
-            let attrs = pango::AttrList::new();
-            attrs.insert(pango::AttrInt::new_letter_spacing((letter_spacing * SCALE as f64) as i32));
-            layout.set_attributes(Some(&attrs));
-        }
-        let (w, _) = layout.pixel_size();
-        // pango has no word-spacing attribute; add it arithmetically
-        w as f64 + word_spacing * text.matches(' ').count() as f64
+        self.cached_width(text, font, letter_spacing, word_spacing, Shaping::Plain, || {
+            let layout = self.layout_for(text, font);
+            if letter_spacing != 0.0 {
+                let attrs = pango::AttrList::new();
+                attrs.insert(pango::AttrInt::new_letter_spacing((letter_spacing * SCALE as f64) as i32));
+                layout.set_attributes(Some(&attrs));
+            }
+            let (w, _) = layout.pixel_size();
+            // pango has no word-spacing attribute; add it arithmetically
+            w as f64 + word_spacing * text.matches(' ').count() as f64
+        })
     }
 
     fn text_width_override(&self, text: &str, font: &FontSpec, letter: f64, word: f64, direction: Option<donnatella_layout::box_tree::Direction>) -> f64 {
         match direction {
             Some(direction) => {
-                let wrapped = override_text(text, direction);
-                let layout = self.layout_for(&wrapped, font);
-                if letter != 0.0 { set_override_letter_spacing(&layout, &wrapped, letter); }
-                // Pango includes one extra letter-spacing advance at the
-                // boundary between the override controls and the run.
-                (f64::from(layout.pixel_size().0) - if text.is_empty() { 0.0 } else { letter }).max(0.0)
-                    + word * text.matches(' ').count() as f64
+                let rtl = matches!(direction, donnatella_layout::box_tree::Direction::Rtl);
+                self.cached_width(text, font, letter, word, Shaping::Override(rtl), || {
+                    let wrapped = override_text(text, direction);
+                    let layout = self.layout_for(&wrapped, font);
+                    if letter != 0.0 { set_override_letter_spacing(&layout, &wrapped, letter); }
+                    // Pango includes one extra letter-spacing advance at the
+                    // boundary between the override controls and the run.
+                    (f64::from(layout.pixel_size().0) - if text.is_empty() { 0.0 } else { letter }).max(0.0)
+                        + word * text.matches(' ').count() as f64
+                })
             }
             None => self.text_width_spacing(text, font, letter, word),
         }
     }
 
     fn text_baseline(&self, text: &str, font: &FontSpec) -> f64 {
-        self.layout_for(text, font).baseline() as f64 / SCALE as f64
+        self.with_cache(font, |cache| cached(&mut cache.baselines, text, || {
+            self.layout_for(text, font).baseline() as f64 / SCALE as f64
+        }))
     }
 
     fn natural_line_height(&self, font: &FontSpec) -> f64 {
-        let desc = font_description(font);
-        if let Some(f) = self.context.load_font(&desc) {
-            let m = f.metrics(None);
-            return (m.ascent() + m.descent()) as f64 / SCALE as f64;
-        }
-        font.size_px * 1.2
+        self.with_cache(font, |cache| *cache.line_height.get_or_insert_with(|| {
+            let desc = font_description(font);
+            if let Some(f) = self.context.load_font(&desc) {
+                let m = f.metrics(None);
+                return (m.ascent() + m.descent()) as f64 / SCALE as f64;
+            }
+            font.size_px * 1.2
+        }))
     }
 }
 
@@ -408,14 +479,58 @@ fn paint_box_content(
         }
         return;
     }
+    if b.props.opacity <= 0.0 {
+        return;
+    }
     if b.props.opacity < 1.0 {
+        // cairo sizes the group's surface by the current clip, which can be
+        // the whole page: tens of megabytes to clear and composite for a
+        // single translucent icon. Clip to the part that can receive ink.
+        cr.save().unwrap();
+        if let Some([top, bottom]) = ink_band(b) {
+            let (left, _, right, _) = cr.clip_extents().unwrap();
+            cr.rectangle(left, top, right - left, bottom - top);
+            cr.clip();
+        }
         cr.push_group();
         paint_box_inner(cr, b, containing, images, metrics, true);
         cr.pop_group_to_source();
         cr.paint_with_alpha(b.props.opacity);
+        cr.restore().unwrap();
         return;
     }
     paint_box_inner(cr, b, containing, images, metrics, true);
+}
+
+/// The vertical extent a subtree can paint in, with generous room for glyphs
+/// and markers that overhang their boxes. `None` when it is not known.
+fn ink_band(b: &BoxNode) -> Option<[f64; 2]> {
+    fn grow(b: &BoxNode, band: &mut [f64; 2]) -> bool {
+        if b.table_cell_fully_collapsed {
+            return true;
+        }
+        // Collapsed borders straddle the table's edge.
+        if !b.collapsed_borders.is_empty() {
+            return false;
+        }
+        let em = b.props.font.size_px;
+        let lines = b.alt_text.as_ref().map_or(1, |alt| alt.lines().count().max(1));
+        let margin = 4.0 * em * lines as f64 + 16.0;
+        band[0] = band[0].min(b.y - margin);
+        band[1] = band[1].max(b.y + b.height + margin);
+        if b.outside_marker.as_ref().is_some_and(|marker| !grow_child(marker, band)) {
+            return false;
+        }
+        b.overflow_clip_axes()[1] || b.children.iter().all(|child| grow_child(child, band))
+    }
+    fn grow_child(b: &BoxNode, band: &mut [f64; 2]) -> bool {
+        // A transform can move descendants anywhere.
+        donnatella_layout::box_tree::transform_matrix(&b.props, b.x, b.y, b.width, b.height).is_none()
+            && grow(b, band)
+    }
+    let mut band = [f64::INFINITY, f64::NEG_INFINITY];
+    (grow(b, &mut band) && band.iter().all(|edge| edge.is_finite()))
+        .then(|| [band[0].floor(), band[1].ceil()])
 }
 
 /// Rounded-rectangle path (corner radii: [tl, tr, br, bl]).

@@ -316,7 +316,8 @@ fn main() -> ExitCode {
                 width: bitmap.width, height: bitmap.height, rgba: bitmap.rgba.into(),
             })
         }));
-        for (el, img) in donnatella_render::collect_background_images(&doc, &css, width as f64, &|u| {
+        let page_styles = donnatella_layout::style_page(&doc, &css, Some(width), viewport.height);
+        for (el, img) in donnatella_render::collect_styled_background_images(&doc, &page_styles.elements, &|u| {
             fetch_for_page(&page_url, u).map(|r| r.body)
         }) {
             images.entry(el).or_insert(img);
@@ -328,14 +329,16 @@ fn main() -> ExitCode {
         let mut element_sizes = donnatella_render::image_intrinsic_sizes(&images, &sources);
         element_sizes.retain(|&node, _| !doc.is_html_element(node, "video"));
         element_sizes.extend(posters.iter().map(|(&node, poster)| (node, poster.natural_size())));
-        let (tree, markers) = donnatella_render::layout_with_responsive_images(
+        let (tree, markers) = donnatella_render::layout_styled_page(
             &doc,
-            &css,
+            &page_styles,
             width,
             viewport_height.map(f64::from),
             &metrics,
             &element_sizes,
             &unavailable,
+            &Default::default(),
+            &Default::default(),
             &|u| fetch_for_page(&page_url, u).map(|r| r.body),
         );
         // cairo image surfaces max out at 32767px — clamp (bottom is clipped)

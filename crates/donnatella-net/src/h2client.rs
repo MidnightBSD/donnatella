@@ -57,7 +57,8 @@ async fn fetch_async<S: NonBlock + Send + 'static>(
         // some servers (e.g. Google frontends) reset the stream.
         .header("user-agent", &client.user_agent)
         .header("accept", client.accept.as_deref().unwrap_or("*/*"))
-        .header("accept-language", &client.accept_language);
+        .header("accept-language", &client.accept_language)
+        .header("accept-encoding", crate::client::ACCEPT_ENCODING);
     if let Some(origin) = &client.origin {
         builder = builder.header("origin", origin);
     }

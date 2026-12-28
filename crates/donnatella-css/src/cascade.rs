@@ -15,8 +15,10 @@ use crate::selector::{self, PseudoElement, PseudoState, Selector, Specificity};
 use crate::tokenizer::{Token, Tokenizer};
 use crate::values::{tokens_to_string, AtRuleBlock, ComponentValue, Declaration, Rule, Stylesheet};
 use donnatella_dom::{Document, Namespace, NodeId};
+use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Bound;
 
 const RUBY_ALIGN_KEYWORDS: &[&str] = &["start", "center", "space-between", "space-around"];
 
@@ -101,7 +103,11 @@ pub struct ComputedStyle {
 
 impl ComputedStyle {
     pub fn get(&self, name: &str) -> Option<&str> {
-        let name = name.to_ascii_lowercase();
+        let name: Cow<'_, str> = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            name.to_ascii_lowercase().into()
+        } else {
+            name.into()
+        };
         let property = if logical::is_box_property(&name) {
             self.physical_box_property(&name).unwrap_or(&name)
         } else {
@@ -146,9 +152,85 @@ struct OwnedRule {
     pseudo: Option<crate::selector::PseudoElement>,
 }
 
+/// The rules that apply at the current viewport, keyed by the most selective
+/// part of each selector's rightmost compound. An element only has to be
+/// tested against the rules filed under its own id, classes and type, plus
+/// the ones that no key can rule out.
+struct RuleIndex<'a> {
+    rules: &'a [OwnedRule],
+    by_id: HashMap<&'a str, Vec<usize>>,
+    by_class: HashMap<&'a str, Vec<usize>>,
+    by_type: HashMap<&'a str, Vec<usize>>,
+    universal: Vec<usize>,
+}
+
+impl<'a> RuleIndex<'a> {
+    fn new(rules: &'a [OwnedRule], vw: Option<f64>, vh: Option<f64>) -> Self {
+        let mut index = RuleIndex {
+            rules,
+            by_id: HashMap::new(),
+            by_class: HashMap::new(),
+            by_type: HashMap::new(),
+            universal: Vec::new(),
+        };
+        for (position, rule) in rules.iter().enumerate() {
+            if !media_all_match(&rule.media, vw, vh) {
+                continue;
+            }
+            for selector in &rule.selectors {
+                let bucket = match selector.compounds.last().filter(|compound| compound.slotted.is_none()) {
+                    Some(selector::Compound { id: Some(id), .. }) => index.by_id.entry(id).or_default(),
+                    Some(compound) if !compound.classes.is_empty() => {
+                        index.by_class.entry(&compound.classes[0]).or_default()
+                    }
+                    Some(selector::Compound { type_selector: Some(name), .. }) => {
+                        index.by_type.entry(name).or_default()
+                    }
+                    _ => &mut index.universal,
+                };
+                if bucket.last() != Some(&position) {
+                    bucket.push(position);
+                }
+            }
+        }
+        index
+    }
+
+    /// Rules that might match `el`, in source order. `positions` is scratch
+    /// space reused between elements.
+    fn candidates<'s>(
+        &'s self, doc: &Document, el: NodeId, positions: &'s mut Vec<usize>,
+    ) -> impl Iterator<Item = &'a OwnedRule> + 's {
+        positions.clear();
+        positions.extend_from_slice(&self.universal);
+        if let Some(found) = doc.get_attribute(el, "id").and_then(|id| self.by_id.get(id)) {
+            positions.extend_from_slice(found);
+        }
+        for class in doc.get_attribute(el, "class").unwrap_or_default().split_whitespace() {
+            if let Some(found) = self.by_class.get(class) {
+                positions.extend_from_slice(found);
+            }
+        }
+        if let Some(name) = doc.element_name(el) {
+            let found = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+                self.by_type.get(name.to_ascii_lowercase().as_str())
+            } else {
+                self.by_type.get(name)
+            };
+            if let Some(found) = found {
+                positions.extend_from_slice(found);
+            }
+        }
+        // Declaration order numbers depend on visiting rules once, in order.
+        positions.sort_unstable();
+        positions.dedup();
+        positions.iter().map(|&position| &self.rules[position])
+    }
+}
+
 #[derive(Clone)]
-struct MatchedDeclaration {
-    decl: Declaration,
+struct MatchedDeclaration<'a> {
+    decl: Cow<'a, Declaration>,
     specificity: Specificity,
     order: u64,
     important: bool,
@@ -160,7 +242,7 @@ struct MatchedDeclaration {
 /// Cascade rank: origin, encapsulation, inline status, specificity, source order.
 type Rank = (u8, i32, bool, Specificity, u64);
 
-impl MatchedDeclaration {
+impl MatchedDeclaration<'_> {
     fn rank(&self) -> Rank {
         self.rank_for(has_origin_rank(&self.decl.name))
     }
@@ -380,6 +462,8 @@ impl StyleEngine {
         } else {
             BTreeMap::new()
         };
+        let index = RuleIndex::new(&self.flat_rules, self.viewport_width.get(), self.viewport_height.get());
+        let mut positions = Vec::new();
         for el in order {
             let scope = shadow_dom.then(|| doc.tree_root(el));
             let depth = scope.map(|root| doc.shadow_depth(root));
@@ -419,7 +503,7 @@ impl StyleEngine {
             };
             matched.extend(hints.into_iter().map(|decl| {
                 MatchedDeclaration {
-                    decl,
+                    decl: Cow::Owned(decl),
                     specificity: Specificity::ZERO,
                     order: 0,
                     important: false,
@@ -429,14 +513,17 @@ impl StyleEngine {
                 }
             }));
             let mut order: u64 = 1;
-            let rules = self.flat_rules.iter()
+            let rules = index.candidates(doc, el, &mut positions)
                 .filter(|rule| rule.user_agent || depth.unwrap_or(0) == 0)
                 .map(|rule| (None, rule));
             let scoped_rules = shadow_scopes.iter().filter_map(|root| {
                 shadow_rules.get(root).map(|rules| (*root, rules))
             }).flat_map(|(root, rules)| rules.iter().map(move |rule| (Some(root), rule)));
             for (root, rule) in rules.chain(scoped_rules) {
-                if !media_all_match(&rule.media, self.viewport_width.get(), self.viewport_height.get()) {
+                // The index has already dropped rules for other viewports.
+                if root.is_some()
+                    && !media_all_match(&rule.media, self.viewport_width.get(), self.viewport_height.get())
+                {
                     continue;
                 }
                 // A selector list ranks by the most specific selector that
@@ -452,7 +539,7 @@ impl StyleEngine {
                     let encapsulation_depth = root.map(|root| doc.shadow_depth(root)).or(scoped_cascade.then_some(0));
                     for d in &rule.declarations {
                         let m = MatchedDeclaration {
-                            decl: d.clone(),
+                            decl: Cow::Borrowed(d),
                             specificity,
                             order,
                             important: d.important,
@@ -476,10 +563,10 @@ impl StyleEngine {
                     .flat_map(cascade_declarations)
                     .enumerate() {
                     matched.push(MatchedDeclaration {
-                        decl: d.clone(),
+                        important: d.important,
+                        decl: Cow::Owned(d),
                         specificity: Specificity { a: 1, b: 0, c: 0 },
                         order: 1_000_000 + i as u64,
-                        important: d.important,
                         inline: true,
                         user_agent: false,
                         encapsulation_depth: depth,
@@ -512,9 +599,9 @@ impl StyleEngine {
             // custom properties inherit by default; the parent's values are
             // already resolved (elements are processed in tree order)
             if let Some(parent_cs) = parent_style {
-                for (k, v) in &parent_cs.props {
-                    if k.starts_with("--") {
-                        cs.props.entry(k.clone()).or_insert_with(|| v.clone());
+                for (k, v) in custom_properties(&parent_cs.props) {
+                    if !cs.props.contains_key(k) {
+                        cs.props.insert(k.clone(), v.clone());
                     }
                 }
             }
@@ -536,14 +623,10 @@ impl StyleEngine {
             let root_px = font_size_px(doc.document_element().and_then(|root| out.get(&root)));
             compute_font_size(&mut cs, parent_style, root_px);
             if let Some(parent_cs) = parent_style {
-                let inherited: Vec<(String, String)> = parent_cs
-                    .props
-                    .iter()
-                    .filter(|(k, _)| is_inherited_property(k))
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
-                for (k, v) in inherited {
-                    cs.props.entry(k).or_insert(v);
+                for (k, v) in &parent_cs.props {
+                    if is_inherited_property(k) && !cs.props.contains_key(k) {
+                        cs.props.insert(k.clone(), v.clone());
+                    }
                 }
             }
             compute_line_height(&mut cs, root_px);
@@ -759,37 +842,38 @@ fn resolve_custom(
     result
 }
 
+/// The `--*` entries, which are adjacent in the sorted map.
+fn custom_properties(props: &BTreeMap<String, String>) -> impl Iterator<Item = (&String, &String)> {
+    props.range::<str, _>((Bound::Included("--"), Bound::Unbounded)).take_while(|(name, _)| name.starts_with("--"))
+}
+
 /// Resolve CSS custom properties (`--*`) and `var()` references in an
 /// element's computed style. Custom properties inherit by default and are
 /// resolved first (they may reference each other); a declaration whose
 /// `var()` cannot be resolved becomes invalid at computed-value time, so it
 /// falls back to the inherited value or is dropped (CSS Variables 1 §3).
 fn resolve_variables(props: &mut BTreeMap<String, String>, parent: Option<&ComputedStyle>) {
-    let has_vars = props.values().any(|v| find_var_function(v).is_some());
-    let raw: BTreeMap<String, String> = props
-        .iter()
-        .filter(|(k, _)| k.starts_with("--"))
-        .map(|(k, v)| (k.clone(), v.clone()))
+    // Inherited custom properties arrive resolved, so on most elements there
+    // is nothing to do for them however many the page defines.
+    if custom_properties(props).any(|(_, v)| find_var_function(v).is_some()) {
+        let raw: BTreeMap<String, String> = custom_properties(props)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let mut resolved: BTreeMap<String, String> = BTreeMap::new();
+        let mut visiting = Vec::new();
+        for name in raw.keys() {
+            resolve_custom(name, &raw, &mut resolved, &mut visiting);
+        }
+        props.retain(|k, _| !k.starts_with("--"));
+        props.extend(resolved);
+    }
+    let keys: Vec<String> = props.iter()
+        .filter(|(k, v)| !k.starts_with("--") && find_var_function(v).is_some())
+        .map(|(k, _)| k.clone())
         .collect();
-    if raw.is_empty() && !has_vars {
-        return;
-    }
-    let mut resolved: BTreeMap<String, String> = BTreeMap::new();
-    let mut visiting = Vec::new();
-    for name in raw.keys() {
-        resolve_custom(name, &raw, &mut resolved, &mut visiting);
-    }
-    props.retain(|k, _| !k.starts_with("--"));
-    for (k, v) in resolved.iter() {
-        props.insert(k.clone(), v.clone());
-    }
-    let keys: Vec<String> = props.keys().filter(|k| !k.starts_with("--")).cloned().collect();
     for key in keys {
         let value = props.get(&key).cloned().unwrap_or_default();
-        if find_var_function(&value).is_none() {
-            continue;
-        }
-        let mut lookup = |n: &str| resolved.get(n).cloned();
+        let mut lookup = |n: &str| props.get(n).filter(|_| n.starts_with("--")).cloned();
         match substitute_vars(&value, &mut lookup) {
             Some(v) => {
                 props.insert(key, v);
@@ -822,10 +906,10 @@ fn resolve_winners(matched: &[MatchedDeclaration]) -> BTreeMap<String, String> {
     }).collect()
 }
 
-fn winning_declarations(
-    matched: &[MatchedDeclaration],
+fn winning_declarations<'a>(
+    matched: &'a [MatchedDeclaration<'a>],
     axes: Option<logical::Axes>,
-) -> BTreeMap<&str, Option<&MatchedDeclaration>> {
+) -> BTreeMap<&'a str, Option<&'a MatchedDeclaration<'a>>> {
     let mut winners = BTreeMap::<&str, &MatchedDeclaration>::new();
     let mut ua_winners = BTreeMap::<&str, &MatchedDeclaration>::new();
     for declaration in matched {
@@ -875,7 +959,7 @@ fn apply_logical_box_properties(
             continue;
         }
         let value = substitute_vars(&raw, &mut lookup).unwrap_or_else(|| "unset".into());
-        let mut declaration = m.decl.clone();
+        let mut declaration = m.decl.as_ref().clone();
         declaration.value = Tokenizer::tokenize(&value);
         let mut longhands = logical_margin_declarations(declaration.clone());
         if longhands.is_empty() {
@@ -883,7 +967,7 @@ fn apply_logical_box_properties(
             longhands = logical_margin_declarations(declaration);
         }
         expanded.get_or_insert_with(|| matched.to_vec()).extend(longhands.into_iter()
-            .map(|decl| MatchedDeclaration { decl, ..m.clone() }));
+            .map(|decl| MatchedDeclaration { decl: Cow::Owned(decl), ..m.clone() }));
     }
     let axes = style.axes(parent);
     let values: Vec<_> = winning_declarations(expanded.as_deref().unwrap_or(matched), Some(axes))

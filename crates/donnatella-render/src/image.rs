@@ -4,7 +4,7 @@
 //! WebP/BMP/ICO). Fetching is *not* done here: callers hand us a loader closure
 //! (e.g. `donnatella_net::fetch`), so this crate stays usable offline and in tests.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use cairo::{Context, Format, ImageSurface};
@@ -444,10 +444,21 @@ pub fn collect_background_images(
     viewport_width: f64,
     loader: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> HashMap<NodeId, Image> {
-    let mut out = HashMap::new();
     let styles = donnatella_layout::style_document_with_viewport(doc, author_css, viewport_width);
+    collect_styled_background_images(doc, &styles, loader)
+}
+
+/// Like [`collect_background_images`], for a document that is already styled.
+pub fn collect_styled_background_images(
+    doc: &Document,
+    styles: &BTreeMap<NodeId, donnatella_css::ComputedStyle>,
+    loader: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> HashMap<NodeId, Image> {
+    let mut out = HashMap::new();
+    // Elements often share a sprite or tile; decode each resource once.
+    let mut decoded = HashMap::<String, Option<Image>>::new();
     let base = css_document_base(doc);
-    for (el, cs) in styles {
+    for (&el, cs) in styles {
         if doc.in_dormant_object_declaration(el) { continue; }
         let src = ["background-image", "background"].iter().find_map(|p| {
             let v = cs.get(p)?;
@@ -464,10 +475,10 @@ pub fn collect_background_images(
                 .unwrap_or(src.clone()),
             None => src.clone(),
         };
-        if let Some(bytes) = loader(&abs) {
-            if let Some(image) = decode_image(&bytes) {
-                out.insert(el, image);
-            }
+        let image = decoded.entry(abs)
+            .or_insert_with_key(|url| loader(url).and_then(|bytes| decode_image(&bytes)));
+        if let Some(image) = image {
+            out.insert(el, image.clone());
         }
     }
     out

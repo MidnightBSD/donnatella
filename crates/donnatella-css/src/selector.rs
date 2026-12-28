@@ -12,6 +12,7 @@
 //! `::after`, `::first-line`, `::first-letter` — parsed, matched as the
 //! originating element for now).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::tokenizer::Token;
@@ -896,7 +897,8 @@ fn match_compound(doc: &Document, el: NodeId, c: &Compound, state: &PseudoState<
         return false;
     }
     if let Some(t) = &c.type_selector {
-        if doc.element_name(el).map(|n| n.to_ascii_lowercase()) != Some(t.clone()) {
+        // type selectors are lowercased when parsed
+        if !doc.element_name(el).is_some_and(|n| n.eq_ignore_ascii_case(t)) {
             return false;
         }
     }
@@ -932,19 +934,19 @@ fn match_attr(doc: &Document, el: NodeId, a: &AttrSelector) -> bool {
         Some(v) => v,
         None => return false,
     };
-    let (v, want) = if a.case_insensitive {
-        (v.to_ascii_lowercase(), a.value.to_ascii_lowercase())
+    let (v, want): (Cow<'_, str>, Cow<'_, str>) = if a.case_insensitive {
+        (v.to_ascii_lowercase().into(), a.value.to_ascii_lowercase().into())
     } else {
-        (v.to_string(), a.value.clone())
+        (v.into(), a.value.as_str().into())
     };
     match a.op {
         AttrOp::Exists => true,
         AttrOp::Equals => v == want,
         AttrOp::Includes => v.split_whitespace().any(|w| w == want),
-        AttrOp::DashMatch => v == want || v.starts_with(&format!("{}-", want)),
-        AttrOp::StartsWith => !want.is_empty() && v.starts_with(&want),
-        AttrOp::EndsWith => !want.is_empty() && v.ends_with(&want),
-        AttrOp::Substring => !want.is_empty() && v.contains(&want),
+        AttrOp::DashMatch => v == want || v.strip_prefix(&*want).is_some_and(|rest| rest.starts_with('-')),
+        AttrOp::StartsWith => !want.is_empty() && v.starts_with(&*want),
+        AttrOp::EndsWith => !want.is_empty() && v.ends_with(&*want),
+        AttrOp::Substring => !want.is_empty() && v.contains(&*want),
     }
 }
 

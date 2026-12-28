@@ -14,7 +14,7 @@ pub use cors::{CorsMode, fetch_cors_with};
 
 use std::io::Read;
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rustls::pki_types::ServerName;
@@ -492,6 +492,13 @@ fn connect_tcp(url: &Url, timeout: Option<Duration>) -> Result<TcpStream> {
 
 #[allow(deprecated)] // ring provider is deprecated upstream (no PQ), still fine for us
 fn tls_config(alpn: &[&[u8]]) -> Result<Arc<rustls::ClientConfig>> {
+    // Session tickets live in the config, so sharing one per ALPN list is
+    // what allows later connections to a host to resume.
+    static CONFIGS: Mutex<Vec<(Vec<Vec<u8>>, Arc<rustls::ClientConfig>)>> = Mutex::new(Vec::new());
+    let mut configs = CONFIGS.lock().unwrap();
+    if let Some((_, cfg)) = configs.iter().find(|(protocols, _)| protocols == alpn) {
+        return Ok(cfg.clone());
+    }
     let root_store = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
@@ -502,7 +509,10 @@ fn tls_config(alpn: &[&[u8]]) -> Result<Arc<rustls::ClientConfig>> {
         .with_root_certificates(root_store)
         .with_no_client_auth();
     cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
-    Ok(Arc::new(cfg))
+    let protocols = cfg.alpn_protocols.clone();
+    let cfg = Arc::new(cfg);
+    configs.push((protocols, cfg.clone()));
+    Ok(cfg)
 }
 
 /// Open a TCP connection to `url` and complete a TLS handshake offering
@@ -633,6 +643,7 @@ fn http1_req(method: &str, url: &Url, target: &str, version: Version, client: &C
             client.accept.as_deref().unwrap_or("*/*"),
         );
         req.header("Accept-Language", &client.accept_language);
+        req.header("Accept-Encoding", ACCEPT_ENCODING);
         if let Some(origin) = &client.origin {
             req.header("Origin", origin);
         }
@@ -645,6 +656,9 @@ fn http1_req(method: &str, url: &Url, target: &str, version: Version, client: &C
     }
     req
 }
+
+/// The encodings [`decode_content`] can undo.
+pub(crate) const ACCEPT_ENCODING: &str = "gzip, deflate";
 
 /// Decode a response body per its `Content-Encoding` header. Servers
 /// occasionally send gzip even when it was not requested; handing the

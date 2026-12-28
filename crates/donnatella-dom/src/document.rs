@@ -1299,6 +1299,11 @@ impl Document {
     /// Get an attribute value by local name (HTML: case-insensitive name).
     pub fn get_attribute(&self, id: NodeId, name: &str) -> Option<&str> {
         let attrs = self.attributes(id)?;
+        // Selector matching calls this constantly, nearly always with a
+        // lowercase name: only allocate for the rest.
+        if !name.bytes().any(|b| b.is_ascii_uppercase()) {
+            return attrs.iter().find(|a| a.name == name).map(|a| a.value.as_str());
+        }
         let name_lc = name.to_ascii_lowercase();
         attrs
             .iter()
@@ -1581,7 +1586,7 @@ impl Document {
 
     fn collect_elements(&self, id: NodeId, name_lc: &str, out: &mut Vec<NodeId>) {
         if let NodeKind::Element { name, .. } = self.kind(id) {
-            if name_lc == "*" || name.to_ascii_lowercase() == *name_lc {
+            if name_lc == "*" || name.eq_ignore_ascii_case(name_lc) {
                 out.push(id);
             }
         }
