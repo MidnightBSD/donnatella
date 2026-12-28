@@ -250,13 +250,14 @@ fn match_structural_pseudos() {
 
 #[test]
 fn match_sibling_combinators() {
-    let d = doc("<div><h1>t</h1><p>a</p><p>b</p><span>s</span></div>");
+    let d = doc("<div><h1>t</h1>text<!-- gap -->\n<p>a</p>\n<p>b</p><!-- gap --><span>s</span></div>");
     let ps = d.get_elements_by_tag_name("p");
     let span = d.get_elements_by_tag_name("span")[0];
     let state = PseudoState::default();
     let sel = |s: &str| parse_selector_list(&Tokenizer::tokenize(s)).unwrap();
     assert!(selector_matches(&d, ps[0], &sel("h1 + p"), &state));
     assert!(!selector_matches(&d, ps[1], &sel("h1 + p"), &state));
+    assert!(selector_matches(&d, ps[1], &sel("p + p"), &state));
     assert!(selector_matches(&d, ps[1], &sel("h1 ~ p"), &state));
     assert!(selector_matches(&d, span, &sel("p ~ span"), &state));
 }

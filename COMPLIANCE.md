@@ -356,6 +356,7 @@ Layout measurements (`offset*`, `client*`, `getBoundingClientRect`, `getClientRe
 | Custom properties | Case-sensitive names, inheritance, nested fallbacks, cycle detection; an unresolvable `var()` is invalid at computed-value time | No `@property`, no `var()` in `@media`/`@supports` preludes, no animation of custom properties. |
 | Lengths | `px`, `em`, `rem`, `ex`, `pt`, `pc`, `in`, `cm`, `mm`, `%`, `vw`/`vh`/`vmin`/`vmax`, `calc()`/`min()`/`max()`/`clamp()` | No `ch` or `lh`. Unitless lengths parse as px in every mode, not only quirks. |
 
+- Adjacent and subsequent sibling selectors ignore intervening text and comments, including indentation between table rows.
 - Logical margins and size constraints cascade against their physical equivalents and follow direction and writing mode.
 - `display` participates in origin ranking, so normal author declarations override normal UA defaults even when the UA selector is more specific. The UA-important `input[type=hidden]` rule preserves that input state; the generic `[hidden]` rule stays author-overridable.
 - `font` shorthand: the line height after `/` is ignored.
@@ -580,7 +581,7 @@ Most recent recorded score per directory. Rows were measured at different times 
 | `css/css-position` | 35/167 |
 | `css/css-ruby` | 53/141 |
 | `css/css-shadow` (scripts on) | 22/69 |
-| `css/css-tables` | 104/188 |
+| `css/css-tables` | 105/188 |
 | `css/css-text` | 382/1292 |
 | `css/css-ui` | 867/908 |
 | `css/css-values` | 35/106 |

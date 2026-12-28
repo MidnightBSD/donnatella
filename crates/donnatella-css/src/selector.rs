@@ -910,27 +910,19 @@ fn match_from(
             }
             false
         }
-        Combinator::NextSibling => {
+        Combinator::NextSibling | Combinator::LaterSibling => {
             if scope.is_some_and(|scope| el == scope.host) { return false; }
-            if let Some(s) = doc.prev_sibling(el) {
-                if matches!(doc.kind(s), NodeKind::Element { .. }) {
-                    return match_from(doc, s, sel, idx - 1, state, scope);
-                }
+            let Some(p) = doc.parent(el) else { return false };
+            let siblings = doc.children(p);
+            let Some(position) = siblings.iter().position(|&node| node == el) else { return false };
+            let mut previous = siblings[..position].iter().rev().copied()
+                .filter(|&node| doc.kind(node).is_element());
+            let matches = |sibling| match_from(doc, sibling, sel, idx - 1, state, scope);
+            if *comb == Combinator::NextSibling {
+                previous.next().is_some_and(matches)
+            } else {
+                previous.any(matches)
             }
-            false
-        }
-        Combinator::LaterSibling => {
-            if scope.is_some_and(|scope| el == scope.host) { return false; }
-            let mut s = doc.prev_sibling(el);
-            while let Some(id) = s {
-                if matches!(doc.kind(id), NodeKind::Element { .. })
-                    && match_from(doc, id, sel, idx - 1, state, scope)
-                {
-                    return true;
-                }
-                s = doc.prev_sibling(id);
-            }
-            false
         }
     }
 }
