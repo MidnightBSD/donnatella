@@ -415,6 +415,7 @@ impl FormState {
             let path = node_path(doc, control);
             self.checked.remove(&path);
             self.live_value_edits.remove(&path);
+            self.clear_output_resets_for_control(doc, control);
         }
     }
 
