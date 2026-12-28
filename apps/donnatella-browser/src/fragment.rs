@@ -47,7 +47,7 @@ pub(crate) fn commit_tab_fragment(
     restored_viewport: Option<[f64; 2]>,
     restored_regions: Option<(&crate::history_regions::ScrollRegions, u64)>,
 ) -> Option<NodeId> {
-    let (declaration, revealed) = {
+    let declaration = {
         let mut doc = engine.host.doc.borrow_mut();
         let declaration = if traversal {
             None
@@ -56,11 +56,10 @@ pub(crate) fn commit_tab_fragment(
                 .map(|node| (node, doc.object_resource_revision(node)))
         };
         doc.set_url(Some(url.to_owned()));
-        let revealed = !traversal && doc.reveal_fragment_details().is_some();
-        (declaration, revealed)
+        declaration
     };
-    if revealed {
-        engine.host.mark_dirty();
+    if !traversal {
+        let _ = engine.reveal_fragment_ancestors(url);
     }
     if traversal {
         let _ = engine.dispatch_popstate();
@@ -188,6 +187,38 @@ mod tests {
         engine.pump_timers().unwrap();
         let events = engine.eval("events.join(',')").unwrap().as_string().unwrap().to_std_string_escaped();
         assert_eq!(events, "#outer-summary:false:false,#inner-summary:true:false,#content:true:true,outer:closed:open:true,inner:closed:open:true");
+    }
+
+    #[test]
+    fn fragment_dispatches_beforematch_before_removing_each_hidden_attribute() {
+        let mut doc = donnatella_html::parse_document(
+            "<div id=outer hidden=until-found><details id=disclosure><summary>Summary</summary>
+             <div id=inner hidden=UNTIL-FOUND><span id=target>Target</span></div></details></div>",
+        );
+        let url = "https://example.test/";
+        doc.set_url(Some(url.into()));
+        let mut engine = donnatella_js::JsEngine::new(doc).unwrap();
+        engine.eval(r#"
+            const outer = document.getElementById("outer");
+            const inner = document.getElementById("inner");
+            const disclosure = document.getElementById("disclosure");
+            const probe = document.createElement("div");
+            probe.hidden = "UNTIL-FOUND";
+            if (probe.hidden !== "until-found" || probe.getAttribute("hidden") !== "until-found") throw Error("hidden setter");
+            probe.hidden = true;
+            if (probe.hidden !== true || probe.getAttribute("hidden") !== "") throw Error("hidden boolean setter");
+            probe.hidden = false;
+            if (probe.hidden !== false || probe.hasAttribute("hidden")) throw Error("hidden removal");
+            const events = [];
+            outer.addEventListener("beforematch", event => {
+                events.push([event.target.id, inner.hidden, outer.hidden, disclosure.open,
+                    event.isTrusted, event.bubbles, event.cancelable].join(":"));
+            });
+            addEventListener("hashchange", () => events.push([inner.hidden, outer.hidden, disclosure.open].join(":")));
+        "#).unwrap();
+        commit_tab_fragment(&mut engine, url, "https://example.test/#target", false, None, None);
+        let events = engine.eval("events.join(',')").unwrap().as_string().unwrap().to_std_string_escaped();
+        assert_eq!(events, "inner:until-found:until-found:false:true:true:false,outer:false:until-found:true:true:true:false,false:false:true");
     }
 
     #[test]

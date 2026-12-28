@@ -8,6 +8,12 @@ pub enum IndicatedPart {
     Element(NodeId),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AncestorReveal {
+    Details(NodeId),
+    HiddenUntilFound(NodeId),
+}
+
 impl Document {
     /// Set the current document address and the element matched by `:target`.
     pub fn set_url(&mut self, url: Option<String>) {
@@ -28,6 +34,28 @@ impl Document {
 
     pub fn fragment_target(&self) -> Option<NodeId> {
         self.fragment_target
+    }
+
+    pub fn is_hidden_until_found(&self, node: NodeId) -> bool {
+        self.get_attribute(node, "hidden").is_some_and(|value| value.eq_ignore_ascii_case("until-found"))
+    }
+
+    /// Collect the sections hiding the target, from the target outward.
+    pub fn ancestor_reveal_steps(&self, target: NodeId) -> Vec<AncestorReveal> {
+        let mut steps = Vec::new();
+        let mut child = target;
+        while let Some(parent) = self.flat_parent(child) {
+            if self.is_hidden_until_found(child) {
+                steps.push(AncestorReveal::HiddenUntilFound(child));
+            }
+            if self.is_html_element(parent, "details") && !self.has_attribute(parent, "open")
+                && self.details_summary(parent) != Some(child)
+            {
+                steps.push(AncestorReveal::Details(parent));
+            }
+            child = parent;
+        }
+        steps
     }
 
     /// Reveal the disclosure ancestors of the currently indicated fragment.

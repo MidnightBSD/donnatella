@@ -149,7 +149,8 @@ progress, meter { display: inline-block; width: 10em; height: 1em; vertical-alig
 audio:not([controls]), source, track { display: none }
 audio { width: 300px; height: 32px }
 input[type=hidden] { display: none }
-[hidden] { display: none }
+[hidden]:not([hidden="until-found" i]) { display: none }
+[hidden="until-found" i] { content-visibility: hidden }
 body { margin: 8px }
 h1 { font-size: 2em; font-weight: bold; margin: 0.67em 0 }
 h2 { font-size: 1.5em; font-weight: bold; margin: 0.83em 0 }

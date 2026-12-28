@@ -353,9 +353,7 @@ impl Child {
         }
         // A history state edit can change the URL without navigating to its
         // fragment. An actual response's initial fragment reveals its target.
-        if !matches!(source, Source::History(entry) if document.url != entry.response.document.url) {
-            document.reveal_fragment_details();
-        }
+        let reveal_initial_fragment = !matches!(source, Source::History(entry) if document.url != entry.response.document.url);
         let initial = if let (Some(engine), Some(connection)) = (agent.as_deref_mut(), key.frame_connection) {
             engine.take_initial_frame(node, connection).ok().flatten()
         } else {
@@ -514,6 +512,9 @@ impl Child {
                 }
                 if !adopt_initial {
                     let _ = engine.run_document_scripts();
+                    if reveal_initial_fragment {
+                        let _ = engine.reveal_fragment_ancestors(&committed_url);
+                    }
                     let _ = engine.pump_jobs();
                     let _ = engine.dispatch_event(DOCUMENT_NODE, "DOMContentLoaded");
                 }
@@ -533,6 +534,9 @@ impl Child {
             });
             ChildDocument::Scripted(runtime)
         } else {
+            if reveal_initial_fragment {
+                document.reveal_fragment_details();
+            }
             preload(&mut image_cache);
             if let Some(header) = refresh_header.as_deref() {
                 static_refresh.observe_header(&document, header);
@@ -1084,7 +1088,7 @@ impl ChildDocuments {
                 (revealed || declaration.is_some(), declaration)
             }
             ChildDocument::Scripted(runtime) => runtime.with_engine(agent, |engine| {
-                let (declaration, revealed) = {
+                let declaration = {
                     let mut doc = engine.host.doc.borrow_mut();
                     let declaration = activate
                         .then(|| crate::fragment::activate_declared_object(&mut doc, new_url))
@@ -1097,12 +1101,9 @@ impl ChildDocuments {
                             doc.url = Some(new_url.clone());
                         }
                     }
-                    let revealed = activate && crate::fragment::reveal_details(&mut doc, new_url);
-                    (declaration, revealed)
+                    declaration
                 };
-                if revealed {
-                    engine.host.mark_dirty();
-                }
+                let revealed = activate && engine.reveal_fragment_ancestors(new_url).is_ok_and(|target| target.is_some());
                 if same_url && !change.traversal && declaration.is_none() && !revealed {
                     return (false, None);
                 }

@@ -69,18 +69,9 @@ impl Document {
     /// Reveal the closed disclosures that hide a flat-tree descendant.
     /// A disclosure's first summary and its descendants stay visible when closed.
     pub fn reveal_details_ancestors(&mut self, target: NodeId) -> bool {
-        let mut hidden_by = Vec::new();
-        let mut child = target;
-        while let Some(parent) = self.flat_parent(child) {
-            if self.is_html_element(parent, "details") && !self.has_attribute(parent, "open")
-                && self.details_summary(parent) != Some(child)
-            {
-                hidden_by.push(parent);
-            }
-            child = parent;
-        }
         let mut changed = false;
-        for details in hidden_by {
+        for step in self.ancestor_reveal_steps(target) {
+            let crate::AncestorReveal::Details(details) = step else { continue };
             if !self.is_connected(details) || self.has_attribute(details, "open") {
                 break;
             }

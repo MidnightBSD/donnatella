@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 
-use boa_engine::JsResult;
-use donnatella_dom::{DOCUMENT_NODE, Document, NodeId, QuirksMode};
+use boa_engine::{Context, JsResult};
+use donnatella_dom::{AncestorReveal, DOCUMENT_NODE, Document, IndicatedPart, NodeId, QuirksMode};
 
 use crate::{JsEngine, UiEvent, geometry::ElementBox, host::DomHost};
 
@@ -183,7 +183,58 @@ impl DomHost {
     }
 }
 
+pub(crate) fn reveal_fragment_ancestors(
+    host: &std::rc::Rc<DomHost>,
+    url: &str,
+    ctx: &mut Context,
+) -> JsResult<Option<NodeId>> {
+    let Some((_, fragment)) = url.split_once('#') else { return Ok(None) };
+    let (target, steps) = {
+        let doc = host.doc.borrow();
+        let Some(IndicatedPart::Element(target)) = doc.indicated_part(fragment) else { return Ok(None) };
+        (target, doc.ancestor_reveal_steps(target))
+    };
+    let mut changed = false;
+    for step in steps {
+        let node = match step {
+            AncestorReveal::Details(node) | AncestorReveal::HiddenUntilFound(node) => node,
+        };
+        if host.doc.borrow().url.as_deref() != Some(url) || !host.doc.borrow().is_connected(node) {
+            break;
+        }
+        match step {
+            AncestorReveal::Details(_) => {
+                let mut doc = host.doc.borrow_mut();
+                if doc.has_attribute(node, "open") {
+                    break;
+                }
+                doc.set_attribute(node, "open", "");
+            }
+            AncestorReveal::HiddenUntilFound(_) => {
+                if !host.doc.borrow().is_hidden_until_found(node) {
+                    break;
+                }
+                crate::events::dispatch(ctx, host, node, UiEvent::notification("beforematch"), crate::events::EventDetail::None)?;
+                let mut doc = host.doc.borrow_mut();
+                if doc.url.as_deref() != Some(url) || !doc.is_connected(node) || !doc.is_hidden_until_found(node) {
+                    break;
+                }
+                doc.remove_attribute(node, "hidden");
+            }
+        }
+        changed = true;
+        // Later beforematch handlers can measure the already revealed boxes.
+        host.mark_dirty();
+    }
+    let doc = host.doc.borrow();
+    Ok((changed && doc.url.as_deref() == Some(url) && doc.is_connected(target)).then_some(target))
+}
+
 impl JsEngine {
+    pub fn reveal_fragment_ancestors(&mut self, url: &str) -> JsResult<Option<NodeId>> {
+        reveal_fragment_ancestors(&self.host, url, &mut self.ctx)
+    }
+
     pub fn history_element_scroll(&self) -> Vec<(NodeId, [f64; 2])> {
         self.host.history_element_scroll()
     }

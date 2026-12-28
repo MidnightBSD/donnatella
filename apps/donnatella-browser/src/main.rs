@@ -2444,7 +2444,6 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             doc.take_details_toggles();
         } else {
             forms.apply_disclosures(&mut doc);
-            doc.reveal_fragment_details();
         }
         eprintln!("[donnatella] render tab={} phase=parsed", tab_id);
 
@@ -2588,6 +2587,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         engine.set_visible_lazy_images(visible_lazy_images);
         if let Err(e) = engine.run_document_scripts() {
             eprintln!("[donnatella] script error: {}", e);
+        }
+        if icon_navigation.is_some() {
+            let _ = engine.reveal_fragment_ancestors(&url);
         }
         // forward console output / uncaught exceptions to the devtools panel
         for m in engine.host.take_console() {

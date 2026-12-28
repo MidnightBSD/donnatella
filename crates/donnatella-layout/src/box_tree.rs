@@ -3677,6 +3677,14 @@ fn inline_svg_size(doc: &Document, node: NodeId) -> ((f64, f64), (f64, f64)) {
     (natural, (width.unwrap_or(0.0), height.unwrap_or(0.0)))
 }
 
+fn skips_until_found_content(doc: &Document, node: NodeId, style: Option<&ComputedStyle>, props: &ResolvedProps) -> bool {
+    !matches!(props.display, Display::Inline | Display::None)
+        && style.and_then(|style| style.get("display")) != Some("contents")
+        && doc.is_hidden_until_found(node)
+        && style.and_then(|style| style.get("content-visibility"))
+            .is_some_and(|value| value.eq_ignore_ascii_case("hidden"))
+}
+
 fn build_children_with(
     doc: &Document,
     node: NodeId,
@@ -3695,6 +3703,9 @@ fn build_children_with(
     let base_size = |node: NodeId| legacy_basefonts.get(&node).map_or(3, |defaults| defaults.size);
     let base_size_px = |node: NodeId| legacy_font_size_px(base_size(node));
     let parent_style = styles.get(&node);
+    if skips_until_found_content(doc, node, parent_style, parent) {
+        return Vec::new();
+    }
     let css_size_px = |id: NodeId| styles.get(&id).and_then(|style| style.get("font-size"))
         .and_then(|value| value.strip_suffix("px"))
         .and_then(|value| value.parse::<f64>().ok());
@@ -4169,7 +4180,10 @@ fn build_children_with(
                 if let Some(marker) = inside_marker {
                     b.children.insert(0, marker);
                 }
-                if has_children {
+                if skips_until_found_content(doc, child, Some(&style), &b.props) {
+                    b.children.clear();
+                    b.outside_marker = None;
+                } else if has_children {
                     b.children = ruby::fixup(doc, child, b.children, &b.props, styles);
                 }
                 if fieldset && matches!(b.props.display, Display::Block | Display::InlineBlock | Display::ListItem) {

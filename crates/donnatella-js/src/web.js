@@ -622,8 +622,22 @@
     ['enter', 'done', 'go', 'next', 'previous', 'search', 'send']);
   reflectKeyword(html, 'inputMode', 'inputmode',
     ['none', 'text', 'tel', 'url', 'email', 'numeric', 'decimal', 'search']);
-  getter(html, 'hidden', function () { return this.hasAttribute('hidden'); },
-    function (value) { this.toggleAttribute('hidden', !!value); });
+  getter(html, 'hidden', function () {
+    const value = this.getAttribute('hidden');
+    return value?.toLowerCase() === 'until-found' ? 'until-found' : value !== null;
+  }, function (value) {
+    if (typeof value === 'symbol') throw new TypeError('Cannot convert a Symbol to a string');
+    if (value != null && typeof value !== 'string' && typeof value !== 'boolean' && typeof value !== 'number') {
+      value = String(value);
+    }
+    if (typeof value === 'string' && value.toLowerCase() === 'until-found') {
+      this.setAttribute('hidden', 'until-found');
+    } else if (value) {
+      this.setAttribute('hidden', '');
+    } else {
+      this.removeAttribute('hidden');
+    }
+  });
   getter(html, 'tabIndex', function () {
     const value = parseInt(this.getAttribute('tabindex'), 10);
     if (!Number.isNaN(value)) return value || 0;
