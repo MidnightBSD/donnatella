@@ -868,8 +868,11 @@ pub enum LineHeight {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BidiScopeKind {
+    Embed,
     Isolate,
     Override,
+    IsolateOverride,
+    Plaintext,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3815,16 +3818,26 @@ fn build_children_with(
                 if let Some(size) = legacy_font_hint {
                     props.font.size_px = legacy_font_size_px(size);
                 }
-                let css_override = props.display == Display::Inline && style.get("unicode-bidi").is_some_and(|value| value.eq_ignore_ascii_case("bidi-override"));
-                let html_override = doc.is_html_element(child, "bdo")
-                    && doc.get_attribute(child, "dir").is_some_and(|dir| dir.eq_ignore_ascii_case("ltr") || dir.eq_ignore_ascii_case("rtl"))
-                    && style.get("unicode-bidi").is_none();
-                if css_override || html_override {
-                    props.bidi_overrides.push((child, props.direction));
-                    props.bidi_scopes.push(BidiScope { node: child, direction: props.direction, kind: BidiScopeKind::Override });
-                } else if doc.is_html_element(child, "bdi")
-                    && style.get("unicode-bidi").is_none_or(|value| value.eq_ignore_ascii_case("isolate")) {
-                    props.bidi_scopes.push(BidiScope { node: child, direction: props.direction, kind: BidiScopeKind::Isolate });
+                let bidi_style = style.get("unicode-bidi").map(str::to_ascii_lowercase);
+                let bidi_scope = match bidi_style.as_deref() {
+                    Some("embed") if props.display == Display::Inline => Some(BidiScopeKind::Embed),
+                    Some("isolate") if props.display == Display::Inline || doc.is_html_element(child, "bdi") => Some(BidiScopeKind::Isolate),
+                    Some("bidi-override") if props.display == Display::Inline => Some(BidiScopeKind::Override),
+                    Some("isolate-override") if props.display == Display::Inline => Some(BidiScopeKind::IsolateOverride),
+                    Some("plaintext") if props.display == Display::Inline => Some(BidiScopeKind::Plaintext),
+                    None if doc.is_html_element(child, "bdi") => Some(BidiScopeKind::Isolate),
+                    None if doc.is_html_element(child, "bdo") && doc.get_attribute(child, "dir")
+                        .is_some_and(|dir| dir.eq_ignore_ascii_case("ltr") || dir.eq_ignore_ascii_case("rtl")) =>
+                    {
+                        Some(BidiScopeKind::Override)
+                    }
+                    _ => None,
+                };
+                if let Some(kind) = bidi_scope {
+                    if matches!(kind, BidiScopeKind::Override | BidiScopeKind::IsolateOverride) {
+                        props.bidi_overrides.push((child, props.direction));
+                    }
+                    props.bidi_scopes.push(BidiScope { node: child, direction: props.direction, kind });
                 }
                 let legacy_applet = doc.legacy_html_compatibility && doc.is_html_element(child, "applet");
                 if legacy_applet && props.display == Display::Inline && style.get("display").is_none() {

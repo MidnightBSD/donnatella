@@ -6386,9 +6386,7 @@ fn resolve_bidi_paragraph(
 ) -> bool {
     use crate::box_tree::{BidiScope, BidiScopeKind, Direction};
     if !force && base != Direction::Rtl && !original.iter().any(|item| {
-        item.bidi_scopes
-            .iter()
-            .any(|scope| scope.kind == BidiScopeKind::Isolate)
+        !item.bidi_scopes.is_empty()
             || item.text.as_ref().is_some_and(|text| {
                 !text.is_ascii() && (l.metrics.text_has_rtl(text) || text.chars()
                     .any(|ch| matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')))
@@ -6399,6 +6397,11 @@ fn resolve_bidi_paragraph(
     let items = std::mem::take(original);
     let mut input = String::new();
     let mut ranges = Vec::with_capacity(items.len());
+    let ending_controls = |scope: BidiScope| match scope.kind {
+        BidiScopeKind::Embed | BidiScopeKind::Override => "\u{202c}",
+        BidiScopeKind::Isolate | BidiScopeKind::Plaintext => "\u{2069}",
+        BidiScopeKind::IsolateOverride => "\u{202c}\u{2069}",
+    };
     let mut open: Vec<BidiScope> = Vec::new();
     for item in &items {
         let common = open
@@ -6407,17 +6410,19 @@ fn resolve_bidi_paragraph(
             .take_while(|(a, b)| a == b)
             .count();
         for scope in open.drain(common..).rev() {
-            input.push(match scope.kind {
-                BidiScopeKind::Isolate => '\u{2069}',
-                BidiScopeKind::Override => '\u{202c}',
-            });
+            input.push_str(ending_controls(scope));
         }
         for scope in &item.bidi_scopes[common..] {
-            input.push(match (scope.kind, scope.direction) {
-                (BidiScopeKind::Isolate, crate::box_tree::Direction::Ltr) => '\u{2066}',
-                (BidiScopeKind::Isolate, crate::box_tree::Direction::Rtl) => '\u{2067}',
-                (BidiScopeKind::Override, crate::box_tree::Direction::Ltr) => '\u{202d}',
-                (BidiScopeKind::Override, crate::box_tree::Direction::Rtl) => '\u{202e}',
+            input.push_str(match (scope.kind, scope.direction) {
+                (BidiScopeKind::Embed, Direction::Ltr) => "\u{202a}",
+                (BidiScopeKind::Embed, Direction::Rtl) => "\u{202b}",
+                (BidiScopeKind::Isolate, Direction::Ltr) => "\u{2066}",
+                (BidiScopeKind::Isolate, Direction::Rtl) => "\u{2067}",
+                (BidiScopeKind::Override, Direction::Ltr) => "\u{202d}",
+                (BidiScopeKind::Override, Direction::Rtl) => "\u{202e}",
+                (BidiScopeKind::IsolateOverride, Direction::Ltr) => "\u{2066}\u{202d}",
+                (BidiScopeKind::IsolateOverride, Direction::Rtl) => "\u{2067}\u{202e}",
+                (BidiScopeKind::Plaintext, _) => "\u{2068}",
             });
             open.push(*scope);
         }
@@ -6436,10 +6441,7 @@ fn resolve_bidi_paragraph(
         ranges.push((start, input.len()));
     }
     for scope in open.into_iter().rev() {
-        input.push(match scope.kind {
-            BidiScopeKind::Isolate => '\u{2069}',
-            BidiScopeKind::Override => '\u{202c}',
-        });
+        input.push_str(ending_controls(scope));
     }
     let Some(levels) = l.metrics.bidi_levels(&input, base) else {
         *original = items;
@@ -6482,7 +6484,7 @@ fn resolve_bidi_paragraph(
         // Isolate initiators and PDI participate in L2 even though they paint
         // no glyph. Retain zero-width entries until after visual reordering.
         for (offset, ch) in input[cursor..start].char_indices() {
-            if matches!(ch, '\u{2066}' | '\u{2067}' | '\u{2069}') {
+            if matches!(ch, '\u{2066}'..='\u{2069}') {
                 let pos = cursor + offset;
                 let level = level_at(pos);
                 let mut ghost = item.text_piece(String::new());
@@ -6555,7 +6557,7 @@ fn resolve_bidi_paragraph(
     }
     if let Some(template) = ghost_template {
         for (offset, ch) in input[cursor..].char_indices() {
-            if matches!(ch, '\u{2066}' | '\u{2067}' | '\u{2069}') {
+            if matches!(ch, '\u{2066}'..='\u{2069}') {
                 let pos = cursor + offset;
                 let level = level_at(pos);
                 let mut ghost = template.text_piece(String::new());
