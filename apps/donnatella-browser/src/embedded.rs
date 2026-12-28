@@ -339,6 +339,16 @@ struct NestedPaint<'a> {
     budget: NestedBudget,
     responses: &'a mut NestedResponseCache,
     iframes: &'a mut crate::nested_iframes::NestedIframes,
+    load_stylesheet: &'a dyn Fn(&str, &str) -> Option<String>,
+}
+
+pub(crate) fn fetch_stylesheet_text(security_url: &str, url: &str) -> Option<String> {
+    let response = crate::fetch_for_page(security_url, url)?;
+    if !allowed_from(security_url, &response.final_url.to_string()) {
+        return None;
+    }
+    donnatella_render::stylesheet_response_body(response)
+        .map(|body| String::from_utf8_lossy(&body).into_owned())
 }
 
 /// Parse, style, lay out, and paint one embedded HTML or XHTML document.
@@ -394,7 +404,14 @@ fn render_embedded_document_with_base(
 ) -> Option<EmbeddedDocument> {
     let doc = parse_embedded_document(source, document_url, inherited_base, content_type, scripting, (margin_width, margin_height));
     let mut nested_responses = NestedResponseCache::default();
-    paint_embedded_document(doc, Arc::from(source), [width.clamp(1, 4096), height.clamp(1, 4096)], security_url, document_url, None, None, Default::default(), fetch, load, &mut nested_responses, &mut Default::default(), false, None)
+    let load_stylesheet = |_: &str, url: &str| {
+        load(url).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    };
+    paint_embedded_document(
+        doc, Arc::from(source), [width.clamp(1, 4096), height.clamp(1, 4096)],
+        security_url, document_url, None, None, Default::default(), fetch, load,
+        &load_stylesheet, &mut nested_responses, &mut Default::default(), false, None,
+    )
 }
 
 pub(crate) fn parse_embedded_document(
@@ -458,6 +475,7 @@ pub(crate) fn paint_embedded_document(
     scroll: EmbeddedScroll,
     fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
+    load_stylesheet: &dyn Fn(&str, &str) -> Option<String>,
     nested_responses: &mut NestedResponseCache,
     nested_iframes: &mut crate::nested_iframes::NestedIframes,
     allow_lazy: bool,
@@ -467,6 +485,7 @@ pub(crate) fn paint_embedded_document(
         budget: NestedBudget { remaining: MAX_NESTED_EMBED_DOCUMENTS, pixels: MAX_NESTED_EMBED_PIXELS },
         responses: nested_responses,
         iframes: nested_iframes,
+        load_stylesheet,
     };
     let result = paint_embedded_document_bounded(
         doc, source, [width.clamp(1, 4096), height.clamp(1, 4096)], security_url,
@@ -518,7 +537,9 @@ fn paint_embedded_document_bounded(
         device_pixel_ratio: 1.0,
     };
     let css = css.unwrap_or_else(|| donnatella_render::collect_author_css(&doc, viewport, &|url| {
-        safe_load(url).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        resource_allowed(url)
+            .then(|| (nested_paint.load_stylesheet)(security_url, url))
+            .flatten()
     }));
     let metrics = PangoMetrics::new();
     let EmbeddedImageRequests { mut images, mut natural, mut deferred } = image_requests.unwrap_or_else(|| {
@@ -1806,6 +1827,54 @@ mod tests {
     }
 
     #[test]
+    fn static_iframe_preview_uses_a_separate_stylesheet_loader() {
+        let url = "https://parent.test/outer";
+        let inner_url = "https://child.test/inner";
+        let inner = br#"<!doctype html>
+            <link rel=stylesheet href=/styles/valid.css>
+            <link rel=stylesheet href=/invalid.css>
+            <style>html,body{margin:0}div{width:30px;height:30px}</style>
+            <div id=linked></div><div id=imported></div>"#;
+        let fetch = |url: &str| {
+            assert_eq!(url, inner_url);
+            Some(EmbeddedResponse {
+                url: url.into(),
+                content_type: "text/html".into(),
+                body: inner.to_vec(),
+                refresh_header: None,
+                default_style: None,
+            })
+        };
+        let load_stylesheet = |security_url: &str, url: &str| {
+            assert_eq!(security_url, inner_url);
+            match url {
+                "https://child.test/styles/valid.css" => {
+                    Some("@import 'import.css'; #linked { background: #11e132 }".into())
+                }
+                "https://child.test/styles/import.css" => {
+                    Some("#imported { background: #1122ee }".into())
+                }
+                "https://child.test/invalid.css" => None,
+                _ => panic!("unexpected stylesheet request: {url}"),
+            }
+        };
+        let source = "<iframe src='https://child.test/inner' width=60 height=70></iframe>";
+        let doc = parse_embedded_document(
+            source, url, url, "text/html", false, (None, None),
+        );
+        let iframe = doc.get_elements_by_tag_name("iframe")[0];
+        let frame = paint_embedded_document(
+            doc, Arc::from(source), [100, 100], url, url, None, None, Default::default(),
+            &fetch, &|url| panic!("stylesheet loaded as paint resource: {url}"),
+            &load_stylesheet, &mut Default::default(), &mut Default::default(), false, None,
+        ).unwrap();
+        let pixels = &frame.nested[&iframe].image.rgba;
+        for expected in [[17, 225, 50, 255], [17, 34, 238, 255]] {
+            assert!(pixels.chunks_exact(4).any(|pixel| pixel == expected));
+        }
+    }
+
+    #[test]
     fn static_iframe_preview_loads_nested_embed_and_object_without_scripts() {
         const PNG: &[u8] = &[137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,8,2,0,0,0,144,119,83,222,0,0,0,12,73,68,65,84,120,156,99,16,124,104,4,0,2,43,1,37,57,222,207,83,0,0,0,0,73,69,78,68,174,66,96,130];
         let requested = std::cell::RefCell::new(Vec::new());
@@ -1833,7 +1902,8 @@ mod tests {
         for _ in 0..2 {
             let frame = paint_embedded_document(
                 doc.clone(), Arc::from(""), [80,80], "https://example.test/outer", "https://example.test/outer",
-                None, None, Default::default(), &fetch, &|_| None, &mut responses, &mut iframes, false, None,
+                None, None, Default::default(), &fetch, &|_| None, &|_, _| None,
+                &mut responses, &mut iframes, false, None,
             ).expect("static preview renders");
             let inner = &frame.nested[&doc.get_elements_by_tag_name("iframe")[0]];
             assert!(!inner.document.scripting_enabled);
@@ -1877,7 +1947,12 @@ mod tests {
         });
         let mut responses = NestedResponseCache::default();
         let mut iframes = crate::nested_iframes::NestedIframes::default();
-        let mut nested = NestedPaint { budget: NestedBudget { remaining: 1, pixels: 10 }, responses: &mut responses, iframes: &mut iframes };
+        let mut nested = NestedPaint {
+            budget: NestedBudget { remaining: 1, pixels: 10 },
+            responses: &mut responses,
+            iframes: &mut iframes,
+            load_stylesheet: &|_, _| None,
+        };
         let preview = paint_embedded_document_bounded(
             doc, Arc::from(""), [80,80], "https://example.test/outer", "https://example.test/outer",
             None, None, Default::default(), &fetch, &|_| None, 2, &mut nested, None, false, None,
@@ -1903,7 +1978,12 @@ mod tests {
             body: PNG.to_vec(), refresh_header: None, default_style: None });
         let mut responses = NestedResponseCache::default();
         let mut iframes = crate::nested_iframes::NestedIframes::default();
-        let mut nested = NestedPaint { budget: NestedBudget { remaining: 1, pixels: 0 }, responses: &mut responses, iframes: &mut iframes };
+        let mut nested = NestedPaint {
+            budget: NestedBudget { remaining: 1, pixels: 0 },
+            responses: &mut responses,
+            iframes: &mut iframes,
+            load_stylesheet: &|_, _| None,
+        };
         let preview = paint_embedded_document_bounded(
             doc, Arc::from(""), [80,80], "https://example.test/outer", "https://example.test/outer",
             None, None, Default::default(), &fetch, &|_| None, 2, &mut nested, None, false, None,

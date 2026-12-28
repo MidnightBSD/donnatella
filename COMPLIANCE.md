@@ -1006,9 +1006,12 @@ result. Media changes preserve the fetched sheet without repeating the
 event. Failed responses, unsupported response MIME types, and failed CSS
 imports signal `error`. The stylesheet cache is shared by event processing,
 script measurements, and painting in the tab, scripted embedded documents,
-and the headless CLI. Parser scripts can see preceding linked sheets once
-their responses have loaded. Full parser and render-blocking behavior and
-MIME validation in static embedded previews remain open.
+and the headless CLI. Static embedded previews validate stylesheet status
+and MIME for linked sheets and CSS imports. An isolated GTK fixture
+verified valid linked and imported CSS, a missing Content-Type, and
+rejection of HTML, image, and failed responses. Parser scripts can see
+preceding linked sheets once their responses have loaded. Full parser
+and render-blocking behavior remains open.
 
 HTML and XHTML style elements and loaded stylesheet links expose `sheet`.
 `document.styleSheets` is a live, indexed `StyleSheetList` in document order.
