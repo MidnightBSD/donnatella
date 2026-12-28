@@ -121,7 +121,7 @@ or test-run logs; git history and commit messages hold those.
 - `progress` and `meter` honor `appearance: none`. Indeterminate progress renders a static indicator.
 - GTK exposes top-level `progress` and `meter` as read-only accessible ranges, including HTML labels, ARIA names and descriptions, and live value updates. Indeterminate progress omits the numeric GTK properties. The proxies are view children. Visible gauges in presented frames, iframes, and embedded HTML documents appear under named document groups, including nested groups. Position and visibility follow child viewport and CSS overflow clipping. Embedded documents with no visible gauges have no group in this gauge-specific accessibility view.
 - `datalist`, `optgroup` (with `legend`), `option`.
-- `fieldset`/`legend`: border gap, `align`, `justify-self`; HTML4 and XHTML Transitional/Frameset support bottom and side-border legends. Side legends remain unrotated and reserve available fieldset content width; exceptionally wide legends can overflow. Flex fieldsets use their specified flex base before min/max constraints and redistribute free space after min/max clamping. The pinned horizontal XHTML fieldset reftest improved from AE 535 to 369 (threshold 328), with differences confined to the text-plus-fieldset and fractional-growth rows; its vertical counterpart improved from AE 362 to 82. Other gaps include vertical writing, advanced overflow, and positioned legend descendants (26/36 WPT static reftests).
+- `fieldset`/`legend`: border gap, `align`, `justify-self`; HTML4 and XHTML Transitional/Frameset support bottom and side-border legends. Side legends remain unrotated and reserve available fieldset content width; exceptionally wide legends can overflow. Flex fieldsets use their specified flex base before min/max constraints and redistribute free space after min/max clamping. Wrapping and automatic-height columns use the constrained hypothetical item size. The pinned horizontal XHTML fieldset reftest improved from AE 535 to 369 (threshold 328), with differences confined to the text-plus-fieldset and fractional-growth rows; its vertical counterpart improved from AE 362 to 82. Other gaps include vertical writing, advanced overflow, and positioned legend descendants (26/36 WPT static reftests).
 
 ### Canvas
 
@@ -568,7 +568,7 @@ Most recent recorded score per directory. Rows were measured at different times 
 | `css/css-box` | 6/7 |
 | `css/css-conditional` | 54/114 |
 | `css/css-display` | 47/84 |
-| `css/css-flexbox` | 377/629 |
+| `css/css-flexbox` | 378/629 |
 | `css/css-fonts` | 138/301 |
 | `css/css-grid` (includes `subgrid` and unsupported `grid-lanes`) | 303/1465 |
 | `css/css-grid/subgrid` | 39/70 |
@@ -579,7 +579,7 @@ Most recent recorded score per directory. Rows were measured at different times 
 | `css/css-position` | 35/167 |
 | `css/css-ruby` | 53/141 |
 | `css/css-shadow` (scripts on) | 22/69 |
-| `css/css-tables` | 85/188 |
+| `css/css-tables` | 104/188 |
 | `css/css-text` | 382/1292 |
 | `css/css-ui` | 867/908 |
 | `css/css-values` | 35/106 |
@@ -587,6 +587,8 @@ Most recent recorded score per directory. Rows were measured at different times 
 | `css/css-writing-modes` | 71/214 |
 | `html/rendering/non-replaced-elements/tables` | 35/37 |
 | `shadow-dom` (scripts on) | 7/23 |
+
+With the XML parser selected for local XHTML reftests at WPT revision `078ddfbdf`, 104/188 CSS table references matched (85/188 using the earlier HTML parser default). The HTML table score stayed at 35/37.
 
 At WPT revision `078ddfbdf`, the disclosure and vertical table updates kept the same passing references in all three suites. In `display-contents-details.html`, the number of differing pixels fell from 16,519 to 190. The remaining differences are in the text raster, above the 150-pixel match threshold for that fixture.
 

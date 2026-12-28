@@ -1040,11 +1040,12 @@ struct FlexItemInfo {
     m_pb: f64,
     c_pb: f64,
     border_base_main: f64,
+    hypothetical_main: f64,
     target_main: f64,
     outer_cross: f64,
 }
 
-/// Hypothetical border-box main size of a flex item (before flex resolution).
+/// Flex base size expressed in border-box coordinates, before min/max constraints.
 fn flex_border_base_main(
     it: &BoxNode,
     row: bool,
@@ -1280,6 +1281,35 @@ fn layout_flex_f(
     let (main_gap, cross_gap) = if row { (column_gap, row_gap) } else { (row_gap, column_gap) };
     let main_gaps = |count: usize| main_gap * count.saturating_sub(1) as f64;
 
+    let clamp_main = |target: f64, p: &ResolvedProps, m_pb: f64| {
+        let outside = if p.box_sizing == BoxSizing::BorderBox { 0.0 } else { m_pb };
+        let mut content = target - outside;
+        if row {
+            if let Some(min) = p.min_width {
+                content = content.max(l.resolve_len(&min, p, Some(containing_width)));
+            }
+            if let Some(max) = p.max_width {
+                let max = l.resolve_len(&max, p, Some(containing_width));
+                let min = p.min_width.map_or(0.0, |min| {
+                    l.resolve_len(&min, p, Some(containing_width))
+                });
+                content = content.min(max.max(min));
+            }
+        } else {
+            if let Some(min) = p.min_height {
+                content = content.max(l.resolve_len(&min, p, Some(containing_width)));
+            }
+            if let Some(max) = p.max_height {
+                let max = l.resolve_len(&max, p, Some(containing_width));
+                let min = p.min_height.map_or(0.0, |min| {
+                    l.resolve_len(&min, p, Some(containing_width))
+                });
+                content = content.min(max.max(min));
+            }
+        }
+        (content.max(0.0) + outside).max(m_pb)
+    };
+
     // per-item measurements
     let mut info: Vec<FlexItemInfo> = Vec::with_capacity(items.len());
     for it in &items {
@@ -1325,13 +1355,15 @@ fn layout_flex_f(
             &item_layout,
             cb,
         );
+        let hypothetical_main = clamp_main(border_base_main, p, m_pb);
         info.push(FlexItemInfo {
             m_margin,
             c_margin,
             m_pb,
             c_pb,
             border_base_main,
-            target_main: border_base_main,
+            hypothetical_main,
+            target_main: if avail_main.is_some() { border_base_main } else { hypothetical_main },
             outer_cross: 0.0,
         });
     }
@@ -1343,7 +1375,7 @@ fn layout_flex_f(
         let mut cur: Vec<usize> = Vec::new();
         let mut cur_sum = 0.0;
         for i in 0..items.len() {
-            let outer = info[i].border_base_main + info[i].m_margin;
+            let outer = info[i].hypothetical_main + info[i].m_margin;
             if !cur.is_empty() && cur_sum + main_gap + outer > am {
                 lines.push(std::mem::take(&mut cur));
                 cur_sum = 0.0;
@@ -1367,46 +1399,15 @@ fn layout_flex_f(
     // Resolve flexible lengths per line, freezing items at min/max sizes and
     // redistributing the remaining free space as required by Flexbox.
     for line in &lines {
-        let clamp_main = |target: f64, p: &ResolvedProps, m_pb: f64| {
-            let outside = if p.box_sizing == BoxSizing::BorderBox { 0.0 } else { m_pb };
-            let mut content = target - outside;
-            if row {
-                if let Some(min) = p.min_width {
-                    content = content.max(l.resolve_len(&min, p, Some(containing_width)));
-                }
-                if let Some(max) = p.max_width {
-                    let max = l.resolve_len(&max, p, Some(containing_width));
-                    let min = p.min_width.map_or(0.0, |min| {
-                        l.resolve_len(&min, p, Some(containing_width))
-                    });
-                    content = content.min(max.max(min));
-                }
-            } else {
-                if let Some(min) = p.min_height {
-                    content = content.max(l.resolve_len(&min, p, Some(containing_width)));
-                }
-                if let Some(max) = p.max_height {
-                    let max = l.resolve_len(&max, p, Some(containing_width));
-                    let min = p.min_height.map_or(0.0, |min| {
-                        l.resolve_len(&min, p, Some(containing_width))
-                    });
-                    content = content.min(max.max(min));
-                }
-            }
-            (content.max(0.0) + outside).max(m_pb)
-        };
         let Some(am) = avail_main else { continue };
-        let hypothetical: Vec<f64> = line.iter().map(|&i| {
-            clamp_main(info[i].border_base_main, &items[i].props, info[i].m_pb)
-        }).collect();
-        let hypothetical_outer: f64 = line.iter().enumerate().map(|(position, &i)| {
-            hypothetical[position] + info[i].m_margin
+        let hypothetical_outer: f64 = line.iter().map(|&i| {
+            info[i].hypothetical_main + info[i].m_margin
         }).sum();
         let growing = hypothetical_outer < am - main_gaps(line.len());
         let mut frozen = vec![false; line.len()];
         for (position, &i) in line.iter().enumerate() {
             let base = info[i].border_base_main;
-            let hypothetical_size = hypothetical[position];
+            let hypothetical_size = info[i].hypothetical_main;
             let p = &items[i].props;
             let inflexible = if growing {
                 p.flex_grow == 0.0 || base > hypothetical_size

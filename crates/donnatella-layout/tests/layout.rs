@@ -4056,6 +4056,30 @@ fn xhtml_transitional_isindex_head_and_body_render_without_dom_expansion() {
 }
 
 #[test]
+fn flex_fieldset_constraints_apply_when_wrapping_and_in_auto_height_columns() {
+    let doc = donnatella_html::parse(
+        "<div class='row'><fieldset id='wide'></fieldset><fieldset id='wrap'></fieldset></div>         <div class='column'><fieldset id='min'></fieldset><fieldset id='max'></fieldset></div>",
+    );
+    let tree = build_and_layout(&doc, "
+        body { margin: 0 }
+        fieldset { margin: 0; padding: 0; border: 0; width: 30px; height: 20px; min-width: 0 }
+        .row { display: flex; width: 80px; flex-wrap: wrap }
+        #wide { min-width: 60px }
+        .column { display: flex; flex-direction: column }
+        #min { height: 15px; min-height: 40px }
+        #max { height: 50px; max-height: 10px }
+    ", 400.0, &MockMetrics);
+    let node = |id| {
+        let element = doc.get_element_by_id(id).unwrap();
+        find(&tree.root, &|item| item.element == Some(element)).unwrap()
+    };
+    assert_eq!(node("wrap").y, node("wide").y + node("wide").height);
+    assert_eq!(node("min").height, 40.0);
+    assert_eq!(node("max").y, node("min").y + 40.0);
+    assert_eq!(node("max").height, 10.0);
+}
+
+#[test]
 fn xhtml_fieldset_flex_items_redistribute_after_min_max_clamping() {
     let doc = donnatella_xml::parse(
         "<html xmlns='http://www.w3.org/1999/xhtml'><body>\
