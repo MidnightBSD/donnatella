@@ -36,15 +36,43 @@ pub(crate) struct NestedFocus {
     pub node: NodeId,
 }
 
-pub(crate) struct SelectPicker {
-    pub node: NodeId,
-    pub choices: Vec<crate::forms::SelectOption>,
-    pub multiple: bool,
+pub(crate) enum NestedPicker {
+    Select { node: NodeId, choices: Vec<crate::forms::SelectOption>, multiple: bool },
+    Color { node: NodeId, color: donnatella_css::Color, alpha: bool },
+    Files { node: NodeId, accept: Option<String>, multiple: bool },
 }
 
-pub(crate) fn select_picker_current(doc: &Document, node: NodeId, multiple: bool) -> bool {
-    interactive(doc, node) && doc.is_html_element(node, "select")
-        && doc.has_attribute(node, "multiple") == multiple && !is_disabled(doc, node)
+#[derive(Clone, Copy)]
+pub(crate) enum PickerControl {
+    Select { node: NodeId, multiple: bool },
+    Color { node: NodeId, alpha: bool },
+    Files { node: NodeId, multiple: bool },
+}
+
+impl NestedPicker {
+    pub(crate) fn control(&self) -> PickerControl {
+        match *self {
+            Self::Select { node, multiple, .. } => PickerControl::Select { node, multiple },
+            Self::Color { node, alpha, .. } => PickerControl::Color { node, alpha },
+            Self::Files { node, multiple, .. } => PickerControl::Files { node, multiple },
+        }
+    }
+}
+
+impl PickerControl {
+    pub(crate) fn is_current(self, doc: &Document) -> bool {
+        let node = match self {
+            Self::Select { node, .. } | Self::Color { node, .. } | Self::Files { node, .. } => node,
+        };
+        interactive(doc, node) && !is_disabled(doc, node) && match self {
+            Self::Select { multiple, .. } => doc.is_html_element(node, "select")
+                && doc.has_attribute(node, "multiple") == multiple,
+            Self::Color { alpha, .. } => doc.is_input_type(node, "color")
+                && doc.has_attribute(node, "alpha") == alpha,
+            Self::Files { multiple, .. } => doc.is_input_type(node, "file")
+                && doc.has_attribute(node, "multiple") == multiple,
+        }
+    }
 }
 
 pub(crate) enum Action {
@@ -209,7 +237,9 @@ impl State {
             }
             Action::Files { node, files } => {
                 let doc = engine.host.doc.borrow();
-                if interactive(&doc, node) && doc.is_input_type(node, "file") && !is_disabled(&doc, node) {
+                if interactive(&doc, node) && doc.is_input_type(node, "file") && !is_disabled(&doc, node)
+                    && (files.len() <= 1 || doc.has_attribute(node, "multiple"))
+                {
                     self.forms.files.insert(node, files);
                 }
                 Effect::None
@@ -233,7 +263,7 @@ impl State {
             }
             Action::Color { node, color } => {
                 let mut doc = engine.host.doc.borrow().clone();
-                if self.forms.choose_color(&mut doc, node, color) {
+                if interactive(&doc, node) && self.forms.choose_color(&mut doc, node, color) {
                     Effect::Control(ControlAction::Refresh)
                 } else {
                     Effect::None

@@ -6,7 +6,7 @@ use std::time::Instant;
 use donnatella_dom::NodeId;
 use donnatella_js::{DomHost, JsEngine, NavigationInitiator, NavigationRequest};
 
-use crate::child_events::{Action, Effect, NestedTarget, SelectPicker};
+use crate::child_events::{Action, Effect, NestedPicker, NestedTarget};
 use crate::embedded::{self, LiveHop};
 use crate::{ControlAction, Submission};
 
@@ -15,7 +15,7 @@ use super::{Child, ChildDocuments, Navigation};
 pub(crate) struct InputResult {
     pub(crate) focus: Option<Option<NodeId>>,
     pub(crate) dirty: bool,
-    pub(crate) select: Option<SelectPicker>,
+    pub(crate) picker: Option<NestedPicker>,
 }
 
 impl ChildDocuments {
@@ -109,12 +109,12 @@ fn interact_in_child(
                 return Some(InputResult {
                     focus: Some(None),
                     dirty: true,
-                    select: None,
+                    picker: None,
                 });
             }
 
             // An explicit Location write or scripted action takes precedence.
-            let mut select = None;
+            let mut picker = None;
             if output.request.is_none() {
                 let scripted = output.action.is_some();
                 let mut effect = output.action.take().map_or_else(
@@ -129,7 +129,7 @@ fn interact_in_child(
                         },
                     ) => output.action = Some(action),
                     _ => {
-                        select = take_select_picker(&mut effect);
+                        picker = take_picker(&mut effect);
                         output.request = if scripted {
                             leaf.document
                                 .with_engine(Some(engine), |leaf_engine| {
@@ -172,33 +172,42 @@ fn interact_in_child(
             Some(InputResult {
                 focus: result.focus,
                 dirty: result.dirty || changed,
-                select: select.filter(|picker| {
-                    crate::child_events::select_picker_current(
-                        &result.document,
-                        picker.node,
-                        picker.multiple,
-                    )
-                }),
+                picker: picker.filter(|picker| picker.control().is_current(&result.document)),
             })
         })
         .flatten()
 }
 
-fn take_select_picker(effect: &mut Effect) -> Option<SelectPicker> {
-    let Effect::Control(ControlAction::Select {
-        node,
-        choices,
-        multiple,
-        ..
-    }) = effect
-    else {
-        return None;
-    };
-    Some(SelectPicker {
-        node: *node,
-        choices: std::mem::take(choices),
-        multiple: *multiple,
-    })
+fn take_picker(effect: &mut Effect) -> Option<NestedPicker> {
+    match effect {
+        Effect::Control(ControlAction::Select {
+            node,
+            choices,
+            multiple,
+            ..
+        }) => Some(NestedPicker::Select {
+            node: *node,
+            choices: std::mem::take(choices),
+            multiple: *multiple,
+        }),
+        Effect::Control(ControlAction::ColorPicker { node, color, alpha }) => {
+            Some(NestedPicker::Color {
+                node: *node,
+                color: *color,
+                alpha: *alpha,
+            })
+        }
+        Effect::Control(ControlAction::Upload {
+            node,
+            accept,
+            multiple,
+        }) => Some(NestedPicker::Files {
+            node: *node,
+            accept: accept.take(),
+            multiple: *multiple,
+        }),
+        _ => None,
+    }
 }
 
 fn default_request(
@@ -270,6 +279,10 @@ mod tests {
                     <select id=picker onchange="document.body.setAttribute('data-choice',this.value)">
                     <option value=first>First</option><option id=disabled disabled>Disabled</option>
                     <option id=chosen value=chosen>Chosen</option></select>
+                    <input id=swatch type=color value=#112233 style="position:absolute;top:80px"
+                        onchange="document.body.setAttribute('data-color',this.value)">
+                    <input id=upload type=file accept=.txt style="position:absolute;top:110px"
+                        onchange="document.body.setAttribute('data-file',this.files[0].name+'|'+this.files[0].size)">
                     <script>
                     const slider = document.getElementById('slider');
                     let events = '';
@@ -315,6 +328,8 @@ mod tests {
         let leaf = &middle.nested[&embed];
         let entry = leaf.document.get_element_by_id("entry").unwrap();
         let select = leaf.document.get_element_by_id("picker").unwrap();
+        let swatch = leaf.document.get_element_by_id("swatch").unwrap();
+        let upload = leaf.document.get_element_by_id("upload").unwrap();
         let disabled = leaf.document.get_element_by_id("disabled").unwrap();
         let chosen = leaf.document.get_element_by_id("chosen").unwrap();
         let slider = leaf.document.get_element_by_id("slider").unwrap();
@@ -455,29 +470,22 @@ mod tests {
                 .interact_nested(&target, action, Instant::now(), &mut engine)
                 .unwrap();
         }
+        let click_control = |node| Action::Click {
+            hit: node,
+            focus: Some(node),
+            coordinates: (0, 0),
+            range: None,
+            nested_fragment: None,
+            caret: None,
+        };
         let picker = children
-            .interact_nested(
-                &target,
-                Action::Click {
-                    hit: select,
-                    focus: Some(select),
-                    coordinates: (0, 0),
-                    range: None,
-                    nested_fragment: None,
-                    caret: None,
-                },
-                Instant::now(),
-                &mut engine,
-            )
+            .interact_nested(&target, click_control(select), Instant::now(), &mut engine)
             .unwrap()
-            .select
+            .picker
             .unwrap();
-        assert_eq!(picker.node, select);
         assert!(
-            picker
-                .choices
-                .iter()
-                .any(|choice| choice.node == disabled && choice.disabled)
+            matches!(picker, NestedPicker::Select { node, ref choices, .. }
+            if node == select && choices.iter().any(|choice| choice.node == disabled && choice.disabled))
         );
         let choose = |option| Action::Select {
             node: select,
@@ -496,6 +504,52 @@ mod tests {
                 .unwrap()
                 .dirty
         );
+        let picker = children
+            .interact_nested(&target, click_control(swatch), Instant::now(), &mut engine)
+            .unwrap()
+            .picker;
+        assert!(
+            matches!(picker, Some(NestedPicker::Color { node, alpha: false, .. }) if node == swatch)
+        );
+        let set_color = || Action::Color {
+            node: swatch,
+            color: donnatella_css::Color {
+                r: 0x12,
+                g: 0x34,
+                b: 0x56,
+                a: 1.0,
+            },
+        };
+        assert!(
+            children
+                .interact_nested(&target, set_color(), Instant::now(), &mut engine)
+                .unwrap()
+                .dirty
+        );
+        let picker = children
+            .interact_nested(&target, click_control(upload), Instant::now(), &mut engine)
+            .unwrap()
+            .picker;
+        assert!(
+            matches!(picker, Some(NestedPicker::Files { node, ref accept, multiple: false })
+            if node == upload && accept.as_deref() == Some(".txt"))
+        );
+        let files = Arc::from([crate::forms::UploadedFile {
+            name: "leaf.txt".into(),
+            content_type: "text/plain".into(),
+            bytes: Arc::from(b"leaf".as_slice()),
+            last_modified: 0,
+        }]);
+        let set_files = || Action::Files {
+            node: upload,
+            files: Arc::clone(&files),
+        };
+        assert!(
+            children
+                .interact_nested(&target, set_files(), Instant::now(), &mut engine)
+                .unwrap()
+                .dirty
+        );
         let outer = children.slots.get_mut(&frame).unwrap();
         let middle = outer.embedded_objects.slots.get_mut(&object).unwrap();
         let leaf = middle.embedded_objects.slots.get_mut(&embed).unwrap();
@@ -508,6 +562,15 @@ mod tests {
             })
             .flatten();
         assert_eq!(choice.as_deref(), Some("chosen"));
+        leaf.document
+            .with_engine(Some(&mut engine), |engine| {
+                let doc = engine.host.doc.borrow();
+                let body = doc.get_elements_by_tag_name("body")[0];
+                assert_eq!(doc.content_attribute(body, "data-color"), Some("#123456"));
+                assert_eq!(doc.content_attribute(body, "data-file"), Some("leaf.txt|4"));
+                assert_eq!(&*doc.selected_files(upload)[0].bytes, b"leaf");
+            })
+            .unwrap();
         assert_eq!(
             leaf.document
                 .with_engine(Some(&mut engine), |engine| {
@@ -533,29 +596,29 @@ mod tests {
                 .borrow_mut()
                 .set_attribute(embed, "src", "/leaf");
         });
-        assert!(
-            children
-                .interact_nested(&target, key(), Instant::now(), &mut engine)
-                .is_none()
-        );
-        assert!(
-            children
-                .interact_nested(&target, choose(chosen), Instant::now(), &mut engine)
-                .is_none()
-        );
-        assert!(
-            children
-                .interact_nested(
-                    &target,
-                    Action::RangeMove {
-                        id: 7,
-                        position: None,
-                        released: true
-                    },
-                    Instant::now(),
-                    &mut engine
-                )
-                .is_none()
-        );
+        assert!(children
+            .interact_nested(&target, key(), Instant::now(), &mut engine)
+            .is_none());
+        assert!(children
+            .interact_nested(&target, choose(chosen), Instant::now(), &mut engine)
+            .is_none());
+        assert!(children
+            .interact_nested(&target, set_color(), Instant::now(), &mut engine)
+            .is_none());
+        assert!(children
+            .interact_nested(&target, set_files(), Instant::now(), &mut engine)
+            .is_none());
+        assert!(children
+            .interact_nested(
+                &target,
+                Action::RangeMove {
+                    id: 7,
+                    position: None,
+                    released: true
+                },
+                Instant::now(),
+                &mut engine
+            )
+            .is_none());
     }
 }

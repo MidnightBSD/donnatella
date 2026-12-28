@@ -3082,9 +3082,15 @@ form denial.
 Native GTK select choosers anchor to the leaf control. GTK tests in both
 element types covered skipping disabled options, selection and form
 submission, and ignoring a chooser result after its embedding source
-changes. Other navigation targets, other native pickers, non-document
-navigation destinations, per-entry scroll restoration, network reload,
-Blob URLs, and obsolete plugins remain open.
+changes. Native color and file choosers also update live nested controls.
+GTK tests verified a color selected in an object and a file selected in an
+embed, including `input` and `change` events and the submitted values.
+GTK also verified that replacing the embed or object source while a
+chooser was open discarded its color or file selection. A retained-route
+test verified that both callbacks reject an obsolete source revision.
+Other navigation targets, other native pickers, non-document navigation
+destinations, per-entry scroll restoration, network reload, Blob URLs,
+and obsolete plugins remain open.
 [HTML embed resource processing](https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-embed-element).
 
 ### Window named element access

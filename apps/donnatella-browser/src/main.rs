@@ -181,7 +181,7 @@ enum InboxMsg {
     },
     ChildInteraction { tab_id: usize, navigation: u64, target: child_events::Target, result: child_events::Result, output: child_runtime::HistoryOutput },
     NestedFocus { tab_id: usize, navigation: u64, pointer: u64, target: child_events::NestedTarget, focus: Option<NodeId> },
-    NestedSelect { tab_id: usize, navigation: u64, pointer: Option<u64>, target: child_events::NestedTarget, picker: child_events::SelectPicker },
+    NestedPicker { tab_id: usize, navigation: u64, pointer: Option<u64>, target: child_events::NestedTarget, picker: child_events::NestedPicker },
     ChildNavigate { tab_id: usize, navigation: u64, target: child_events::Target, output: child_runtime::HistoryOutput },
     ScriptAction { tab_id: usize, navigation: u64, action: ControlAction },
     OpenTarget { tab_id: usize, navigation: u64, request: Submission, name: Option<String> },
@@ -1010,10 +1010,10 @@ fn build_ui(app: &Application) {
                             record_nested_focus(&tab.page, pointer, target, focus);
                         }
                     }
-                    InboxMsg::NestedSelect { tab_id, navigation, pointer, target, picker } => {
+                    InboxMsg::NestedPicker { tab_id, navigation, pointer, target, picker } => {
                         if let Some(tab) = tabs.borrow().iter().find(|tab| tab.id == tab_id && tab.page.borrow().navigation_seq == navigation) {
                             if pointer.is_none_or(|pointer| tab.page.borrow().pointer_sequence == pointer) {
-                                show_nested_select(tab, navigation, target, picker);
+                                show_nested_picker(tab, navigation, target, picker, &status);
                             }
                         }
                     }
@@ -3116,8 +3116,8 @@ fn dispatch_nested_interaction(
     if let (Some(pointer), Some(focus)) = (pointer, result.focus) {
         inbox().lock().unwrap().push(InboxMsg::NestedFocus { tab_id, navigation, pointer, target: target.clone(), focus });
     }
-    if let Some(picker) = result.select {
-        inbox().lock().unwrap().push(InboxMsg::NestedSelect { tab_id, navigation, pointer, target, picker });
+    if let Some(picker) = result.picker {
+        inbox().lock().unwrap().push(InboxMsg::NestedPicker { tab_id, navigation, pointer, target, picker });
     }
     result.dirty
 }
@@ -5368,9 +5368,9 @@ fn record_nested_focus(
     page.nested_focus = focus.map(|node| child_events::NestedFocus { target, node });
 }
 
-fn with_nested_select<R>(
+fn with_nested_picker<R>(
     page: &Rc<RefCell<PageState>>, navigation: u64, target: &child_events::NestedTarget,
-    node: NodeId, multiple: bool, action: impl FnOnce(&frames::FrameContent) -> R,
+    control: child_events::PickerControl, action: impl FnOnce(&frames::FrameContent) -> R,
 ) -> Option<R> {
     let source = target.outer.source;
     let owner = source.node();
@@ -5388,21 +5388,51 @@ fn with_nested_select<R>(
     }
     let (leaf, _) = frame.live_leaf_at(&target.path, None)?;
     let doc = &leaf.document;
-    child_events::select_picker_current(doc, node, multiple).then(|| action(frame))
+    control.is_current(doc).then(|| action(frame))
 }
 
-fn show_nested_select(tab: &Tab, navigation: u64, target: child_events::NestedTarget, picker: child_events::SelectPicker) {
-    let child_events::SelectPicker { node, choices, multiple } = picker;
-    let Some([x, y]) = with_nested_select(&tab.page, navigation, &target, node, multiple, |frame| {
-        frame.live_control_anchor(&target.path, node)
-    }).flatten() else { return; };
-    let page = Rc::downgrade(&tab.page);
-    form_widgets::show_select(&tab.webview, x, y, choices, multiple, move |option, active| {
-        let Some(page) = page.upgrade() else { return; };
-        if with_nested_select(&page, navigation, &target, node, multiple, |_| ()).is_some() {
-            send_nested_input(&page, target.clone(), child_events::Action::Select { node, option, active }, None);
+fn show_nested_picker(
+    tab: &Tab, navigation: u64, target: child_events::NestedTarget,
+    picker: child_events::NestedPicker, status: &Label,
+) {
+    use child_events::{Action, NestedPicker};
+
+    let control = picker.control();
+    let Some(anchor) = with_nested_picker(&tab.page, navigation, &target, control, |frame| {
+        match &picker {
+            NestedPicker::Select { node, .. } => frame.live_control_anchor(&target.path, *node),
+            _ => None,
         }
-    });
+    }) else { return; };
+    let page = Rc::downgrade(&tab.page);
+    let status = status.clone();
+    let dispatch = move |result: Result<Action, String>| {
+        let Some(page) = page.upgrade() else { return; };
+        if with_nested_picker(&page, navigation, &target, control, |_| ()).is_some() {
+            match result {
+                Ok(action) => { send_nested_input(&page, target.clone(), action, None); }
+                Err(message) => status.set_label(&message),
+            }
+        }
+    };
+    match picker {
+        NestedPicker::Select { node, choices, multiple } => {
+            let Some([x, y]) = anchor else { return; };
+            form_widgets::show_select(&tab.webview, x, y, choices, multiple, move |option, active| {
+                dispatch(Ok(Action::Select { node, option, active }));
+            });
+        }
+        NestedPicker::Color { node, color, alpha } => {
+            form_widgets::choose_color(&tab.webview, color, alpha, move |color| {
+                dispatch(Ok(Action::Color { node, color }));
+            });
+        }
+        NestedPicker::Files { node, accept, multiple } => {
+            form_widgets::choose_files(&tab.webview, multiple, accept.as_deref(), move |result| {
+                dispatch(result.map(|files| Action::Files { node, files: Arc::from(files) }));
+            });
+        }
+    }
 }
 
 fn offer_nested_key(page: &Rc<RefCell<PageState>>, key: gtk4::gdk::Key, shift: bool, control: bool) -> bool {
