@@ -441,3 +441,22 @@ fn sanitizing_reaches_into_shadow_roots() {
         }
     "#).unwrap();
 }
+
+#[test]
+fn structured_clone_keeps_types_and_refuses_platform_objects() {
+    let mut engine = donnatella_js::JsEngine::new(donnatella_html::parse("<p></p>")).unwrap();
+    engine.eval(r#"
+        const source = { n: new Number(2), r: /a\/b/g, e: new TypeError('m', { cause: 'c' }), b: new Blob(['x']) };
+        source.self = source;
+        const copy = structuredClone(source);
+        if (!(copy.n instanceof Number) || copy.r.source !== source.r.source || copy.self !== copy) throw new Error('values');
+        if (!(copy.e instanceof TypeError) || copy.e.cause !== 'c' || !(copy.b instanceof Blob)) throw new Error('objects');
+        for (const value of [document.body, window, new WeakMap(), () => 1]) {
+            let name = '';
+            try { structuredClone(value); } catch (e) { name = e.name; }
+            if (name !== 'DataCloneError') throw new Error(String(value) + name);
+        }
+        const buffer = new ArrayBuffer(4);
+        if (structuredClone(buffer, { transfer: [buffer] }).byteLength !== 4 || !buffer.detached) throw new Error('transfer');
+    "#).unwrap();
+}

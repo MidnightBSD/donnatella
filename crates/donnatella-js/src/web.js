@@ -98,31 +98,106 @@
   define(global, 'TextEncoder', TextEncoder);
   define(global, 'TextDecoder', TextDecoder);
 
-  define(global, 'structuredClone', (value) => {
+  const cloneError = (message) => new global.DOMException(message || 'The value cannot be cloned', 'DataCloneError');
+  // whether `v` has the internal slot the method reads, whatever its prototype says
+  const branded = (method, v) => {
+    try { method.call(v); return true; } catch { return false; }
+  };
+  const boxed = [Boolean, Number, String, BigInt].map((type) => type.prototype.valueOf);
+  const slot = (type, name) => Object.getOwnPropertyDescriptor(type.prototype, name).get;
+  const regExpSource = slot(RegExp, 'source');
+  const dateValue = Date.prototype.getTime;
+  const mapSize = slot(Map, 'size');
+  const setSize = slot(Set, 'size');
+  const bufferLength = slot(ArrayBuffer, 'byteLength');
+  const errorTypes = { Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError };
+  const unclonable = ['WeakMap', 'WeakSet', 'WeakRef', 'Promise', 'FinalizationRegistry'];
+  define(global, 'structuredClone', (value, options) => {
     const seen = new Map();
-    const clone = (v) => {
-      if (typeof v === 'function' || typeof v === 'symbol') throw new TypeError('DataCloneError');
-      if (v === null || typeof v !== 'object') return v;
-      if (seen.has(v)) return seen.get(v);
-      let out;
-      if (Array.isArray(v)) out = new Array(v.length);
-      else if (v instanceof Date) out = new Date(v.getTime());
-      else if (v instanceof RegExp) out = new RegExp(v.source, v.flags);
-      else if (v instanceof ArrayBuffer) out = v.slice(0);
-      else if (ArrayBuffer.isView(v)) out = new v.constructor(clone(v.buffer), v.byteOffset, v.length);
-      else if (v instanceof Map) out = new Map();
-      else if (v instanceof Set) out = new Set();
-      else if (v instanceof Error) out = new v.constructor(v.message);
-      else out = {};
-      seen.set(v, out);
-      if (v instanceof Map) for (const [k, item] of v) out.set(clone(k), clone(item));
-      else if (v instanceof Set) for (const item of v) out.add(clone(item));
-      else if (Array.isArray(v) || Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null) {
-        for (const k of Object.keys(v)) out[k] = clone(v[k]);
+    const transfer = Array.from((options && options.transfer) || []);
+    for (const buffer of transfer) {
+      if (!(buffer instanceof ArrayBuffer) || buffer.detached || seen.has(buffer)) {
+        throw cloneError('The value cannot be transferred');
       }
-      return out;
+      seen.set(buffer, null);
+    }
+    const clone = (v) => {
+      if (typeof v === 'function' || typeof v === 'symbol') throw cloneError();
+      if (v === null || typeof v !== 'object') return v;
+      if (seen.has(v)) {
+        if (seen.get(v) === null) seen.set(v, v.slice(0));
+        return seen.get(v);
+      }
+      const keep = (out) => { seen.set(v, out); return out; };
+      const properties = (out) => {
+        for (const k of Object.keys(v)) {
+          // a getter run for an earlier property may have removed this one
+          if (!Object.prototype.hasOwnProperty.call(v, k)) continue;
+          Object.defineProperty(out, k, { value: clone(v[k]), writable: true, enumerable: true, configurable: true });
+        }
+        return out;
+      };
+      if (Array.isArray(v)) return properties(keep(new Array(v.length)));
+      for (const valueOf of boxed) {
+        if (branded(valueOf, v)) return keep(Object(valueOf.call(v)));
+      }
+      if (branded(dateValue, v)) return keep(new Date(dateValue.call(v)));
+      if (v !== RegExp.prototype && branded(regExpSource, v)) {
+        // the constructor escapes a slash again
+        return keep(new RegExp(regExpSource.call(v).replace(/\\\//g, '/'), v.flags));
+      }
+      if (branded(bufferLength, v)) {
+        if (!v.resizable) return keep(v.slice(0));
+        const out = keep(new ArrayBuffer(v.byteLength, { maxByteLength: v.maxByteLength }));
+        new Uint8Array(out).set(new Uint8Array(v));
+        return out;
+      }
+      if (ArrayBuffer.isView(v)) {
+        const buffer = clone(v.buffer);
+        const View = v instanceof DataView ? DataView
+          : global[Object.prototype.toString.call(v).slice(8, -1)] || v.constructor;
+        return keep(new View(buffer, v.byteOffset, v instanceof DataView ? v.byteLength : v.length));
+      }
+      if (branded(mapSize, v)) {
+        const out = keep(new Map());
+        for (const [k, item] of Array.from(Map.prototype.entries.call(v))) out.set(clone(k), clone(item));
+        return out;
+      }
+      if (branded(setSize, v)) {
+        const out = keep(new Set());
+        for (const item of Array.from(Set.prototype.values.call(v))) out.add(clone(item));
+        return out;
+      }
+      if (v instanceof Error) {
+        const type = Object.prototype.hasOwnProperty.call(errorTypes, v.name) ? errorTypes[v.name] : Error;
+        const out = keep(Object.create(type.prototype));
+        const put = (k, item) => Object.defineProperty(out, k, { value: item, writable: true, configurable: true });
+        const message = Object.getOwnPropertyDescriptor(v, 'message');
+        if (message && 'value' in message) put('message', String(message.value));
+        if (Object.prototype.hasOwnProperty.call(v, 'cause')) put('cause', clone(v.cause));
+        if (typeof v.stack === 'string') put('stack', v.stack);
+        return out;
+      }
+      if (global.File && v instanceof global.File) {
+        return keep(new global.File([v], v.name, { type: v.type, lastModified: v.lastModified }));
+      }
+      if (global.Blob && v instanceof global.Blob) return keep(v.slice(0, v.size, v.type));
+      if (global.DOMException && v instanceof global.DOMException) {
+        return keep(new global.DOMException(v.message, v.name));
+      }
+      const kind = Object.prototype.toString.call(v).slice(8, -1);
+      if (unclonable.includes(kind)) throw cloneError();
+      // platform objects, the window and nodes among them, are not serializable
+      if (v === global || (global.Node && v instanceof global.Node)
+          || (global.EventTarget && v instanceof global.EventTarget) || (global.Event && v instanceof global.Event)) {
+        throw cloneError();
+      }
+      return properties(keep({}));
     };
-    return clone(value);
+    const out = clone(value);
+    // the sender loses what it transfers
+    for (const buffer of transfer) buffer.transfer();
+    return out;
   });
 
   if (!global.crypto) define(global, 'crypto', {});
