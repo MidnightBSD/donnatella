@@ -5,10 +5,10 @@
 //! the embedding document.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc::{Receiver, TryRecvError}};
 
 use donnatella_dom::{Document, NodeId};
-use donnatella_layout::BoxTree;
+use donnatella_layout::{BoxNode, BoxTree};
 use donnatella_render::{DecodedImageResource, Image, ImageResources, PangoMetrics};
 
 use crate::child_history;
@@ -765,6 +765,10 @@ fn paint_embedded_document_bounded(
     } else {
         None
     };
+    let standby_document = objects.as_ref().and_then(|objects| {
+        ObjectStandbyPaint::new(&doc, &objects.resources.standby)
+    });
+    let layout_document = standby_document.as_ref().map_or(&doc, |standby| &standby.document);
     let resources = objects.as_mut().map(|objects| &mut objects.resources).or(static_objects.as_mut());
     let (mut loaded_objects, object_images) = if let Some(resources) = resources {
         let object_images: HashSet<_> = resources.images.keys().copied().collect();
@@ -777,7 +781,7 @@ fn paint_embedded_document_bounded(
         (HashSet::new(), HashSet::new())
     };
     let (mut tree, mut markers) = donnatella_render::layout_with_embedded_objects(
-        &doc,
+        layout_document,
         &css,
         viewport.width,
         viewport.height,
@@ -816,6 +820,9 @@ fn paint_embedded_document_bounded(
                 &unavailable, &loaded_objects, &object_images, &|url| safe_load(url),
             );
         }
+    }
+    if let Some(standby) = &standby_document {
+        standby.retarget_boxes(&mut tree);
     }
     donnatella_layout::apply_scroll_offsets(&mut tree, &scroll.elements);
     let mut paint = ChildPaint {
@@ -881,7 +888,7 @@ fn paint_embedded_document_bounded(
     if depth > 0 && nested_paint.budget.remaining > 0 {
         let mut deferred = HashMap::new();
         load_nested_iframes(
-            &mut paint.images, &mut nested, &doc, &tree, &effective_base, security_url,
+            &mut paint.images, &mut nested, layout_document, &tree, &effective_base, security_url,
             fetch, load, depth, nested_paint, owner, allow_lazy, &mut deferred,
         );
         paint.lazy_iframes.deferred = crate::lazy_images::laid_out_loads(&tree.root, &mut deferred);
@@ -1223,6 +1230,7 @@ pub(crate) struct ObjectResources {
     pub(crate) images: HashMap<NodeId, Image>,
     pub(crate) documents: HashMap<NodeId, ObjectDocument>,
     pub(crate) completions: Vec<ObjectCompletion>,
+    pub(crate) standby: HashSet<NodeId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1296,7 +1304,67 @@ struct ObjectRequest {
     scripting: bool,
 }
 
+pub(crate) enum ObjectFetch {
+    Complete(Option<EmbeddedResponse>),
+    Pending(Receiver<Option<EmbeddedResponse>>),
+}
+
+pub(crate) type ObjectWake = Arc<dyn Fn() + Send + Sync>;
+
+/// Start an actual standby resource fetch off the paint worker. Dropping the
+/// pending receiver on source replacement or document teardown discards its
+/// result without asking the UI for another render.
+pub(crate) fn fetch_object_in_background(
+    client: &donnatella_net::Client, kind: EmbeddedKind, url: &str,
+    referer: Option<&str>, security_url: &str, wake: ObjectWake,
+) -> ObjectFetch {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let (client, url, security_url) = (client.clone(), url.to_owned(), security_url.to_owned());
+    let referer = referer.filter(|url| is_http_url(url)).map(str::to_owned);
+    let _ = std::thread::Builder::new().spawn(move || {
+        donnatella_net::set_thread_referer(referer);
+        let response = fetch_object_response(&client, kind, &url)
+            .filter(|response| allowed_from(&security_url, &response.url));
+        if sender.send(response).is_ok() {
+            wake();
+        }
+    });
+    ObjectFetch::Pending(receiver)
+}
+
+pub(crate) struct ObjectStandbyPaint {
+    pub(crate) document: Document,
+    text_owners: HashMap<NodeId, NodeId>,
+}
+
+impl ObjectStandbyPaint {
+    pub(crate) fn new(doc: &Document, standby: &HashSet<NodeId>) -> Option<Self> {
+        (!standby.is_empty()).then(|| {
+            let mut document = doc.clone();
+            let text_owners = standby.iter().filter_map(|&node| {
+                crate::early_paint::replace_object_fallback(&mut document, node).map(|text| (text, node))
+            }).collect();
+            Self { document, text_owners }
+        })
+    }
+
+    /// The presented tree shares node IDs with the real DOM. Attribute the
+    /// synthetic text to its object so hit testing and accessibility can use it.
+    pub(crate) fn retarget_boxes(&self, tree: &mut BoxTree) {
+        fn visit(node: &mut BoxNode, owners: &HashMap<NodeId, NodeId>) {
+            if let Some(owner) = node.element.and_then(|id| owners.get(&id)) {
+                node.element = Some(*owner);
+            }
+            for child in &mut node.children {
+                visit(child, owners);
+            }
+        }
+        visit(&mut tree.root, &self.text_owners);
+    }
+}
+
 enum CachedObject {
+    Pending(Receiver<Option<EmbeddedResponse>>),
     Document(Arc<ObjectSource>),
     Image { image: Image, response_url: String },
     Error,
@@ -1324,7 +1392,7 @@ impl ObjectResourceCache {
 
     pub(crate) fn restart(&mut self, node: NodeId, epoch: u64) {
         let Some(mut attempt) = self.entries.remove(&node) else { return };
-        if matches!(attempt.response, CachedObject::Error | CachedObject::Fallback) { return; }
+        if matches!(attempt.response, CachedObject::Pending(_) | CachedObject::Error | CachedObject::Fallback) { return; }
         if let CachedObject::Document(source) = &mut attempt.response {
             Arc::make_mut(source).revision = self.next_revision;
             self.next_revision += 1;
@@ -1434,7 +1502,7 @@ pub(crate) fn load_object_resources(
     cache: &mut ObjectResourceCache,
 ) -> ObjectResources {
     load_object_resources_with_fetch(
-        parent, styles, &|_, kind, url| fetch(kind, url), navigated_urls,
+        parent, styles, &|_, kind, url| ObjectFetch::Complete(fetch(kind, url)), navigated_urls,
         posted_responses, epochs, history, cache,
     )
 }
@@ -1443,7 +1511,7 @@ pub(crate) fn load_object_resources(
 pub(crate) fn load_object_resources_with_fetch(
     parent: &Document,
     styles: Option<&donnatella_layout::PageStyles>,
-    fetch: &dyn Fn(NodeId, EmbeddedKind, &str) -> Option<EmbeddedResponse>,
+    fetch: &dyn Fn(NodeId, EmbeddedKind, &str) -> ObjectFetch,
     navigated_urls: &HashMap<NodeId, String>,
     posted_responses: &HashMap<NodeId, &EmbeddedResponse>,
     epochs: &HashMap<NodeId, u64>,
@@ -1468,7 +1536,7 @@ pub(crate) fn load_object_resources_with_fetch(
         let ancestors = std::iter::successors(parent.flat_parent(node), |&id| parent.flat_parent(id));
         if ancestors.clone().any(|id| {
             resources.images.contains_key(&id) || resources.documents.contains_key(&id)
-                || ["audio", "video", "embed"].iter().any(|tag| parent.is_html_element(id, tag))
+                || resources.standby.contains(&id) || ["audio", "video", "embed"].iter().any(|tag| parent.is_html_element(id, tag))
         }) || !object_is_rendered(parent, styles, node) {
             continue;
         }
@@ -1518,11 +1586,28 @@ pub(crate) fn load_object_resources_with_fetch(
         if !cache.entries.get(&node).is_some_and(|previous| previous.request == request) {
             let response = fetch_object(
                 parent, base_url, &request, posted, navigated.is_some(),
-                &|kind, url| fetch(node, kind, url), &mut cache.next_revision,
+                |kind, url| fetch(node, kind, url), &mut cache.next_revision,
             );
             cache.entries.insert(node, ObjectAttempt { request, response, notified: false });
         }
-        let attempt = &cache.entries[&node];
+        let attempt = cache.entries.get_mut(&node).expect("current object attempt");
+        if let CachedObject::Pending(receiver) = &attempt.response {
+            let response = match receiver.try_recv() {
+                Ok(response) => Some(response),
+                Err(TryRecvError::Disconnected) => Some(None),
+                Err(TryRecvError::Empty) => None,
+            };
+            let Some(response) = response else {
+                if parent.legacy_object_standby(node).is_some() {
+                    resources.standby.insert(node);
+                }
+                continue;
+            };
+            attempt.response = fetch_object(
+                parent, base_url, &attempt.request, posted, navigated.is_some(),
+                |_, _| ObjectFetch::Complete(response), &mut cache.next_revision,
+            );
+        }
         let (kind, needs_child) = match &attempt.response {
             CachedObject::Document(source) if allowed_from(base_url, source.document.url.as_deref().unwrap_or_default()) => {
                 resources.documents.insert(node, ObjectDocument {
@@ -1579,7 +1664,7 @@ fn fetch_object(
     request: &ObjectRequest,
     posted: Option<&EmbeddedResponse>,
     navigated: bool,
-    fetch: &dyn Fn(EmbeddedKind, &str) -> Option<EmbeddedResponse>,
+    fetch: impl FnOnce(EmbeddedKind, &str) -> ObjectFetch,
     next_revision: &mut u64,
 ) -> CachedObject {
     let Some(url) = request.url.as_deref().filter(|url| allowed_from(base_url, url)) else {
@@ -1592,8 +1677,11 @@ fn fetch_object(
         fetched = EmbeddedResponse { url: url.to_owned(), content_type: "text/html".into(), body: Vec::new(), refresh_header: None, default_style: None };
         &fetched
     } else {
-        let Some(response) = fetch(request.kind, url) else { return CachedObject::Error };
-        fetched = response;
+        fetched = match fetch(request.kind, url) {
+            ObjectFetch::Complete(Some(response)) => response,
+            ObjectFetch::Complete(None) => return CachedObject::Error,
+            ObjectFetch::Pending(receiver) => return CachedObject::Pending(receiver),
+        };
         &fetched
     };
     if !allowed_from(base_url, &response.url) { return CachedObject::Error; }
@@ -1708,7 +1796,7 @@ pub(crate) fn load_nested_navigation(
         epoch: 0, revision: 0, posted: false, scripting: parent.scripting_enabled,
     };
     let CachedObject::Document(source) = fetch_object(
-        parent, parent_security_url, &request, None, true, &|_, url| fetch(url), &mut 0,
+        parent, parent_security_url, &request, None, true, |_, url| ObjectFetch::Complete(fetch(url)), &mut 0,
     ) else { return None };
     let url = source.document.url.clone()?;
     let response = Arc::new(child_history::Response {
@@ -1734,7 +1822,7 @@ pub(crate) fn load_nested_post_response(
         epoch: 0, revision: 0, posted: true, scripting: parent.scripting_enabled,
     };
     let CachedObject::Document(source) = fetch_object(
-        parent, parent_security_url, &request, Some(response), true, &|_, _| None, &mut 0,
+        parent, parent_security_url, &request, Some(response), true, |_, _| ObjectFetch::Complete(None), &mut 0,
     ) else { return None };
     let url = source.document.url.clone()?;
     let response = Arc::new(child_history::Response {
@@ -2564,6 +2652,69 @@ mod object_tests {
         assert!(cache.claim_completion(&retry.completions[0], &doc));
         assert!(load(&doc, &mut cache).completions.is_empty());
         assert_eq!(fetches.get(), 3);
+    }
+
+    #[test]
+    fn pending_object_standby_is_paint_only_and_cannot_complete_after_replacement() {
+        let mut doc = donnatella_html::parse_with_mode(
+            "<object id='leaf' data='/first' standby='Preparing'><object data='/fallback'>Fallback</object></object>",
+            donnatella_html::ParserMode::Html4,
+        );
+        doc.set_url(Some("https://example.test/parent".into()));
+        let node = doc.get_element_by_id("leaf").unwrap();
+        let (first_send, first_recv) = std::sync::mpsc::channel();
+        let (second_send, second_recv) = std::sync::mpsc::channel();
+        let fetches = std::cell::RefCell::new(HashMap::from([
+            ("https://example.test/first", first_recv),
+            ("https://example.test/second", second_recv),
+        ]));
+        let load = |doc: &Document, cache: &mut ObjectResourceCache| {
+            load_object_resources_with_fetch(doc, None, &|_, _, url| {
+                if url.ends_with("/fallback") {
+                    return ObjectFetch::Complete(None);
+                }
+                ObjectFetch::Pending(fetches.borrow_mut().remove(url).expect("one fetch per request"))
+            }, &HashMap::new(), &HashMap::new(), &HashMap::new(), &HashMap::new(), cache)
+        };
+        let mut cache = ObjectResourceCache::default();
+        let pending = load(&doc, &mut cache);
+        assert_eq!(pending.standby, HashSet::from([node]));
+        assert!(pending.documents.is_empty() && pending.completions.is_empty());
+        let painted = ObjectStandbyPaint::new(&doc, &pending.standby).unwrap();
+        assert_eq!(painted.document.text_content(node), "Preparing");
+        let mut tree = donnatella_layout::build_and_layout(
+            &painted.document, "", 800.0, &donnatella_layout::MockMetrics,
+        );
+        painted.retarget_boxes(&mut tree);
+        fn verify_ids(node: &BoxNode, doc: &Document) {
+            if let Some(id) = node.element {
+                assert!(doc.is_live_node(id), "synthetic text leaked into hit testing");
+            }
+            for child in &node.children {
+                verify_ids(child, doc);
+            }
+        }
+        verify_ids(&tree.root, &doc);
+        assert_eq!(doc.text_content(node), "Fallback");
+        assert_eq!(load(&doc, &mut cache).standby, pending.standby);
+
+        doc.set_attribute(node, "data", "/second");
+        assert_eq!(load(&doc, &mut cache).standby, pending.standby);
+        assert!(first_send.send(None).is_err(), "replaced request still owns its receiver");
+        second_send.send(Some(EmbeddedResponse {
+            url: "https://example.test/second".into(),
+            body: b"<!doctype html><p>Replacement".to_vec(),
+            content_type: "text/html".into(),
+            refresh_header: None,
+            default_style: None,
+        })).unwrap();
+        let done = load(&doc, &mut cache);
+        assert!(done.standby.is_empty());
+        assert!(done.documents.contains_key(&node));
+        assert_eq!(done.completions.len(), 1);
+        assert_eq!(done.completions[0].kind, "load");
+        assert!(cache.claim_completion(&done.completions[0], &doc));
+        assert!(load(&doc, &mut cache).completions.is_empty());
     }
 
     #[test]

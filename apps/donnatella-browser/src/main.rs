@@ -2226,7 +2226,11 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             accept: Some("image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8".to_string()),
             ..page_client()
         };
+        let object_wake: embedded::ObjectWake = Arc::new(move || {
+            inbox().lock().unwrap().push(InboxMsg::Rerender { tab_id, navigation });
+        });
         let mut children = child_runtime::ChildDocuments::with_image_client(image_client.clone());
+        children.set_object_wake(object_wake.clone());
         let mut object_cache = embedded::ObjectResourceCache::default();
         let fallback = frames::fallback(&doc, is_xml);
         let use_frameset = vh > 0.0 && frames::frameset(&doc).is_some()
@@ -2877,10 +2881,21 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             images: object_images,
             documents: mut object_documents,
             completions: object_completions,
+            standby,
         } = embedded::load_object_resources_with_fetch(
             &doc,
             Some(&page_styles),
             &|node, kind, url| {
+                // Keep the normal worker responsive to DOM changes and input while a
+                // live object's replacement resource is in flight.
+                if iframe_loads.window_loaded && !iframe_urls.contains_key(&node)
+                    && embedded::is_http_url(url) && doc.legacy_object_standby(node).is_some()
+                {
+                    return embedded::fetch_object_in_background(
+                        &image_client, kind, url, doc.url.as_deref(),
+                        doc.url.as_deref().unwrap_or("about:blank"), object_wake.clone(),
+                    );
+                }
                 let standby = icon_navigation.and_then(|_| {
                     early_paint::Snapshot::object_standby(&doc, &page_styles, viewport, node)
                 });
@@ -2892,7 +2907,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 if showing_standby {
                     early_painter.finish_object_standby();
                 }
-                response
+                embedded::ObjectFetch::Complete(response)
             },
             &iframe_urls,
             &posted_responses,
@@ -2948,8 +2963,10 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             (loaded_objects.contains(&node) && doc.is_html_element(node, "embed"))
                 .then(|| (node, (doc.embed_resource_revision(node), size)))
         }).collect());
+        let standby_document = embedded::ObjectStandbyPaint::new(&doc, &standby);
+        let layout_document = standby_document.as_ref().map_or(&doc, |standby| &standby.document);
         let (mut tree, markers) = donnatella_render::layout_styled_page(
-            &doc,
+            layout_document,
             &page_styles,
             width,
             viewport.height,
@@ -2960,12 +2977,15 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             &object_image_nodes,
             &|u| resource(u),
         );
+        if let Some(standby) = &standby_document {
+            standby.retarget_boxes(&mut tree);
+        }
         let scrollports = donnatella_layout::apply_scroll_offsets(&mut tree, &engine.element_scroll_offsets());
         children.set_history(child_history, &doc);
         children.set_viewport_offsets(child_offsets.clone());
-        iframe_loads.begin_pass(&doc, visible_lazy_iframes);
+        iframe_loads.begin_pass(layout_document, visible_lazy_iframes);
         let mut child_documents = embedded::load_iframe_documents(
-            &doc,
+            layout_document,
             &loaded_objects,
             &|node| {
                 let [_, _, width, height] = embedded_box_bounds(&tree.root, node)?;

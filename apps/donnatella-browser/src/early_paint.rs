@@ -55,6 +55,15 @@ pub(crate) struct Loaded {
     backgrounds: HashMap<String, Vec<u8>>,
 }
 
+/// Substitute the authored standby text in a layout-only document copy.
+pub(crate) fn replace_object_fallback(doc: &mut Document, node: NodeId) -> Option<NodeId> {
+    let text = doc.legacy_object_standby(node)?.to_owned();
+    doc.remove_children(node);
+    let text = doc.create_text(&text);
+    doc.append_child(node, text);
+    Some(text)
+}
+
 impl Snapshot {
     pub(crate) fn new(
         doc: &Document,
@@ -74,11 +83,9 @@ impl Snapshot {
     pub(crate) fn object_standby(
         doc: &Document, styles: &Arc<PageStyles>, viewport: ImageViewport, node: NodeId,
     ) -> Option<Self> {
-        let text = doc.legacy_object_standby(node)?;
+        doc.legacy_object_standby(node)?;
         let mut doc = doc.clone();
-        doc.remove_children(node);
-        let text = doc.create_text(text);
-        doc.append_child(node, text);
+        replace_object_fallback(&mut doc, node)?;
         let sources = donnatella_render::select_image_sources(&doc, viewport);
         Some(Self { doc, styles: Arc::clone(styles), viewport, sources })
     }

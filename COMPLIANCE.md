@@ -206,12 +206,12 @@ Gaps:
 - Static iframe previews paint objects and embeds without scripts.
 - HTML 4 / XHTML `<object declare>` stays dormant until a fragment reference activates it. Same-document links in static iframe previews can activate declarations, including previews reached through a live nested object or embed.
 - HTML4 and XHTML `object` resolve relative `data` URLs against the legacy `codebase` attribute. A nonempty legacy `classid` selects fallback for the unsupported implementation, including when `data` is present. HTML5 ignores `classid`.
-- `object standby` can replace fallback text during initial top-level HTML4 and XHTML object resource fetches.
+- HTML4 and XHTML `object standby` can replace fallback during initial top-level object fetches and later HTTP(S) source changes in live top-level and scripted child documents. Later fetches leave the document available for interaction.
 
 Gaps:
 
 - No plugins (other than the audio/video path below).
-- Standby text in child documents and on later resource changes is pending. `param` attributes reflect in the DOM. Runtime object references require an implementation that consumes them.
+- Initial child-document fetches and static previews lack standby text. `param` attributes reflect in the DOM. Runtime object references require an implementation that consumes them.
 - Nested content: no `history.scrollRestoration` control or POST resubmission on reload. Some navigation targets and resource types, including PDF, audio and video documents, are unsupported.
 - Blob URLs are not supported.
 

@@ -711,6 +711,7 @@ pub(crate) struct ChildDocuments {
     slots: HashMap<NodeId, Child>,
     history: HashMap<NodeId, child_history::RenderHistory>,
     image_client: Option<donnatella_net::Client>,
+    object_wake: Option<embedded::ObjectWake>,
     dpr: Option<f64>,
     visible_images: crate::lazy_images::ChildVisibility,
     viewport_offsets: crate::frame_scroll::Offsets,
@@ -719,6 +720,10 @@ pub(crate) struct ChildDocuments {
 impl ChildDocuments {
     pub(crate) fn with_image_client(image_client: donnatella_net::Client) -> Self {
         Self { image_client: Some(image_client), ..Self::default() }
+    }
+
+    pub(crate) fn set_object_wake(&mut self, wake: embedded::ObjectWake) {
+        self.object_wake = Some(wake);
     }
 
     pub(crate) fn set_visible_images(&mut self, dpr: f64, visible: crate::lazy_images::ChildVisibility) {
@@ -1068,6 +1073,7 @@ impl ChildDocuments {
             self.slots.insert(node, child);
         }
         let child = self.slots.get_mut(&node)?;
+        child.embedded_objects.object_wake = self.object_wake.clone();
         Self::paint_child(
             child, viewport, margins, fetch, load, images, dpr,
             self.viewport_offsets.get(&node), self.visible_images.get(&node), agent, budget,
@@ -1108,6 +1114,7 @@ impl ChildDocuments {
     ) -> Option<EmbeddedDocument> {
         let child = self.slots.get_mut(&node)
             .filter(|child| child.key.frame_connection == Some(frame_connection))?;
+        child.embedded_objects.object_wake = self.object_wake.clone();
         Self::paint_child(
             child, viewport.map(|dimension| dimension.clamp(1, 4096)), margins,
             fetch, load, self.image_client.as_ref(), self.dpr.unwrap_or(1.0),
@@ -1238,15 +1245,29 @@ impl ChildDocuments {
         let mut objects = if budget.available() && has_objects {
             child.object_cache.set_nested_request_limit(budget.documents);
             let styles = donnatella_layout::style_page(&document, &css, Some(image_viewport.width), image_viewport.height);
-            embedded::load_object_resources(
-                &document, Some(&styles), &|kind, url| {
-                    if !embedded::allowed_from(security_url, url) { return None; }
-                    let response = if let Some(client) = images {
-                        embedded::fetch_object_response(client, kind, url)?
-                    } else {
-                        fetch(url)?
-                    };
-                    embedded::allowed_from(security_url, &response.url).then_some(response)
+            let load_object = |kind, url: &str| {
+                if !embedded::allowed_from(security_url, url) { return None; }
+                let response = if let Some(client) = images {
+                    embedded::fetch_object_response(client, kind, url)?
+                } else {
+                    fetch(url)?
+                };
+                embedded::allowed_from(security_url, &response.url).then_some(response)
+            };
+            let background = child.embedded_objects.object_wake.as_ref().zip(images)
+                .filter(|_| initiator.is_some() && !child.pending_window_load);
+            embedded::load_object_resources_with_fetch(
+                &document, Some(&styles), &|node, kind, url| {
+                    if let Some((wake, client)) = background {
+                        if embedded::is_http_url(url) && embedded::allowed_from(security_url, url)
+                            && document.legacy_object_standby(node).is_some()
+                        {
+                            return embedded::fetch_object_in_background(
+                                client, kind, url, document.url.as_deref(), security_url, wake.clone(),
+                            );
+                        }
+                    }
+                    embedded::ObjectFetch::Complete(load_object(kind, url))
                 },
                 &HashMap::new(), &HashMap::new(), &child.nested_navigation.epochs, &history,
                 &mut child.object_cache,
