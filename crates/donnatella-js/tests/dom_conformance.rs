@@ -188,3 +188,17 @@ fn handler_properties_run() {
         "#,
     );
 }
+
+#[test]
+fn json_keeps_unpaired_surrogates() {
+    holds(
+        "",
+        r#"
+        const parsed = JSON.parse('{"a\\ud800":["\\udc00\\udc00","x\\\\udc00","\\ud83d\\ude00",1]}');
+        const [lone, literal, pair] = parsed['a\ud800'];
+        check('lone', lone.length === 2 && lone.charCodeAt(1) === 0xdc00);
+        check('literal', literal === 'x\\udc00' && pair.length === 2);
+        check('errors', throws('j', () => JSON.parse('{"\\ud800"')) === 'SyntaxError');
+        "#,
+    );
+}

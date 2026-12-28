@@ -626,6 +626,50 @@
       function (value) { if (!value) this.preventDefault(); });
   }
 
+  // ---- JSON ----
+  // the engine refuses an escaped surrogate that has no partner, which JSON
+  // allows: such text is parsed again with those escapes held aside
+  const parseJson = JSON.parse;
+  const surrogateEscape = /(^|[^\\])((?:\\\\)*)\\u([dD][89a-fA-F][0-9a-fA-F]{2})/g;
+  const heldAside = /\uE000\uE001([dD][89a-fA-F][0-9a-fA-F]{2})/g;
+  const restore = (text) => text.replace(heldAside, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+  const parseWithSurrogates = (source, reviver) => {
+    let held = source;
+    // twice, as neighbouring escapes share the character before them
+    for (let pass = 0; pass < 2; pass++) held = held.replace(surrogateEscape, '$1$2\\uE000\\uE001$3');
+    const walk = (value) => {
+      if (typeof value === 'string') return restore(value);
+      if (Array.isArray(value)) return value.map(walk);
+      if (value === null || typeof value !== 'object') return value;
+      return Object.fromEntries(Object.entries(value).map(([key, child]) => [restore(key), walk(child)]));
+    };
+    const revive = (holder, key) => {
+      const value = holder[key];
+      if (value !== null && typeof value === 'object') {
+        for (const child of Object.keys(value)) {
+          const revived = revive(value, child);
+          if (revived === undefined) delete value[child];
+          else value[child] = revived;
+        }
+      }
+      return reviver.call(holder, key, value);
+    };
+    const parsed = walk(parseJson(held));
+    return typeof reviver === 'function' ? revive({ '': parsed }, '') : parsed;
+  };
+  const { parse } = {
+    parse(text, reviver) {
+      const source = `${text}`;
+      try {
+        return parseJson(source, reviver);
+      } catch (error) {
+        if (!/\\u[dD][89a-fA-F]/.test(source)) throw error;
+        return parseWithSurrogates(source, reviver);
+      }
+    },
+  };
+  Object.defineProperty(JSON, 'parse', { value: parse, writable: true, configurable: true });
+
   // ---- document and window ----
   getter(document, 'visibilityState', () => 'visible');
   getter(document, 'hidden', () => false);
