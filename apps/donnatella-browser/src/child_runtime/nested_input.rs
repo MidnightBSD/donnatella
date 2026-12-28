@@ -432,7 +432,19 @@ mod tests {
     }
 
     #[test]
-    fn mixed_nested_static_fragments_scroll_and_activate_declarations() {
+    fn sandboxed_nested_fragments_scroll_and_activate_declarations() {
+        // Nested rendering and Boa's debug-build parser need more stack than
+        // the default test thread provides. Browser page workers already
+        // run with a larger stack.
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(verify_sandboxed_nested_fragments)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn verify_sandboxed_nested_fragments() {
         let root_url = "https://example.test/";
         let preview_url = "https://example.test/preview";
         for (tag, attr, xhtml) in [("object", "data", false), ("embed", "src", true)] {
@@ -463,7 +475,14 @@ mod tests {
                     "live" => (
                         "text/html",
                         r#"<iframe id=wrapper sandbox=allow-same-origin width=260 height=140 src=/wrapper
-                              onload="this.contentDocument.getElementById('preview').addEventListener('click', event => event.preventDefault(), {once:true})"></iframe>"#
+                              onload="listenForJump(this)"></iframe>
+                            <script>
+                            function listenForJump(wrapper) {
+                                const preview = wrapper.contentDocument.getElementById('preview');
+                                const jump = preview.contentDocument.getElementById('jump');
+                                jump.addEventListener('click', event => event.preventDefault(), {once:true});
+                            }
+                            </script>"#
                             .to_owned(),
                     ),
                     "wrapper" => (
@@ -539,15 +558,7 @@ mod tests {
                     point,
                 )
                 .unwrap();
-                assert_eq!(hit.node, iframe);
-                let fragment = embedded::EmbeddedDocument::static_fragment_at(
-                    &hit.document.document,
-                    &hit.document.tree,
-                    &hit.document.nested,
-                    hit.node,
-                    hit.point,
-                )
-                .unwrap();
+                assert!(hit.node == node || hit.document.document.parent(hit.node) == Some(node));
                 let target = NestedTarget {
                     outer: Target {
                         source: Focus::Inline(frame),
@@ -557,38 +568,35 @@ mod tests {
                     path: hit.path,
                     outer_resource: None,
                 };
-                (target, fragment)
+                (target, hit.node)
             };
-            let action = |fragment| Action::Click {
-                hit: iframe,
+            let action = |hit| Action::Click {
+                hit,
                 focus: None,
                 coordinates: (0, 0),
                 range: None,
-                nested_fragment: Some(fragment),
+                nested_fragment: None,
                 caret: None,
             };
-            let (target, fragment) = make_click(&first, "jump");
-            assert!(!fragment.activates_declaration);
+            let (target, jump) = make_click(&first, "jump");
             children
                 .interact_nested(
                     &target,
-                    action(fragment.clone()),
+                    action(jump),
                     Instant::now(),
                     &mut engine,
                 )
                 .unwrap();
             let canceled = render(&mut children, &mut engine);
             assert_eq!(canceled.nested[&owner].nested[&wrapper].nested[&iframe].url, preview_url);
-            let mut stale = fragment.clone();
-            stale.preview_ids[0] += 1;
-            children
-                .interact_nested(&target, action(stale), Instant::now(), &mut engine)
-                .unwrap();
-            let rejected = render(&mut children, &mut engine);
-            assert_eq!(rejected.nested[&owner].nested[&wrapper].nested[&iframe].url, preview_url);
+            let mut stale = target.clone();
+            stale.path.last_mut().unwrap().token = Arc::new(());
+            assert!(children
+                .interact_nested(&stale, action(jump), Instant::now(), &mut engine)
+                .is_none());
             assert!(
                 children
-                    .interact_nested(&target, action(fragment), Instant::now(), &mut engine)
+                    .interact_nested(&target, action(jump), Instant::now(), &mut engine)
                     .unwrap()
                     .dirty
             );
@@ -597,13 +605,12 @@ mod tests {
             assert_eq!(preview.url, format!("{preview_url}#section"));
             assert!(preview.viewport_offset()[1] > 100.0);
             assert_eq!(fetched.get(), 0);
-            let (target, fragment) = make_click(&scrolled, "show");
-            assert!(fragment.activates_declaration);
+            let (target, show) = make_click(&scrolled, "show");
             assert!(
                 children
                     .interact_nested(
                         &target,
-                        action(fragment.clone()),
+                        action(show),
                         Instant::now(),
                         &mut engine
                     )
@@ -633,7 +640,7 @@ mod tests {
                 })
                 .unwrap();
             assert!(children
-                .interact_nested(&target, action(fragment), Instant::now(), &mut engine)
+                .interact_nested(&target, action(show), Instant::now(), &mut engine)
                 .is_none());
         }
     }

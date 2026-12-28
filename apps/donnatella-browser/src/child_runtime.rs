@@ -1409,7 +1409,9 @@ impl ChildDocuments {
         embedded_objects.dpr = Some(dpr);
         embedded_objects.visible_images = visible.map_or_else(Arc::default, |requests| requests.nested.clone());
         let parent_runtime = &mut child.document;
-        let allow_live_iframes = scripts.enabled && matches!(parent_runtime, ChildDocument::Scripted(_));
+        // A sandbox can disable author scripts while retaining the document
+        // realm that its same-origin ancestors use to access child frames.
+        let allow_live_iframes = matches!(parent_runtime, ChildDocument::Scripted(_));
         let live_iframes = &mut child.live_iframes;
         let epochs = &child.nested_navigation.epochs;
         live_iframes.window_loaded = !child.pending_window_load;
@@ -1583,6 +1585,76 @@ mod tests {
     use std::cell::{Cell, RefCell};
 
     use super::*;
+
+    #[test]
+    fn script_disabled_frame_ancestors_keep_live_child_documents() {
+        const BASE: &str = "https://example.test/";
+        const PARENT: &str = "https://example.test/parent";
+        const LEAF: &str = "https://example.test/leaf";
+        const SCRIPT_DISABLED: &str = r#"<body onload="this.dataset.handlerRan = 'yes'">
+            <noscript><p id=fallback>Loaded without script</p></noscript>
+            <script>document.body.dataset.scriptRan = 'yes';</script>"#;
+        let markup = format!(
+            "<body><div style='height:1200px'></div>
+             <iframe id=network loading=lazy src=/leaf sandbox='allow-same-origin allow-scripts'></iframe>
+             <iframe id=inline loading=lazy sandbox='allow-same-origin allow-scripts' srcdoc='{}'></iframe></body>",
+            SCRIPT_DISABLED.replace('\'', "&#39;"),
+        );
+        for sandbox in ["allow-same-origin", ""] {
+            let host = format!("<iframe id=host sandbox='{sandbox}' src=/parent></iframe>");
+            let mut root_document = donnatella_html::parse(&host);
+            root_document.set_url(Some(BASE.into()));
+            let node = root_document.get_element_by_id("host").unwrap();
+            let connection = root_document.iframe_connection_epoch(node);
+            let mut root = JsEngine::new(root_document).unwrap();
+            let mut children = ChildDocuments::default();
+            let fetched = Cell::new(0);
+            let parent = children.render_with_agent(
+                node, 0, Some(connection), Source::Url(PARENT), BASE, None,
+                ScriptSettings::for_frame(true, Some(sandbox)), [320, 180], (None, None),
+                &|url| {
+                    let source = match url {
+                        PARENT => markup.as_str(),
+                        LEAF => {
+                            fetched.set(fetched.get() + 1);
+                            SCRIPT_DISABLED
+                        }
+                        _ => panic!("unexpected document request {url}"),
+                    };
+                    Some(EmbeddedResponse {
+                        url: url.into(), content_type: "text/html".into(), body: source.as_bytes().to_vec(),
+                        refresh_header: None, default_style: None, referrer_policy: None,
+                    })
+                },
+                &|_| None, Some(&mut root),
+            ).unwrap();
+
+            assert_eq!(fetched.get(), 1, "the offscreen child loads eagerly");
+            for (id, url) in [("network", LEAF), ("inline", "about:srcdoc")] {
+                let node = parent.document.get_element_by_id(id).unwrap();
+                let child = &parent.nested[&node];
+                assert_eq!(child.url, url);
+                assert!(child.runtime.is_some());
+                assert!(!child.document.scripting_enabled);
+                assert!(child.document.get_element_by_id("fallback").is_some());
+            }
+            let check = if sandbox.is_empty() {
+                "document.getElementById('host').contentDocument === null"
+            } else {
+                r#"
+                const parentDoc = document.getElementById('host').contentDocument;
+                ['network', 'inline'].every(id => {
+                    const frame = parentDoc.getElementById(id);
+                    const doc = frame.contentDocument;
+                    return doc.getElementById('fallback') !== null &&
+                        frame.contentWindow.document === doc &&
+                        !doc.body.dataset.handlerRan && !doc.body.dataset.scriptRan;
+                })
+                "#
+            };
+            assert!(root.eval(check).unwrap().to_boolean());
+        }
+    }
 
     #[test]
     fn eager_nested_iframes_commit_live_srcdoc_and_inherit_sandbox() {
