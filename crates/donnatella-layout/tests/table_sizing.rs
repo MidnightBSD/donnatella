@@ -292,3 +292,75 @@ fn vertical_table_tracks_inherit_the_exact_writing_mode() {
         }
     }
 }
+
+#[test]
+fn vertical_separate_tables_place_tracks_on_physical_axes() {
+    for (mode, rtl) in [("vertical-rl", false), ("vertical-lr", false), ("vertical-rl", true)] {
+        let html = "<table id=table><tr><td id=a>A</td><td id=b>B</td></tr><tr><td id=c>C</td><td id=d>D</td></tr></table>";
+        let css = format!("table {{ writing-mode: {mode}; direction: {}; border-spacing: 0 }} td {{ width: 20px; height: 30px; padding: 0 }}", if rtl { "rtl" } else { "ltr" });
+        let doc = donnatella_html::parse(html);
+        let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+        let (a, b, c, d) = (element_box(&tree.root, &doc, "a"), element_box(&tree.root, &doc, "b"), element_box(&tree.root, &doc, "c"), element_box(&tree.root, &doc, "d"));
+        assert_eq!((a.width, a.height), (20.0, 30.0));
+        assert_eq!(a.x, b.x, "{mode} {rtl}: row x");
+        assert_eq!(c.x, d.x, "{mode} {rtl}: row x");
+        assert_eq!(a.y, c.y, "{mode} {rtl}: column y");
+        assert_eq!(b.y, d.y, "{mode} {rtl}: column y");
+        assert_eq!(a.y > b.y, rtl, "{mode} {rtl}: inline direction");
+        assert_eq!(a.x > c.x, mode == "vertical-rl", "{mode} {rtl}: block direction");
+        let table = element_box(&tree.root, &doc, "table");
+        assert_eq!((table.width, table.height), (40.0, 60.0));
+    }
+}
+
+#[test]
+fn vertical_fixed_grid_sizes_tracks_from_physical_cell_dimensions() {
+    let html = "<table id=table><tr><td id=a>A</td><td id=b>B</td></tr><tr><td id=c>C</td><td id=d>D</td></tr></table>";
+    let css = "table { writing-mode: vertical-rl; border-spacing: 3px 5px; border: 1px solid; padding: 2px }
+               td { padding: 0 } #a { width:20px; height:30px } #b { width:40px; height:40px }
+               #c { width:10px; height:50px } #d { width:30px; height:20px }";
+    let doc = donnatella_html::parse(html);
+    let tree = build_and_layout_vh(&doc, css, 640.0, Some(480.0), &MockMetrics);
+    let table = element_box(&tree.root, &doc, "table");
+    let (a, b, c, d) = (element_box(&tree.root, &doc, "a"), element_box(&tree.root, &doc, "b"), element_box(&tree.root, &doc, "c"), element_box(&tree.root, &doc, "d"));
+    assert_eq!((table.width, table.height), (85.0, 111.0));
+    assert_eq!((a.width, b.width, c.width, d.width), (40.0, 40.0, 30.0, 30.0));
+    assert_eq!((a.height, b.height, c.height, d.height), (50.0, 40.0, 50.0, 40.0));
+    assert_eq!(a.x, c.x + c.width + 3.0);
+    assert_eq!(b.y, a.y + a.height + 5.0);
+    assert_eq!((c.x - table.x, a.y - table.y), (6.0, 8.0));
+}
+
+#[test]
+fn vertical_inline_table_reserves_its_physical_size() {
+    let html = "<span>before</span><table id=table><tr><td id=a>A</td><td id=b>B</td></tr><tr><td id=c>C</td><td>D</td></tr></table><span id=after>after</span>";
+    let css = "table { display:inline-table; vertical-align:top; writing-mode:vertical-rl; border-spacing:0 } td { width:20px; height:30px; padding:0 } #after { display:inline-block }";
+    let doc = donnatella_html::parse(html);
+    let tree = build_and_layout_vh(&doc, css, 640.0, Some(480.0), &MockMetrics);
+    let table = element_box(&tree.root, &doc, "table");
+    let (a, b, c) = (element_box(&tree.root, &doc, "a"), element_box(&tree.root, &doc, "b"), element_box(&tree.root, &doc, "c"));
+    assert_eq!((table.width, table.height), (40.0, 60.0));
+    assert_eq!(a.x, b.x);
+    assert!(a.x > c.x);
+    assert!(a.y < b.y);
+    assert!(element_box(&tree.root, &doc, "after").x >= table.x + table.width);
+}
+
+#[test]
+fn vertical_fixed_grid_respects_cell_box_sizing() {
+    for (sizing, expected) in [("content-box", (30.0, 40.0)), ("border-box", (20.0, 30.0))] {
+        let html = "<table><tr><td id=a>A</td></tr></table>";
+        let css = format!("table {{ writing-mode:vertical-lr; border-spacing:0 }} td {{ width:20px; height:30px; padding:3px; border:2px solid; box-sizing:{sizing} }}");
+        assert_eq!(geometry(html, &css, "a"), expected, "{sizing}");
+    }
+}
+
+#[test]
+fn vertical_styled_row_uses_existing_background_layer_handling() {
+    let html = "<table id=table><tr style='background:red'><td>A</td><td>B</td></tr><tr><td>C</td><td>D</td></tr></table>";
+    let css = "table { writing-mode:vertical-rl; border-spacing:0 } td { width:20px; height:30px; padding:0 }";
+    let doc = donnatella_html::parse(html);
+    let tree = build_and_layout_vh(&doc, css, 640.0, Some(480.0), &MockMetrics);
+    let table = element_box(&tree.root, &doc, "table");
+    assert!(!table.table_cell_backgrounds.is_empty(), "row background must reach the table background layers");
+}

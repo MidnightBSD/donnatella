@@ -17,6 +17,7 @@ use crate::box_tree::{
     TableBackgroundImage, TableBackgroundLayer, TableBackgroundSource, TableTrackStyle, TextAlign, VAlign, Visibility,
 };
 use crate::table_border::{CollapsedGrid, Origin as BorderOrigin};
+use crate::table_axes::TableAxes;
 use donnatella_css::{FontSpec, Length};
 use donnatella_dom::NodeId;
 use std::cell::{Cell, RefCell};
@@ -3933,6 +3934,9 @@ fn layout_table_f(
     b.table_grid_rect = None;
     b.collapsed_borders.clear();
     CollapsedGrid::restore(b);
+    if let Some(height) = layout_vertical_fixed_grid(b, x, y, containing_width, l, cb) {
+        return height;
+    }
     let props = b.props.clone();
     let margin = [
         l.resolve_len(&props.margin[0], &props, Some(containing_width)),
@@ -4906,6 +4910,124 @@ fn layout_table_f(
     b.height = cap_end - b.y;
     if has_captions { b.table_grid_rect = Some([side_left, grid_y - b.y, grid_width, grid_bottom - grid_y]); }
     (b.y - y) + b.height + margin[2]
+}
+
+/// Lay out the supported definite-cell subset on vertical table axes.
+/// Complex tracks continue through the existing table path until their sizing,
+/// painting and conflict resolution can all use logical axes together.
+fn layout_vertical_fixed_grid(
+    table: &mut BoxNode,
+    x: f64,
+    y: f64,
+    containing_width: f64,
+    l: &Layout,
+    cb: Cb,
+) -> Option<f64> {
+    use crate::box_tree::WritingMode;
+    let p = &table.props;
+    let auto = |v: Option<Length>| v.is_none_or(|v| v == Length::Auto);
+    let plain_track = |p: &ResolvedProps| {
+        p.visibility == Visibility::Visible && p.position == Position::Static
+            && p.opacity == 1.0 && p.transform.is_empty()
+            && p.table_vertical_align.is_none() && p.html_align_hint.is_none() && !p.html_align_char
+            && auto(p.width) && auto(p.height)
+            && p.min_width.is_none() && p.max_width.is_none()
+            && p.min_height.is_none() && p.max_height.is_none()
+            && p.background.is_none_or(|c| c.a == 0.0)
+            && p.background_image.is_none() && p.background_gradient.is_none()
+    };
+    if !matches!(p.writing_mode, WritingMode::VerticalRl | WritingMode::VerticalLr)
+        || p.border_collapse || p.table_layout != TableLayout::Auto
+        || !auto(p.width) || !auto(p.height) || p.intrinsic_table_width.is_some()
+        || p.min_width.is_some() || p.max_width.is_some() || p.min_height.is_some() || p.max_height.is_some()
+        || p.clear != ClearSide::None || !table.table_columns.is_empty() || !table.col_widths.is_empty()
+        || table.cell_padding.is_some() || p.html_align_hint.is_some() || p.html_align_char
+        || ((p.margin[1] == Length::Auto) != (p.margin[3] == Length::Auto))
+        || p.border_spacing.iter().chain(&p.padding).any(|v| v.has_percent())
+    { return None; }
+    let TableRows { mut rows, groups: _, captions } = collect_table_rows(table.children.clone());
+    if !captions.is_empty() || rows.is_empty() { return None; }
+    let ncols = rows.iter().map(|row| row.children.len()).max().unwrap_or(0);
+    if ncols == 0 || rows.iter().any(|row| {
+        !plain_track(&row.props) || row.table_row_group_style.as_ref().is_some_and(|g| !plain_track(&g.props))
+            || row.children.iter().any(|cell| {
+                cell.colspan != 1 || cell.rowspan != 1 || cell.props.visibility != Visibility::Visible
+                    || cell.props.position != Position::Static || cell.props.table_vertical_align.is_some()
+                    || cell.props.writing_mode != p.writing_mode
+                    || !matches!(cell.props.width, Some(Length::Px(_)))
+                    || !matches!(cell.props.height, Some(Length::Px(_)))
+                    || cell.props.min_width.is_some() || cell.props.max_width.is_some()
+                    || cell.props.min_height.is_some() || cell.props.max_height.is_some()
+                    || cell.props.table_char_alignment.is_some()
+                    || cell.children.iter().any(has_percentage_height)
+                    || cell.props.padding.iter().any(|v| v.has_percent())
+            })
+    }) { return None; }
+    let hs = l.resolve_len(&p.border_spacing[0], p, Some(containing_width)).max(0.0);
+    let vs = l.resolve_len(&p.border_spacing[1], p, Some(containing_width)).max(0.0);
+    let border: [f64; 4] = std::array::from_fn(|side| l.resolve_len(&p.border_width[side], p, None));
+    let padding: [f64; 4] = std::array::from_fn(|side| l.resolve_len(&p.padding[side], p, Some(containing_width)));
+    let margin: [f64; 4] = std::array::from_fn(|side| l.resolve_len(&p.margin[side], p, Some(containing_width)));
+    let mut row_widths = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let width = row.children.iter().map(|cell| {
+            let edges = horizontal_edges(cell, None, l);
+            let width = l.resolve_len(&cell.props.width.unwrap(), &cell.props, None).max(0.0);
+            let specified = if cell.props.box_sizing == BoxSizing::BorderBox { width.max(edges) } else { width + edges };
+            specified.max(min_content_width(cell, l))
+        }).fold(0.0_f64, f64::max);
+        row_widths.push(width);
+    }
+    let mut col_heights = vec![0.0_f64; ncols];
+    let mut context = l.with_containing_height(None);
+    context.inside_table_cell = true;
+    for (row_index, row) in rows.iter_mut().enumerate() {
+        for (column, cell) in row.children.iter_mut().enumerate() {
+            CollapsedGrid::restore(cell);
+            cell.suppress_border_paint = false;
+            cell.table_cell_fully_collapsed = false;
+            cell.table_cell_clip = false;
+            cell.suppress_empty_cell_paint = cell.table_cell_empty;
+            layout_cell_content(cell, 0.0, 0.0, row_widths[row_index], &context, cb);
+            let edges = cell_vertical_edges(cell, l);
+            let height = l.resolve_len(&cell.props.height.unwrap(), &cell.props, None).max(0.0);
+            let specified = if cell.props.box_sizing == BoxSizing::BorderBox { height.max(edges) } else { height + edges };
+            col_heights[column] = col_heights[column].max(specified.max(cell.height));
+        }
+    }
+    let block_size = row_widths.iter().sum::<f64>() + hs * rows.len().saturating_sub(1) as f64;
+    let inline_size = col_heights.iter().sum::<f64>() + vs * ncols.saturating_sub(1) as f64;
+    let width = block_size + 2.0 * hs + padding[1] + padding[3] + border[1] + border[3];
+    let height = inline_size + 2.0 * vs + padding[0] + padding[2] + border[0] + border[2];
+    table.width = width;
+    table.height = height;
+    table.suppress_border_paint = false;
+    table.x = if p.margin[1] == Length::Auto && p.margin[3] == Length::Auto {
+        x + ((containing_width - width) / 2.0).max(0.0)
+    } else { x + margin[3] };
+    table.y = y + margin[0];
+    let origin = [table.x + border[3] + padding[3] + hs, table.y + border[0] + padding[0] + vs];
+    let axes = TableAxes::new(p.writing_mode, p.direction_rtl);
+    let mut block = 0.0;
+    for (row_index, row) in rows.iter_mut().enumerate() {
+        let [row_x, row_y, row_w, row_h] = axes.rect(origin, [inline_size, block_size], [0.0, block, inline_size, row_widths[row_index]]);
+        row.x = row_x;
+        row.y = row_y;
+        row.width = row_w;
+        row.height = row_h;
+        row.suppress_border_paint = true;
+        let mut inline = 0.0;
+        for (column, cell) in row.children.iter_mut().enumerate() {
+            let [cx, cy, cw, ch] = axes.rect(origin, [inline_size, block_size], [inline, block, col_heights[column], row_widths[row_index]]);
+            translate(cell, cx - cell.x, cy - cell.y);
+            cell.width = cw;
+            cell.height = ch;
+            inline += col_heights[column] + vs;
+        }
+        block += row_widths[row_index] + hs;
+    }
+    table.children = rows;
+    Some(margin[0] + height + margin[2])
 }
 
 /// Lower layers use their track bounds to position images. The starting

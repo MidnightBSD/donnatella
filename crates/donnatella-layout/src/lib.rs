@@ -18,6 +18,7 @@ mod counters;
 pub mod layout;
 mod scroll;
 mod table_border;
+mod table_axes;
 
 pub use box_tree::{
     build_box_tree, parse_grid_template, parse_track_list, AlignContent, AlignItems, AlignSelf, BorderStyle, BoxKind, BoxNode, BoxSizing,
