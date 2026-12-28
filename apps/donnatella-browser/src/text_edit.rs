@@ -51,7 +51,7 @@ pub(crate) fn plan(doc: &Document, node: NodeId, action: Action) -> Option<Edit>
     if !doc.is_live_node(node) || doc.form_control_disabled(node) {
         return None;
     }
-    let value = doc.text_control_value(node)?;
+    let value = doc.text_control_edit_value(node)?;
     let old = doc.text_selection(node)?;
     let units: Vec<u16> = value.encode_utf16().collect();
     let length = u32::try_from(units.len()).unwrap_or(u32::MAX);

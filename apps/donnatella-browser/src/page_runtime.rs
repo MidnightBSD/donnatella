@@ -427,9 +427,9 @@ impl LiveForms {
             let Some(edit) = plan(&doc, node, action.clone()) else { return Some(false); };
             if !edit.value_changed && !edit.selection_changed { return Some(false); }
             let previous = doc.text_selection(node)?;
-            let value = doc.text_control_value(node)?;
+            let value = doc.text_control_edit_value(node)?;
             if !edit.apply(&mut doc, node) { return Some(false); }
-            let changed = doc.text_control_value(node).as_deref() != Some(value.as_str());
+            let changed = doc.text_control_edit_value(node).as_deref() != Some(value.as_str());
             if changed {
                 self.values.entry(node_path(&doc, node)).or_insert(value);
             }

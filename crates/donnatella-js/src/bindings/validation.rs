@@ -127,7 +127,7 @@ fn step_mismatch(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> Js
 }
 
 fn bad_input(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
-    Ok(cap.host.doc.borrow().input_bad_numeric_value(cap.node).into())
+    Ok(cap.host.doc.borrow().input_bad_value(cap.node).into())
 }
 
 fn range_underflow(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {

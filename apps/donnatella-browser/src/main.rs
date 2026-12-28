@@ -4829,7 +4829,7 @@ fn with_control_box<T>(
 }
 
 fn text_caret_at(doc: &Document, node: NodeId, control: &donnatella_layout::BoxNode, point: [f64; 2]) -> Option<u32> {
-    let value = doc.text_control_value(node)?;
+    let value = doc.text_control_edit_value(node)?;
     let metrics = donnatella_render::PangoMetrics::new();
     let offset = donnatella_render::control_text_offset_at(control, &metrics, point)?;
     if offset == 0 { return Some(0); }

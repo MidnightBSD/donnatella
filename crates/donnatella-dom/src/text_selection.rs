@@ -1,4 +1,6 @@
 //! Text-control selections use UTF-16 code-unit offsets, as exposed by HTML.
+use std::borrow::Cow;
+
 use crate::{Document, NodeId};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -76,6 +78,20 @@ impl Document {
     }
 
     pub fn text_control_value(&self, node: NodeId) -> Option<String> {
+        let value = self.text_control_edit_value(node)?;
+        if self.is_input_type(node, "email") && !value.is_ascii() {
+            let addresses = email_addresses(&value, self.has_attribute(node, "multiple"));
+            let addresses = addresses
+                .map(|address| ascii_email_address(address).unwrap_or(Cow::Borrowed(address)))
+                .collect::<Vec<_>>();
+            return Some(addresses.join(","));
+        }
+        Some(value)
+    }
+
+    /// Text displayed and edited by native controls. In an email field the
+    /// user can keep editing an international domain while scripts read ASCII.
+    pub fn text_control_edit_value(&self, node: NodeId) -> Option<String> {
         if !self.text_selection_applies(node) && !self.is_input_type(node, "email") {
             return None;
         }
@@ -92,6 +108,16 @@ impl Document {
         Some(self.sanitize_text_input_value(node, value))
     }
 
+    pub(crate) fn input_bad_email_value(&self, node: NodeId) -> bool {
+        if !self.is_input_type(node, "email") || !self.user_edited_text_controls.contains(&node) {
+            return false;
+        }
+        self.text_control_edit_value(node).is_some_and(|value| {
+            email_addresses(&value, self.has_attribute(node, "multiple"))
+                .any(|address| ascii_email_address(address).is_err())
+        })
+    }
+
     fn sanitize_text_input_value(&self, node: NodeId, value: String) -> String {
         if self.is_input_type(node, "email") && self.has_attribute(node, "multiple") {
             value.split(',').map(trim_input_space).collect::<Vec<_>>().join(",")
@@ -104,7 +130,7 @@ impl Document {
 
     /// Set the live value and dirty flag without changing the default value.
     pub fn set_text_control_value(&mut self, node: NodeId, value: &str) -> bool {
-        let Some(before) = self.text_control_value(node) else {
+        let Some(before) = self.text_control_edit_value(node) else {
             return false;
         };
         self.user_edited_text_controls.remove(&node);
@@ -114,7 +140,7 @@ impl Document {
             let value = value.replace(['\r', '\n'], "");
             let value = self.sanitize_text_input_value(node, value);
             self.live_input_values.insert(node, value);
-            if self.text_control_value(node).as_deref() != Some(before.as_str()) {
+            if self.text_control_edit_value(node).as_deref() != Some(before.as_str()) {
                 self.collapse_text_selection_to_end(node);
             }
         }
@@ -130,7 +156,7 @@ impl Document {
 
     pub fn text_selection(&self, node: NodeId) -> Option<TextSelection> {
         if !self.text_selection_applies(node) { return None; }
-        let length = utf16_len(&self.text_control_value(node)?);
+        let length = utf16_len(&self.text_control_edit_value(node)?);
         let mut selection = self.text_selections.get(&node).copied().unwrap_or_default();
         selection.end = selection.end.min(length);
         selection.start = selection.start.min(selection.end);
@@ -154,7 +180,7 @@ impl Document {
         direction: SelectionDirection,
     ) -> bool {
         if !self.text_selection_applies(node) { return false; }
-        let Some(value) = self.text_control_value(node) else {
+        let Some(value) = self.text_control_edit_value(node) else {
             return false;
         };
         let end = end.min(utf16_len(&value));
@@ -208,7 +234,7 @@ impl Document {
 
     pub(crate) fn collapse_text_selection_to_end(&mut self, node: NodeId) {
         if !self.text_selection_applies(node) { return; }
-        if let Some(value) = self.text_control_value(node) {
+        if let Some(value) = self.text_control_edit_value(node) {
             let end = utf16_len(&value);
             self.text_selections.insert(
                 node,
@@ -271,6 +297,21 @@ impl Document {
     }
 }
 
+fn email_addresses(value: &str, multiple: bool) -> impl Iterator<Item = &str> {
+    value.splitn(if multiple { usize::MAX } else { 1 }, ',')
+}
+
+fn ascii_email_address(address: &str) -> Result<Cow<'_, str>, idna::Errors> {
+    let Some((local, domain)) = address.split_once('@') else {
+        return Ok(Cow::Borrowed(address));
+    };
+    if domain.is_ascii() {
+        return Ok(Cow::Borrowed(address));
+    }
+    let domain = idna::domain_to_ascii_strict(domain)?;
+    Ok(Cow::Owned(format!("{local}@{domain}")))
+}
+
 fn trim_input_space(value: &str) -> &str {
     value.trim_matches(['\t', '\n', '\x0c', '\r', ' '])
 }
@@ -284,6 +325,26 @@ mod tests {
     use super::*;
     use crate::Namespace;
 
+    #[test]
+    fn editing_email_keeps_unicode_while_validation_uses_ascii() {
+        let mut doc = Document::new();
+        let email = doc.create_element("input", Namespace::Html);
+        doc.set_attribute(email, "type", "email");
+        assert!(doc.set_user_text_control_value(email, "test@お"));
+        assert!(doc.set_user_text_control_value(email, "test@お.com"));
+        assert_eq!(doc.text_control_edit_value(email).as_deref(), Some("test@お.com"));
+        assert_eq!(doc.text_control_value(email).as_deref(), Some("test@xn--t8j.com"));
+        assert_eq!(doc.text_selection(email).unwrap().end, utf16_len("test@お.com"));
+        assert!(doc.control_satisfies_constraints(email));
+
+        let invalid = "test@one\u{200d}.com";
+        assert!(doc.set_user_text_control_value(email, invalid));
+        assert!(doc.input_bad_value(email));
+        assert_eq!(doc.text_control_value(email).as_deref(), Some(invalid));
+        assert!(doc.set_text_control_value(email, invalid));
+        assert!(!doc.input_bad_value(email));
+        assert!(doc.input_type_mismatch(email));
+    }
     #[test]
     fn selection_is_utf16_and_value_changes_only_collapse_when_changed() {
         let mut doc = Document::new();

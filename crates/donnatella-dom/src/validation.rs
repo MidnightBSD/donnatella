@@ -56,7 +56,7 @@ impl Document {
             && !self.input_pattern_mismatch(control)
             && !self.text_length_too_short(control)
             && !self.text_length_too_long(control)
-            && !self.input_bad_numeric_value(control)
+            && !self.input_bad_value(control)
             && !self.input_step_mismatch(control)
             && !self.input_range_validity(control).is_some_and(RangeValidity::out_of_range)
     }
@@ -91,7 +91,7 @@ impl Document {
     pub fn validation_message(&self, control: NodeId) -> String {
         if !self.will_validate(control) { return String::new(); }
         if let Some(message) = self.custom_form_error(control) { return message.to_owned(); }
-        let message = if self.input_bad_numeric_value(control) {
+        let message = if self.input_bad_value(control) {
             "Please enter a valid value."
         } else if self.required_value_missing(control) {
             "Please fill out this field."
@@ -136,6 +136,10 @@ impl Document {
         }
         let input = self.text_control_value(control).unwrap_or_else(|| self.get_attribute(control, "value").unwrap_or_default().to_owned());
         value::type_mismatch(kind, &input, self.has_attribute(control, "multiple"))
+    }
+
+    pub fn input_bad_value(&self, control: NodeId) -> bool {
+        self.input_bad_numeric_value(control) || self.input_bad_email_value(control)
     }
 
     pub fn input_range_validity(&self, control: NodeId) -> Option<RangeValidity> {

@@ -3688,7 +3688,7 @@ fn apply_control_appearance(doc: &Document, node: NodeId, name: &str, b: &mut Bo
         "button" => (ControlKind::Button, doc.text_content(node).split_ascii_whitespace().collect::<Vec<_>>().join(" ")),
         "input" => {
             let numeric = doc.numeric_input_edit_text(node);
-            let text = doc.text_control_value(node);
+            let text = doc.text_control_edit_value(node);
             let value = numeric.as_deref().or(text.as_deref())
                 .or_else(|| doc.get_attribute(node, "value")).unwrap_or("");
             let checked = doc.input_checked(node);

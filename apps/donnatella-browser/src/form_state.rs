@@ -140,7 +140,7 @@ pub(crate) fn temporal_picker_allowed(doc: &Document, node: NodeId) -> bool {
 }
 
 pub(crate) fn initial_value(doc: &Document, node: NodeId) -> String {
-    if let Some(value) = doc.text_control_value(node) {
+    if let Some(value) = doc.text_control_edit_value(node) {
         value
     } else if let Some(value) = doc.numeric_input_edit_text(node) {
         value.into_owned()

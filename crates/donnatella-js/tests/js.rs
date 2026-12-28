@@ -105,6 +105,32 @@ fn cssom_offsets_use_static_table_cells_and_preserve_positioned_ancestors() {
 }
 
 #[test]
+fn email_idn_value_validation_and_form_data_agree() {
+    let mut engine = engine_with(r#"
+        <form id=example><input id=email name=email type=email value="test@exämle.com"></form>
+    "#);
+    engine.eval(r#"
+        const form = document.getElementById("example"), field = document.getElementById("email");
+        const check = (condition, description) => { if (!condition) throw Error(description); };
+        check(field.defaultValue === "test@exämle.com" &&
+              field.value === "test@xn--exmle-hra.com" && field.validity.valid,
+              "parser value uses ASCII without changing the authored default");
+        field.multiple = true;
+        field.value = "  First@example.test, user@お.com ";
+        check(field.value === "First@example.test,user@xn--t8j.com" && field.validity.valid,
+              "multiple values preserve token order and ASCII characters");
+        check(new FormData(form).get("email") === field.value, "submission uses canonical values");
+        field.setAttribute("value", "new@お.com");
+        check(field.value === "First@example.test,user@xn--t8j.com", "dirty value is retained");
+        form.reset();
+        check(field.value === "new@xn--t8j.com" && field.defaultValue === "new@お.com", "reset");
+        field.value = "new@one\u200d.com";
+        check(field.value === "new@one\u200d.com" && !field.validity.badInput && field.validity.typeMismatch,
+              "invalid script value is retained and fails validation");
+    "#).unwrap();
+}
+
+#[test]
 fn document_get_element_by_id_and_text() {
     let mut e = engine_with("<html><body><p id='x'>hello</p></body></html>");
     let v = e
