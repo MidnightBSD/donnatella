@@ -49,6 +49,7 @@ pub struct PageState {
     pub resize_scheduled: Cell<bool>,
     pub(crate) lazy_images: crate::lazy_images::LazyImages,
     pub(crate) lazy_iframes: crate::lazy_images::LazyLoads<u64>,
+    pub(crate) restore_element_scroll: Option<std::sync::Arc<crate::history_regions::ScrollRegions>>,
     pub(crate) element_scroll: std::collections::HashMap<donnatella_dom::NodeId, [f64; 2]>,
     pub(crate) element_scroll_updates: std::collections::HashMap<donnatella_dom::NodeId, [f64; 2]>,
     pub(crate) scrollports: std::collections::HashMap<donnatella_dom::NodeId, donnatella_layout::Scrollport>,

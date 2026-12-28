@@ -60,6 +60,15 @@ pub(crate) fn scrolling_element(doc: &Document) -> Option<NodeId> {
 }
 
 impl DomHost {
+    pub(crate) fn history_element_scroll(&self) -> Vec<(NodeId, [f64; 2])> {
+        self.element_boxes();
+        let geometry = self.geometry.borrow();
+        geometry.scrollports.iter().map(|(&node, port)| {
+            let offset = geometry.element_scroll.get(&node).copied().unwrap_or(port.offset);
+            (node, offset)
+        }).collect()
+    }
+
     pub(crate) fn scroll_position(&self, node: NodeId) -> [f64; 2] {
         if node != DOCUMENT_NODE {
             self.element_boxes();
@@ -175,6 +184,18 @@ impl DomHost {
 }
 
 impl JsEngine {
+    pub fn history_element_scroll(&self) -> Vec<(NodeId, [f64; 2])> {
+        self.host.history_element_scroll()
+    }
+
+    pub fn restore_history_element_scroll(&self, offsets: HashMap<NodeId, [f64; 2]>) {
+        for (node, offset) in offsets {
+            if self.host.doc.borrow().is_connected(node) {
+                self.host.scroll_to(node, offset);
+            }
+        }
+    }
+
     pub fn element_scroll_offsets(&self) -> HashMap<NodeId, [f64; 2]> {
         self.host.geometry.borrow().element_scroll.clone()
     }

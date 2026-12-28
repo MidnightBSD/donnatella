@@ -3918,8 +3918,10 @@ fn history_edit(args: &[JsValue], cap: &Cap, ctx: &mut Context, replace: bool) -
     }
     *cap.host.child_history_state.borrow_mut() = cloned;
     let viewport_offset = cap.host.scroll_position(DOCUMENT_NODE);
+    let scroll_restoration = cap.host.history_scroll_restoration.get();
+    let element_scroll = if scroll_restoration.is_some() { cap.host.history_element_scroll() } else { Vec::new() };
     cap.host.history_edits.borrow_mut().push(crate::HistoryEdit {
-        url, state, replace, viewport_offset, scroll_restoration: cap.host.history_scroll_restoration.get(),
+        url, state, replace, viewport_offset, element_scroll, scroll_restoration,
     });
     Ok(JsValue::undefined())
 }

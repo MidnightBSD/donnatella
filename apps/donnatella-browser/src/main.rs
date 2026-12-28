@@ -44,6 +44,7 @@ mod lazy_images;
 mod link_focus;
 mod table_accessibility;
 mod tab_history;
+mod history_regions;
 mod title_tooltip;
 mod text_edit;
 mod webview;
@@ -180,15 +181,15 @@ enum InboxMsg {
         frame: Arc<donnatella_render::webvtt::CaptionFrame>,
     },
     /// A script navigated via `location.href` / `location.assign`.
-    Navigate { tab_id: usize, navigation: u64, url: String, replace: bool },
+    Navigate { tab_id: usize, navigation: u64, url: String, replace: bool, regions: Arc<history_regions::ScrollRegions> },
     TabHistoryEdits {
         tab_id: usize,
         navigation: u64,
-        edits: Vec<donnatella_js::HistoryEdit>,
+        edits: Vec<(donnatella_js::HistoryEdit, Arc<history_regions::ScrollRegions>)>,
         scroll_updates: Vec<(usize, donnatella_js::HistoryScrollRestoration)>,
     },
-    TabHistoryNavigation { tab_id: usize, navigation: u64, delta: i32 },
-    Refresh { tab_id: usize, navigation: u64, url: String },
+    TabHistoryNavigation { tab_id: usize, navigation: u64, delta: i32, regions: Arc<history_regions::ScrollRegions> },
+    Refresh { tab_id: usize, navigation: u64, url: String, regions: Arc<history_regions::ScrollRegions> },
     FragmentNavigation { tab_id: usize, navigation: u64, url: String, history: HistoryAction },
     ChildFragments {
         tab_id: usize,
@@ -725,7 +726,7 @@ fn build_ui(app: &Application) {
         let status = status.clone();
         move |_| {
             if let Some(tab) = current_tab(&tabs, &notebook) {
-                traverse_history(&tab, -1, &url_entry, &status);
+                traverse_history(&tab, -1, &url_entry, &status, None);
             }
         }
     });
@@ -736,7 +737,7 @@ fn build_ui(app: &Application) {
         let status = status.clone();
         move |_| {
             if let Some(tab) = current_tab(&tabs, &notebook) {
-                traverse_history(&tab, 1, &url_entry, &status);
+                traverse_history(&tab, 1, &url_entry, &status, None);
             }
         }
     });
@@ -749,7 +750,7 @@ fn build_ui(app: &Application) {
             if let Some(tab) = current_tab(&tabs, &notebook) {
                 let url = tab.page.borrow().url.clone();
                 load_request_with_history(
-                    tab.id, &tab.page, Submission::Get { url }, HistoryAction::Reload, &url_entry, &status,
+                    tab.id, &tab.page, Submission::Get { url }, HistoryAction::Reload, &url_entry, &status, None,
                 );
             }
         }
@@ -834,6 +835,8 @@ fn build_ui(app: &Application) {
                                 p.css_cache = Default::default();
                                 p.js_cache = Default::default();
                                 p.img_cache = Default::default();
+                                p.restore_element_scroll = matches!(history, HistoryAction::Traverse(_) | HistoryAction::Reload)
+                                    .then(|| p.history.restored_element_scroll()).flatten();
                                 p.element_scroll.clear();
                                 p.element_scroll_updates.clear();
                                 p.scrollports.clear();
@@ -875,18 +878,16 @@ fn build_ui(app: &Application) {
                             render_page(tab.id, &tab.page, w, Some(seq));
                         }
                     }
-                    InboxMsg::Navigate { tab_id, navigation, url, replace } => {
+                    InboxMsg::Navigate { tab_id, navigation, url, replace, regions } => {
                         eprintln!("[donnatella] inbox Navigate tab={}", tab_id);
                         let current = tabs.borrow().iter()
                             .find(|t| t.id == tab_id && t.page.borrow().navigation_seq == navigation)
                             .cloned();
                         if let Some(tab) = current {
-                            if replace {
-                                load_request_with_history(tab.id, &tab.page, Submission::Get { url },
-                                    HistoryAction::Replace, &url_entry, &status);
-                            } else {
-                                load_url(tab.id, &tab.page, url, &url_entry, &status);
-                            }
+                            let (url, action) = if replace { (url, HistoryAction::Replace) }
+                                else { (url_with_default_scheme(url), HistoryAction::Push) };
+                            load_request_with_history(tab.id, &tab.page, Submission::Get { url },
+                                action, &url_entry, &status, Some(regions));
                         }
                     }
                     InboxMsg::TabHistoryEdits { tab_id, navigation, edits, scroll_updates } => {
@@ -894,10 +895,13 @@ fn build_ui(app: &Application) {
                             tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
                         }).cloned();
                         let Some(tab) = tab else { continue };
-                        let url = edits.last().map(|edit| edit.url.clone());
+                        let url = edits.last().map(|(edit, _)| edit.url.clone());
                         {
                             let mut page = tab.page.borrow_mut();
-                            for edit in edits { page.history.edit(edit); }
+                            for (edit, regions) in edits {
+                                page.history.save_element_scroll(regions);
+                                page.history.edit(edit);
+                            }
                             for (index, mode) in scroll_updates { page.history.update_scroll_restoration(index, mode); }
                             if let Some(url) = &url { page.url = url.clone(); }
                         }
@@ -908,7 +912,7 @@ fn build_ui(app: &Application) {
                             }
                         }
                     }
-                    InboxMsg::TabHistoryNavigation { tab_id, navigation, delta } => {
+                    InboxMsg::TabHistoryNavigation { tab_id, navigation, delta, regions } => {
                         let tab = tabs.borrow().iter().find(|tab| {
                             tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
                         }).cloned();
@@ -920,19 +924,19 @@ fn build_ui(app: &Application) {
                             };
                             if let Some(url) = url {
                                 load_request_with_history(tab.id, &tab.page, Submission::Get { url },
-                                    HistoryAction::Reload, &url_entry, &status);
+                                    HistoryAction::Reload, &url_entry, &status, Some(regions));
                             }
                         } else {
-                            traverse_history(&tab, delta as isize, &url_entry, &status);
+                            traverse_history(&tab, delta as isize, &url_entry, &status, Some(regions));
                         }
                     }
-                    InboxMsg::Refresh { tab_id, navigation, url } => {
+                    InboxMsg::Refresh { tab_id, navigation, url, regions } => {
                         let tab = tabs.borrow().iter()
                             .find(|tab| tab.id == tab_id && tab.page.borrow().navigation_seq == navigation)
                             .cloned();
                         if let Some(tab) = tab {
                             load_request_with_history(tab.id, &tab.page, Submission::Get { url },
-                                HistoryAction::Replace, &url_entry, &status);
+                                HistoryAction::Replace, &url_entry, &status, Some(regions));
                         }
                     }
                     InboxMsg::FragmentNavigation { tab_id, navigation, url, history } => {
@@ -941,7 +945,7 @@ fn build_ui(app: &Application) {
                         }).cloned();
                         let Some(tab) = tab else { continue };
                         let traversal = matches!(history, HistoryAction::Traverse(_));
-                        let (previous_url, position, restoration, offset) = {
+                        let (previous_url, position, restoration, offset, regions) = {
                             let mut page = tab.page.borrow_mut();
                             let previous_url = std::mem::replace(&mut page.url, url.clone());
                             let position = page.history.fragment(&url, history);
@@ -956,12 +960,14 @@ fn build_ui(app: &Application) {
                             } else if traversal {
                                 cancel_navigation_scroll(&mut page);
                             }
-                            (previous_url, position, restoration, offset)
+                            let regions = traversal.then(|| page.history.restored_element_scroll()).flatten();
+                            if regions.is_some() { page.element_scroll_updates.clear(); }
+                            (previous_url, position, restoration, offset, regions)
                         };
                         with_document(&tab.page, |doc| doc.set_url(Some(url.clone())));
                         if let Some(live) = &tab.page.borrow().live {
                             let _ = live.sender.send(PageCmd::FragmentUrl {
-                                previous_url, url: url.clone(), traversal, position, restoration, offset,
+                                previous_url, url: url.clone(), traversal, position, restoration, offset, regions,
                             });
                         }
                         if current_tab(&tabs, &notebook).is_some_and(|current| current.id == tab_id) {
@@ -1558,6 +1564,7 @@ fn make_tab(
         lazy_images: Default::default(),
         lazy_iframes: Default::default(),
         element_scroll: Default::default(),
+        restore_element_scroll: None,
         element_scroll_updates: Default::default(),
         scrollports: Default::default(),
         render_seq: Cell::new(0),
@@ -1752,13 +1759,15 @@ fn load_url(
     url_entry: &Entry,
     status: &Label,
 ) {
-    // Browsers accept scheme-less input.
-    let url = if !url.contains("://") && !url.starts_with("about:") && !url.starts_with("file:") {
+    load_request(tab_id, page, Submission::Get { url: url_with_default_scheme(url) }, url_entry, status);
+}
+
+fn url_with_default_scheme(url: String) -> String {
+    if !url.contains("://") && !url.starts_with("about:") && !url.starts_with("file:") {
         format!("https://{url}")
     } else {
         url
-    };
-    load_request(tab_id, page, Submission::Get { url }, url_entry, status);
+    }
 }
 
 fn load_request(
@@ -1768,7 +1777,7 @@ fn load_request(
     url_entry: &Entry,
     status: &Label,
 ) {
-    load_request_with_history(tab_id, page, request, HistoryAction::Push, url_entry, status);
+    load_request_with_history(tab_id, page, request, HistoryAction::Push, url_entry, status, None);
 }
 
 fn load_request_with_history(
@@ -1778,10 +1787,23 @@ fn load_request_with_history(
     history: HistoryAction,
     url_entry: &Entry,
     status: &Label,
+    regions: Option<Arc<history_regions::ScrollRegions>>,
 ) {
     let url = request.url();
+    let regions = regions.or_else(|| {
+        let (navigation, offsets) = {
+            let state = page.borrow();
+            if state.loading_document || state.navigation_scroll_waiting { return None; }
+            let offsets: Vec<_> = state.scrollports.iter().map(|(&node, port)| {
+                (node, state.element_scroll.get(&node).copied().unwrap_or(port.offset))
+            }).collect();
+            (state.navigation_seq, offsets)
+        };
+        with_document(page, |doc| Arc::new(history_regions::ScrollRegions::capture(navigation, doc, offsets)))
+    });
     {
         let mut page = page.borrow_mut();
+        if let Some(regions) = regions { page.history.save_element_scroll(regions); }
         if !page.loading_document && !page.navigation_scroll_waiting {
             if let Some(viewport) = page.viewport.upgrade() {
                 page.history.save_viewport([viewport.hadjustment().value(), viewport.vadjustment().value()]);
@@ -1883,11 +1905,12 @@ fn load_request_with_history(
     });
 }
 
-fn traverse_history(tab: &Tab, delta: isize, entry: &Entry, status: &Label) {
+fn traverse_history(tab: &Tab, delta: isize, entry: &Entry, status: &Label,
+    regions: Option<Arc<history_regions::ScrollRegions>>) {
     let destination = tab.page.borrow().history.destination(delta);
     if let Some((position, url)) = destination {
         load_request_with_history(
-            tab.id, &tab.page, Submission::Get { url }, HistoryAction::Traverse(position), entry, status,
+            tab.id, &tab.page, Submission::Get { url }, HistoryAction::Traverse(position), entry, status, regions,
         );
     }
 }
@@ -1988,17 +2011,25 @@ fn report(engine: &mut donnatella_js::JsEngine, tab_id: usize, navigation: u64) 
     for m in engine.host.take_console() {
         devtools::console_inbox().lock().unwrap().push(m);
     }
-    let edits = engine.take_history_edits();
+    let edits: Vec<_> = engine.take_history_edits().into_iter().map(|mut edit| {
+        let offsets = std::mem::take(&mut edit.element_scroll);
+        let regions = Arc::new(history_regions::ScrollRegions::capture(navigation, &engine.host.doc.borrow(), offsets));
+        (edit, regions)
+    }).collect();
     let scroll_updates = engine.take_history_scroll_updates();
     if !edits.is_empty() || !scroll_updates.is_empty() {
         inbox().lock().unwrap().push(InboxMsg::TabHistoryEdits { tab_id, navigation, edits, scroll_updates });
     }
     use donnatella_js::NavigationRequest;
+    let regions = || {
+        let offsets = engine.history_element_scroll();
+        Arc::new(history_regions::ScrollRegions::capture(navigation, &engine.host.doc.borrow(), offsets))
+    };
     let message = match engine.take_navigation_request() {
-        Some(NavigationRequest::Load { url, replace, .. }) => Some(InboxMsg::Navigate { tab_id, navigation, url, replace }),
-        Some(NavigationRequest::Traverse(delta)) => Some(InboxMsg::TabHistoryNavigation { tab_id, navigation, delta }),
-        Some(NavigationRequest::Reload) => Some(InboxMsg::TabHistoryNavigation { tab_id, navigation, delta: 0 }),
-        None => engine.take_due_refresh().map(|url| InboxMsg::Refresh { tab_id, navigation, url }),
+        Some(NavigationRequest::Load { url, replace, .. }) => Some(InboxMsg::Navigate { tab_id, navigation, url, replace, regions: regions() }),
+        Some(NavigationRequest::Traverse(delta)) => Some(InboxMsg::TabHistoryNavigation { tab_id, navigation, delta, regions: regions() }),
+        Some(NavigationRequest::Reload) => Some(InboxMsg::TabHistoryNavigation { tab_id, navigation, delta: 0, regions: regions() }),
+        None => engine.take_due_refresh().map(|url| InboxMsg::Refresh { tab_id, navigation, url, regions: regions() }),
     };
     if let Some(message) = message {
         inbox().lock().unwrap().push(message);
@@ -2202,6 +2233,7 @@ enum PageCmd {
         position: Option<donnatella_js::HistoryPosition>,
         restoration: donnatella_js::HistoryScrollRestoration,
         offset: Option<[f64; 2]>,
+        regions: Option<Arc<history_regions::ScrollRegions>>,
     },
     ChildFragmentUrl(NodeId, Arc<()>, child_history::Commit),
     ChildReloaded(Box<ChildReload>),
@@ -2296,13 +2328,14 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
     }
     let (sender, receiver) = channel();
     let (url, html, ctype, resource_is_xhtml, character_encoding, refresh_header, default_style,
-        referrer_policy, navigation, history_position, restoration) = {
+        referrer_policy, navigation, history_position, restoration, mut restore_element_scroll) = {
         let mut p = page.borrow_mut();
         let navigation = p.navigation_seq;
         p.live = Some(LivePage { navigation, sender });
         let resource_is_xhtml = p.history.current_resource_url().unwrap_or(&p.url).ends_with(".xhtml");
         (p.url.clone(), p.html.clone(), p.content_type.clone(), resource_is_xhtml, p.character_encoding,
-            p.refresh_header.clone(), p.default_style.clone(), p.referrer_policy.clone(), navigation, p.history.position(), p.history.scroll_restoration())
+            p.refresh_header.clone(), p.default_style.clone(), p.referrer_policy.clone(), navigation, p.history.position(), p.history.scroll_restoration(),
+            p.restore_element_scroll.take())
     };
     // clone the shared caches out so the worker only moves Send types (Arc)
     let css_cache = page.borrow().css_cache.clone();
@@ -2588,12 +2621,13 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         Ok(PageCmd::SelectStylesheetSet(title)) => {
                             dirty = engine.select_stylesheet_set(title);
                         }
-                        Ok(PageCmd::FragmentUrl { previous_url, url, traversal, position, restoration, offset }) => {
+                        Ok(PageCmd::FragmentUrl { previous_url, url, traversal, position, restoration, offset, regions }) => {
                             if let Some(position) = position {
                                 let _ = engine.set_child_history_position(&position, false);
                                 engine.set_tab_history_scroll_restoration(restoration);
                             }
-                            fragment::commit_tab_fragment(&mut engine, &previous_url, &url, traversal, offset);
+                            fragment::commit_tab_fragment(&mut engine, &previous_url, &url, traversal, offset,
+                            regions.as_deref().map(|regions| (regions, navigation)));
                         }
                         Ok(PageCmd::ChildFragmentUrl(node, token, change)) => {
                             dirty = commit_child_fragment(tab_id, navigation, &mut engine, &frame_state, &mut children,
@@ -2752,12 +2786,13 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         repaint |= engine.take_dirty();
                         continue;
                     }
-                    Ok(PageCmd::FragmentUrl { previous_url, url, traversal, position, restoration, offset }) => {
+                    Ok(PageCmd::FragmentUrl { previous_url, url, traversal, position, restoration, offset, regions }) => {
                         if let Some(position) = position {
                             let _ = engine.set_child_history_position(&position, false);
                             engine.set_tab_history_scroll_restoration(restoration);
                         }
-                        if let Some(node) = fragment::commit_tab_fragment(&mut engine, &previous_url, &url, traversal, offset) {
+                        if let Some(node) = fragment::commit_tab_fragment(&mut engine, &previous_url, &url, traversal, offset,
+                            regions.as_deref().map(|regions| (regions, navigation))) {
                             let doc = engine.host.doc.borrow();
                             let epoch = iframe_state.lock().unwrap().restart_inline_object(&doc, node);
                             object_cache.restart(node, epoch);
@@ -3122,7 +3157,18 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         if let Some(standby) = &standby_document {
             standby.retarget_boxes(&mut tree);
         }
-        let scrollports = donnatella_layout::apply_scroll_offsets(&mut tree, &engine.element_scroll_offsets());
+        let mut offsets = engine.element_scroll_offsets();
+        let restored = restore_element_scroll.take().map(|regions| regions.resolve(navigation, &doc));
+        if let Some(restored) = &restored {
+            // A script on the newly loaded page can supply its own offset.
+            for (&node, &offset) in restored { offsets.entry(node).or_insert(offset); }
+        }
+        let scrollports = donnatella_layout::apply_scroll_offsets(&mut tree, &offsets);
+        if let Some(restored) = restored {
+            engine.sync_element_scroll(restored.keys().filter_map(|&node| {
+                scrollports.get(&node).map(|port| (node, port.offset))
+            }).collect());
+        }
         children.set_history(child_history, &doc);
         children.set_viewport_offsets(child_offsets.clone());
         iframe_loads.begin_pass(layout_document, visible_lazy_iframes);

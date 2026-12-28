@@ -50,6 +50,7 @@ pub struct HistoryEdit {
     pub state: HistoryState,
     pub replace: bool,
     pub viewport_offset: [f64; 2],
+    pub element_scroll: Vec<(donnatella_dom::NodeId, [f64; 2])>,
     pub scroll_restoration: Option<HistoryScrollRestoration>,
 }
 

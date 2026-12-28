@@ -1,8 +1,10 @@
 //! Session history entries for the top-level browsing context.
 
+use std::sync::Arc;
+
 use donnatella_js::{HistoryEdit, HistoryPosition, HistoryScrollRestoration, HistoryState};
 
-use crate::{HistoryAction, fragment};
+use crate::{HistoryAction, fragment, history_regions::ScrollRegions};
 
 #[derive(Clone)]
 struct Entry {
@@ -12,6 +14,7 @@ struct Entry {
     state: Option<HistoryState>,
     network_get: bool,
     viewport_offset: Option<[f64; 2]>,
+    element_scroll: Option<Arc<ScrollRegions>>,
     scroll_restoration: HistoryScrollRestoration,
 }
 
@@ -91,6 +94,19 @@ impl TabHistory {
             .flatten()
     }
 
+    pub(crate) fn save_element_scroll(&mut self, regions: Arc<ScrollRegions>) {
+        if let Some(entry) = self.entries.get_mut(self.index) {
+            entry.element_scroll = Some(regions);
+        }
+    }
+
+    pub(crate) fn restored_element_scroll(&self) -> Option<Arc<ScrollRegions>> {
+        let entry = self.entries.get(self.index)?;
+        (entry.scroll_restoration == HistoryScrollRestoration::Auto)
+            .then(|| entry.element_scroll.clone())
+            .flatten()
+    }
+
     fn push(&mut self, entry: Entry) {
         self.entries.truncate(self.index + 1);
         self.entries.push(entry);
@@ -111,6 +127,7 @@ impl TabHistory {
             state: None,
             network_get,
             viewport_offset: None,
+            element_scroll: None,
             scroll_restoration: HistoryScrollRestoration::Auto,
         };
         if self.entries.is_empty() {
@@ -153,6 +170,7 @@ impl TabHistory {
                     url: url.to_owned(),
                     state: None,
                     viewport_offset: None,
+                    element_scroll: None,
                     ..previous.clone()
                 };
                 if matches!(action, HistoryAction::Replace) {

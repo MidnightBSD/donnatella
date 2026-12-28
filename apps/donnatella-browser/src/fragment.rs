@@ -39,6 +39,7 @@ pub(crate) fn commit_tab_fragment(
     url: &str,
     traversal: bool,
     restored_viewport: Option<[f64; 2]>,
+    restored_regions: Option<(&crate::history_regions::ScrollRegions, u64)>,
 ) -> Option<NodeId> {
     let declaration = {
         let mut doc = engine.host.doc.borrow_mut();
@@ -56,6 +57,10 @@ pub(crate) fn commit_tab_fragment(
     }
     if let Some(offset) = restored_viewport {
         engine.sync_viewport_scroll(offset, None);
+    }
+    if let Some((regions, navigation)) = restored_regions {
+        let offsets = regions.resolve(navigation, &engine.host.doc.borrow());
+        engine.restore_history_element_scroll(offsets);
     }
     if fragment_changed(previous_url, url) {
         let _ = engine.dispatch_hashchange(previous_url, url);
@@ -134,9 +139,9 @@ mod tests {
                     e.target === window, !!document.querySelector(":target")].join("|"));
             };
         "#).unwrap();
-        commit_tab_fragment(&mut engine, base, &target, false, None);
-        commit_tab_fragment(&mut engine, &target, &target, false, None);
-        commit_tab_fragment(&mut engine, &target, base, true, None);
+        commit_tab_fragment(&mut engine, base, &target, false, None, None);
+        commit_tab_fragment(&mut engine, &target, &target, false, None, None);
+        commit_tab_fragment(&mut engine, &target, base, true, None, None);
         engine.eval(r#"document.body.setAttribute("data-events", events.join(";"))"#).unwrap();
         let doc = engine.host.doc.borrow();
         let actual = doc.get_attribute(doc.body().unwrap(), "data-events").unwrap();
