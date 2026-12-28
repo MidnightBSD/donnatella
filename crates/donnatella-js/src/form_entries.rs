@@ -1,7 +1,6 @@
 //! Successful form controls shared by FormData and browser submission.
 
 use donnatella_dom::{Document, FormFile as UploadedFile, Namespace, NodeId, NodeKind};
-use pango::Direction;
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,57 +92,6 @@ fn normalized_input_value(kind: &str, value: &str, multiple: bool) -> String {
     }
 }
 
-fn direction_state(doc: &Document, node: NodeId) -> Option<&'static str> {
-    match doc
-        .get_attribute(node, "dir")?
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "ltr" => Some("ltr"),
-        "rtl" => Some("rtl"),
-        "auto" => Some("auto"),
-        _ => None,
-    }
-}
-
-fn direction_from_text(value: &str) -> Option<&'static str> {
-    match pango::find_base_dir(value) {
-        Direction::Rtl => Some("rtl"),
-        Direction::Ltr => Some("ltr"),
-        _ => None,
-    }
-}
-
-fn auto_direction(doc: &Document, node: NodeId) -> Option<&'static str> {
-    match html_name(doc, node) {
-        Some("input") => {
-            let live = doc.text_control_value(node);
-            return direction_from_text(
-                live.as_deref().or_else(|| doc.get_attribute(node, "value")).unwrap_or(""),
-            );
-        }
-        Some("textarea") => return direction_from_text(&doc.textarea_value(node)),
-        _ => {}
-    }
-    let mut pending: Vec<_> = doc.children(node).iter().rev().copied().collect();
-    while let Some(descendant) = pending.pop() {
-        if matches!(
-            html_name(doc, descendant),
-            Some("bdi" | "script" | "style" | "textarea")
-        ) || direction_state(doc, descendant).is_some()
-        {
-            continue;
-        }
-        if let NodeKind::Text { data } | NodeKind::Cdata { data } = doc.kind(descendant) {
-            if let Some(direction) = direction_from_text(data) {
-                return Some(direction);
-            }
-        }
-        pending.extend(doc.children(descendant).iter().rev().copied());
-    }
-    None
-}
-
 fn append_direction(doc: &Document, node: NodeId, entries: &mut Vec<FormEntry>) {
     let Some(name) = doc
         .get_attribute(node, "dirname")
@@ -151,19 +99,7 @@ fn append_direction(doc: &Document, node: NodeId, entries: &mut Vec<FormEntry>) 
     else {
         return;
     };
-    let direction = std::iter::successors(Some(node), |&node| doc.parent(node))
-        .find_map(|node| match direction_state(doc, node) {
-            Some("auto") => Some(auto_direction(doc, node).unwrap_or("ltr")),
-            Some(direction) => Some(direction),
-            None if html_name(doc, node) == Some("bdi") => {
-                Some(auto_direction(doc, node).unwrap_or("ltr"))
-            }
-            None if html_name(doc, node) == Some("input") && field_type(doc, node) == "tel" => {
-                Some("ltr")
-            }
-            None => None,
-        })
-        .unwrap_or("ltr");
+    let direction = doc.directionality(node).as_str();
     entries.push(FormEntry::text(name, direction));
 }
 
@@ -288,19 +224,20 @@ pub fn collect_entries<'a>(
                         entry.contains_password =
                             kind == "password" && !entry.pair_value().is_empty();
                         entries.push(entry);
-                        if matches!(
-                            kind.as_str(),
-                            "" | "text"
-                                | "search"
-                                | "tel"
-                                | "url"
-                                | "email"
-                                | "hidden"
-                                | "password"
-                        ) {
-                            append_direction(doc, node, &mut entries);
-                        }
+
                     }
+                }
+                // The attribute applies to all auto-directionality input states,
+                // including an activated submitter and the special _charset_ field.
+                if (kind != "submit" || activated.is_some())
+                    && !matches!(
+                        kind.as_str(),
+                        "date" | "month" | "week" | "time" | "datetime-local"
+                            | "number" | "range" | "color" | "file" | "image"
+                            | "checkbox" | "radio" | "button" | "reset"
+                    )
+                {
+                    append_direction(doc, node, &mut entries);
                 }
             }
             Some("button") if activated.is_some() && !name.is_empty() => {

@@ -1938,6 +1938,10 @@ matched 23. Both new matches cover border gaps.
   submission, `requestSubmit()`, and direct `submit()`. Legacy form
   encodings, synthetic mouse coordinates, and submitter reassociation
   during submission remain open.
+  Input and textarea `dirName` reflect `dirname`. The shared collector adds
+  direction entries for eligible successful controls, including activated
+  submit inputs and `_charset_`, using the live HTML directionality. Tests
+  cover the pinned WPT input-type matrix and native GET serialization.
 - Form controls expose live required-field and custom-error validity state.
   `checkValidity()` and `reportValidity()` check controls in tree order and
   send cancelable, non-bubbling `invalid` events. The latter currently has

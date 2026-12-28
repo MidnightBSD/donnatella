@@ -814,6 +814,20 @@ mod tests {
     }
 
     #[test]
+    fn dirname_is_submitted_for_the_activated_submitter() {
+        let (doc, form) = document(
+            r#"<form dir=rtl><input type=hidden name=_charset_ dirname=charset.dir>
+               <input id=send type=submit name=go value=yes dirname=go.dir></form>"#,
+        );
+        assert_eq!(
+            build_submission(&doc, form, Some(submitter(&doc, "send"))),
+            Some(Submission::Get {
+                url: "https://example.test/start?_charset_=UTF-8&charset.dir=rtl&go=yes&go.dir=rtl#document".into(),
+            })
+        );
+    }
+
+    #[test]
     fn only_a_search_textarea_in_a_form_submits_on_enter() {
         let (doc, _) = document(
             r#"<form><textarea id=a enterKeyHint=Search></textarea><textarea id=b type=search></textarea>

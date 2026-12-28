@@ -4204,3 +4204,56 @@ fn form_data_mutations_feed_the_submission_handler() {
         ]
     );
 }
+
+#[test]
+fn dirname_reflection_and_successful_control_entries() {
+    let mut e = engine_with(r#"<!doctype html><form id=f dir=rtl>
+        <input id=text name=text value=hello dir=auto dirname=text.dir>
+        <input id=invalid name=invalid type=unknown value="123" dir=auto dirname=invalid.dir>
+        <textarea id=area name=area dir=auto dirname=area.dir>initial</textarea>
+        <input type=hidden name=_charset_ dirname=charset.dir>
+        <input id=submit type=submit name=submit value=go dirname=submit.dir>
+        <input type=number name=number value=2 dirname=number.dir>
+        <input name=disabled disabled dirname=disabled.dir><input dirname=unnamed.dir>
+        </form>"#);
+    assert!(e.eval(r#"
+        const f = document.getElementById('f');
+        const text = document.getElementById('text');
+        const area = document.getElementById('area');
+        const submit = document.getElementById('submit');
+        text.dirName === 'text.dir' && area.dirName === 'area.dir' &&
+        ((area.dirName = 'edited.dir'), area.getAttribute('dirname') === 'edited.dir') &&
+        ((text.setAttribute('dirname', 'new.dir')), text.dirName === 'new.dir');
+    "#).unwrap().to_boolean());
+    assert!(e.eval(r#"
+        text.value = 'שלום'; area.value = 'שלום';
+        const data = new FormData(f, submit);
+        data.get('new.dir') === 'rtl' && data.get('edited.dir') === 'rtl' &&
+        data.get('invalid.dir') === 'ltr' && data.get('charset.dir') === 'rtl' &&
+        data.get('submit.dir') === 'rtl' && !data.has('number.dir') &&
+        !data.has('disabled.dir') && !data.has('unnamed.dir') &&
+        !new FormData(f).has('submit.dir');
+    "#).unwrap().to_boolean());
+}
+
+#[test]
+fn dirname_matches_pinned_wpt_input_type_matrix() {
+    let mut e = engine_with("<!doctype html><form id=f><textarea name=area dirname=area.dir></textarea></form>");
+    assert!(e.eval(r#"
+        const form = document.getElementById('f');
+        const applies = ['hidden', 'text', 'search', 'tel', 'url', 'email', 'password', 'submit'];
+        const excluded = ['date', 'month', 'week', 'time', 'datetime-local', 'number', 'range',
+                          'color', 'checkbox', 'radio', 'file', 'image', 'reset', 'button'];
+        let submitter;
+        for (const type of [...applies, ...excluded]) {
+            const input = document.createElement('input');
+            input.type = type; input.name = type; input.dirName = type + '.dir';
+            if (type === 'checkbox' || type === 'radio') input.checked = true;
+            form.appendChild(input);
+            if (type === 'submit') submitter = input;
+        }
+        const data = new FormData(form, submitter);
+        applies.every(type => data.get(type + '.dir') === 'ltr') &&
+        excluded.every(type => !data.has(type + '.dir')) && data.get('area.dir') === 'ltr';
+    "#).unwrap().to_boolean());
+}

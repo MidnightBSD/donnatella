@@ -497,7 +497,7 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
             form_action, form_target, form_no_validate, form_enctype, form_method,
         ][..]),
         (Interface::Input, "HTMLInputElement", &[
-            src, ("alt", "alt", DomString),
+            src, ("alt", "alt", DomString), ("dirName", "dirname", DomString),
             form_action, form_target, form_no_validate, form_enctype, form_method,
             ("alpha", "alpha", Boolean),
             ("colorSpace", "colorspace", Enumerated(&["limited-srgb", "display-p3"], "limited-srgb")),
@@ -534,6 +534,7 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
         (Interface::Slot, "HTMLSlotElement", &[name][..]),
         (Interface::Textarea, "HTMLTextAreaElement", &[
             name, disabled, ("placeholder", "placeholder", DomString), ("wrap", "wrap", DomString),
+            ("dirName", "dirname", DomString),
         ][..]),
         (Interface::Label, "HTMLLabelElement", &[("htmlFor", "for", DomString)][..]),
         (Interface::Fieldset, "HTMLFieldSetElement", &[name, disabled][..]),
