@@ -33,7 +33,7 @@ struct ModuleEnvironment {
 /// Note that a script came from `url`; see `DomHost::mute_errors`.
 pub(crate) fn note_fetched(url: &str, mute_errors: &Cell<bool>) {
     let scheme = url.split_once(':').map_or("", |(scheme, _)| scheme);
-    if !scheme.eq_ignore_ascii_case("data") && !scheme.eq_ignore_ascii_case("file") {
+    if !scheme.eq_ignore_ascii_case("data") {
         mute_errors.set(true);
     }
 }

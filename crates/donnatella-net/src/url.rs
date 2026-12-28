@@ -70,7 +70,24 @@ impl Url {
     }
 
     /// Parse `input`, resolving relative references against `base`.
+    ///
+    /// Web addresses are first put in the canonical form of the WHATWG URL
+    /// standard, which is what scripts see, so that the host a script reads
+    /// from a URL is the host that gets fetched.
     pub fn parse_with_base(input: &str, base: Option<&Url>) -> Result<Url, ParseError> {
+        let web = |scheme: &str| matches!(scheme, "http" | "https" | "ws" | "wss");
+        let written = Self::parse_written(input, base);
+        let base = base.and_then(|base| url::Url::parse(&base.to_string()).ok());
+        match url::Url::options().base_url(base.as_ref()).parse(input) {
+            Ok(standard) if web(standard.scheme()) => Self::parse_written(standard.as_str(), None),
+            Err(_) if written.as_ref().is_ok_and(|url| web(&url.scheme)) => {
+                Err(ParseError::InvalidHost)
+            }
+            _ => written,
+        }
+    }
+
+    fn parse_written(input: &str, base: Option<&Url>) -> Result<Url, ParseError> {
         // Strip leading/trailing C0 controls and spaces; remove all tabs and
         // newlines (WHATWG URL parser step 1-2).
         let mut s: String = input
@@ -563,5 +580,14 @@ mod tests {
         assert_eq!(remove_dot_segments("/a/b/../c"), "/a/c");
         assert_eq!(remove_dot_segments("/a/./b/"), "/a/b/");
         assert_eq!(remove_dot_segments("/../x"), "/x");
+    }
+
+    #[test]
+    fn web_hosts_match_the_url_standard() {
+        let url = Url::parse(r"https://a.example\@b.example/").unwrap();
+        assert_eq!((url.host_str(), url.path.as_str()), ("a.example", "/@b.example/"));
+        let base = Url::parse("https://base.example/x").unwrap();
+        assert_eq!(base.join(r"\\other.example\y").unwrap().host_str(), "other.example");
+        assert!(Url::parse("http://a b/").is_err());
     }
 }
