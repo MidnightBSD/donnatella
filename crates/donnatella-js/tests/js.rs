@@ -4494,3 +4494,34 @@ fn details_content_computed_style_is_live_and_read_only() {
         equal(style.contentVisibility, "visible");
     "#).unwrap();
 }
+
+#[test]
+fn computed_style_views_follow_flat_tree_and_frame_visibility() {
+    let mut engine = engine_with(
+        "<section><iframe></iframe></section><div id=host><p>Light content</p></div>",
+    );
+    let result = engine.eval(r#"
+        const frame = document.querySelector("iframe");
+        const child = frame.contentDocument.documentElement;
+        const childStyle = frame.contentWindow.getComputedStyle(child);
+        if (childStyle.length === 0 || childStyle.color === "") throw Error("Visible frame has no styles");
+        frame.parentElement.style.display = "none";
+        if (childStyle.length !== 0 || childStyle.color !== "") throw Error("Hidden frame styles");
+        frame.parentElement.style.display = "block";
+        if (childStyle.length === 0 || childStyle.color === "") throw Error("Frame styles stayed empty");
+
+        const host = document.getElementById("host");
+        const paragraph = host.querySelector("p");
+        const paragraphStyle = getComputedStyle(paragraph);
+        const shadow = host.attachShadow({mode: "open"});
+        if (paragraphStyle.length !== 0) throw Error("Unassigned content has styles");
+        shadow.innerHTML = "<slot></slot>";
+        if (paragraphStyle.display !== "block") throw Error("Assigned content has no styles");
+        paragraph.setAttribute("slot", "missing");
+        if (paragraphStyle.length !== 0) throw Error("Unassigned content regained styles");
+    "#);
+    if let Err(error) = result {
+        let display = error.into_opaque(&mut engine.ctx).unwrap().to_string(&mut engine.ctx).unwrap();
+        panic!("{}", display.to_std_string_escaped());
+    }
+}

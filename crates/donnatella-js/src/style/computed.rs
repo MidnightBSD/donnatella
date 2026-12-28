@@ -8,6 +8,7 @@ use boa_engine::object::builtins::JsProxyBuilder;
 use boa_engine::object::{FunctionObjectBuilder, JsObject};
 use boa_engine::{Context, JsArgs, JsData, JsNativeError, JsResult, JsString, JsValue};
 use donnatella_css::selector::{PseudoElement, parse_pseudo_element_selector};
+use donnatella_dom::DOCUMENT_NODE;
 use donnatella_layout::box_tree::Display;
 
 use crate::bindings::{ElCap, ElementCapture};
@@ -160,13 +161,29 @@ impl View {
         let doc = element.host.doc.borrow();
         if !element.host.has_browsing_context.get()
             || !doc.is_live_node(element.node)
-            || !doc.is_connected(element.node)
+            || !std::iter::successors(Some(element.node), |&node| doc.flat_parent(node))
+                .any(|node| node == DOCUMENT_NODE)
             || matches!(&self.query, Query::Pseudo(pseudo) if pseudo.is_details_content()
                 && !doc.is_html_element(element.node, "details"))
         {
             return None;
         }
         drop(doc);
+
+        let mut realm = crate::bindings::document_realm(&element.host);
+        while let Some(window) = realm
+            .as_ref()
+            .and_then(crate::window_proxy::WindowProxy::in_realm)
+        {
+            if window.is_top_level() {
+                break;
+            }
+            let (owner, container) = window.container_element()?;
+            if !owner.element_boxes().contains_key(&container) {
+                return None;
+            }
+            realm = crate::bindings::document_realm(&owner);
+        }
         Some(element)
     }
 
