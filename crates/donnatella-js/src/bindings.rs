@@ -771,7 +771,6 @@ fn build_element_object(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsObject> {
         add("getElementsByClassName", el_get_elements_by_class_name)?;
         add("getElementsByTagNameNS", el_get_elements_by_tag_name_ns)?;
         add("cloneNode", el_clone_node)?;
-        add("compareDocumentPosition", el_compare_document_position)?;
         add("contains", el_contains)?;
         if !host.doc.borrow().is_element(node) {
             add("remove", el_remove)?;
@@ -1298,7 +1297,7 @@ fn el_dispatch_event(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Cont
 }
 
 fn el_query_selector_all(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let sel = arg_string(args, 0, ctx)?;
+    let sel = selector_arg(args, ctx)?;
     let nodes = {
         let doc = cap.host.doc.borrow();
         select(&doc, cap.node, &sel)
@@ -1379,6 +1378,22 @@ fn dom_selectors(text: &str) -> Vec<donnatella_css::Selector> {
         .into_iter()
         .filter(|selector| selector.compounds.iter().all(|compound| compound.pseudo_element.is_none()))
         .collect()
+}
+
+/// The selector text a script gave, which must be present and parse.
+fn selector_arg(args: &[JsValue], ctx: &mut Context) -> JsResult2<String> {
+    let text = required_string(args, ctx)?;
+    // valid selectors the parser does not know yet match nothing instead
+    const UNSUPPORTED: [&str; 14] = [
+        ":has(", ":focus-", ":scope", ":host", ":popover-open", ":fullscreen", ":-webkit-", ":-moz-",
+        "::-webkit-", "::-moz-", "::placeholder", "::part(", "::slotted(", "|",
+    ];
+    if donnatella_css::parse_selector_list(&donnatella_css::Tokenizer::tokenize(&text)).is_err()
+        && !UNSUPPORTED.iter().any(|known| text.contains(known))
+    {
+        return Err(crate::dom_exception::new_error("SyntaxError", "Not a valid selector", ctx));
+    }
+    Ok(text)
 }
 
 fn matches_any_selector(doc: &Document, node: NodeId, selectors: &[donnatella_css::Selector]) -> bool {
@@ -1747,34 +1762,6 @@ fn el_clone_node(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context)
 
 /// DOM DocumentPosition bits: PRECEDING=2, FOLLOWING=4, CONTAINS=8,
 /// CONTAINED_BY=16, DISCONNECTED=1.
-fn el_compare_document_position(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let other = args.get(0).and_then(|value| js_to_node_in(value, &cap.host, ctx));
-    let doc = cap.host.doc.borrow();
-    let a = cap.node;
-    let result = match other {
-        None => 1,
-        Some(b) => {
-            if a == b {
-                0
-            } else if is_descendant(&doc, b, a) {
-                16 | 4 // `b` is CONTAINED_BY this node | FOLLOWING
-            } else if is_descendant(&doc, a, b) {
-                8 | 2 // `b` CONTAINS this node | PRECEDING
-            } else {
-                let order = doc.document_order();
-                let ia = order.iter().position(|&n| n == a);
-                let ib = order.iter().position(|&n| n == b);
-                match (ia, ib) {
-                    (None, _) | (_, None) => 1, // disconnected
-                    (x, y) if x < y => 4,       // FOLLOWING
-                    _ => 2,                     // PRECEDING
-                }
-            }
-        }
-    };
-    Ok(JsValue::from(result))
-}
-
 fn el_contains(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let other = args.get(0).and_then(|value| js_to_node_in(value, &cap.host, ctx));
     let doc = cap.host.doc.borrow();
@@ -1797,7 +1784,7 @@ fn el_remove(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> Js
 }
 
 fn el_query_selector(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let sel = arg_string(args, 0, ctx)?;
+    let sel = selector_arg(args, ctx)?;
     let found = select_first(&cap.host.doc.borrow(), cap.node, &sel);
     match found {
         Some(n) => node_to_js(&cap.host, n, ctx),
@@ -1806,13 +1793,13 @@ fn el_query_selector(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Cont
 }
 
 fn el_matches(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let sel = arg_string(args, 0, ctx)?;
+    let sel = selector_arg(args, ctx)?;
     let doc = cap.host.doc.borrow();
     Ok(JsValue::from(matches_any_selector(&doc, cap.node, &dom_selectors(&sel))))
 }
 
 fn el_closest(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let sel = arg_string(args, 0, ctx)?;
+    let sel = selector_arg(args, ctx)?;
     let doc = cap.host.doc.borrow();
     let selectors = dom_selectors(&sel);
     let mut cur = Some(cap.node);
@@ -4404,7 +4391,7 @@ fn doc_create_document_fragment(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &m
 }
 
 fn doc_query_selector(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let sel = arg_string(args, 0, ctx)?;
+    let sel = selector_arg(args, ctx)?;
     let found = select_first(&cap.host.doc.borrow(), DOCUMENT_NODE, &sel);
     match found {
         Some(n) => node_to_js(&cap.host, n, ctx),
@@ -4413,7 +4400,7 @@ fn doc_query_selector(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Conte
 }
 
 fn doc_query_selector_all(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let sel = arg_string(args, 0, ctx)?;
+    let sel = selector_arg(args, ctx)?;
     let nodes = {
         let doc = cap.host.doc.borrow();
         select(&doc, DOCUMENT_NODE, &sel)

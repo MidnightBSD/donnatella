@@ -588,17 +588,43 @@
     function (value) { this.textContent = value; });
 
   const characterData = proto('CharacterData');
+  // the part of a node's data that an offset and count name
+  const span = (node, args, needed, offset, count) => {
+    if (args.length < needed) throw new TypeError('Not enough arguments');
+    const from = offset >>> 0;
+    if (from > node.data.length) throw new global.DOMException('The offset is past the end of the data', 'IndexSizeError');
+    return [from, Math.min(node.data.length, from + (count >>> 0))];
+  };
   getter(characterData, 'length', function () { return this.data.length; });
   install(characterData, {
-    substringData(offset, count) { return this.data.substr(offset, count); },
-    appendData(text) { this.data += text; },
-    insertData(offset, text) { this.replaceData(offset, 0, text); },
-    deleteData(offset, count) { this.replaceData(offset, count, ''); },
+    substringData(offset, count) {
+      const [from, to] = span(this, arguments, 2, offset, count);
+      return this.data.slice(from, to);
+    },
+    appendData(text) {
+      if (arguments.length < 1) throw new TypeError('appendData requires an argument');
+      this.data += `${text}`;
+    },
+    insertData(offset, text) {
+      if (arguments.length < 2) throw new TypeError('insertData requires two arguments');
+      this.replaceData(offset, 0, text);
+    },
+    deleteData(offset, count) {
+      if (arguments.length < 2) throw new TypeError('deleteData requires two arguments');
+      this.replaceData(offset, count, '');
+    },
     replaceData(offset, count, text) {
-      if (offset > this.data.length) throw new RangeError('IndexSizeError');
-      this.data = this.data.slice(0, offset) + text + this.data.slice(offset + count);
+      const [from, to] = span(this, arguments, 3, offset, count);
+      this.data = this.data.slice(0, from) + `${text}` + this.data.slice(to);
     },
   });
+
+  // ---- legacy Event members ----
+  if (global.Event) {
+    getter(global.Event.prototype, 'srcElement', function () { return this.target; });
+    getter(global.Event.prototype, 'returnValue', function () { return !this.defaultPrevented; },
+      function (value) { if (!value) this.preventDefault(); });
+  }
 
   // ---- document and window ----
   getter(document, 'visibilityState', () => 'visible');

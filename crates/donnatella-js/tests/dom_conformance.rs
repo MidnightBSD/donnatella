@@ -121,3 +121,30 @@ fn events_constructors_listeners_and_activation() {
         "#,
     );
 }
+
+#[test]
+fn errors_cloning_and_abort_order() {
+    holds(
+        "<div id=t class=a>text</div>",
+        r#"
+        const t = document.getElementById('t'), text = t.firstChild;
+        check('offset', throws('o', () => text.substringData(9, 0)) === 'IndexSizeError' && text.substringData(1, -1) === 'ext');
+        check('token', throws('k', () => t.classList.add('a b')) === 'InvalidCharacterError');
+        check('selector', throws('s', () => document.querySelector('[')) === 'SyntaxError'
+            && throws('m', () => t.matches('')) === 'SyntaxError' && document.querySelector('div:has(p)') === null);
+        const copy = document.cloneNode(true);
+        check('clone', copy !== document && copy.getElementById('t').className === 'a');
+        const detached = document.createElement('p'), there = t.compareDocumentPosition(detached);
+        check('disconnected', (there & 33) === 33 && (there & 6) + (detached.compareDocumentPosition(t) & 6) === 6);
+        const controller = new AbortController(), log = [];
+        const first = AbortSignal.any([controller.signal]), second = AbortSignal.any([first]);
+        second.onabort = () => log.push(2);
+        first.onabort = () => log.push('1' + second.aborted);
+        controller.signal.onabort = () => log.push(0);
+        controller.abort();
+        check('abort', log.join() === '0,1true,2');
+        const event = new Event('x', { cancelable: true });
+        check('legacy', event.srcElement === null && event.returnValue);
+        "#,
+    );
+}

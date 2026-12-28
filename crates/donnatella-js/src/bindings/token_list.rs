@@ -415,11 +415,7 @@ fn validate_token(token: &str, ctx: &mut Context) -> JsResult2<()> {
     } else {
         return Ok(());
     };
-    let error = JsNativeError::error()
-        .with_message("Invalid DOMTokenList token")
-        .into_opaque(ctx);
-    error.set(js_string!("name"), js_string!(name), true, ctx)?;
-    Err(JsError::from_opaque(error.into()))
+    Err(crate::dom_exception::new_error(name, "Invalid DOMTokenList token", ctx))
 }
 
 fn update_entries(data: &TokenData, entries: &[String]) {

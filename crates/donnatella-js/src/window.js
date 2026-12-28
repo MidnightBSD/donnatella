@@ -58,6 +58,8 @@
   const abortError = (name, message) => new global.DOMException(message, name);
   class AbortSignal extends global.EventTarget {
     #aborted = false; #reason = undefined;
+    // signals made by any() that follow this one, and what such a signal follows
+    #dependents = []; #sources = null;
     constructor(key) {
       if (key !== abortError) illegal();
       super();
@@ -70,6 +72,15 @@
       if (signal.#aborted) return;
       signal.#aborted = true;
       signal.#reason = reason === undefined ? abortError('AbortError', 'The operation was aborted.') : reason;
+      // every follower is aborted before any listener hears of it
+      const followers = signal.#dependents.filter((follower) => !follower.#aborted);
+      for (const follower of followers) {
+        follower.#aborted = true;
+        follower.#reason = signal.#reason;
+      }
+      for (const each of [signal, ...followers]) AbortSignal.#announce(each);
+    }
+    static #announce(signal) {
       const made = new global.Event('abort');
       if (typeof signal.onabort === 'function') {
         try { signal.onabort.call(signal, made); } catch (error) { global.reportError(error); }
@@ -87,10 +98,21 @@
       return signal;
     }
     static any(signals) {
+      const list = Array.from(signals);
+      if (!list.every((source) => source && #aborted in source)) throw new TypeError('Expected AbortSignals');
       const signal = new AbortSignal(abortError);
-      for (const source of signals) {
-        if (source.aborted) { AbortSignal.#abort(signal, source.reason); break; }
-        source.addEventListener('abort', () => AbortSignal.#abort(signal, source.reason));
+      const aborted = list.find((source) => source.#aborted);
+      if (aborted) {
+        AbortSignal.#abort(signal, aborted.#reason);
+        return signal;
+      }
+      signal.#sources = new Set();
+      for (const source of list) {
+        for (const root of source.#sources || [source]) {
+          if (signal.#sources.has(root)) continue;
+          signal.#sources.add(root);
+          root.#dependents.push(signal);
+        }
       }
       return signal;
     }
@@ -416,11 +438,14 @@
     for (let at = node; at; at = at === document ? null : at.parentNode) up.unshift(at);
     return up;
   };
+  const roots = new WeakMap();
+  let rootCount = 0;
+  const order = (root) => roots.get(root) || roots.set(root, ++rootCount).get(root);
   const compareDocumentPosition = function (other) {
     if (other === this) return 0;
     const mine = chain(this);
     const theirs = chain(other);
-    if (mine[0] !== theirs[0]) return 1 | 32 | 4;
+    if (mine[0] !== theirs[0]) return 1 | 32 | (order(mine[0]) < order(theirs[0]) ? 4 : 2);
     let i = 1;
     while (mine[i] && mine[i] === theirs[i]) i++;
     if (!mine[i]) return 16 | 4;
@@ -428,8 +453,24 @@
     const siblings = Array.from(mine[i - 1].childNodes);
     return siblings.indexOf(mine[i]) < siblings.indexOf(theirs[i]) ? 4 : 2;
   };
+  // disconnected trees are ordered consistently, by when they were first seen
   if (global.Node) define(global.Node.prototype, 'compareDocumentPosition', compareDocumentPosition);
   define(document, 'compareDocumentPosition', compareDocumentPosition);
+  const cloneNode = function (deep = false) {
+    const xml = this.contentType !== 'text/html';
+    const copy = xml ? this.implementation.createDocument(null, '') : this.implementation.createHTMLDocument();
+    while (copy.firstChild) copy.removeChild(copy.firstChild);
+    if (deep) {
+      for (const child of this.childNodes) {
+        copy.appendChild(child.nodeType === 10
+          ? copy.implementation.createDocumentType(child.name, child.publicId, child.systemId)
+          : copy.importNode(child, true));
+      }
+    }
+    return copy;
+  };
+  if (global.Document) define(global.Document.prototype, 'cloneNode', cloneNode);
+  define(document, 'cloneNode', cloneNode);
 
   for (const name of ['parentNode', 'parentElement', 'ownerDocument', 'nextSibling', 'previousSibling',
     'nodeValue', 'textContent']) {
