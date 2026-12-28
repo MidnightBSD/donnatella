@@ -1,6 +1,8 @@
 //! Live documents for the iframe and frame slots owned by one page worker.
 //! Inline object documents can share the parent context on that worker.
 
+mod nested_navigation;
+
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -10,7 +12,7 @@ use donnatella_dom::{DOCUMENT_NODE, Document, NodeId};
 use donnatella_js::{DeclarativeRefresh, DocumentRealm, HistoryEdit, HistoryPosition, InitialFrame, JsEngine, Loader, NavigationInitiator, NavigationRequest, UiEvent, WindowProxy};
 use donnatella_render::{DecodedImageResource, ImageViewport};
 
-use crate::embedded::{self, EmbeddedDocument, EmbeddedResponse, ObjectSource};
+use crate::embedded::{self, EmbeddedDocument, EmbeddedKind, EmbeddedResponse, ObjectSource};
 use crate::{child_events, child_history};
 
 pub(crate) enum Source<'a> {
@@ -79,6 +81,8 @@ impl ScriptSettings {
 struct ChildKey {
     epoch: u64,
     frame_connection: Option<u64>,
+    embed_revision: Option<u64>,
+    nested_context: bool,
     blank_initiator: Option<NavigationInitiator>,
     source: SourceKey,
     scripts: ScriptSettings,
@@ -101,8 +105,11 @@ struct Child {
     token: Arc<()>,
     events: child_events::State,
     pending_window_load: bool,
+    pending_repaint: bool,
     object_cache: embedded::ObjectResourceCache,
     embedded_objects: ChildDocuments,
+    nested_navigation: nested_navigation::NestedNavigation,
+    nested_scroll_offset: Option<[f64; 2]>,
     nested_responses: embedded::NestedResponseCache,
     nested_iframes: crate::nested_iframes::NestedIframes,
     image_cache: HashMap<String, Option<DecodedImageResource>>,
@@ -420,12 +427,15 @@ impl Child {
             token: Arc::default(),
             events,
             pending_window_load,
+            pending_repaint: false,
             object_cache: embedded::ObjectResourceCache::default(),
             embedded_objects: if let Some(client) = images {
                 ChildDocuments::with_image_client(client.clone())
             } else {
                 ChildDocuments::default()
             },
+            nested_navigation: nested_navigation::NestedNavigation::default(),
+            nested_scroll_offset: None,
             nested_responses: embedded::NestedResponseCache::default(),
             nested_iframes: crate::nested_iframes::NestedIframes::default(),
             image_cache,
@@ -587,6 +597,10 @@ impl Default for LiveEmbedBudget {
 }
 
 impl LiveEmbedBudget {
+    fn is_nested(&self) -> bool {
+        self.depth > 0
+    }
+
     fn available(&self) -> bool {
         self.depth < embedded::MAX_NESTED_EMBED_DEPTH && self.documents > 0 && self.pixels > 0
     }
@@ -657,29 +671,20 @@ impl ChildDocuments {
         self.slots.retain(|&node, _| active(node));
     }
 
-    pub(crate) fn next_timer_delay(&mut self, agent: Option<&mut JsEngine>) -> Option<Duration> {
-        self.next_timer_delay_with_refresh(agent, true)
-    }
-
-    fn next_timer_delay_with_refresh(
-        &mut self, mut agent: Option<&mut JsEngine>, include_refresh: bool,
-    ) -> Option<Duration> {
+    pub(crate) fn next_timer_delay(&mut self, mut agent: Option<&mut JsEngine>) -> Option<Duration> {
         self.slots.values_mut().filter_map(|child| {
+            if child.pending_repaint {
+                return Some(Duration::ZERO);
+            }
             child.document.with_engine(agent.as_deref_mut(), |engine| {
-                if engine.host.dirty.get() {
+                if engine.host.dirty.get() || engine.has_pending_child_navigation() {
                     return Some(Duration::ZERO);
                 }
                 let next_frame = engine.has_animation_frames().then_some(Duration::from_millis(16));
-                let current = if include_refresh {
-                    engine.next_timer_delay()
-                } else {
-                    engine.next_script_task_delay()
-                };
-                // The frontend only accepts declarative navigations for its
-                // outer child slots. Do not wake on an unhandled refresh.
-                let nested = child.embedded_objects.next_timer_delay_with_refresh(Some(engine), false);
+                let current = engine.next_timer_delay();
+                let nested = child.embedded_objects.next_timer_delay(Some(engine));
                 current.into_iter().chain(next_frame).chain(nested).min()
-            }).unwrap_or_else(|| include_refresh.then(|| child.static_refresh.next_delay()).flatten())
+            }).unwrap_or_else(|| child.static_refresh.next_delay())
         }).min()
     }
 
@@ -688,6 +693,7 @@ impl ChildDocuments {
         let images = self.image_client.as_ref();
         let dpr = self.dpr.unwrap_or(1.0);
         for child in self.slots.values_mut() {
+            dirty |= child.pending_repaint;
             dirty |= child.document.with_engine(agent.as_deref_mut(), |engine| {
                 let _ = engine.pump_animation_frame();
                 if images.is_none() {
@@ -701,8 +707,9 @@ impl ChildDocuments {
                 }
                 let nested_dirty = child.embedded_objects.pump_timers(Some(engine));
                 report(engine);
-                engine.take_dirty() | nested_dirty
-            }).unwrap_or(false);
+                engine.take_dirty() | nested_dirty | engine.has_pending_child_navigation()
+                    | engine.next_timer_delay().is_some_and(|delay| delay.is_zero())
+            }).unwrap_or_else(|| child.static_refresh.next_delay().is_some_and(|delay| delay.is_zero()));
         }
         dirty
     }
@@ -884,10 +891,17 @@ impl ChildDocuments {
             }
             _ => None,
         };
+        let embed_revision = agent.as_ref().and_then(|engine| {
+            let doc = engine.host.doc.borrow();
+            (doc.is_live_node(node) && doc.is_html_element(node, "embed"))
+                .then(|| doc.embed_resource_revision(node))
+        });
         let key = ChildKey {
             epoch,
             blank_initiator,
             frame_connection,
+            embed_revision,
+            nested_context: budget.is_nested(),
             source: SourceKey::from(&source),
             scripts,
             parent_encoding,
@@ -898,9 +912,10 @@ impl ChildDocuments {
                 .to_owned(),
         };
         if self.slots.get(&node).is_none_or(|child| child.key != key) {
-            let replaces_embed = matches!(source, Source::Object(source) if source.kind == embedded::EmbeddedKind::Embed);
-            let same_connection = !replaces_embed && self.slots.get(&node)
-                .is_some_and(|child| child.key.frame_connection == frame_connection);
+            let same_connection = self.slots.get(&node).is_some_and(|child| {
+                child.key.frame_connection == frame_connection
+                    && child.key.embed_revision == embed_revision
+            });
             let window = same_connection.then(|| self.document_realm(node))
                 .flatten().and_then(DocumentRealm::window_proxy).cloned();
             let child = Child::new(
@@ -980,6 +995,7 @@ impl ChildDocuments {
                 viewport_offset, visible, agent.as_deref_mut(), budget,
             )?;
             last = Some(snapshot);
+            child.pending_repaint = dirty;
             if !dirty {
                 break;
             }
@@ -1060,7 +1076,7 @@ impl ChildDocuments {
         };
         let scroll = embedded::EmbeddedScroll {
             elements,
-            viewport: viewport_scroll.map(|request| request.offset),
+            viewport: viewport_scroll.map(|request| request.offset).or(child.nested_scroll_offset),
         };
         child.nested_iframes.begin_paint(visible.map_or_else(Default::default, |requests| requests.iframes.clone()));
         let safe_fetch = |url: &str| {
@@ -1068,6 +1084,9 @@ impl ChildDocuments {
             let response = fetch(url)?;
             embedded::allowed_from(security_url, &response.url).then_some(response)
         };
+        child.nested_navigation.retain_sources(&document);
+        let history = child.nested_navigation.history.render_snapshot();
+        child.embedded_objects.set_history(history.clone(), &document);
         let has_objects = has_nested_objects(&document);
         if !has_objects {
             child.object_cache = embedded::ObjectResourceCache::default();
@@ -1085,7 +1104,7 @@ impl ChildDocuments {
                     };
                     embedded::allowed_from(security_url, &response.url).then_some(response)
                 },
-                &HashMap::new(), &HashMap::new(), &HashMap::new(), &HashMap::new(),
+                &HashMap::new(), &HashMap::new(), &child.nested_navigation.epochs, &history,
                 &mut child.object_cache,
             )
         } else {
@@ -1134,6 +1153,9 @@ impl ChildDocuments {
             child.scripts.enabled && images.is_some(),
             Some(embedded::EmbeddedObjectPaint { resources: objects, render: &mut render_object }),
         )?;
+        if child.key.nested_context {
+            child.nested_scroll_offset = Some(snapshot.viewport_offset());
+        }
         let completed_frames = child.nested_iframes.take_completed();
         child.embedded_objects.retain(|node| snapshot.nested.contains_key(&node));
         let pending_window_load = std::mem::take(&mut child.pending_window_load);
@@ -1149,6 +1171,9 @@ impl ChildDocuments {
                     }
                 }
             }
+            let restored_loads = child.nested_navigation.publish(
+                &snapshot, &mut child.embedded_objects, Some(engine),
+            );
             for completion in object_completions {
                 if engine.host.dirty.get() {
                     break;
@@ -1162,8 +1187,32 @@ impl ChildDocuments {
                     let _ = engine.pump_jobs();
                 }
             }
-            if let Some(request) = viewport_scroll {
-                engine.sync_viewport_scroll(snapshot.viewport_offset(), Some(request.revision));
+            for node in restored_loads {
+                let current = {
+                    let live = engine.host.doc.borrow();
+                    live.is_live_node(node) && live.is_connected(node)
+                        && !live.in_dormant_object_declaration(node)
+                        && EmbeddedKind::of(&live, node).is_some_and(|kind| {
+                            kind.revision(&live, node) == kind.revision(&snapshot.document, node)
+                        })
+                };
+                if current {
+                    let _ = engine.dispatch_ui_event(node, UiEvent::notification("load"));
+                    let _ = engine.pump_jobs();
+                }
+            }
+            let navigated = if child.nested_navigation.has_documents() {
+                let live_parent = engine.host.doc.borrow().clone();
+                child.nested_navigation.process(
+                    &mut child.embedded_objects, &live_parent, security_url, &safe_fetch, &child.object_cache, Some(engine),
+                )
+            } else {
+                false
+            };
+            if viewport_scroll.is_some() || child.key.nested_context {
+                engine.sync_viewport_scroll(
+                    snapshot.viewport_offset(), viewport_scroll.map(|request| request.revision),
+                );
             }
             for (node, id) in completed_frames {
                 let current = {
@@ -1181,14 +1230,19 @@ impl ChildDocuments {
                 }
             }
             if pending_window_load {
-                if engine.host.dirty.get() {
+                if navigated || engine.host.dirty.get() {
                     child.pending_window_load = true;
                 } else {
                     finish_window_load(engine, true, image_viewport, images, security_url, &mut child.image_cache);
                 }
             }
-            engine.host.dirty.get()
-        }).unwrap_or(false);
+            navigated || engine.host.dirty.get()
+        }).unwrap_or_else(|| {
+            child.nested_navigation.publish(&snapshot, &mut child.embedded_objects, None);
+            child.nested_navigation.process(
+                &mut child.embedded_objects, &snapshot.document, security_url, &safe_fetch, &child.object_cache, None,
+            )
+        });
         snapshot.document_token = child.token.clone();
         if matches!(child.document, ChildDocument::Scripted(_)) {
             snapshot.runtime = Some(child_events::Snapshot {
@@ -1253,6 +1307,125 @@ mod tests {
         let displayed = &snapshot.nested[&preview];
         assert_eq!(displayed.url, "https://example.test/second.svg");
         assert_eq!((displayed.image.width, displayed.image.height), (70, 20));
+    }
+
+    #[test]
+    fn nested_object_history_restores_the_previous_response_without_refetching() {
+        let first_fetches = Cell::new(0);
+        let second_fetches = Cell::new(0);
+        let parent = "https://example.test/parent";
+        let first = "https://example.test/first";
+        let second = "https://example.test/second";
+        let fetch = |url: &str| {
+            let body = match url {
+                url if url == parent => br#"
+                    <!doctype html><body>
+                    <object id=child data=/first onload="loaded(this)"></object>
+                    <script>
+                    const urls = [];
+                    const windowProxies = [];
+                    const documents = [];
+                    function loaded(object) {
+                        urls.push(object.contentDocument.URL);
+                        windowProxies.push(object.contentWindow);
+                        documents.push(object.contentDocument);
+                        if (urls.length === 3) {
+                            document.body.setAttribute('data-history', urls.join(' '));
+                            document.body.setAttribute('data-identity',
+                                String(windowProxies.every(proxy => proxy === windowProxies[0])
+                                    && new Set(documents).size === 3));
+                        }
+                    }
+                    </script>
+                "#.as_slice(),
+                url if url == first => {
+                    first_fetches.set(first_fetches.get() + 1);
+                    br#"<!doctype html><script>
+                        window.onload = () => {
+                            if (history.length === 1) {
+                                parent.document.body.setAttribute('data-dirty', '');
+                                location.assign('/second');
+                            }
+                        };
+                    </script>"#.as_slice()
+                }
+                url if url == second => {
+                    second_fetches.set(second_fetches.get() + 1);
+                    br#"<!doctype html><script>
+                        window.onload = () => history.back();
+                    </script>"#.as_slice()
+                }
+                _ => panic!("unexpected embedded navigation request: {url}"),
+            };
+            Some(EmbeddedResponse {
+                url: url.into(),
+                content_type: "text/html".into(),
+                body: body.into(),
+                refresh_header: None,
+                default_style: None,
+            })
+        };
+
+        let mut children = ChildDocuments::default();
+        let snapshot = children.render(
+            1, 0, Source::Url(parent), "https://example.test/",
+            None, ScriptSettings::for_frame(true, None), [240, 100], (None, None), &fetch, &|_| None,
+        ).unwrap();
+        let document = &snapshot.document;
+        let body = document.get_elements_by_tag_name("body")[0];
+        let expected_history = format!("{first} {second} {first}");
+        assert_eq!(document.get_attribute(body, "data-history"), Some(expected_history.as_str()));
+        assert_eq!(document.get_attribute(body, "data-identity"), Some("true"));
+        assert_eq!((first_fetches.get(), second_fetches.get()), (1, 1));
+    }
+
+    #[test]
+    fn nested_navigation_resumes_after_reaching_the_paint_pass_limit() {
+        let parent = "https://example.test/parent";
+        let fetch = |url: &str| {
+            let markup = if url == parent {
+                "<!doctype html><embed id=child src=/step/0>".to_owned()
+            } else {
+                let step: usize = url
+                    .strip_prefix("https://example.test/step/")
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                if step < 9 {
+                    format!(
+                        "<!doctype html><script>onload = () => location.replace('/step/{}')</script>",
+                        step + 1
+                    )
+                } else if step == 9 {
+                    "<!doctype html><meta http-equiv=refresh content='0; url=/step/10'>".to_owned()
+                } else {
+                    assert_eq!(step, 10);
+                    "<!doctype html><p>Completed</p>".to_owned()
+                }
+            };
+            Some(EmbeddedResponse {
+                url: url.into(),
+                content_type: "text/html".into(),
+                body: markup.into_bytes(),
+                refresh_header: None,
+                default_style: None,
+            })
+        };
+        let render = |children: &mut ChildDocuments| {
+            children.render(
+                1, 0, Source::Url(parent), "https://example.test/",
+                None, ScriptSettings::for_frame(true, None), [240, 100], (None, None), &fetch, &|_| None,
+            ).unwrap()
+        };
+        let mut children = ChildDocuments::default();
+        let first = render(&mut children);
+        let child = first.document.get_element_by_id("child").unwrap();
+        assert_eq!(first.nested[&child].url, "https://example.test/step/7");
+        assert_eq!(children.next_timer_delay(None), Some(Duration::ZERO));
+        assert!(children.pump_timers(None));
+        let completed = render(&mut children);
+        assert_eq!(completed.nested[&child].url, "https://example.test/step/10");
+        assert_eq!(children.next_timer_delay(None), None);
     }
 
     #[test]

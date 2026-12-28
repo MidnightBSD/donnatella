@@ -867,7 +867,7 @@ pub(crate) enum EmbeddedKind {
 }
 
 impl EmbeddedKind {
-    fn of(doc: &Document, node: NodeId) -> Option<Self> {
+    pub(crate) fn of(doc: &Document, node: NodeId) -> Option<Self> {
         if doc.is_html_element(node, "object") {
             Some(Self::Object)
         } else if doc.is_html_element(node, "embed") {
@@ -877,7 +877,7 @@ impl EmbeddedKind {
         }
     }
 
-    fn revision(self, doc: &Document, node: NodeId) -> u64 {
+    pub(crate) fn revision(self, doc: &Document, node: NodeId) -> u64 {
         match self {
             Self::Object => doc.object_resource_revision(node),
             Self::Embed => doc.embed_resource_revision(node),
@@ -912,7 +912,6 @@ enum ObjectDocumentSource {
 
 #[derive(Clone)]
 pub(crate) struct ObjectSource {
-    pub(crate) kind: EmbeddedKind,
     pub(crate) refresh_header: Option<String>,
     pub(crate) revision: u64,
     pub(crate) document: Document,
@@ -966,6 +965,10 @@ impl ObjectResourceCache {
         attempt.request.epoch = epoch;
         attempt.notified = false;
         self.entries.insert(node, attempt);
+    }
+
+    pub(crate) fn completion_pending(&self, node: NodeId) -> bool {
+        self.entries.get(&node).is_some_and(|attempt| !attempt.notified)
     }
 
     pub(crate) fn claim_completion(&mut self, completion: &ObjectCompletion, live: &Document) -> bool {
@@ -1259,7 +1262,7 @@ fn fetch_object(
         let revision = *next_revision;
         *next_revision += 1;
         CachedObject::Document(Arc::new(ObjectSource {
-            kind: request.kind, revision, document, markup: Arc::from(decoded.text), refresh_header: response.refresh_header.clone(),
+            revision, document, markup: Arc::from(decoded.text), refresh_header: response.refresh_header.clone(),
         }))
     } else if kind.starts_with("image/") || kind.is_empty() || kind == "application/octet-stream" {
         match donnatella_render::decode_image(&response.body) {
@@ -1270,6 +1273,33 @@ fn fetch_object(
     } else {
         CachedObject::Fallback
     }
+}
+
+/// Obtain a parsed document for a live embedded context's GET navigation.
+pub(crate) fn load_nested_navigation(
+    parent: &Document,
+    parent_security_url: &str,
+    url: String,
+    initiator: Option<donnatella_js::NavigationInitiator>,
+    fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
+) -> Option<child_history::Entry> {
+    let inherited_origin = is_about_blank(&url);
+    let request = ObjectRequest {
+        kind: EmbeddedKind::Embed, url: Some(url), declared_type: String::new(),
+        epoch: 0, revision: 0, posted: false, scripting: parent.scripting_enabled,
+    };
+    let CachedObject::Document(source) = fetch_object(
+        parent, parent_security_url, &request, None, true, &|_, url| fetch(url), &mut 0,
+    ) else { return None };
+    let url = source.document.url.clone()?;
+    let response = Arc::new(child_history::Response {
+        document: source.document.clone(),
+        markup: source.markup.clone(),
+        refresh_header: source.refresh_header.clone(),
+        inherited_origin,
+        blank_initiator: initiator,
+    });
+    Some(child_history::Entry { response, url, state: None })
 }
 
 fn is_object_document(mime: &str) -> bool {

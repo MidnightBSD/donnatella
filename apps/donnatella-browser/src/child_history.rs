@@ -101,38 +101,45 @@ impl Histories {
             let Some(entry) = &frame.history_entry else {
                 continue;
             };
-            if let Some(timeline) = self.slots.get_mut(&node) {
-                if let Some(update) = timeline.pending.take() {
-                    timeline.update(entry.clone(), update);
-                    if matches!(update, Update::Traverse(_)) {
-                        commits.push((
-                            node,
-                            frame.document_token.clone(),
-                            Commit {
-                                url: entry.url.clone(),
-                                position: timeline.position(),
-                                traversal: true,
-                                new_document: true,
-                                update_fragment_target: false,
-                            },
-                        ));
-                    }
-                }
-            } else {
-                self.slots.insert(
-                    node,
-                    Timeline {
-                        host: host.clone(),
-                        entries: vec![entry.clone()],
-                        current: 0,
-                        pending: None,
-                        restored: None,
-                        blank_initiator: None,
-                    },
-                );
+            if let Some(commit) = self.publish_entry(node, host.clone(), entry) {
+                commits.push((node, frame.document_token.clone(), commit));
             }
         }
         commits
+    }
+
+    pub fn publish_entry(
+        &mut self, node: NodeId, host: InlineTarget, entry: &Entry,
+    ) -> Option<Commit> {
+        if let Some(timeline) = self.slots.get_mut(&node) {
+            timeline.host = host;
+            let update = timeline.pending.take()?;
+            timeline.update(entry.clone(), update);
+            return matches!(update, Update::Traverse(_)).then(|| Commit {
+                url: entry.url.clone(),
+                position: timeline.position(),
+                traversal: true,
+                new_document: true,
+                update_fragment_target: false,
+            });
+        }
+        self.slots.insert(node, Timeline {
+            host,
+            entries: vec![entry.clone()],
+            current: 0,
+            pending: None,
+            restored: None,
+            blank_initiator: None,
+        });
+        None
+    }
+
+    /// A retained runtime may have moved in its parent's tree without
+    /// changing the source or losing its browsing context.
+    pub fn rebind(&mut self, node: NodeId, host: InlineTarget) {
+        if let Some(timeline) = self.slots.get_mut(&node) {
+            timeline.host = host;
+        }
     }
 
     pub fn begin_document(
@@ -144,6 +151,16 @@ impl Histories {
             timeline.restored = restored;
             timeline.blank_initiator = blank_initiator;
         }
+    }
+
+    pub fn pending_response(&self, node: NodeId) -> Option<&Entry> {
+        let timeline = self.slots.get(&node)?;
+        timeline.pending?;
+        timeline.restored.as_ref()
+    }
+
+    pub fn retain_nodes(&mut self, mut keep: impl FnMut(NodeId) -> bool) {
+        self.slots.retain(|&node, _| keep(node));
     }
 
     pub fn forget_document(&mut self, node: NodeId) {

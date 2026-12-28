@@ -993,13 +993,6 @@ impl JsEngine {
 
     /// How long until the next timer is due, if any is pending.
     pub fn next_timer_delay(&self) -> Option<std::time::Duration> {
-        self.next_script_task_delay().into_iter()
-            .chain(self.host.declarative_refresh.borrow().as_ref().and_then(DeclarativeRefresh::next_delay))
-            .min()
-    }
-
-    /// Time until the next script task, excluding declarative navigation.
-    pub fn next_script_task_delay(&self) -> Option<std::time::Duration> {
         if !self.host.geometry.borrow().scroll_events.is_empty()
             || bindings::text_tracks::list_events::pending(&self.ctx)
             || bindings::text_selection::pending(&self.ctx)
@@ -1012,6 +1005,7 @@ impl JsEngine {
         self.host.timers.borrow().iter()
             .map(|timer| timer.1.saturating_duration_since(now))
             .chain(bindings::text_tracks::loading::next_delay(&self.host))
+            .chain(self.host.declarative_refresh.borrow().as_ref().and_then(DeclarativeRefresh::next_delay))
             .min()
     }
 
@@ -1131,6 +1125,11 @@ impl JsEngine {
     /// Enable child-local traversal and set the committed history length.
     pub fn set_child_history_length(&self, length: usize) {
         self.host.child_history_length.set(Some(length));
+    }
+
+    /// A child can request navigation without changing its DOM or layout.
+    pub fn has_pending_child_navigation(&self) -> bool {
+        self.host.navigated_to.borrow().is_some() || !self.host.history_edits.borrow().is_empty()
     }
 
     pub fn take_history_edits(&self) -> Vec<HistoryEdit> {

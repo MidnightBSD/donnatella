@@ -3037,9 +3037,17 @@ test checked load order across a source replacement and suppression of
 hidden and disallowed file requests. The pinned hidden-embed case and
 both object-fallback cases passed in a live iframe with a local testharness
 shim. The hidden document and inactive fallback resources were never
-requested. Live nested navigation and native
-interaction, processing embeds in static iframe previews, Blob URLs, and
-obsolete plugins remain open.
+requested. Live nested object and embed documents can navigate by script,
+follow declarative refresh, and traverse their own session history.
+Same-document fragment changes retain the document, and cross-document
+traversal reuses the saved response. A loopback GTK test covered hash
+events, pushState, back navigation, document replacement, and authored
+resource changes in both elements. Runtime tests cover cached response
+traversal with a stable WindowProxy, load ordering while the containing
+document changes, and navigation chains that span multiple paints.
+Native interaction and form submission, static iframe preview embedding,
+non-document navigation destinations, per-entry scroll restoration,
+network reload, Blob URLs, and obsolete plugins remain open.
 [HTML embed resource processing](https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-embed-element).
 
 ### Window named element access
