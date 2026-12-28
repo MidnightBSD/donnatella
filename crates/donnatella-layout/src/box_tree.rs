@@ -3679,6 +3679,10 @@ fn build_children_with(
                     && style.get("unicode-bidi").is_none_or(|value| value.eq_ignore_ascii_case("isolate")) {
                     props.bidi_scopes.push(BidiScope { node: child, direction: props.direction, kind: BidiScopeKind::Isolate });
                 }
+                let legacy_applet = doc.legacy_html_compatibility && doc.is_html_element(child, "applet");
+                if legacy_applet && props.display == Display::Inline && style.get("display").is_none() {
+                    props.display = Display::InlineBlock;
+                }
                 let fieldset = doc.is_html_element(child, "fieldset");
                 if fieldset && props.display == Display::Inline {
                     props.display = Display::InlineBlock;
@@ -3899,7 +3903,7 @@ fn build_children_with(
                 }
                 let image_button = b.kind == BoxKind::Replaced && doc.is_input_type(child, "image");
                 b.props.inline_embedded_alignment = is_img || image_button || embed
-                    || doc.is_html_element(child, "iframe") || doc.is_html_element(child, "object");
+                    || doc.is_html_element(child, "iframe") || doc.is_html_element(child, "object") || legacy_applet;
                 if image_button && !images.unavailable.contains(&child) {
                     b.natural_size = images.replaced.get(&child).map(|&(w, h)| (f64::from(w), f64::from(h)));
                     b.attr_size = style.image_attr_size;

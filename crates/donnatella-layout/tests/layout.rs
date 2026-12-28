@@ -79,6 +79,55 @@ fn applet_renders_authored_fallback_then_alternate_text_in_legacy_modes() {
     assert!(find(&tree.root, &|node| node.text == "description").is_some());
 }
 
+#[test]
+fn legacy_applet_fallback_hints_are_overridable_and_positioned() {
+    let markup = "<body><iframe id=frame></iframe><applet id=alt align=absbottom hspace=4 vspace=3 alt=ALT><param name=x></applet><applet id=fallback align=left hspace=6 vspace=2><a href='/help'>HELP</a></applet></body>";
+    let xhtml_body = "<body><iframe id='frame'></iframe><applet id='alt' align='absbottom' hspace='4' vspace='3' alt='ALT'><param name='x'/></applet><applet id='fallback' align='left' hspace='6' vspace='2'><a href='/help'>HELP</a></applet></body>";
+    let xhtml = format!("<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Transitional//EN' 'http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd'><html xmlns='http://www.w3.org/1999/xhtml'>{xhtml_body}</html>");
+    let frameset = xhtml.replace("XHTML 1.0 Transitional", "XHTML 1.0 Frameset");
+    for doc in [
+        donnatella_html::parse_with_mode(markup, donnatella_html::ParserMode::Html4),
+        donnatella_xml::parse(&xhtml).unwrap(),
+        donnatella_xml::parse(&frameset).unwrap(),
+    ] {
+        let css = "body { margin:0 } iframe { width:40px; height:40px; border:0 } applet { line-height:10px }";
+        let styles = donnatella_layout::style_document(&doc, css);
+        let alt_id = doc.get_element_by_id("alt").unwrap();
+        let fallback_id = doc.get_element_by_id("fallback").unwrap();
+        assert_eq!(styles[&alt_id].get("vertical-align"), Some("bottom"));
+        assert_eq!(styles[&alt_id].get("margin-left"), Some("4px"));
+        assert_eq!(styles[&alt_id].get("margin-top"), Some("3px"));
+        assert_eq!(styles[&fallback_id].get("float"), Some("left"));
+        let tree = build_and_layout(&doc, css, 400.0, &MockMetrics);
+        let frame = find(&tree.root, &|b| b.element == doc.get_element_by_id("frame")).unwrap();
+        let alt = find(&tree.root, &|b| b.element == Some(alt_id) && b.kind == BoxKind::InlineBlock).unwrap();
+        let fallback = find(&tree.root, &|b| b.element == Some(fallback_id) && b.kind == BoxKind::InlineBlock).unwrap();
+        assert_eq!(alt.x, frame.x + frame.width + 4.0);
+        assert_eq!(alt.y + alt.height + 3.0, frame.y + frame.height);
+        assert!(find(alt, &|b| b.text == "ALT").is_some());
+        assert!(find(fallback, &|b| b.text == "HELP").is_some());
+        assert_eq!(fallback.x, 6.0, "the left float includes its hspace");
+        let overrides = donnatella_layout::style_document(&doc, "applet { float:none; vertical-align:top; margin-left:1px; margin-bottom:0 }");
+        assert_eq!(overrides[&fallback_id].get("float"), Some("none"));
+        assert_eq!(overrides[&alt_id].get("vertical-align"), Some("top"));
+        assert_eq!(overrides[&alt_id].get("margin-left"), Some("1px"));
+        assert_eq!(overrides[&alt_id].get("margin-right"), Some("4px"));
+        assert_eq!(overrides[&alt_id].get("margin-bottom"), Some("0"));
+        let styled_tree = build_and_layout(&doc, "#fallback { display:block; float:none; margin:0 }", 400.0, &MockMetrics);
+        let styled_fallback = find(&styled_tree.root, &|b| b.element == Some(fallback_id)).unwrap();
+        assert_eq!(styled_fallback.kind, BoxKind::Block, "author display overrides the legacy fallback default");
+    }
+    let strict = format!("<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Strict//EN' 'http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd'><html xmlns='http://www.w3.org/1999/xhtml'>{xhtml_body}</html>");
+    for modern in [donnatella_html::parse(markup), donnatella_xml::parse(&strict).unwrap()] {
+        let styles = donnatella_layout::style_document(&modern, "");
+        for id in ["alt", "fallback"] {
+            let style = &styles[&modern.get_element_by_id(id).unwrap()];
+            assert_eq!(style.get("margin-left"), None);
+            assert_ne!(style.get("float"), Some("left"));
+        }
+    }
+}
+
 fn find<'a>(b: &'a BoxNode, pred: &dyn Fn(&BoxNode) -> bool) -> Option<&'a BoxNode> {
     if pred(b) {
         return Some(b);

@@ -37,6 +37,7 @@ pub(crate) fn for_element(
             return hints;
         }
         Some(tag @ ("object" | "embed")) => return embedded_hints(doc, node, tag),
+        Some("applet") if doc.legacy_html_compatibility => return embedded_hints(doc, node, "applet"),
         Some("font") => return font_hints(doc, node),
         Some("hr") => return horizontal_rule(doc, node),
         Some("br") => {
