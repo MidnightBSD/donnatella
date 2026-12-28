@@ -582,18 +582,17 @@ struct NestedPaint<'a> {
     budget: NestedBudget,
     responses: &'a mut NestedResponseCache,
     iframes: &'a mut crate::nested_iframes::NestedIframes,
-    load_stylesheet: &'a dyn Fn(&str, &str) -> Option<String>,
+    load_stylesheet: &'a dyn Fn(&str, &str) -> Option<donnatella_render::StylesheetResource>,
     image_client: Option<&'a donnatella_net::Client>,
     preview_wake: Option<&'a ObjectWake>,
 }
 
-pub(crate) fn fetch_stylesheet_text(security_url: &str, url: &str) -> Option<String> {
+pub(crate) fn fetch_stylesheet(security_url: &str, url: &str) -> Option<donnatella_render::StylesheetResource> {
     let response = crate::fetch_for_page(security_url, url)?;
     if !allowed_from(security_url, &response.final_url.to_string()) {
         return None;
     }
-    donnatella_render::stylesheet_response_body(response)
-        .map(|body| String::from_utf8_lossy(&body).into_owned())
+    donnatella_render::stylesheet_resource(security_url, response)
 }
 
 /// Parse, style, lay out, and paint one embedded HTML or XHTML document.
@@ -650,7 +649,7 @@ fn render_embedded_document_with_base(
     let doc = parse_embedded_document(source, document_url, inherited_base, content_type, scripting, (margin_width, margin_height));
     let mut nested_responses = NestedResponseCache::default();
     let load_stylesheet = |_: &str, url: &str| {
-        load(url).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        load(url).map(|bytes| donnatella_render::StylesheetResource::from_bytes(bytes, false))
     };
     paint_embedded_document(
         doc, Arc::from(source), [width.clamp(1, 4096), height.clamp(1, 4096)], 1.0,
@@ -739,7 +738,7 @@ pub(crate) fn paint_embedded_document(
     scroll: EmbeddedScroll,
     fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
-    load_stylesheet: &dyn Fn(&str, &str) -> Option<String>,
+    load_stylesheet: &dyn Fn(&str, &str) -> Option<donnatella_render::StylesheetResource>,
     image_client: Option<&donnatella_net::Client>,
     nested_responses: &mut NestedResponseCache,
     nested_iframes: &mut crate::nested_iframes::NestedIframes,
@@ -2670,10 +2669,14 @@ mod tests {
             assert_eq!(security_url, inner_url);
             match url {
                 "https://child.test/styles/valid.css" => {
-                    Some("@import 'import.css'; #linked { background: #11e132 }".into())
+                    Some(donnatella_render::StylesheetResource::from_bytes(
+                        b"@import 'import.css'; #linked { background: #11e132 }".to_vec(), false,
+                    ))
                 }
                 "https://child.test/styles/import.css" => {
-                    Some("#imported { background: #1122ee }".into())
+                    Some(donnatella_render::StylesheetResource::from_bytes(
+                        b"#imported { background: #1122ee }".to_vec(), false,
+                    ))
                 }
                 "https://child.test/invalid.css" => None,
                 _ => panic!("unexpected stylesheet request: {url}"),

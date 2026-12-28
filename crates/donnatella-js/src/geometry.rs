@@ -208,10 +208,7 @@ impl crate::JsEngine {
     pub fn set_stylesheet_loader(&self, loader: Loader) {
         self.set_stylesheet_resource_loader(Rc::new(move |url| {
             let bytes = loader(url)?;
-            Some(StylesheetResource {
-                origin_clean: false,
-                text: String::from_utf8_lossy(&bytes).into_owned(),
-            })
+            Some(StylesheetResource::from_bytes(bytes, false))
         }));
     }
 
@@ -681,17 +678,14 @@ impl DomHost {
         self.geometry.borrow().sheets.borrow().get(url)?.clone()
     }
 
-    fn load_stylesheet(&self, geometry: &Geometry, url: &str) -> Option<String> {
+    fn load_stylesheet(&self, geometry: &Geometry, url: &str) -> Option<StylesheetResource> {
         geometry.sheets.borrow_mut().entry(url.to_owned()).or_insert_with(|| {
             if let Some(load) = &geometry.stylesheet_loader {
                 return load(url);
             }
             let bytes = self.loader.as_ref()?(url)?;
-            Some(StylesheetResource {
-                origin_clean: false,
-                text: String::from_utf8_lossy(&bytes).into_owned(),
-            })
-        }).as_ref().map(|sheet| sheet.text.clone())
+            Some(StylesheetResource::from_bytes(bytes, false))
+        }).clone()
     }
 
 }

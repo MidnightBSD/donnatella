@@ -71,7 +71,7 @@ impl Snapshot {
         doc: &Document,
         viewport: ImageViewport,
         metrics: &PangoMetrics,
-        load_stylesheet: &dyn Fn(&str) -> Option<String>,
+        load_stylesheet: &dyn Fn(&str) -> Option<donnatella_render::StylesheetResource>,
     ) -> Snapshot {
         let mut doc = doc.clone();
         donnatella_render::hydrate_lazy_pictures(&mut doc);
@@ -308,7 +308,10 @@ mod tests {
         assert!(is_useful(&doc));
         let snapshot = Snapshot::new(&doc, VIEWPORT, &PangoMetrics::new(), &|url| {
             assert_eq!(url, "http://example.test/a.css");
-            Some("body{margin:0} img{display:block} p{margin:0;height:20px;background:#f00}".into())
+            Some(donnatella_render::StylesheetResource::from_bytes(
+                b"body{margin:0} img{display:block} p{margin:0;height:20px;background:#f00}".to_vec(),
+                false,
+            ))
         });
         let paint = snapshot.paint(&PangoMetrics::new(), &Loaded::default()).unwrap();
         assert_eq!(paint.title, "T");

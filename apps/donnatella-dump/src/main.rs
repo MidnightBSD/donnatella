@@ -555,11 +555,12 @@ fn main() -> ExitCode {
         let page_url = doc.url.clone().unwrap_or_default();
         let mut css = scripted_css.unwrap_or_else(|| {
             donnatella_render::collect_author_css(&doc, viewport, &|url| {
-                let body = fetch_for_page(&page_url, url).and_then(donnatella_render::stylesheet_response_body);
-                if body.is_none() {
+                let resource = fetch_for_page(&page_url, url)
+                    .and_then(|response| donnatella_render::stylesheet_resource(&page_url, response));
+                if resource.is_none() {
                     eprintln!("[css fetch {url} failed]");
                 }
-                body.map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                resource
             })
         });
         if let Some(f) = css_file {

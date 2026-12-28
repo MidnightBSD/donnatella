@@ -572,7 +572,7 @@ fn associated_sheet(
     }
     let (css, href, origin_clean) = match &source {
         AuthorSheet::Inline { text, .. } => (text.clone(), None, true),
-        AuthorSheet::Linked { url } => {
+        AuthorSheet::Linked { url, encoding } => {
             if disabled {
                 return Ok(None);
             }
@@ -580,7 +580,7 @@ fn associated_sheet(
                 return Ok(None);
             };
             (
-                resource.text,
+                resource.decode(encoding).0,
                 Some(url.clone()),
                 resource.origin_clean && !host.opaque_origin.get(),
             )

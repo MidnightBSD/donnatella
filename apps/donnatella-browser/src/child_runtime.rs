@@ -1408,7 +1408,7 @@ impl ChildDocuments {
         );
         let css = css.unwrap_or_else(|| {
             donnatella_render::collect_author_css(&document, image_viewport, &|url| {
-                embedded::fetch_stylesheet_text(security_url, url)
+                embedded::fetch_stylesheet(security_url, url)
             })
         });
         let image_requests = if images_from_script.is_some() {
@@ -1542,7 +1542,7 @@ impl ChildDocuments {
             scroll,
             fetch,
             load,
-            &embedded::fetch_stylesheet_text,
+            &embedded::fetch_stylesheet,
             images,
             &mut child.nested_responses,
             &mut child.nested_iframes,

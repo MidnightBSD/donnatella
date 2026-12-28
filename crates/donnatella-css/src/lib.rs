@@ -53,6 +53,6 @@ pub use selector::{
 };
 pub use tokenizer::{Token, Tokenizer};
 pub use values::{
-    collect_font_faces, expand_imports, tokens_to_string, AtRule, AtRuleBlock, Declaration, FontFaceRule,
+    collect_font_faces, expand_imports, expand_imports_with_context, tokens_to_string, AtRule, AtRuleBlock, Declaration, FontFaceRule,
     QualifiedRule, Rule, Stylesheet,
 };

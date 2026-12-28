@@ -50,6 +50,39 @@ fn associated_stylesheets_follow_owner_lifetime_and_preserve_list_identity() {
 }
 
 #[test]
+fn cached_stylesheet_bytes_decode_for_each_xhtml_link_owner() {
+    let mut doc = donnatella_xml::parse(r#"
+        <html xmlns="http://www.w3.org/1999/xhtml">
+          <head>
+            <link id="document-encoding" rel="stylesheet" href="/same.css"/>
+            <link id="link-encoding" rel="stylesheet" href="/same.css" charset="windows-1250"/>
+          </head>
+          <body><p id="И">Cyrillic</p><p id="Č">Latin</p></body>
+        </html>
+    "#).unwrap();
+    doc.set_url(Some("https://example.test/page".into()));
+    doc.character_encoding = "windows-1251";
+    let mut engine = JsEngine::new(doc).unwrap();
+    let requests = Rc::new(std::cell::Cell::new(0));
+    let request_count = requests.clone();
+    engine.set_stylesheet_resource_loader(Rc::new(move |url| {
+        assert_eq!(url, "https://example.test/same.css");
+        request_count.set(request_count.get() + 1);
+        Some(StylesheetResource::from_bytes(b"#\xc8 { color: red }".to_vec(), true))
+    }));
+    engine.pump_stylesheet_tasks().unwrap();
+    engine.eval(r#"
+        for (const [owner, id] of [['document-encoding', 'И'], ['link-encoding', 'Č']]) {
+            const rule = document.getElementById(owner).sheet.cssRules[0];
+            if (rule.selectorText !== '#' + id ||
+                getComputedStyle(document.getElementById(id)).color !== 'rgb(255, 0, 0)')
+                throw Error('stylesheet was decoded with the wrong encoding for ' + owner);
+        }
+    "#).unwrap();
+    assert_eq!(requests.get(), 1);
+}
+
+#[test]
 fn linked_stylesheet_rules_require_verified_origin() {
     let mut doc = donnatella_html::parse(
         "<link id=local rel=stylesheet href=/local.css>
@@ -65,10 +98,7 @@ fn linked_stylesheet_rules_require_verified_origin() {
             "https://other.test/remote.css" => (false, "p { color: green; }"),
             _ => return None,
         };
-        Some(StylesheetResource {
-            origin_clean,
-            text: text.into(),
-        })
+        Some(StylesheetResource::from_bytes(text.as_bytes().to_vec(), origin_clean))
     }));
     engine.run_document_scripts().unwrap();
     engine
@@ -237,9 +267,8 @@ fn user_stylesheet_selection_updates_live_cssom_and_geometry() {
     doc.set_url(Some("https://example.test/document".into()));
     let mut engine = JsEngine::new(doc).unwrap();
     engine.set_stylesheet_resource_loader(Rc::new(|url| {
-        (url == "https://example.test/alternate.css").then(|| StylesheetResource {
-            origin_clean: true,
-            text: "p { color: green }".into(),
+        (url == "https://example.test/alternate.css").then(|| {
+            StylesheetResource::from_bytes(b"p { color: green }".to_vec(), true)
         })
     }));
     engine.pump_stylesheet_tasks().unwrap();

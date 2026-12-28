@@ -2,10 +2,12 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use donnatella_css::{Tokenizer, expand_imports, matches_screen_media};
+use donnatella_css::{Tokenizer, expand_imports_with_context, matches_screen_media};
 use donnatella_dom::{Document, NodeId};
 use donnatella_net::{FetchResponse, Url};
+use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE};
 
 use crate::{ImageViewport, resolve_document_base};
 
@@ -22,32 +24,43 @@ pub fn default_stylesheet_set(response: &FetchResponse) -> Option<&str> {
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum AuthorSheet {
-    Inline { base: String, text: String },
-    Linked { url: String },
+    Inline { base: String, text: String, encoding: &'static Encoding },
+    Linked { url: String, encoding: &'static Encoding },
 }
 
 impl AuthorSheet {
     /// The CSS that could be loaded and whether all its imports succeeded.
-    pub fn load(&self, load: &dyn Fn(&str) -> Option<String>) -> (String, bool) {
+    pub fn load(&self, load: &dyn Fn(&str) -> Option<StylesheetResource>) -> (String, bool) {
+        self.load_with_override(load, None)
+    }
+
+    fn load_with_override(
+        &self,
+        load: &dyn Fn(&str) -> Option<StylesheetResource>,
+        override_text: Option<&str>,
+    ) -> (String, bool) {
         let linked;
-        let (base, text) = match self {
-            Self::Inline { base, text } => (base, text),
-            Self::Linked { url } => {
-                let Some(text) = load(url) else {
+        let (base, text, encoding) = match self {
+            Self::Inline { base, text, encoding } => (base, text.as_str(), *encoding),
+            Self::Linked { url, encoding } => {
+                let Some(resource) = load(url) else {
                     return (String::new(), false);
                 };
+                let (text, encoding) = resource.decode(encoding);
                 linked = text;
-                (url, &linked)
+                (url, linked.as_str(), encoding)
             }
         };
         let success = Cell::new(true);
-        let css = expand_imports(text, base, &join, &|url| {
-            let response = load(url);
-            if response.is_none() {
-                success.set(false);
-            }
-            response
-        });
+        let css = expand_imports_with_context(
+            override_text.unwrap_or(text), base, encoding, &join, &|url, encoding| {
+                let response = load(url);
+                if response.is_none() {
+                    success.set(false);
+                }
+                response.map(|resource| resource.decode(encoding))
+            },
+        );
         (css, success.get())
     }
 }
@@ -123,10 +136,12 @@ pub fn stylesheet_candidate(doc: &Document, node: NodeId) -> Option<AuthorSheet>
 }
 
 fn stylesheet_candidate_with_base(doc: &Document, node: NodeId, base: &str) -> Option<AuthorSheet> {
+    let document_encoding = Encoding::for_label(doc.character_encoding.as_bytes()).unwrap_or(UTF_8);
     if doc.is_css_style_element(node) {
         return Some(AuthorSheet::Inline {
             base: base.to_owned(),
             text: doc.child_text_content(node),
+            encoding: document_encoding,
         });
     }
     if !doc.is_html_element(node, "link")
@@ -136,7 +151,10 @@ fn stylesheet_candidate_with_base(doc: &Document, node: NodeId, base: &str) -> O
         return None;
     }
     let href = doc.content_attribute(node, "href").filter(|href| !href.trim().is_empty())?;
-    Some(AuthorSheet::Linked { url: link_address(doc, base, href) })
+    let encoding = doc.content_attribute(node, "charset")
+        .and_then(|charset| Encoding::for_label(charset.as_bytes()))
+        .unwrap_or(document_encoding);
+    Some(AuthorSheet::Linked { url: link_address(doc, base, href), encoding })
 }
 
 fn link_has_relation(doc: &Document, node: NodeId, relation: &str) -> bool {
@@ -157,7 +175,7 @@ pub fn preferred_stylesheet_candidate<'a>(
     if doc.stylesheet_disabled_override(node) == Some(true) {
         return None;
     }
-    if let AuthorSheet::Linked { url } = sheet {
+    if let AuthorSheet::Linked { url, .. } = sheet {
         let alternate = link_has_relation(doc, node, "alternate")
             && !doc.link_stylesheet_explicitly_enabled(node);
         if alternate || !resource_available(url) {
@@ -172,7 +190,7 @@ pub fn stylesheet_set_titles(doc: &Document, resource_available: &dyn Fn(&str) -
     let mut seen = std::collections::HashSet::new();
     author_sheets(doc).into_iter().filter_map(|(node, sheet)| {
         let title = doc.content_attribute(node, "title").filter(|title| !title.is_empty())?;
-        if matches!(&sheet, AuthorSheet::Linked { url } if !resource_available(url)) {
+        if matches!(&sheet, AuthorSheet::Linked { url, .. } if !resource_available(url)) {
             return None;
         }
         seen.insert(title).then(|| title.to_owned())
@@ -184,7 +202,7 @@ pub fn stylesheet_set_titles(doc: &Document, resource_available: &dyn Fn(&str) -
 pub fn collect_author_css(
     doc: &Document,
     viewport: ImageViewport,
-    load: &dyn Fn(&str) -> Option<String>,
+    load: &dyn Fn(&str) -> Option<StylesheetResource>,
 ) -> String {
     let mut css = String::new();
     let sheets = author_sheets(doc);
@@ -210,57 +228,84 @@ pub fn collect_author_css(
         if doc.stylesheet_disabled_for_set(node, active)
             || !matches_screen_media(&Tokenizer::tokenize(media), viewport.width, viewport.height)
         {
-            if let AuthorSheet::Linked { url } = sheet {
+            if let AuthorSheet::Linked { url, .. } = sheet {
                 load(&url);
             }
             continue;
         }
-        if let Some(override_css) = doc.stylesheet_rule_override(node) {
-            let base = match &sheet {
-                AuthorSheet::Inline { base, .. } => base,
-                AuthorSheet::Linked { url } => url,
-            };
-            css.push_str(&AuthorSheet::Inline { base: base.clone(), text: override_css.to_owned() }.load(&load).0);
-        } else {
-            css.push_str(&sheet.load(&load).0);
-        }
+        css.push_str(&sheet.load_with_override(&load, doc.stylesheet_rule_override(node)).0);
         css.push('\n');
     }
     css
 }
 
-/// Stylesheets with a valid non-CSS MIME type or a failed status are rejected.
-/// The stylesheet default applies when the response has no extractable type.
-pub fn stylesheet_response_body(response: FetchResponse) -> Option<Vec<u8>> {
-    if !(200..300).contains(&response.status) {
-        return None;
-    }
-    let mime = response
-        .headers
-        .iter()
-        .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-        .flat_map(|(_, value)| mime_essences(value))
-        .last();
-    mime.is_none_or(|mime| mime.eq_ignore_ascii_case("text/css"))
-        .then_some(response.body)
-}
-
-/// Validated stylesheet response plus the provenance needed by CSSOM.
+/// Validated stylesheet bytes and their transport encoding. Cache the bytes
+/// by URL so multiple owners can decode them with different fallbacks.
 #[derive(Clone)]
 pub struct StylesheetResource {
     pub origin_clean: bool,
-    pub text: String,
+    bytes: Arc<[u8]>,
+    transport_encoding: Option<&'static Encoding>,
+}
+
+impl StylesheetResource {
+    pub fn from_bytes(bytes: Vec<u8>, origin_clean: bool) -> Self {
+        Self { origin_clean, bytes: bytes.into(), transport_encoding: None }
+    }
+
+    pub fn decode(&self, environment: &'static Encoding) -> (String, &'static Encoding) {
+        let (encoding, bytes) = if let Some((encoding, length)) = Encoding::for_bom(&self.bytes) {
+            (encoding, &self.bytes[length..])
+        } else {
+            let encoding = self.transport_encoding
+                .or_else(|| declared_encoding(&self.bytes))
+                .unwrap_or(environment);
+            (encoding, self.bytes.as_ref())
+        };
+        (encoding.decode_without_bom_handling(bytes).0.into_owned(), encoding)
+    }
+}
+
+fn declared_encoding(bytes: &[u8]) -> Option<&'static Encoding> {
+    let prefix = &bytes[..bytes.len().min(1024)];
+    let label = prefix.strip_prefix(b"@charset \"")?;
+    let end = label.iter().position(|&byte| byte == b'"')?;
+    if label.get(end + 1) != Some(&b';') || !label[..end].is_ascii() {
+        return None;
+    }
+    Encoding::for_label(&label[..end]).map(|encoding| {
+        if encoding == UTF_16BE || encoding == UTF_16LE { UTF_8 } else { encoding }
+    })
 }
 
 pub fn stylesheet_resource(page_url: &str, response: FetchResponse) -> Option<StylesheetResource> {
+    if !(200..300).contains(&response.status) {
+        return None;
+    }
+    let mut mime = None;
+    let mut transport_encoding = None;
+    for (essence, value) in response.headers.iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .flat_map(|(_, value)| mime_types(value))
+    {
+        if !mime.is_some_and(|previous: &str| previous.eq_ignore_ascii_case(essence)) {
+            transport_encoding = None;
+        }
+        if let Some(label) = donnatella_html::content_type_charset_parameter(value.as_bytes()) {
+            transport_encoding = Encoding::for_label(&label);
+        }
+        mime = Some(essence);
+    }
+    if mime.is_some_and(|mime| !mime.eq_ignore_ascii_case("text/css")) {
+        return None;
+    }
     let origin_clean = !response.crossed_origin
         && (response.final_url.scheme() == "data"
             || Url::parse(page_url).is_ok_and(|page| page.same_http_origin(&response.final_url)));
-    let body = stylesheet_response_body(response)?;
-    Some(StylesheetResource { origin_clean, text: String::from_utf8_lossy(&body).into_owned() })
+    Some(StylesheetResource { origin_clean, bytes: response.body.into(), transport_encoding })
 }
 
-fn mime_essences(value: &str) -> impl Iterator<Item = &str> {
+fn mime_types(value: &str) -> impl Iterator<Item = (&str, &str)> {
     let mut quoted = false;
     let mut escaped = false;
     value
@@ -285,7 +330,7 @@ fn mime_essences(value: &str) -> impl Iterator<Item = &str> {
                         .bytes()
                         .all(|ch| ch.is_ascii_alphanumeric() || b"!#$%&'*+-.^`_|~".contains(&ch))
             };
-            (essence != "*/*" && valid(kind) && valid(subtype)).then_some(essence)
+            (essence != "*/*" && valid(kind) && valid(subtype)).then_some((essence, value))
         })
 }
 
@@ -320,7 +365,7 @@ mod tests {
             <style title='Exact, Name'>.matching { color: green }</style>
             <style title='exact, name'>.different_case { color: red }</style>");
         doc.initialize_preferred_stylesheet_set(default_stylesheet_set(&response).map(str::to_owned));
-        let css = collect_author_css(&doc, VIEWPORT, &|_| Some(".linked { color: blue }".into()));
+        let css = collect_author_css(&doc, VIEWPORT, &|_| Some(StylesheetResource::from_bytes(".linked { color: blue }".as_bytes().to_vec(), false)));
         assert!(css.contains(".persistent") && css.contains(".linked") && css.contains(".matching"));
         assert!(!css.contains(".first") && !css.contains(".different_case"));
 
@@ -337,9 +382,9 @@ mod tests {
             <link rel='alternate stylesheet' title='Preferred' href='matching.css'>
             <link rel='stylesheet' title='preferred' href='lowercase.css'>");
         let css = collect_author_css(&doc, VIEWPORT, &|url| match url {
-            "alternate.css" => Some(".alternate { color: red }".into()),
-            "matching.css" => Some(".matching { color: purple }".into()),
-            "lowercase.css" => Some(".lowercase { color: blue }".into()),
+            "alternate.css" => Some(StylesheetResource::from_bytes(".alternate { color: red }".as_bytes().to_vec(), false)),
+            "matching.css" => Some(StylesheetResource::from_bytes(".matching { color: purple }".as_bytes().to_vec(), false)),
+            "lowercase.css" => Some(StylesheetResource::from_bytes(".lowercase { color: blue }".as_bytes().to_vec(), false)),
             _ => None,
         });
         assert!(css.contains(".persistent"));
@@ -362,7 +407,7 @@ mod tests {
             <style title='Other' media='print'>.printing { color: red }</style>");
         doc.initialize_preferred_stylesheet_set(Some("Header".into()));
         let load = |url: &str| match url {
-            "alternate.css" => Some(".alternate { color: orange }".into()),
+            "alternate.css" => Some(StylesheetResource::from_bytes(".alternate { color: orange }".as_bytes().to_vec(), false)),
             "disabled.css" => panic!("disabled sheet fetched"),
             _ => None,
         };
@@ -391,7 +436,7 @@ mod tests {
         let mut doc = donnatella_html::parse("\
             <link id='alt' disabled rel='alternate stylesheet' title='Alt' href='alternate.css'>");
         let node = doc.get_element_by_id("alt").unwrap();
-        let load = |_: &str| Some(".active { color: green }".to_owned());
+        let load = |_: &str| Some(StylesheetResource::from_bytes(".active { color: green }".as_bytes().to_vec(), false));
         assert!(author_sheet(&doc, node).is_none());
         assert!(collect_author_css(&doc, VIEWPORT, &load).is_empty());
         doc.remove_attribute(node, "disabled");
@@ -404,6 +449,58 @@ mod tests {
     }
 
     #[test]
+    fn decodes_stylesheet_bytes_in_precedence_order() {
+        let cases = [
+            ("text/css; charset=windows-1251", b"\xef\xbb\xbf#\xc3\xa9".as_slice(), "#é"),
+            (
+                r#"text/css; note="text/html, charset=utf-8"; charset="windows-1250""#,
+                b"@charset \"windows-1251\";#\xc8",
+                "@charset \"windows-1251\";#Č",
+            ),
+            ("text/css; charset=bogus", b"@charset \"windows-1250\";#\xc8", "@charset \"windows-1250\";#Č"),
+            ("text/css", b"@charset \"UTF-16BE\";#\xc3\xa9", "@charset \"UTF-16BE\";#é"),
+            ("text/css", b" @charset \"windows-1250\";#\xc8", " @charset \"windows-1250\";#И"),
+            ("text/css", b"#\xc8", "#И"),
+        ];
+        let environment = Encoding::for_label(b"windows-1251").unwrap();
+        for (content_type, body, expected) in cases {
+            let url = "https://example.test/style.css";
+            let resource = stylesheet_resource(url, FetchResponse {
+                final_url: Url::parse(url).unwrap(),
+                crossed_origin: false,
+                status: 200,
+                reason: "OK".into(),
+                version: "HTTP/1.1".into(),
+                headers: vec![("Content-Type".into(), content_type.into())],
+                body: body.to_vec(),
+            }).unwrap();
+            assert_eq!(resource.decode(environment).0, expected);
+        }
+    }
+
+    #[test]
+    fn shared_bytes_use_the_link_or_importing_sheets_encoding() {
+        let mut doc = donnatella_html::parse(concat!(
+            "<link rel=stylesheet href=bytes.css>",
+            "<link rel=stylesheet href=bytes.css charset=windows-1250>",
+            "<link rel=stylesheet href=parent.css>",
+        ));
+        doc.character_encoding = "windows-1251";
+        let css = collect_author_css(&doc, VIEWPORT, &|url| {
+            let bytes = match url {
+                "bytes.css" => b"#\xc8 { color: green }".as_slice(),
+                "parent.css" => b"@charset \"windows-1250\"; @import 'import.css';",
+                "import.css" => b".\xc8 { color: green }",
+                _ => return None,
+            };
+            Some(StylesheetResource::from_bytes(bytes.to_vec(), false))
+        });
+        assert!(css.contains("#И"), "{css}");
+        assert!(css.contains("#Č"), "{css}");
+        assert!(css.contains(".Č"), "{css}");
+    }
+
+    #[test]
     fn extracts_stylesheet_content_type() {
         for (value, expected) in [
             ("*/*", None),
@@ -413,7 +510,7 @@ mod tests {
             ("text/plain, text/css, invalid, */*", Some("text/css")),
             ("text/css, text/html", Some("text/html")),
         ] {
-            assert_eq!(mime_essences(value).last(), expected, "{value}");
+            assert_eq!(mime_types(value).last().map(|(essence, _)| essence), expected, "{value}");
         }
     }
 }

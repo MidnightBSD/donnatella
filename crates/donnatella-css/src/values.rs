@@ -229,14 +229,29 @@ pub fn expand_imports(
     resolve: &dyn Fn(&str, &str) -> String,
     loader: &dyn Fn(&str) -> Option<String>,
 ) -> String {
-    expand_imports_depth(css, base_url, resolve, loader, 0)
+    expand_imports_with_context(css, base_url, (), resolve, &|url, ()| {
+        loader(url).map(|text| (text, ()))
+    })
 }
 
-fn expand_imports_depth(
+/// Pass each stylesheet's context to its imports, allowing their loader to
+/// inherit state such as the importing stylesheet's character encoding.
+pub fn expand_imports_with_context<C: Copy>(
     css: &str,
     base_url: &str,
+    context: C,
     resolve: &dyn Fn(&str, &str) -> String,
-    loader: &dyn Fn(&str) -> Option<String>,
+    loader: &dyn Fn(&str, C) -> Option<(String, C)>,
+) -> String {
+    expand_imports_depth(css, base_url, context, resolve, loader, 0)
+}
+
+fn expand_imports_depth<C: Copy>(
+    css: &str,
+    base_url: &str,
+    context: C,
+    resolve: &dyn Fn(&str, &str) -> String,
+    loader: &dyn Fn(&str, C) -> Option<(String, C)>,
     depth: u32,
 ) -> String {
     if depth > 8 {
@@ -256,8 +271,10 @@ fn expand_imports_depth(
                     });
                     if let Some(u) = url {
                         let abs = resolve(base_url, &u);
-                        if let Some(text) = loader(&abs) {
-                            out.push_str(&expand_imports_depth(&text, &abs, resolve, loader, depth + 1));
+                        if let Some((text, context)) = loader(&abs, context) {
+                            out.push_str(&expand_imports_depth(
+                                &text, &abs, context, resolve, loader, depth + 1,
+                            ));
                             out.push('\n');
                         }
                         continue;

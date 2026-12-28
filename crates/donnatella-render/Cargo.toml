@@ -13,6 +13,7 @@ donnatella-layout = { path = "../donnatella-layout" }
 donnatella-net = { path = "../donnatella-net" }
 donnatella-storage = { path = "../donnatella-storage" }
 flate2 = "1"
+encoding_rs = "0.8"
 donnatella-xml = { path = "../donnatella-xml" }
 cairo = { package = "cairo-rs", version = "0.22", features = ["png"] }
 pango = "0.22"

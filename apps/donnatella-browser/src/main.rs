@@ -2478,7 +2478,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         prefetch.request_images(header_images.iter().cloned());
         if !use_frameset {
             let sheets = donnatella_render::author_sheets(&doc).into_iter().filter_map(|(_, sheet)| match sheet {
-                donnatella_render::AuthorSheet::Linked { url } => Some(url),
+                donnatella_render::AuthorSheet::Linked { url, .. } => Some(url),
                 donnatella_render::AuthorSheet::Inline { .. } => None,
             });
             prefetch.request_responses(sheets.chain(donnatella_js::document_script_urls(&doc)));
@@ -2515,7 +2515,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             let metrics = &*page_metrics.get_or_insert_with(donnatella_render::PangoMetrics::new);
             let snapshot = early_paint::Snapshot::new(&doc, viewport, metrics, &|url| {
                 early_sheets.borrow_mut().entry(url.to_owned()).or_insert_with(|| load_stylesheet(url))
-                    .as_ref().map(|sheet: &donnatella_render::StylesheetResource| sheet.text.clone())
+                    .clone()
             });
             if let Some(mut paint) = snapshot.paint(metrics, &Default::default()) {
                 visible_lazy_images = std::mem::take(&mut paint.visible_lazy_images);

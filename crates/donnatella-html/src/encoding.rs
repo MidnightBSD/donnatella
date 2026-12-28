@@ -56,6 +56,11 @@ fn skip_space(input: &[u8]) -> &[u8] {
 }
 
 fn transport_charset(content_type: &[u8]) -> Option<&'static Encoding> {
+    Encoding::for_label_no_replacement(&content_type_charset_parameter(content_type)?)
+}
+
+/// Extract the charset parameter of a single Content-Type value.
+pub fn content_type_charset_parameter(content_type: &[u8]) -> Option<Vec<u8>> {
     let mut rest = &content_type[content_type.iter().position(|&byte| byte == b';')? + 1..];
     while !rest.is_empty() {
         let end = rest.iter().position(|&byte| matches!(byte, b'=' | b';')).unwrap_or(rest.len());
@@ -67,7 +72,7 @@ fn transport_charset(content_type: &[u8]) -> Option<&'static Encoding> {
         }
         let (value, tail) = mime_value(rest);
         if name.eq_ignore_ascii_case(b"charset") {
-            return Encoding::for_label_no_replacement(&value);
+            return Some(value);
         }
         rest = tail.iter().position(|&byte| byte == b';').map_or(&[][..], |index| &tail[index + 1..]);
     }

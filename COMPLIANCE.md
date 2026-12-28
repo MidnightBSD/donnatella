@@ -50,7 +50,7 @@ or test-run logs; git history and commit messages hold those.
 
 ### Stylesheet elements
 
-- `<style>` and `<link rel=stylesheet>` cascade in document order; `disabled`, media, preferred/alternate sets, HTTP `Default-Style`, `load`/`error` events. Stylesheet link requests and reflected URLs use the document encoding for query strings on web URLs, with UTF-8 for the path and fragment.
+- `<style>` and `<link rel=stylesheet>` cascade in document order; `disabled`, media, preferred/alternate sets, HTTP `Default-Style`, `load`/`error` events. Stylesheet link requests and reflected URLs use the document encoding for query strings on web URLs, with UTF-8 for the path and fragment. External CSS decodes using its BOM, HTTP charset, exact leading `@charset`, or the link's charset/document encoding in that order. Imports inherit the importing sheet's encoding as their fallback. Pinned CSS Syntax charset WPT at `078ddfbdf` improved from 7/20 to 20/20 for HTML link fixtures.
 - CSSOM: `sheet`, live `document.styleSheets`, `CSSRuleList` with `insertRule`/`deleteRule`/`addRule`/`removeRule`, `MediaList`; cross-origin rules throw `SecurityError`.
 - The browser’s Page style menu switches among associated titled stylesheets for the top-level document and restores its preferred set through Page default. Untitled sheets continue to apply, subject to disabled state and media; the selection survives same-document navigation and resets when a new document loads.
 - Open: full parser/render blocking; nested rule lists; imported sheet objects; shadow-root sheet lists; constructed sheets; CORS stylesheet requests; advanced media query evaluation; CSS rule parsing has incomplete selector/at-rule validation.
