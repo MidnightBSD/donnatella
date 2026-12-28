@@ -43,6 +43,7 @@ mod image_map;
 mod lazy_images;
 mod link_focus;
 mod table_accessibility;
+mod tab_history;
 mod title_tooltip;
 mod text_edit;
 mod webview;
@@ -82,10 +83,19 @@ enum HistoryAction {
     Reload,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum FragmentScroll {
-    NewDocument,
-    SameDocument,
+pub(crate) struct FragmentScroll {
+    url: String,
+    revision: u64,
+    reset_if_missing: bool,
+}
+
+fn queue_fragment_scroll(page: &mut PageState, url: &str, reset_if_missing: bool) {
+    page.fragment_scroll_revision += 1;
+    let reset_if_missing = reset_if_missing
+        || page.pending_fragment_scroll.as_ref().is_some_and(|previous| previous.reset_if_missing);
+    page.pending_fragment_scroll = Some(FragmentScroll {
+        url: url.to_owned(), revision: page.fragment_scroll_revision, reset_if_missing,
+    });
 }
 
 enum InboxMsg {
@@ -94,6 +104,7 @@ enum InboxMsg {
         seq: u64,
         requested_url: String,
         history: HistoryAction,
+        network_get: bool,
         url: String,
         html: String,
         character_encoding: &'static str,
@@ -156,6 +167,8 @@ enum InboxMsg {
     },
     /// A script navigated via `location.href` / `location.assign`.
     Navigate { tab_id: usize, navigation: u64, url: String, replace: bool },
+    TabHistoryEdits { tab_id: usize, navigation: u64, edits: Vec<donnatella_js::HistoryEdit> },
+    TabHistoryNavigation { tab_id: usize, navigation: u64, delta: i32 },
     Refresh { tab_id: usize, navigation: u64, url: String },
     FragmentNavigation { tab_id: usize, navigation: u64, url: String, history: HistoryAction },
     ChildFragments {
@@ -762,6 +775,7 @@ fn build_ui(app: &Application) {
                         seq,
                         requested_url,
                         history,
+                        network_get,
                         url,
                         html,
                         character_encoding,
@@ -776,8 +790,9 @@ fn build_ui(app: &Application) {
                                 continue;
                             }
                             close_datalist(&tab.page);
-                            {
+                            let url = {
                                 let mut p = tab.page.borrow_mut();
+                                let url = p.history.loaded(url, history, seq, network_get);
                                 p.url = url.clone();
                                 p.title.clear();
                                 p.html = html;
@@ -788,8 +803,7 @@ fn build_ui(app: &Application) {
                                 p.referrer_policy = referrer_policy;
                                 p.style_sets = Default::default();
                                 p.loading_document = false;
-                                p.pending_fragment_scroll = Some(FragmentScroll::NewDocument);
-                                record_history(&mut p, &url, history);
+                                queue_fragment_scroll(&mut p, &url, true);
                                 // new page: nothing shared with the previous one, so its
                                 // thread cannot write into this one's document or caches
                                 p.css_cache = Default::default();
@@ -811,7 +825,8 @@ fn build_ui(app: &Application) {
                                 p.range_pointer = None;
                                 // the old page's scripts stop with its thread
                                 p.live = None;
-                            }
+                                url
+                            };
                             tab.tab_icon.clear();
                             tab.tab_icon.set_visible(false);
                             tab.webview.clear_blink();
@@ -849,6 +864,40 @@ fn build_ui(app: &Application) {
                             }
                         }
                     }
+                    InboxMsg::TabHistoryEdits { tab_id, navigation, edits } => {
+                        let tab = tabs.borrow().iter().find(|tab| {
+                            tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
+                        }).cloned();
+                        let Some(tab) = tab else { continue };
+                        let Some(url) = edits.last().map(|edit| edit.url.clone()) else { continue };
+                        {
+                            let mut page = tab.page.borrow_mut();
+                            for edit in edits { page.history.edit(edit); }
+                            page.url = url.clone();
+                        }
+                        with_document(&tab.page, |doc| doc.url = Some(url.clone()));
+                        if current_tab(&tabs, &notebook).is_some_and(|current| current.id == tab_id) {
+                            url_entry.set_text(&url);
+                        }
+                    }
+                    InboxMsg::TabHistoryNavigation { tab_id, navigation, delta } => {
+                        let tab = tabs.borrow().iter().find(|tab| {
+                            tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
+                        }).cloned();
+                        let Some(tab) = tab else { continue };
+                        if delta == 0 {
+                            let url = {
+                                let page = tab.page.borrow();
+                                page.history.can_reload().then(|| page.url.clone())
+                            };
+                            if let Some(url) = url {
+                                load_request_with_history(tab.id, &tab.page, Submission::Get { url },
+                                    HistoryAction::Reload, &url_entry, &status);
+                            }
+                        } else {
+                            traverse_history(&tab, delta as isize, &url_entry, &status);
+                        }
+                    }
                     InboxMsg::Refresh { tab_id, navigation, url } => {
                         let tab = tabs.borrow().iter()
                             .find(|tab| tab.id == tab_id && tab.page.borrow().navigation_seq == navigation)
@@ -863,17 +912,20 @@ fn build_ui(app: &Application) {
                             tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
                         }).cloned();
                         let Some(tab) = tab else { continue };
-                        let previous_url = {
+                        let traversal = matches!(history, HistoryAction::Traverse(_));
+                        let (previous_url, position) = {
                             let mut page = tab.page.borrow_mut();
                             let previous_url = std::mem::replace(&mut page.url, url.clone());
-                            record_history(&mut page, &url, history);
-                            page.pending_fragment_scroll.get_or_insert(FragmentScroll::SameDocument);
-                            previous_url
+                            let position = page.history.fragment(&url, history);
+                            if !traversal || fragment::fragment_changed(&previous_url, &url) {
+                                queue_fragment_scroll(&mut page, &url, false);
+                            }
+                            (previous_url, position)
                         };
                         with_document(&tab.page, |doc| doc.set_url(Some(url.clone())));
                         if let Some(live) = &tab.page.borrow().live {
                             let _ = live.sender.send(PageCmd::FragmentUrl {
-                                previous_url, url: url.clone(), traversal: matches!(history, HistoryAction::Traverse(_)),
+                                previous_url, url: url.clone(), traversal, position,
                             });
                         }
                         if current_tab(&tabs, &notebook).is_some_and(|current| current.id == tab_id) {
@@ -1239,7 +1291,11 @@ fn build_ui(app: &Application) {
                             let mut page = tab.page.borrow_mut();
                             // Start at the top now, so that the full render keeps
                             // the user's place. A fragment needs its final layout.
-                            if page.url.contains('#') { page.pending_fragment_scroll } else { page.pending_fragment_scroll.take() }
+                            if page.pending_fragment_scroll.as_ref().is_some_and(|scroll| scroll.url.contains('#')) {
+                                None
+                            } else {
+                                page.pending_fragment_scroll.take()
+                            }
                         };
                         if let Some(scroll) = pending {
                             scroll_to_fragment(&tab, paint.height, scroll);
@@ -1440,11 +1496,11 @@ fn make_tab(
     let page = Rc::new(RefCell::new(PageState {
         url: url.to_string(),
         title: String::new(),
-        history: Vec::new(),
-        history_pos: 0,
+        history: Default::default(),
         loading_document: false,
         download_pending: false,
         pending_fragment_scroll: None,
+        fragment_scroll_revision: 0,
         html: String::new(),
         character_encoding: "UTF-8",
         content_type: String::new(),
@@ -1688,13 +1744,13 @@ fn load_request_with_history(
     let url = request.url();
     let same_document = {
         let p = page.borrow();
-        !p.loading_document
-            && !p.html.is_empty()
-            && matches!(request, Submission::Get { .. })
-            && !matches!(history, HistoryAction::Reload)
-            && (!matches!(history, HistoryAction::Replace) || p.url != url)
-            && (url.contains('#') || matches!(history, HistoryAction::Traverse(_)) && p.url.contains('#'))
-            && fragment::same_document(&p.url, url)
+        !p.loading_document && p.live.is_some() && matches!(request, Submission::Get { .. })
+            && match history {
+                HistoryAction::Traverse(index) => p.history.same_document(index),
+                HistoryAction::Reload => false,
+                HistoryAction::Replace if p.url == url => false,
+                HistoryAction::Push | HistoryAction::Replace => url.contains('#') && fragment::same_document(&p.url, url),
+            }
     };
     if same_document {
         let navigation = page.borrow().navigation_seq;
@@ -1706,6 +1762,12 @@ fn load_request_with_history(
     url_entry.set_text(url);
     status.set_label(&format!("loading {url}…"));
     let requested_url = url.to_owned();
+    let request = match history {
+        HistoryAction::Traverse(index) => page.borrow().history.resource_url(index)
+            .map(|url| Submission::Get { url: url.to_owned() }).unwrap_or(request),
+        _ => request,
+    };
+    let network_get = matches!(&request, Submission::Get { url } if embedded::is_http_url(url));
     // Browsers send the previous page's URL as Referer on navigation.
     let navigation_referer = page.borrow().url.clone();
     let seq = {
@@ -1734,7 +1796,7 @@ fn load_request_with_history(
             Submission::Get { url } if url == "about:home" || url == "about:blank" => {
                 let html = if url == "about:home" { HOME_HTML } else { "<html><body></body></html>" };
                 inbox().lock().unwrap().push(InboxMsg::Loaded {
-                    tab_id, seq, requested_url, history, url, html: html.into(), content_type: "text/html".into(),
+                    tab_id, seq, requested_url, history, network_get, url, html: html.into(), content_type: "text/html".into(),
                     character_encoding: "UTF-8",
                     refresh_header: None,
                     default_style: None,
@@ -1763,6 +1825,7 @@ fn load_request_with_history(
             seq,
             requested_url,
             history,
+            network_get,
             url,
             html: decoded.text,
             character_encoding: decoded.encoding,
@@ -1774,33 +1837,8 @@ fn load_request_with_history(
     });
 }
 
-fn record_history(page: &mut PageState, url: &str, action: HistoryAction) {
-    if page.history.is_empty() {
-        page.history.push(url.to_owned());
-        return;
-    }
-    match action {
-        HistoryAction::Push => {
-            if page.history[page.history_pos] != url {
-                page.history.truncate(page.history_pos + 1);
-                page.history.push(url.to_owned());
-                page.history_pos = page.history.len() - 1;
-            }
-        }
-        HistoryAction::Traverse(position) => {
-            page.history_pos = position;
-            page.history[position] = url.to_owned();
-        }
-        HistoryAction::Reload | HistoryAction::Replace => page.history[page.history_pos] = url.to_owned(),
-    }
-}
-
 fn traverse_history(tab: &Tab, delta: isize, entry: &Entry, status: &Label) {
-    let destination = {
-        let page = tab.page.borrow();
-        page.history_pos.checked_add_signed(delta)
-            .and_then(|position| page.history.get(position).map(|url| (position, url.clone())))
-    };
+    let destination = tab.page.borrow().history.destination(delta);
     if let Some((position, url)) = destination {
         load_request_with_history(
             tab.id, &tab.page, Submission::Get { url }, HistoryAction::Traverse(position), entry, status,
@@ -1811,10 +1849,8 @@ fn traverse_history(tab: &Tab, delta: isize, entry: &Entry, status: &Label) {
 fn scroll_to_fragment(tab: &Tab, height: i32, scroll: FragmentScroll) {
     let Some(scrolled) = tab.webview.ancestor(ScrolledWindow::static_type())
         .and_then(|ancestor| ancestor.downcast::<ScrolledWindow>().ok()) else { return };
-    let (url, seq) = {
-        let page = tab.page.borrow();
-        (page.url.clone(), page.navigation_seq)
-    };
+    let seq = tab.page.borrow().navigation_seq;
+    let FragmentScroll { url, revision, reset_if_missing } = scroll;
     let y = if let Some((_, fragment)) = url.split_once('#') {
         with_document(&tab.page, |doc| {
             let page = tab.page.borrow();
@@ -1824,11 +1860,7 @@ fn scroll_to_fragment(tab: &Tab, height: i32, scroll: FragmentScroll) {
     } else {
         Some(0.0)
     };
-    let y = match (y, scroll) {
-        (Some(y), _) => y,
-        (None, FragmentScroll::NewDocument) => 0.0,
-        (None, FragmentScroll::SameDocument) => return,
-    };
+    let Some(y) = y.or_else(|| reset_if_missing.then_some(0.0)) else { return };
     let adjustment = scrolled.vadjustment();
     let set_position = move || {
         adjustment.set_value(y.clamp(adjustment.lower(), (adjustment.upper() - adjustment.page_size()).max(adjustment.lower())));
@@ -1842,7 +1874,7 @@ fn scroll_to_fragment(tab: &Tab, height: i32, scroll: FragmentScroll) {
         let Some(page) = page.upgrade() else { return glib::ControlFlow::Break };
         {
             let state = page.borrow();
-            if state.navigation_seq != seq || state.url != url {
+            if state.navigation_seq != seq || state.fragment_scroll_revision != revision {
                 return glib::ControlFlow::Break;
             }
         }
@@ -1899,10 +1931,19 @@ fn report(engine: &mut donnatella_js::JsEngine, tab_id: usize, navigation: u64) 
     for m in engine.host.take_console() {
         devtools::console_inbox().lock().unwrap().push(m);
     }
-    if let Some(donnatella_js::NavigationRequest::Load { url, replace, .. }) = engine.take_navigation_request() {
-        inbox().lock().unwrap().push(InboxMsg::Navigate { tab_id, navigation, url, replace });
-    } else if let Some(url) = engine.take_due_refresh() {
-        inbox().lock().unwrap().push(InboxMsg::Refresh { tab_id, navigation, url });
+    let edits = engine.take_history_edits();
+    if !edits.is_empty() {
+        inbox().lock().unwrap().push(InboxMsg::TabHistoryEdits { tab_id, navigation, edits });
+    }
+    use donnatella_js::NavigationRequest;
+    let message = match engine.take_navigation_request() {
+        Some(NavigationRequest::Load { url, replace, .. }) => Some(InboxMsg::Navigate { tab_id, navigation, url, replace }),
+        Some(NavigationRequest::Traverse(delta)) => Some(InboxMsg::TabHistoryNavigation { tab_id, navigation, delta }),
+        Some(NavigationRequest::Reload) => Some(InboxMsg::TabHistoryNavigation { tab_id, navigation, delta: 0 }),
+        None => engine.take_due_refresh().map(|url| InboxMsg::Refresh { tab_id, navigation, url }),
+    };
+    if let Some(message) = message {
+        inbox().lock().unwrap().push(message);
     }
 }
 
@@ -2096,7 +2137,7 @@ enum PageCmd {
     MediaResult(media::MediaResult),
     #[cfg(feature = "media")]
     SeekMediaControl(media::ControlSeek),
-    FragmentUrl { previous_url: String, url: String, traversal: bool },
+    FragmentUrl { previous_url: String, url: String, traversal: bool, position: Option<donnatella_js::HistoryPosition> },
     ChildFragmentUrl(NodeId, Arc<()>, child_history::Commit),
     ChildReloaded(Box<ChildReload>),
     NestedPostLoaded {
@@ -2189,11 +2230,14 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         }
     }
     let (sender, receiver) = channel();
-    let (url, html, ctype, character_encoding, refresh_header, default_style, referrer_policy, navigation) = {
+    let (url, html, ctype, resource_is_xhtml, character_encoding, refresh_header, default_style,
+        referrer_policy, navigation, history_position) = {
         let mut p = page.borrow_mut();
         let navigation = p.navigation_seq;
         p.live = Some(LivePage { navigation, sender });
-        (p.url.clone(), p.html.clone(), p.content_type.clone(), p.character_encoding, p.refresh_header.clone(), p.default_style.clone(), p.referrer_policy.clone(), navigation)
+        let resource_is_xhtml = p.history.current_resource_url().unwrap_or(&p.url).ends_with(".xhtml");
+        (p.url.clone(), p.html.clone(), p.content_type.clone(), resource_is_xhtml, p.character_encoding,
+            p.refresh_header.clone(), p.default_style.clone(), p.referrer_policy.clone(), navigation, p.history.position())
     };
     // clone the shared caches out so the worker only moves Send types (Arc)
     let css_cache = page.borrow().css_cache.clone();
@@ -2212,7 +2256,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         }));
         eprintln!("[donnatella] render tab={} phase=parse bytes={}", tab_id, html.len());
         let mut is_xml = ctype.to_ascii_lowercase().contains("xml")
-            || url.ends_with(".xhtml")
+            || resource_is_xhtml
             || html.trim_start().starts_with("<?xml");
         let mut doc = if is_xml {
             match donnatella_xml::parse(&html) {
@@ -2373,6 +2417,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 return;
             }
         };
+        let _ = engine.set_child_history_position(&history_position, false);
         eprintln!("[donnatella] render tab={} phase=js", tab_id);
         engine.set_stylesheet_resource_loader(Rc::new(move |url| {
             let early = early_sheets.borrow_mut().remove(url);
@@ -2477,7 +2522,10 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         Ok(PageCmd::SelectStylesheetSet(title)) => {
                             dirty = engine.select_stylesheet_set(title);
                         }
-                        Ok(PageCmd::FragmentUrl { previous_url, url, traversal }) => {
+                        Ok(PageCmd::FragmentUrl { previous_url, url, traversal, position }) => {
+                            if let Some(position) = position {
+                                let _ = engine.set_child_history_position(&position, false);
+                            }
                             fragment::commit_tab_fragment(&mut engine, &previous_url, &url, traversal);
                         }
                         Ok(PageCmd::ChildFragmentUrl(node, token, change)) => {
@@ -2637,7 +2685,10 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         repaint |= engine.take_dirty();
                         continue;
                     }
-                    Ok(PageCmd::FragmentUrl { previous_url, url, traversal }) => {
+                    Ok(PageCmd::FragmentUrl { previous_url, url, traversal, position }) => {
+                        if let Some(position) = position {
+                            let _ = engine.set_child_history_position(&position, false);
+                        }
                         if let Some(node) = fragment::commit_tab_fragment(&mut engine, &previous_url, &url, traversal) {
                             let doc = engine.host.doc.borrow();
                             let epoch = iframe_state.lock().unwrap().restart_inline_object(&doc, node);

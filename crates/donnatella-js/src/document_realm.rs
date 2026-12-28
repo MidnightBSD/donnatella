@@ -619,6 +619,7 @@ mod tests {
             "<iframe id='child' sandbox='allow-scripts allow-same-origin allow-top-navigation-by-user-activation'></iframe>",
             "https://example.test/parent",
         )).unwrap();
+        engine.set_child_history_length(1);
         let node = engine.host.doc.borrow().get_element_by_id("child").unwrap();
         let mut child = engine
             .take_initial_frame(node, 0)
@@ -632,13 +633,18 @@ mod tests {
                 let blocked = false;
                 try { parent.location.href = '/must-not-navigate'; }
                 catch (e) { blocked = e.name === 'SecurityError'; }
-                blocked && parent.document.URL === 'https://example.test/parent';
+                let stateBlocked = false;
+                try { parent.history.replaceState({wrong: true}, '', '/must-not-rewrite'); }
+                catch (e) { stateBlocked = e.name === 'SecurityError'; }
+                blocked && stateBlocked && parent.history.state === null
+                    && parent.document.URL === 'https://example.test/parent';
             "#,
                 )
                 .unwrap();
             assert_eq!(result.as_boolean(), Some(true));
         });
         assert!(engine.take_navigation_request().is_none());
+        assert!(engine.take_history_edits().is_empty());
         engine.with_document(&mut child, |child| {
             child.notify_user_activation(std::time::Instant::now());
             child.eval("top.location.href = '/allowed';").unwrap();

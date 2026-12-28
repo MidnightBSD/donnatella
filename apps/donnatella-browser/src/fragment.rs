@@ -15,6 +15,11 @@ pub(crate) fn same_document(current: &str, destination: &str) -> bool {
     without_fragment(current).is_some_and(|url| without_fragment(destination) == Some(url))
 }
 
+pub(crate) fn fragment_changed(previous_url: &str, url: &str) -> bool {
+    previous_url.split_once('#').map(|(_, fragment)| fragment)
+        != url.split_once('#').map(|(_, fragment)| fragment)
+}
+
 pub(crate) fn declared_object(doc: &Document, url: &str) -> Option<NodeId> {
     let (_, fragment) = url.split_once('#')?;
     let IndicatedPart::Element(node) = doc.indicated_part(fragment)? else { return None };
@@ -48,9 +53,7 @@ pub(crate) fn commit_tab_fragment(
     if traversal {
         let _ = engine.dispatch_popstate();
     }
-    if previous_url.split_once('#').map(|(_, fragment)| fragment)
-        != url.split_once('#').map(|(_, fragment)| fragment)
-    {
+    if fragment_changed(previous_url, url) {
         let _ = engine.dispatch_hashchange(previous_url, url);
     }
 

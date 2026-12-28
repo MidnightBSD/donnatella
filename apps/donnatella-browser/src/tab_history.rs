@@ -1,0 +1,264 @@
+//! Session history entries for the top-level browsing context.
+
+use donnatella_js::{HistoryEdit, HistoryPosition, HistoryState};
+
+use crate::{HistoryAction, fragment};
+
+#[derive(Clone)]
+struct Entry {
+    url: String,
+    resource_url: String,
+    document: u64,
+    state: Option<HistoryState>,
+    network_get: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct TabHistory {
+    entries: Vec<Entry>,
+    index: usize,
+}
+
+impl TabHistory {
+    pub(crate) fn position(&self) -> HistoryPosition {
+        HistoryPosition {
+            length: self.entries.len().max(1),
+            index: self.index,
+            state: self
+                .entries
+                .get(self.index)
+                .and_then(|entry| entry.state.clone()),
+        }
+    }
+
+    pub(crate) fn destination(&self, delta: isize) -> Option<(usize, String)> {
+        let index = self.index.checked_add_signed(delta)?;
+        let entry = self.entries.get(index)?;
+        (index != self.index).then(|| (index, entry.url.clone()))
+    }
+
+    pub(crate) fn same_document(&self, index: usize) -> bool {
+        self.entries
+            .get(index)
+            .zip(self.entries.get(self.index))
+            .is_some_and(|(to, from)| to.document == from.document)
+    }
+
+    pub(crate) fn resource_url(&self, index: usize) -> Option<&str> {
+        Some(&self.entries.get(index)?.resource_url)
+    }
+
+    pub(crate) fn current_resource_url(&self) -> Option<&str> {
+        self.resource_url(self.index)
+    }
+
+    pub(crate) fn can_reload(&self) -> bool {
+        self.entries
+            .get(self.index)
+            .is_some_and(|entry| entry.network_get)
+    }
+
+    fn push(&mut self, entry: Entry) {
+        self.entries.truncate(self.index + 1);
+        self.entries.push(entry);
+        self.index = self.entries.len() - 1;
+    }
+
+    pub(crate) fn loaded(
+        &mut self,
+        url: String,
+        action: HistoryAction,
+        document: u64,
+        network_get: bool,
+    ) -> String {
+        let entry = Entry {
+            resource_url: url.clone(),
+            url,
+            document,
+            state: None,
+            network_get,
+        };
+        if self.entries.is_empty() {
+            self.push(entry);
+            return self.entries[0].url.clone();
+        }
+        match action {
+            HistoryAction::Push if self.entries[self.index].url != entry.url => self.push(entry),
+            HistoryAction::Traverse(index) => {
+                self.index = index;
+                let previous = &mut self.entries[index];
+                // A virtual History API URL may have no corresponding server resource.
+                // Restore it only if reloading its backing resource did not redirect elsewhere.
+                if fragment::same_document(&previous.resource_url, &entry.resource_url) {
+                    previous.network_get = entry.network_get;
+                } else {
+                    *previous = entry;
+                }
+            }
+            HistoryAction::Reload
+                if fragment::same_document(&self.entries[self.index].url, &entry.url) =>
+            {
+                let previous = &mut self.entries[self.index];
+                previous.resource_url = entry.resource_url;
+                previous.network_get = entry.network_get;
+            }
+            HistoryAction::Push | HistoryAction::Replace | HistoryAction::Reload => {
+                self.entries[self.index] = entry
+            }
+        }
+        self.entries[self.index].url.clone()
+    }
+
+    pub(crate) fn fragment(&mut self, url: &str, action: HistoryAction) -> Option<HistoryPosition> {
+        let previous = self.entries.get(self.index)?;
+        match action {
+            HistoryAction::Traverse(index) if index != self.index => self.index = index,
+            HistoryAction::Push | HistoryAction::Replace if previous.url != url => {
+                let next = Entry {
+                    url: url.to_owned(),
+                    state: None,
+                    ..previous.clone()
+                };
+                if matches!(action, HistoryAction::Replace) {
+                    self.entries[self.index] = next;
+                } else {
+                    self.push(next);
+                }
+            }
+            _ => return None,
+        }
+        Some(self.position())
+    }
+
+    pub(crate) fn edit(&mut self, edit: HistoryEdit) {
+        let previous = &self.entries[self.index];
+        let next = Entry {
+            url: edit.url,
+            state: Some(edit.state),
+            ..previous.clone()
+        };
+        if edit.replace {
+            self.entries[self.index] = next;
+        } else {
+            self.push(next);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use donnatella_js::JsEngine;
+
+    fn engine(url: &str) -> JsEngine {
+        let mut document = donnatella_html::parse("<p id=target>Text");
+        document.set_url(Some(url.to_owned()));
+        JsEngine::new(document).unwrap()
+    }
+
+    #[test]
+    fn history_state_survives_a_virtual_url_and_reloaded_document() {
+        let resource = "https://example.test/page";
+        let virtual_url = "https://example.test/virtual#target";
+        let other = "https://example.test/other";
+        let mut history = TabHistory::default();
+        history.loaded(resource.into(), HistoryAction::Push, 1, true);
+        let mut first = engine(resource);
+        first
+            .set_child_history_position(&history.position(), false)
+            .unwrap();
+        let rejected = first
+            .eval(
+                r#"
+            let rejected = false;
+            try { history.pushState(null, '', 'https://name@example.test/page'); }
+            catch (error) { rejected = error.name === 'SecurityError'; }
+            rejected;
+        "#,
+            )
+            .unwrap();
+        assert!(rejected.to_boolean());
+        first.eval("history.pushState({count: 1}, '', '/virtual#target'); history.replaceState({count: 2}, '')").unwrap();
+        for edit in first.take_history_edits() {
+            history.edit(edit);
+        }
+        assert_eq!(history.position().length, 2);
+        assert!(history.same_document(0));
+        assert_eq!(
+            history
+                .fragment(resource, HistoryAction::Traverse(0))
+                .unwrap()
+                .state,
+            None
+        );
+        let restored = history
+            .fragment(virtual_url, HistoryAction::Traverse(1))
+            .unwrap();
+        first.set_child_history_position(&restored, false).unwrap();
+        assert_eq!(
+            first.eval("history.state.count").unwrap().as_number(),
+            Some(2.0)
+        );
+
+        history.loaded(other.into(), HistoryAction::Push, 2, true);
+        assert!(!history.same_document(1));
+        assert_eq!(history.destination(-1), Some((1, virtual_url.into())));
+        assert_eq!(history.resource_url(1), Some(resource));
+        assert_eq!(
+            history.loaded(resource.into(), HistoryAction::Traverse(1), 3, true),
+            virtual_url
+        );
+        assert!(history.same_document(0));
+        let mut reloaded = engine(virtual_url);
+        history.loaded(virtual_url.into(), HistoryAction::Reload, 4, true);
+        reloaded
+            .set_child_history_position(&history.position(), false)
+            .unwrap();
+        assert_eq!(
+            reloaded.eval("history.state.count").unwrap().as_number(),
+            Some(2.0)
+        );
+        assert_eq!(history.position().length, 3);
+        assert!(history.can_reload());
+
+        reloaded
+            .eval("history.pushState(null, '', '/new')")
+            .unwrap();
+        for edit in reloaded.take_history_edits() {
+            history.edit(edit);
+        }
+        assert_eq!(history.position().length, 3);
+        assert_eq!(history.destination(1), None);
+    }
+
+    #[test]
+    fn cross_resource_redirect_starts_a_fresh_history_document() {
+        let resource = "https://example.test/page";
+        let redirect = "https://other.test/finish";
+        let mut history = TabHistory::default();
+        history.loaded(resource.into(), HistoryAction::Push, 1, true);
+        let mut engine = engine(resource);
+        engine
+            .set_child_history_position(&history.position(), false)
+            .unwrap();
+        engine
+            .eval("history.pushState({private: true}, '', '/virtual')")
+            .unwrap();
+        for edit in engine.take_history_edits() {
+            history.edit(edit);
+        }
+        history.loaded(
+            "https://example.test/other".into(),
+            HistoryAction::Push,
+            2,
+            false,
+        );
+        assert!(!history.can_reload());
+        assert_eq!(
+            history.loaded(redirect.into(), HistoryAction::Traverse(1), 3, true),
+            redirect
+        );
+        assert_eq!(history.position().state, None);
+        assert!(!history.same_document(0));
+    }
+}

@@ -3849,6 +3849,7 @@ fn history_edit(args: &[JsValue], cap: &Cap, ctx: &mut Context, replace: bool) -
     if args.len() < 2 {
         return Err(JsNativeError::typ().with_message("History state requires a value and title").into());
     }
+    allow_location_navigation(&cap.host, ctx)?;
     let _ = args[1].to_string(ctx)?;
     let url = args.get(2).filter(|value| !value.is_null_or_undefined())
         .map(|value| value.to_string(ctx).map(|url| url.to_std_string_lossy())).transpose()?;
@@ -3861,7 +3862,8 @@ fn history_edit(args: &[JsValue], cap: &Cap, ctx: &mut Context, replace: bool) -
             let current = donnatella_net::Url::parse(current).ok()?;
             let base = donnatella_render::resolve_document_base(&doc, Some(&current));
             let candidate = donnatella_net::Url::parse_with_base(url, base.as_ref()).ok()?;
-            let same_web_origin = !cap.host.opaque_child_history.get() && current.same_http_origin(&candidate);
+            let same_web_origin = !cap.host.opaque_child_history.get() && current.same_http_origin(&candidate)
+                && current.username == candidate.username && current.password == candidate.password;
             let same_resource = {
                 let mut current = current;
                 let mut candidate = candidate.clone();

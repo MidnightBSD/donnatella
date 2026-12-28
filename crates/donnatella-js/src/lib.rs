@@ -1145,7 +1145,7 @@ impl JsEngine {
         self.host.mark_dirty();
     }
 
-    /// Bind this runtime to an active child history entry.
+    /// Bind this runtime to the active entry of its browsing context.
     pub fn set_child_history_position(&mut self, position: &HistoryPosition, opaque_origin: bool) -> JsResult<()> {
         self.host.child_history_length.set(Some(position.length));
         self.host.child_history_index.set(position.index);
