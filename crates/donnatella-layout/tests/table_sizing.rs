@@ -516,7 +516,7 @@ fn vertical_rowspan_zero_stops_at_its_row_group() {
 }
 
 #[test]
-fn vertical_span_sizing_fallback_restores_collapsed_table_borders() {
+fn vertical_span_growth_preserves_collapsed_table_borders() {
     for (html, extra) in [
         ("<table id=table><tr><td id=span rowspan=2></td><td></td></tr><tr><td></td></tr></table>", "#span { width:200px }"),
         ("<table id=table><tr><td id=span colspan=2></td></tr><tr><td></td><td></td></tr></table>", "#span { height:200px }"),
@@ -540,4 +540,132 @@ fn vertical_separate_spans_include_internal_border_spacing() {
     ] {
         assert_eq!(geometry(html, css, "a"), expected);
     }
+}
+
+#[test]
+fn vertical_spans_grow_definite_tracks_proportionally() {
+    for mode in ["vertical-rl", "vertical-lr"] {
+        for direction in ["ltr", "rtl"] {
+            for collapse in ["separate", "collapse"] {
+                let base = format!("table {{ writing-mode:{mode}; direction:{direction}; border-collapse:{collapse}; border-spacing:0 }} td {{ width:20px; height:20px; padding:0 }}");
+                let doc = donnatella_html::parse("<table id=t><tr><td id=a rowspan=2></td><td id=b></td></tr><tr><td id=c></td></tr></table>");
+                let css = format!("{base} #a {{ width:100px }} #c {{ width:40px }}");
+                let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+                let (a, b, c) = (element_box(&tree.root, &doc, "a"), element_box(&tree.root, &doc, "b"), element_box(&tree.root, &doc, "c"));
+                assert!((a.width - 100.0).abs() < 0.01, "rowspan {mode} {direction} {collapse}");
+                assert!((b.width - 100.0 / 3.0).abs() < 0.01);
+                assert!((c.width - 200.0 / 3.0).abs() < 0.01);
+                assert_eq!(b.y, c.y);
+                assert_eq!(b.x > c.x, mode == "vertical-rl");
+
+                let doc = donnatella_html::parse("<table id=t><tr><td id=a colspan=2></td></tr><tr><td id=b></td><td id=c></td></tr></table>");
+                let css = format!("{base} #a {{ height:100px }} #c {{ height:40px }}");
+                let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+                let (a, b, c) = (element_box(&tree.root, &doc, "a"), element_box(&tree.root, &doc, "b"), element_box(&tree.root, &doc, "c"));
+                assert!((a.height - 100.0).abs() < 0.01, "colspan {mode} {direction} {collapse}");
+                assert!((b.height - 100.0 / 3.0).abs() < 0.01);
+                assert!((c.height - 200.0 / 3.0).abs() < 0.01);
+                assert_eq!(b.x, c.x);
+                assert_eq!(b.y > c.y, direction == "rtl");
+            }
+        }
+    }
+}
+
+#[test]
+fn vertical_spans_distribute_empty_tracks_by_axis() {
+    let css = "table { writing-mode:vertical-rl; border-spacing:0 } td { width:0; height:20px; padding:0 } #a { width:100px }";
+    let html = "<table><tr><td id=a rowspan=2></td><td id=b></td></tr><tr><td id=c></td></tr></table>";
+    assert_eq!(geometry(html, css, "b").0, 0.0);
+    assert_eq!(geometry(html, css, "c").0, 100.0);
+    let css = "table { writing-mode:vertical-rl; border-spacing:0 } td { width:20px; height:0; padding:0 } #a { height:100px }";
+    let html = "<table><tr><td id=a colspan=2></td></tr><tr><td id=b></td><td id=c></td></tr></table>";
+    assert_eq!(geometry(html, css, "b").1, 50.0);
+    assert_eq!(geometry(html, css, "c").1, 50.0);
+}
+
+#[test]
+fn vertical_shorter_row_span_followed_by_longer_preserves_constraints() {
+    let html = "<table><tr><td id=a rowspan=2></td><td id=x rowspan=3></td><td id=b></td></tr><tr><td id=c></td></tr><tr><td id=d></td></tr></table>";
+    let css = "table { writing-mode:vertical-rl; border-spacing:0 } td { width:20px; height:30px; padding:0 } #a { width:100px } #x { width:150px } #c { width:40px } #d { width:60px }";
+    assert!((geometry(html, css, "b").0 - 100.0 / 3.0).abs() < 0.01);
+    assert!((geometry(html, css, "c").0 - 200.0 / 3.0).abs() < 0.01);
+    assert_eq!(geometry(html, css, "d").0, 60.0);
+    assert_eq!(geometry(html, css, "x").0, 160.0);
+}
+
+#[test]
+fn vertical_span_growth_counts_collapsed_border_halves() {
+    for mode in ["vertical-rl", "vertical-lr"] {
+        for direction in ["ltr", "rtl"] {
+            let base = format!("table {{ writing-mode:{mode}; direction:{direction}; border-collapse:collapse }} td {{ width:20px; height:20px; padding:0; border:2px solid }}");
+            let html = "<table id=t><tr><td id=a rowspan=2></td><td id=b></td></tr><tr><td id=c></td></tr></table>";
+            let doc = donnatella_html::parse(html);
+            let tree = build_and_layout_vh(&doc, &format!("{base} #a {{ width:100px }} #c {{ width:40px }}"), 640.0, Some(480.0), &MockMetrics);
+            let (a, b, c) = (element_box(&tree.root, &doc, "a"), element_box(&tree.root, &doc, "b"), element_box(&tree.root, &doc, "c"));
+            assert!((a.width - 102.0).abs() < 0.01);
+            assert!((b.width - 102.0 * 22.0 / 64.0).abs() < 0.01);
+            assert!((c.width - 102.0 * 42.0 / 64.0).abs() < 0.01);
+            let table = element_box(&tree.root, &doc, "t");
+            assert_eq!(table.width, 104.0);
+            assert!(table.collapsed_borders.iter().any(|line| line.width == 2.0));
+
+            let html = "<table id=t><tr><td id=a colspan=2></td></tr><tr><td id=b></td><td id=c></td></tr></table>";
+            let doc = donnatella_html::parse(html);
+            let tree = build_and_layout_vh(&doc, &format!("{base} #a {{ height:100px }} #c {{ height:40px }}"), 640.0, Some(480.0), &MockMetrics);
+            let (a, b, c) = (element_box(&tree.root, &doc, "a"), element_box(&tree.root, &doc, "b"), element_box(&tree.root, &doc, "c"));
+            assert!((a.height - 102.0).abs() < 0.01);
+            assert!((b.height - 102.0 * 22.0 / 64.0).abs() < 0.01);
+            assert!((c.height - 102.0 * 42.0 / 64.0).abs() < 0.01);
+            let table = element_box(&tree.root, &doc, "t");
+            assert_eq!(table.height, 104.0);
+            assert!(table.collapsed_borders.iter().any(|line| line.width == 2.0));
+        }
+    }
+}
+
+#[test]
+fn vertical_equal_spans_follow_each_axis_distribution() {
+    for mode in ["vertical-rl", "vertical-lr"] {
+        for direction in ["ltr", "rtl"] {
+            for collapse in ["separate", "collapse"] {
+                let css = format!("table {{ writing-mode:{mode}; direction:{direction}; border-collapse:{collapse}; border-spacing:0 }} td {{ width:20px; height:20px; padding:0 }}");
+                let html = "<table><tr><td id=a colspan=2></td><td></td></tr><tr><td></td><td id=x colspan=2></td></tr><tr><td id=b></td><td id=c></td><td id=d></td></tr></table>";
+                let col_css = format!("{css} #a, #x {{ height:100px }}");
+                for id in ["b", "c", "d"] {
+                    assert_eq!(geometry(html, &col_css, id).1, 50.0, "column {id} {mode} {direction} {collapse}");
+                }
+                let html = "<table><tr><td id=a rowspan=2></td><td id=b></td></tr><tr><td id=x rowspan=2></td><td id=c></td></tr><tr><td id=d></td></tr></table>";
+                let row_css = format!("{css} #a, #x {{ width:100px }}");
+                assert!((geometry(html, &row_css, "b").0 - 50.0).abs() < 0.01);
+                assert!((geometry(html, &row_css, "c").0 - 500.0 / 7.0).abs() < 0.01);
+                assert!((geometry(html, &row_css, "d").0 - 200.0 / 7.0).abs() < 0.01);
+            }
+        }
+    }
+}
+
+#[test]
+fn vertical_span_growth_accounts_for_internal_spacing() {
+    let css = "table { writing-mode:vertical-rl; border-spacing:3px 5px } td { width:20px; height:20px; padding:0 }";
+    let html = "<table><tr><td id=a rowspan=2></td><td id=b></td></tr><tr><td id=c></td></tr></table>";
+    let row_css = format!("{css} #a {{ width:100px }} #c {{ width:40px }}");
+    assert!((geometry(html, &row_css, "a").0 - 100.0).abs() < 0.01);
+    assert!((geometry(html, &row_css, "b").0 - 95.0 / 3.0).abs() < 0.01);
+    assert!((geometry(html, &row_css, "c").0 - 190.0 / 3.0).abs() < 0.01);
+    let html = "<table><tr><td id=a colspan=2></td></tr><tr><td id=b></td><td id=c></td></tr></table>";
+    let col_css = format!("{css} #a {{ height:100px }} #c {{ height:40px }}");
+    assert!((geometry(html, &col_css, "a").1 - 100.0).abs() < 0.01);
+    assert!((geometry(html, &col_css, "b").1 - 97.0 / 3.0).abs() < 0.01);
+    assert!((geometry(html, &col_css, "c").1 - 194.0 / 3.0).abs() < 0.01);
+}
+
+#[test]
+fn vertical_row_spans_grow_tracks_in_row_and_cell_order() {
+    let html = "<table><tr><td id=x rowspan=3></td><td id=a rowspan=2></td><td id=b></td></tr><tr><td id=c></td></tr><tr><td id=d></td></tr></table>";
+    let css = "table { writing-mode:vertical-rl; border-spacing:0 } td { width:20px; height:30px; padding:0 } #a { width:100px } #x { width:150px } #c { width:40px } #d { width:60px }";
+    assert!((geometry(html, css, "b").0 - 100.0 / 3.0).abs() < 0.01);
+    assert!((geometry(html, css, "c").0 - 200.0 / 3.0).abs() < 0.01);
+    assert_eq!(geometry(html, css, "d").0, 75.0);
+    assert_eq!(geometry(html, css, "x").0, 175.0);
 }

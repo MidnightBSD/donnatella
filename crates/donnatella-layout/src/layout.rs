@@ -3853,6 +3853,28 @@ impl TableTracks {
     }
 }
 
+#[derive(Clone, Copy)]
+enum EmptySpanTracks {
+    Even,
+    Last,
+}
+
+/// Satisfy a spanning minimum, weighting additional space by existing track
+/// sizes. Empty tracks use the axis-specific CSS table distribution rule.
+fn grow_table_span(tracks: &mut [f64], minimum: f64, spacing: f64, empty: EmptySpanTracks) {
+    let total = tracks.iter().sum::<f64>();
+    let spanned = total + spacing * tracks.len().saturating_sub(1) as f64;
+    let extra = (minimum - spanned).max(0.0);
+    if total > 0.0 {
+        for track in tracks { *track += extra * *track / total; }
+    } else if let EmptySpanTracks::Last = empty {
+        if let Some(last) = tracks.last_mut() { *last += extra; }
+    } else if !tracks.is_empty() {
+        let share = extra / tracks.len() as f64;
+        for track in tracks { *track += share; }
+    }
+}
+
 struct SideCaption {
     box_node: BoxNode,
     outer_width: f64,
@@ -4726,11 +4748,13 @@ fn layout_table_f(
                     })
             });
             let covered = &mut heights[start..start + span];
-            let total = covered.iter().sum::<f64>();
-            let spanned = total + vs * (span - 1) as f64;
-            let extra = (minimum - spanned).max(0.0);
-            for height in covered {
-                *height += if simple { extra * *height / total } else { extra / span as f64 };
+            if simple {
+                grow_table_span(covered, minimum, vs, EmptySpanTracks::Even);
+            } else {
+                let total = covered.iter().sum::<f64>();
+                let spanned = total + vs * (span - 1) as f64;
+                let extra = (minimum - spanned).max(0.0);
+                for height in covered { *height += extra / span as f64; }
             }
         }
         for group in &groups {
@@ -4995,7 +5019,6 @@ fn layout_vertical_fixed_grid(
     for cell in rows.iter_mut().flat_map(|row| &mut row.children) {
         CollapsedGrid::restore(cell);
     }
-    let prior_suppress_border = table.suppress_border_paint;
     let collapsed = if p.border_collapse {
         let mut grid = CollapsedGrid::new_with_row_direction(ncols, nrows, reverse_block, p.direction_rtl);
         let resolve = |width: &Length, style: &ResolvedProps| l.resolve_len(width, style, None);
@@ -5046,17 +5069,16 @@ fn layout_vertical_fixed_grid(
             if rs == 1 { row_widths[r] = row_widths[r].max(outer_width(cell)); }
         }
     }
-    // Only handle a spanning constraint when the unspanned tracks already
-    // satisfy it. Intrinsic distribution of a span deficit remains in the
-    // existing fallback until it is implemented on logical axes.
+    // Row-spanning minima contribute in row and cell order, as in the
+    // horizontal table row sizing pass.
+    let mut row_spans = Vec::new();
     for (r, row) in rows.iter().enumerate() {
         for (cell, &(_, _, rs)) in row.children.iter().zip(&placements[r]) {
-            if rs > 1 && outer_width(cell) > row_widths[r..r + rs].iter().sum::<f64>() + hs * (rs - 1) as f64 + 0.01 {
-                CollapsedGrid::restore(table);
-                table.suppress_border_paint = prior_suppress_border;
-                return None;
-            }
+            if rs > 1 { row_spans.push((r, rs, outer_width(cell))); }
         }
+    }
+    for (start, span, minimum) in row_spans {
+        grow_table_span(&mut row_widths[start..start + span], minimum, hs, EmptySpanTracks::Last);
     }
     let mut col_heights = vec![0.0_f64; ncols];
     let mut cell_heights: Vec<Vec<f64>> = Vec::with_capacity(nrows);
@@ -5083,14 +5105,28 @@ fn layout_vertical_fixed_grid(
         }
         cell_heights.push(measured);
     }
+    let mut column_spans = Vec::new();
     for (r, placement) in placements.iter().enumerate() {
         for (i, &(column, cs, _)) in placement.iter().enumerate() {
-            if cs > 1 && cell_heights[r][i] > col_heights[column..column + cs].iter().sum::<f64>() + vs * (cs - 1) as f64 + 0.01 {
-                CollapsedGrid::restore(table);
-                table.suppress_border_paint = prior_suppress_border;
-                return None;
+            if cs > 1 { column_spans.push((column, cs, cell_heights[r][i])); }
+        }
+    }
+    column_spans.sort_by_key(|&(_, span, _)| span);
+    let mut first = 0;
+    while first < column_spans.len() {
+        let span = column_spans[first].1;
+        let end = first + column_spans[first..].partition_point(|&(_, size, _)| size == span);
+        // Equal-length column spans contribute from the same earlier sizing
+        // stage; combine their per-track maximums before the next span size.
+        let previous = col_heights.clone();
+        for &(column, _, minimum) in &column_spans[first..end] {
+            let mut contribution = previous[column..column + span].to_vec();
+            grow_table_span(&mut contribution, minimum, vs, EmptySpanTracks::Even);
+            for (track, value) in col_heights[column..column + span].iter_mut().zip(contribution) {
+                *track = track.max(value);
             }
         }
+        first = end;
     }
     let block_size = row_widths.iter().sum::<f64>() + hs * rows.len().saturating_sub(1) as f64;
     let inline_size = col_heights.iter().sum::<f64>() + vs * ncols.saturating_sub(1) as f64;
