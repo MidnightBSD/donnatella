@@ -1025,6 +1025,8 @@ pub struct ResolvedProps {
     pub grid_auto_flow: GridAutoFlow,
     /// `gap` split: [row-gap, column-gap]
     pub gap: [Length; 2],
+    /// Whether each gap is `normal`, which a subgrid takes from its parent.
+    pub(crate) gap_normal: [bool; 2],
     /// `None` follows the container's `justify-items`.
     pub justify_self: Option<JustifyItems>,
     pub justify_items: JustifyItems,
@@ -1127,6 +1129,7 @@ impl Default for ResolvedProps {
             grid_auto_rows: vec![GridTrack::Auto],
             grid_auto_flow: GridAutoFlow::Row,
             gap: [Length::Px(0.0); 2],
+            gap_normal: [true; 2],
             justify_self: None,
             justify_items: JustifyItems::Stretch,
             grid_column_start: GridLine::Auto,
@@ -2652,9 +2655,11 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
             _ => {}
         }
     }
+    p.gap_normal = [get("gap").is_none_or(|gap| gap.trim().eq_ignore_ascii_case("normal")); 2];
     for (side, name) in ["row-gap", "column-gap"].into_iter().enumerate() {
         if let Some(gap) = get(name).and_then(|value| donnatella_css::parse::parse_gap_component(&Tokenizer::tokenize(value))) {
             p.gap[side] = gap;
+            p.gap_normal[side] = false;
         }
     }
     let parse_justify = |value: &str| match value {
@@ -3082,8 +3087,8 @@ fn pseudo_box(
 
 fn generated_box_kind(display: Display) -> BoxKind {
     match display {
-        Display::Block | Display::ListItem | Display::TableRowGroup | Display::TableCaption | Display::Flex | Display::Grid | Display::InlineGrid => BoxKind::Block,
-        Display::InlineBlock | Display::InlineTable | Display::InlineFlex => BoxKind::InlineBlock,
+        Display::Block | Display::ListItem | Display::TableRowGroup | Display::TableCaption | Display::Flex | Display::Grid => BoxKind::Block,
+        Display::InlineBlock | Display::InlineTable | Display::InlineFlex | Display::InlineGrid => BoxKind::InlineBlock,
         Display::Table => BoxKind::Table,
         Display::TableRow => BoxKind::TableRow,
         Display::TableCell => BoxKind::TableCell,
@@ -3701,8 +3706,8 @@ fn build_children_with(
                     BoxKind::Replaced
                 } else {
                     match props.display {
-                        Display::Block | Display::ListItem | Display::TableRowGroup | Display::TableCaption | Display::Flex | Display::Grid | Display::InlineGrid => BoxKind::Block,
-                        Display::InlineBlock | Display::InlineTable | Display::InlineFlex => BoxKind::InlineBlock, // shrink-to-fit box in inline flow
+                        Display::Block | Display::ListItem | Display::TableRowGroup | Display::TableCaption | Display::Flex | Display::Grid => BoxKind::Block,
+                        Display::InlineBlock | Display::InlineTable | Display::InlineFlex | Display::InlineGrid => BoxKind::InlineBlock, // shrink-to-fit box in inline flow
                         Display::Table => BoxKind::Table,
                         Display::TableRow => BoxKind::TableRow,
                         Display::TableCell => BoxKind::TableCell,

@@ -242,3 +242,70 @@ fn hypothetical_overflow_is_clamped_after_auto_placement() {
     assert_eq!(geometry(&tree, &doc, "first"), (8.0, 8.0, 100.0, 20.0));
     assert_eq!(geometry(&tree, &doc, "second"), (8.0, 8.0, 100.0, 20.0));
 }
+
+#[test]
+fn subgrid_contents_size_automatic_parent_rows() {
+    // Two cards whose titles and texts line up, whichever is the tallest.
+    let (doc, tree) = layout(
+        "<body><div id=parent>
+           <div class=card><div id=a1 style='height:20px'></div><div id=a2 style='height:50px'></div></div>
+           <div class=card><div id=b1 style='height:40px'></div><div id=b2 style='height:10px'></div></div>
+           <div id=after></div>
+         </div></body>",
+        r#"
+        #parent { display: grid; width: 300px; grid-template-columns: 1fr 1fr; row-gap: 10px; }
+        .card { display: grid; grid-row: span 2; grid-template-rows: subgrid; padding: 5px; }
+        "#,
+    );
+    assert_eq!(geometry(&tree, &doc, "a1").1, 13.0);
+    // The first row is 5 + 40 high, and the gap follows.
+    assert_eq!(geometry(&tree, &doc, "a2").1, 8.0 + 45.0 + 10.0);
+    assert_eq!(geometry(&tree, &doc, "b2").1, 8.0 + 45.0 + 10.0);
+    // The second row is 50 + 5 high.
+    assert_eq!(geometry(&tree, &doc, "after").1, 8.0 + 45.0 + 10.0 + 55.0 + 10.0);
+}
+
+#[test]
+fn subgrid_gaps_and_edges_adjust_the_tracks() {
+    let (doc, tree) = layout(
+        "<body><div id=parent><div id=sub><div id=a></div><div id=b></div></div></div></body>",
+        r#"
+        #parent { display: grid; grid-template-columns: 100px 100px; column-gap: 20px; }
+        #sub { display: grid; grid-column: span 2; grid-template-columns: subgrid; grid-template-rows: 10px;
+               column-gap: 40px; padding: 0 5px; }
+        "#,
+    );
+    // Each track gives up 10px next to the wider gap and 5px of padding.
+    assert_eq!(geometry(&tree, &doc, "a"), (13.0, 8.0, 85.0, 10.0));
+    assert_eq!(geometry(&tree, &doc, "b"), (138.0, 8.0, 85.0, 10.0));
+}
+
+#[test]
+fn spanning_items_and_grids_contribute_their_width() {
+    let (doc, tree) = layout(
+        "<body><div id=grid><div id=wide></div><div id=a></div><div id=b></div></div></body>",
+        r#"
+        #grid { display: inline-grid; grid-template-columns: auto 50px; column-gap: 10px; }
+        #wide { grid-column: span 2; width: 200px; height: 10px; }
+        #a, #b { height: 10px; }
+        "#,
+    );
+    assert_eq!(geometry(&tree, &doc, "grid").2, 200.0);
+    assert_eq!(geometry(&tree, &doc, "a").2, 140.0);
+    assert_eq!(geometry(&tree, &doc, "b").0, 158.0);
+}
+
+#[test]
+fn spans_repeats_and_legacy_gaps_work_without_a_subgrid() {
+    let (doc, tree) = layout(
+        "<body><div id=grid><div id=wide></div><div id=next></div></div></body>",
+        r#"
+        #grid { display: grid; width: 230px; grid-gap: 10px; grid-auto-rows: 10px;
+                grid-template-columns: repeat(auto-fill, 20px 40px); }
+        #wide { grid-column: span 2; }
+        "#,
+    );
+    // Three repetitions of 20 + 10 + 40 + 10 do not fit, two do.
+    assert_eq!(geometry(&tree, &doc, "wide"), (8.0, 8.0, 70.0, 10.0));
+    assert_eq!(geometry(&tree, &doc, "next"), (88.0, 8.0, 20.0, 10.0));
+}

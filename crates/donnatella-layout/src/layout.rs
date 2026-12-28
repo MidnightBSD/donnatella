@@ -569,7 +569,7 @@ fn layout_block_with_child_height_context(
         return layout_flex_f(b, x, y, containing_width, l, floats, cb);
     }
     if matches!(props.display, Display::Grid | Display::InlineGrid) {
-        return layout_grid_f(b, x, y, containing_width, l, floats, cb, subgrid);
+        return layout_grid_f(b, x, y, containing_width, l, floats, cb, subgrid, None);
     }
     let geometry = block_geometry(b, containing_width, l);
     let BlockGeometry { margin, padding, border, width, margin_left } = geometry;
@@ -1567,8 +1567,70 @@ struct SubgridAxis {
     template: ExpandedGridTemplate,
     area_lines: AreaLines,
     sizes: Vec<f64>,
-    /// Track offsets relative to the subgrid's parent-grid area origin.
+    /// Track offsets relative to the subgrid's content box.
     offsets: Vec<f64>,
+    /// The subgrid's own gap, or that of the parent if it is `normal`.
+    gap: f64,
+}
+
+/// Asks [`layout_grid_f`] to stop once it knows what the items need in the
+/// tracks of one axis.
+struct GridProbe {
+    rows: bool,
+    /// The (min, max) content size for each track.
+    content: Vec<(f64, f64)>,
+    tracks: Vec<GridTrack>,
+    gap: f64,
+}
+
+impl GridProbe {
+    fn new(rows: bool) -> Self {
+        GridProbe { rows, content: Vec::new(), tracks: Vec::new(), gap: 0.0 }
+    }
+}
+
+/// What a subgrid adds around its tracks on one axis.
+#[derive(Clone, Copy)]
+struct SubgridEdges {
+    gap: f64,
+    /// Half of how much its gap is larger than the parent's. Its tracks give
+    /// up that much on each side that is next to another of its tracks.
+    half: f64,
+    /// Margin, border and padding before and after the tracks.
+    outside: [f64; 2],
+}
+
+impl SubgridEdges {
+    fn new(item: &BoxNode, rows: bool, parent_gap: f64, area_width: Option<f64>, l: &Layout) -> Self {
+        let p = &item.props;
+        let gap = if p.gap_normal[usize::from(!rows)] {
+            parent_gap
+        } else {
+            l.resolve_len(&p.gap[usize::from(!rows)], p, area_width)
+        };
+        let outside = if rows { [0, 2] } else { [3, 1] }.map(|side| {
+            l.resolve_len(&p.margin[side], p, area_width)
+                + l.resolve_len(&p.padding[side], p, area_width)
+                + l.resolve_len(&p.border_width[side], p, None)
+        });
+        SubgridEdges { gap, half: (gap - parent_gap) / 2.0, outside }
+    }
+
+    /// The space that `content` in track `index` of `count` needs in the
+    /// parent's track.
+    fn contribution(&self, content: f64, index: usize, count: usize) -> f64 {
+        let first = if index == 0 { self.outside[0] } else { self.half };
+        let last = if index + 1 == count { self.outside[1] } else { self.half };
+        (content + first + last).max(0.0)
+    }
+}
+
+fn is_subgrid_on(item: &BoxNode, parent: &ResolvedProps, rows: bool) -> bool {
+    let p = &item.props;
+    matches!(p.display, Display::Grid | Display::InlineGrid)
+        && !parent.vertical_writing
+        && !p.vertical_writing
+        && if rows { &p.grid_template_rows } else { &p.grid_template_columns }.is_subgrid()
 }
 
 #[derive(Clone, Default)]
@@ -1614,14 +1676,14 @@ fn expand_template_entries(
             }
             GridTrack::RepeatAuto(is_fit, inner) => {
                 let expanded = expand_template_entries(inner, avail, gap, l, props);
-                let min: f64 = expanded.tracks.iter()
-                    .map(|track| track_min_size(track, None, l, props))
-                    .fold(f64::INFINITY, f64::min)
-                    .max(0.0);
+                // One repetition with the gap after it.
+                let pattern: f64 = expanded.tracks.iter()
+                    .map(|track| track_min_size(track, avail, l, props).max(0.0) + gap)
+                    .sum();
                 let count = if expanded.tracks.is_empty() {
                     0
-                } else if min > 0.0 {
-                    avail.map(|a| (((a + gap) / (min + gap)).floor() as u32).max(1)).unwrap_or(1)
+                } else if pattern > 0.0 {
+                    avail.map_or(1, |avail| (((avail + gap) / pattern + 1e-6).floor() as u32).clamp(1, 10_000))
                 } else {
                     1
                 };
@@ -1734,36 +1796,81 @@ fn track_min_size(t: &GridTrack, pct_base: Option<f64>, l: &Layout, props: &Reso
     }
 }
 
-/// Content contribution (min, max) of items spanning exactly track `idx`
-/// on one axis. Only single-track items contribute (spanning items are
-/// distributed by the spec; we skip that in phase 9).
-fn track_content(
-    items: &[GridItem],
-    axis_col: bool,
-    idx: usize,
+/// Grow the tracks under items that span several of them, shortest spans
+/// first, until the items fit. Only tracks sized by their content grow.
+fn spread_spanning_items(
+    content: &mut [(f64, f64)],
+    tracks: &[GridTrack],
+    mut items: Vec<(usize, usize, (f64, f64))>,
+    gap: f64,
+    avail: Option<f64>,
     l: &Layout,
-    pct_base: Option<f64>,
-) -> (f64, f64) {
-    let mut mn = 0.0f64;
-    let mut mx = 0.0f64;
-    for it in items {
-        let (span, pos) = if axis_col { (it.col_span, it.col) } else { (it.row_span, it.row) };
-        if span != 1 || pos != idx {
+    props: &ResolvedProps,
+) {
+    fn flexible(track: &GridTrack) -> bool {
+        match track {
+            GridTrack::Fr(_) => true,
+            GridTrack::MinMax(_, max) => matches!(**max, GridTrack::Fr(_)),
+            _ => false,
+        }
+    }
+    items.sort_by_key(|item| item.1);
+    for (start, span, wanted) in items {
+        let range = start..(start + span).min(tracks.len());
+        if tracks[range.clone()].iter().any(flexible) {
             continue;
         }
-        let w = max_content_width(&it.b, l);
-        let wmn = min_content_width(&it.b, l);
-        let m = if axis_col {
-            l.resolve_len(&it.b.props.margin[3], &it.b.props, pct_base)
-                + l.resolve_len(&it.b.props.margin[1], &it.b.props, pct_base)
-        } else {
-            l.resolve_len(&it.b.props.margin[0], &it.b.props, pct_base)
-                + l.resolve_len(&it.b.props.margin[2], &it.b.props, pct_base)
-        };
-        mx = mx.max(w + m);
-        mn = mn.max(wmn + m);
+        let growing: Vec<usize> = range.clone().filter(|&i| !matches!(tracks[i], GridTrack::Length(_))).collect();
+        if growing.is_empty() {
+            continue;
+        }
+        let gaps = gap * range.len().saturating_sub(1) as f64;
+        let mut used = (gaps, gaps);
+        for i in range {
+            let least = track_min_size(&tracks[i], avail, l, props);
+            used.0 += content[i].0.max(least);
+            used.1 += content[i].1.max(least);
+        }
+        let share = |wanted: f64, used: f64| (wanted - used).max(0.0) / growing.len() as f64;
+        let (min, max) = (share(wanted.0, used.0), share(wanted.1, used.1));
+        for i in growing {
+            content[i].0 += min;
+            content[i].1 += max;
+        }
     }
-    (mn, mx)
+}
+
+fn grid_container(b: &BoxNode) -> bool {
+    matches!(b.props.display, Display::Grid | Display::InlineGrid)
+        && matches!(b.kind, BoxKind::Block | BoxKind::InlineBlock)
+}
+
+/// The min-content or max-content width of a grid's tracks and gaps.
+fn grid_intrinsic_width(b: &BoxNode, l: &Layout, min: bool) -> f64 {
+    let mut probe = GridProbe::new(false);
+    layout_grid_f(
+        &mut b.clone(), 0.0, 0.0, 0.0, l, &mut Vec::new(), (0.0, 0.0, 0.0, 0.0), None, Some(&mut probe),
+    );
+    fn size(track: &GridTrack, (least, most): (f64, f64), min: bool, l: &Layout, props: &ResolvedProps) -> f64 {
+        match track {
+            GridTrack::Length(length) if !length.has_percent() => l.resolve_len(length, props, None),
+            GridTrack::MinContent => least,
+            GridTrack::MaxContent => most,
+            GridTrack::MinMax(low, high) => {
+                let low = size(low, (least, most), true, l, props);
+                if min || matches!(**high, GridTrack::Fr(_)) && low > most {
+                    low
+                } else {
+                    low.max(size(high, (least, most), false, l, props))
+                }
+            }
+            _ => if min { least } else { most },
+        }
+    }
+    let gaps = probe.gap * probe.tracks.len().saturating_sub(1) as f64;
+    probe.tracks.iter().zip(&probe.content)
+        .map(|(track, content)| size(track, *content, min, l, &b.props))
+        .sum::<f64>() + gaps
 }
 
 /// Size one axis's tracks. `avail` = definite content size of the container
@@ -1886,6 +1993,7 @@ fn layout_grid_f(
     floats: &mut Vec<FloatRect>,
     cb: Cb,
     subgrid: Option<SubgridContext>,
+    mut probe: Option<&mut GridProbe>,
 ) -> f64 {
     use crate::box_tree::AlignItems;
     let props = b.props.clone();
@@ -1975,8 +2083,12 @@ fn layout_grid_f(
             }
         })
     };
-    let gap_c = l.resolve_len(&props.gap[1], &props, Some(content_width));
-    let gap_r = l.resolve_len(&props.gap[0], &props, Some(content_width));
+    let gap_c = inherited_column.as_ref()
+        .map_or_else(|| l.resolve_len(&props.gap[1], &props, Some(content_width)), |axis| axis.gap);
+    let gap_r = inherited_row.as_ref()
+        .map_or_else(|| l.resolve_len(&props.gap[0], &props, Some(content_width)), |axis| axis.gap);
+    let probing_rows = probe.as_ref().is_some_and(|probe| probe.rows);
+    let probing_columns = probe.as_ref().is_some_and(|probe| !probe.rows);
 
     // out-of-flow children
     let mut abs: Vec<BoxNode> = Vec::new();
@@ -2089,44 +2201,24 @@ fn layout_grid_f(
         let p = &it.b.props;
         let column_subgrid = p.grid_template_columns.is_subgrid();
         let row_subgrid = p.grid_template_rows.is_subgrid();
-        let (c, cs) = if inherited_column.is_some() || column_subgrid {
-            resolve_signed_axis(
-                &p.grid_column_start,
-                &p.grid_column_end,
-                n_cols_explicit,
-                &col_template.line_names,
-                &col_area_lines,
-                if column_subgrid { p.grid_template_columns.automatic_span() } else { 1 },
-                inherited_column.is_some(),
-            )
-        } else {
-            resolve_axis(
-                &p.grid_column_start,
-                &p.grid_column_end,
-                n_cols_explicit,
-                &props.grid_template_areas,
-                true,
-            )
-        };
-        let (r, rs) = if inherited_row.is_some() || row_subgrid {
-            resolve_signed_axis(
-                &p.grid_row_start,
-                &p.grid_row_end,
-                n_rows_explicit,
-                &row_template.line_names,
-                &row_area_lines,
-                if row_subgrid { p.grid_template_rows.automatic_span() } else { 1 },
-                inherited_row.is_some(),
-            )
-        } else {
-            resolve_axis(
-                &p.grid_row_start,
-                &p.grid_row_end,
-                n_rows_explicit,
-                &props.grid_template_areas,
-                false,
-            )
-        };
+        let (c, cs) = resolve_signed_axis(
+            &p.grid_column_start,
+            &p.grid_column_end,
+            n_cols_explicit,
+            &col_template.line_names,
+            &col_area_lines,
+            if column_subgrid { p.grid_template_columns.automatic_span() } else { 1 },
+            inherited_column.is_some(),
+        );
+        let (r, rs) = resolve_signed_axis(
+            &p.grid_row_start,
+            &p.grid_row_end,
+            n_rows_explicit,
+            &row_template.line_names,
+            &row_area_lines,
+            if row_subgrid { p.grid_template_rows.automatic_span() } else { 1 },
+            inherited_row.is_some(),
+        );
         resolved.push((c, r, cs, rs));
     }
     let mut cursor: (usize, usize) = (0, 0); // 0-based track indices
@@ -2259,12 +2351,68 @@ fn layout_grid_f(
     }
 
     // ---- track sizing ----
+    let mut context_col_template = col_template.clone();
+    context_col_template.tracks = col_tracks.clone();
+    context_col_template.line_names.resize(col_tracks.len() + 1, Vec::new());
+    let mut context_row_template = row_template.clone();
+    context_row_template.tracks = row_tracks.clone();
+    context_row_template.line_names.resize(row_tracks.len() + 1, Vec::new());
+    // The part of an axis that a subgrid takes over, before and after the
+    // tracks have their sizes.
+    let column_axis = |it: &GridItem, tracks: Option<(&[f64], &[f64])>, gap: f64, area_w: Option<f64>| {
+        let unsized_tracks = vec![0.0; col_tracks.len()];
+        let (sizes, offsets) = tracks.unwrap_or((&unsized_tracks, &unsized_tracks));
+        let edges = SubgridEdges::new(&it.b, false, gap, area_w, l);
+        inherit_axis(&context_col_template, &col_area_lines, sizes, offsets, it.col, it.col_span, edges)
+    };
+    let row_axis = |it: &GridItem, tracks: Option<(&[f64], &[f64])>, gap: f64, area_w: f64| {
+        let unsized_tracks = vec![0.0; row_tracks.len()];
+        let (sizes, offsets) = tracks.unwrap_or((&unsized_tracks, &unsized_tracks));
+        let edges = SubgridEdges::new(&it.b, true, gap, Some(area_w), l);
+        inherit_axis(&context_row_template, &row_area_lines, sizes, offsets, it.row, it.row_span, edges)
+    };
     // Inherited axes already have used sizes and offsets from the parent.
-    let col_content: Vec<(f64, f64)> = if inherited_column.is_some() {
+    let col_content: Vec<(f64, f64)> = if inherited_column.is_some() && !probing_columns {
         Vec::new()
     } else {
-        (0..col_tracks.len()).map(|i| track_content(&items, true, i, l, Some(content_width))).collect()
+        let mut content = vec![(0.0f64, 0.0f64); col_tracks.len()];
+        let mut spanning = Vec::new();
+        for it in &items {
+            if is_subgrid_on(&it.b, &props, false) {
+                if let Some(axis) = column_axis(it, None, gap_c, None) {
+                    let mut inner = GridProbe::new(false);
+                    let context = SubgridContext { column: Some(axis), row: None };
+                    layout_grid_f(
+                        &mut it.b.clone(), 0.0, 0.0, 0.0, l, &mut Vec::new(), cb, Some(context), Some(&mut inner),
+                    );
+                    let edges = SubgridEdges::new(&it.b, false, gap_c, None, l);
+                    for (index, (min, max)) in inner.content.iter().enumerate() {
+                        let track = &mut content[it.col + index];
+                        track.0 = track.0.max(edges.contribution(*min, index, inner.content.len()));
+                        track.1 = track.1.max(edges.contribution(*max, index, inner.content.len()));
+                    }
+                    continue;
+                }
+            }
+            let margins: f64 = [1, 3].iter()
+                .map(|&side| l.resolve_len(&it.b.props.margin[side], &it.b.props, Some(content_width)))
+                .sum();
+            let size = (min_content_width(&it.b, l) + margins, max_content_width(&it.b, l) + margins);
+            if it.col_span > 1 {
+                spanning.push((it.col, it.col_span, size));
+            } else {
+                content[it.col] = (content[it.col].0.max(size.0), content[it.col].1.max(size.1));
+            }
+        }
+        let avail = (!probing_columns).then_some(content_width);
+        spread_spanning_items(&mut content, &col_tracks, spanning, gap_c, avail, l, &props);
+        content
     };
+    if let Some(probe) = probe.as_deref_mut().filter(|_| probing_columns) {
+        *probe = GridProbe { rows: false, content: col_content, tracks: col_tracks.clone(), gap: gap_c };
+        b.children = items.into_iter().map(|it| it.b).collect();
+        return 0.0;
+    }
     let mut col_sizes = inherited_column.as_ref().map_or_else(
         || size_axis_tracks(col_tracks.clone(), Some(content_width), gap_c, &col_content, l, &props),
         |axis| axis.sizes.clone(),
@@ -2279,25 +2427,53 @@ fn layout_grid_f(
 
     let justify_items = props.justify_items;
     // Rows on a standalone axis are measured at their final area widths.
-    let (row_sizes, row_offsets) = if let Some(axis) = &inherited_row {
+    let (row_sizes, row_offsets) = if let Some(axis) = inherited_row.as_ref().filter(|_| !probing_rows) {
         (axis.sizes.clone(), axis.offsets.clone())
     } else {
         let mut row_content: Vec<(f64, f64)> = vec![(0.0, 0.0); row_tracks.len()];
-        let mut measured_h: Vec<f64> = Vec::with_capacity(items.len());
+        let mut spanning = Vec::new();
+        // No parent context leaks into this measuring pass. The row has no
+        // height yet that percentages could refer to.
+        let unsized_row = l.with_containing_height(None);
         for it in items.iter() {
             let area_w = area_size(&col_sizes, &col_offsets, it.col, it.col_span, gap_c);
-            let width = grid_item_width(&it.b, area_w, justify_items, l);
-            // No parent context leaks into this measuring pass. The row has
-            // no height yet that percentages could refer to.
-            let h = l.with_containing_height(None).measure_trial(&it.b, width, cb, None).outer_height;
-            measured_h.push(h);
-        }
-        for (i, it) in items.iter().enumerate() {
-            if it.row_span == 1 && it.row < row_content.len() {
-                let h = measured_h[i];
-                row_content[it.row].0 = row_content[it.row].0.max(h);
-                row_content[it.row].1 = row_content[it.row].1.max(h);
+            let column = is_subgrid_on(&it.b, &props, false)
+                .then(|| column_axis(it, Some((&col_sizes, &col_offsets)), gap_c, Some(area_w)))
+                .flatten();
+            let row = is_subgrid_on(&it.b, &props, true).then(|| row_axis(it, None, gap_r, area_w)).flatten();
+            let height = if row.is_some() {
+                let mut inner = GridProbe::new(true);
+                layout_grid_f(
+                    &mut it.b.clone(), 0.0, 0.0, area_w, &unsized_row, &mut Vec::new(), cb,
+                    Some(SubgridContext { column, row }), Some(&mut inner),
+                );
+                let edges = SubgridEdges::new(&it.b, true, gap_r, Some(area_w), l);
+                for (index, (height, _)) in inner.content.iter().enumerate() {
+                    let track = &mut row_content[it.row + index];
+                    track.0 = track.0.max(edges.contribution(*height, index, inner.content.len()));
+                    track.1 = track.0;
+                }
+                continue;
+            } else if column.is_some() {
+                layout_block_f_with_subgrid(
+                    &mut it.b.clone(), 0.0, 0.0, area_w, &unsized_row, &mut Vec::new(), cb,
+                    SubgridContext { column, row: None },
+                )
+            } else {
+                let width = grid_item_width(&it.b, area_w, justify_items, l);
+                unsized_row.measure_trial(&it.b, width, cb, None).outer_height
+            };
+            if it.row_span > 1 {
+                spanning.push((it.row, it.row_span, (height, height)));
+            } else if let Some(track) = row_content.get_mut(it.row) {
+                *track = (track.0.max(height), track.1.max(height));
             }
+        }
+        spread_spanning_items(&mut row_content, &row_tracks, spanning, gap_r, specified_content_height, l, &props);
+        if let Some(probe) = probe.filter(|_| probing_rows) {
+            *probe = GridProbe { rows: true, content: row_content, tracks: row_tracks.clone(), gap: gap_r };
+            b.children = items.into_iter().map(|it| it.b).collect();
+            return 0.0;
         }
         let sizes = size_axis_tracks(row_tracks.clone(), specified_content_height, gap_r, &row_content, l, &props);
         let offsets = track_offsets(&sizes, gap_r);
@@ -2322,47 +2498,28 @@ fn layout_grid_f(
 
     // ---- final placement of items ----
     let align_items = props.align_items;
-    let mut context_col_template = col_template.clone();
-    context_col_template.tracks = col_tracks.clone();
-    context_col_template.line_names.resize(col_tracks.len() + 1, Vec::new());
-    let mut context_row_template = row_template.clone();
-    context_row_template.tracks = row_tracks.clone();
-    context_row_template.line_names.resize(row_tracks.len() + 1, Vec::new());
+    // Subgrids see the tracks where alignment has put them.
+    let spread = |offsets: &[f64], gap: f64| -> Vec<f64> {
+        offsets.iter().enumerate().map(|(index, offset)| offset + gap * index as f64).collect()
+    };
+    let used_col_offsets = spread(&col_offsets, jc_gap);
+    let used_row_offsets = spread(&row_offsets, ac_gap);
     for it in items.iter_mut() {
         let ax = content_x + jc_off + col_offsets[it.col] + jc_gap * it.col as f64;
         let ay = content_y + ac_off + row_offsets[it.row] + ac_gap * it.row as f64;
         let area_w = area_size(&col_sizes, &col_offsets, it.col, it.col_span, gap_c + jc_gap);
         let area_h = area_size(&row_sizes, &row_offsets, it.row, it.row_span, gap_r + ac_gap);
-        // Only a direct item receives parent-axis state. Measuring passes and
-        // all other recursive layout calls explicitly receive none.
-        let horizontal = !props.vertical_writing && !it.b.props.vertical_writing;
-        let item_gap_c = l.resolve_len(&it.b.props.gap[1], &it.b.props, Some(area_w));
-        let item_gap_r = l.resolve_len(&it.b.props.gap[0], &it.b.props, Some(area_w));
-        let allow_column = horizontal
-            && jc_off == 0.0
-            && gap_c + jc_gap == 0.0
-            && item_gap_c == 0.0
-            && n_cols_explicit > 0
-            && it.col.saturating_add(it.col_span) <= n_cols_explicit;
-        let allow_row = horizontal
-            && ac_off == 0.0
-            && gap_r + ac_gap == 0.0
-            && item_gap_r == 0.0
-            && n_rows_explicit > 0
-            && it.row.saturating_add(it.row_span) <= n_rows_explicit;
-        let item_context = subgrid_context_for_item(
-            it,
-            &context_col_template,
-            &col_area_lines,
-            &col_sizes,
-            &col_offsets,
-            &context_row_template,
-            &row_area_lines,
-            &row_sizes,
-            &row_offsets,
-            allow_column,
-            allow_row,
-        );
+        let area_w = if jc_gap > 0.0 { area_size(&col_sizes, &used_col_offsets, it.col, it.col_span, 0.0) } else { area_w };
+        let area_h = if ac_gap > 0.0 { area_size(&row_sizes, &used_row_offsets, it.row, it.row_span, 0.0) } else { area_h };
+        // Only a direct item receives parent-axis state.
+        let item_context = SubgridContext {
+            column: is_subgrid_on(&it.b, &props, false)
+                .then(|| column_axis(it, Some((&col_sizes, &used_col_offsets)), gap_c + jc_gap, Some(area_w)))
+                .flatten(),
+            row: is_subgrid_on(&it.b, &props, true)
+                .then(|| row_axis(it, Some((&row_sizes, &used_row_offsets)), gap_r + ac_gap, area_w))
+                .flatten(),
+        };
         let item_subgrid_column = item_context.column.is_some();
         let item_subgrid_row = item_context.row.is_some();
         let width = grid_item_width(&it.b, area_w, justify_items, l);
@@ -2588,60 +2745,6 @@ fn clamp_area_lines(lines: AreaLines, n_explicit: usize) -> AreaLines {
     }).collect()
 }
 
-/// Resolve a named area or its implied `name-start`/`name-end` line to a
-/// zero-based line index. `end` distinguishes the two lines for a bare area
-/// name used by `grid-area`.
-fn named_area_line(
-    areas: &[Vec<Option<String>>],
-    name: &str,
-    axis_col: bool,
-    end: bool,
-) -> Option<usize> {
-    let line_for = |bounds: (usize, usize, usize, usize), use_end: bool| {
-        let (start, finish) = if axis_col { (bounds.1, bounds.3) } else { (bounds.0, bounds.2) };
-        if use_end { finish } else { start }
-    };
-    if let Some(bounds) = area_bounds(areas, name) {
-        return Some(line_for(bounds, end));
-    }
-    if let Some(base) = name.strip_suffix("-start") {
-        return area_bounds(areas, base).map(|bounds| line_for(bounds, false));
-    }
-    if let Some(base) = name.strip_suffix("-end") {
-        return area_bounds(areas, base).map(|bounds| line_for(bounds, true));
-    }
-    None
-}
-
-/// Resolve one placement axis (start/end lines) into (Option<0-based start>,
-/// span). `end` may be a line (span = end-start), a named area line, or
-/// `span N`.
-fn resolve_axis(
-    start: &GridLine,
-    end: &GridLine,
-    n_explicit: usize,
-    areas: &[Vec<Option<String>>],
-    axis_col: bool,
-) -> (Option<usize>, usize) {
-    let resolve = |line: &GridLine, is_end: bool| match line {
-        GridLine::Named(name) => named_area_line(areas, name, axis_col, is_end),
-        GridLine::NamedOccurrence(_, occurrence) => {
-            resolve_grid_line(GridLine::Line(*occurrence), n_explicit).map(|l| (l - 1) as usize)
-        }
-        _ => resolve_grid_line(line.clone(), n_explicit).map(|l| (l - 1) as usize),
-    };
-    let s = resolve(start, false);
-    let span = match end {
-        GridLine::Span(s) => (*s).max(1) as usize,
-        GridLine::Line(_) | GridLine::Named(_) | GridLine::NamedOccurrence(..) => match (s, resolve(end, true)) {
-            (Some(start), Some(end)) => end.saturating_sub(start).max(1),
-            _ => 1,
-        },
-        GridLine::Auto | GridLine::SpanNamed(..) => 1,
-    };
-    (s, span)
-}
-
 fn explicit_line_has(line_names: &[Vec<String>], index: usize, name: &str) -> bool {
     line_names.get(index).is_some_and(|names| names.iter().any(|candidate| candidate == name))
 }
@@ -2812,8 +2915,7 @@ fn finish_signed_axis(
     (Some(clamped_start as usize), (clamped_end - clamped_start) as usize)
 }
 
-/// Signed, end-aware placement for subgrids and their items. Standalone items
-/// continue through `resolve_axis` so this change does not rewrite their path.
+/// Signed, end-aware placement for grid items and subgrids.
 fn resolve_signed_axis(
     start: &GridLine,
     end: &GridLine,
@@ -2875,9 +2977,9 @@ fn resolve_signed_axis(
     finish_signed_axis(signed_start, signed_span, n_explicit, clamp)
 }
 
-/// Slice a parent's fixed, explicit axis for a direct subgrid item. Named-area
-/// intervals are recomputed from the actual overlap, so nested subgrids get a
-/// local area representing any partial overlap rather than stale parent lines.
+/// Slice a parent's axis for a direct subgrid item. Named-area intervals are
+/// recomputed from the actual overlap, so nested subgrids get a local area
+/// representing any partial overlap rather than stale parent lines.
 fn inherit_axis(
     template: &ExpandedGridTemplate,
     area_lines: &AreaLines,
@@ -2885,17 +2987,13 @@ fn inherit_axis(
     offsets: &[f64],
     start: usize,
     span: usize,
+    edges: SubgridEdges,
 ) -> Option<SubgridAxis> {
     let end = start.checked_add(span.max(1))?;
-    if start >= sizes.len() || end > sizes.len() || end > offsets.len() || end >= template.line_names.len() {
+    if end > sizes.len() || end > offsets.len() || end >= template.line_names.len() {
         return None;
     }
     let tracks = template.tracks.get(start..end)?;
-    // Collaborative auto/fr sizing is a separate follow-up. This slice is
-    // limited to fixed tracks whose used sizes are already known.
-    if tracks.iter().any(|track| !matches!(track, GridTrack::Length(_))) {
-        return None;
-    }
     let base = offsets[start];
     let inherited_areas = area_lines.iter().filter_map(|(name, area_start, area_end)| {
         let overlap_start = (*area_start).max(start);
@@ -2904,6 +3002,13 @@ fn inherit_axis(
             (name.clone(), overlap_start - start, overlap_end - start)
         })
     }).collect();
+    let inner: Vec<[f64; 2]> = (start..end).map(|track| {
+        let from = offsets[track] - base;
+        [
+            from + if track == start { edges.outside[0] } else { edges.half },
+            from + sizes[track] - if track + 1 == end { edges.outside[1] } else { edges.half },
+        ]
+    }).collect();
     Some(SubgridAxis {
         template: ExpandedGridTemplate {
             tracks: tracks.to_vec(),
@@ -2911,38 +3016,10 @@ fn inherit_axis(
             subgrid: true,
         },
         area_lines: inherited_areas,
-        sizes: sizes.get(start..end)?.to_vec(),
-        offsets: offsets.get(start..end)?.iter().map(|offset| offset - base).collect(),
+        sizes: inner.iter().map(|[from, to]| (to - from).max(0.0)).collect(),
+        offsets: inner.iter().map(|[from, _]| from - edges.outside[0]).collect(),
+        gap: edges.gap,
     })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn subgrid_context_for_item(
-    item: &GridItem,
-    col_template: &ExpandedGridTemplate,
-    col_area_lines: &AreaLines,
-    col_sizes: &[f64],
-    col_offsets: &[f64],
-    row_template: &ExpandedGridTemplate,
-    row_area_lines: &AreaLines,
-    row_sizes: &[f64],
-    row_offsets: &[f64],
-    allow_column: bool,
-    allow_row: bool,
-) -> SubgridContext {
-    let grid_item = matches!(item.b.props.display, Display::Grid | Display::InlineGrid);
-    SubgridContext {
-        column: if grid_item && allow_column && item.b.props.grid_template_columns.is_subgrid() {
-            inherit_axis(col_template, col_area_lines, col_sizes, col_offsets, item.col, item.col_span)
-        } else {
-            None
-        },
-        row: if grid_item && allow_row && item.b.props.grid_template_rows.is_subgrid() {
-            inherit_axis(row_template, row_area_lines, row_sizes, row_offsets, item.row, item.row_span)
-        } else {
-            None
-        },
-    }
 }
 
 /// Does the rectangle (col,row,col_span,row_span) fit without overlapping
@@ -3021,6 +3098,9 @@ fn min_content_width(b: &BoxNode, l: &Layout) -> f64 {
     }
     if flex_row_container(b) && !b.props.inline_size_containment {
         return flex_intrinsic_width(b, l, true) + inline_padding_and_border(&b.props, l);
+    }
+    if grid_container(b) && !b.props.inline_size_containment {
+        return grid_intrinsic_width(b, l, true) + inline_padding_and_border(&b.props, l);
     }
     match b.kind {
         BoxKind::Marker => {
@@ -4653,6 +4733,9 @@ fn max_content_width(b: &BoxNode, l: &Layout) -> f64 {
     }
     if flex_row_container(b) && !b.props.inline_size_containment {
         return flex_intrinsic_width(b, l, false) + inline_padding_and_border(&b.props, l);
+    }
+    if grid_container(b) && !b.props.inline_size_containment {
+        return grid_intrinsic_width(b, l, false) + inline_padding_and_border(&b.props, l);
     }
     let inner = match b.kind {
         BoxKind::Marker if b.natural_size.is_some() => {

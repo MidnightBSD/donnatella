@@ -141,7 +141,7 @@ fn known_unsupported(property: &str, value: &[Token]) -> bool {
         "scroll-timeline", "view-timeline", "anchor-name", "position-anchor", "backdrop-filter", "-webkit-backdrop-filter"]
         .iter().any(|prefix| property.starts_with(prefix))
         || value.iter().any(|token| matches!(token, Token::Ident(word)
-            if word.eq_ignore_ascii_case("subgrid") || word.eq_ignore_ascii_case("masonry")))
+            if word.eq_ignore_ascii_case("masonry")))
 }
 
 /// `CSS.supports(condition)`, where a bare declaration needs no parentheses.
@@ -207,7 +207,7 @@ mod tests {
         assert!(supports("selector(a > b)"));
         assert!(!supports("selector(::no-such-thing)"));
         assert!(!supports("(-webkit-touch-callout: none)"));
-        assert!(!supports("(grid-template-rows: subgrid)"));
+        assert!(supports("(grid-template-rows: subgrid)"));
         assert!(supports_condition("display: grid") && supports_condition("(display:grid) and (gap:1px)"));
         assert!(!supports_condition("display") && !supports_condition(""));
     }

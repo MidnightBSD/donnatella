@@ -1198,6 +1198,13 @@ fn has_origin_rank(name: &str) -> bool {
 }
 
 fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
+    // The names that these properties had in earlier drafts.
+    let declaration = match declaration.name.as_str() {
+        "grid-gap" | "grid-row-gap" | "grid-column-gap" => {
+            Declaration { name: declaration.name["grid-".len()..].into(), ..declaration }
+        }
+        _ => declaration,
+    };
     // A var() reference cannot be split into longhands at parse time; keep
     // the declaration whole. var() is substituted at computed-value time and
     // consumers read the shorthand directly.

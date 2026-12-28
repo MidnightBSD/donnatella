@@ -3851,9 +3851,7 @@ element before inheritance; percentages previously laid text out with no height.
 - CSS: media query range syntax, `@supports`, `@container` size queries
   (style, layout, restyle until sizes settle), `calc()`/`min()`/`max()`/
   `clamp()`, `place-*`, `justify-self`, `clip-path: inset()` and
-  `aspect-ratio` on ordinary boxes. `@supports` still reports `subgrid` as
-  unsupported, because only fixed parent tracks are inherited so far and pages
-  use the query to choose a fallback.
+  `aspect-ratio` on ordinary boxes.
 - Percentage heights resolve against the containing block (for grid items the
   grid area, for flex items a definite container height), no longer against
   the viewport. Without a definite height they are `auto`.
@@ -3880,3 +3878,27 @@ element before inheritance; percentages previously laid text out with no height.
 - Known gaps on cnn.com: container query units, baselines of lines that mix
   text and inline blocks, cross-origin XHR (weather box), and a few empty lead
   images.
+
+## Update: subgrids with automatic tracks, gaps and padding
+
+- Subgrids inherit any parent track (fixed, `auto`, `fr`, implicit) and their
+  contents take part in sizing automatic ones. Different gaps, `gap: normal`,
+  aligned tracks and the subgrid's own margin, border and padding are
+  accounted for. This replaces the limits listed under "fixed-track subgrid
+  inheritance"; `@supports` now reports `subgrid`.
+- All grids: `grid-column: span N` without an end line, items that span
+  several tracks grow automatic ones, named lines in ordinary templates,
+  `repeat(auto-fill, ...)` counts whole patterns, `grid-gap`, `grid-row-gap`
+  and `grid-column-gap`, and `inline-grid` shrinks to fit.
+- Still missing: absolute positioning in grid areas, subgrids with another
+  writing direction than their parent, baselines, `grid-template`, and
+  `display: grid-lanes`.
+- WPT at 800px, before (`85955e0`) and after. Tests in `css-grid/grid-lanes`
+  use an unsupported display type, so they pass or fail by accident:
+
+  | WPT directory | Before | After |
+  |---|---:|---:|
+  | `css/css-grid/subgrid` | 24/70 | 39/70 |
+  | `css/css-grid` without `grid-lanes` | 134 | 168 |
+  | `css/css-grid` | 296/1465 | 303/1465 |
+  | `css/css-flexbox` | 356/629 | 356/629 |
