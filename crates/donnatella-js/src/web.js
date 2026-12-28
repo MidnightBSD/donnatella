@@ -566,11 +566,26 @@
       function (value) { this.setAttribute(attribute, String(value)); });
   const html = proto('HTMLElement');
   reflectString(html, 'lang', 'lang');
+  reflectString(html, 'accessKey', 'accesskey');
+  // the value is kept apart from the attribute once a script sets it
+  const nonces = new WeakMap();
+  getter(html, 'nonce', function () {
+    return nonces.has(this) ? nonces.get(this) : this.getAttribute('nonce') || '';
+  }, function (value) { nonces.set(this, String(value)); });
+  const reflectKeyword = (target, property, attribute, keywords) =>
+    getter(target, property, function () {
+      const value = (this.getAttribute(attribute) || '').toLowerCase();
+      return keywords.includes(value) ? value : '';
+    }, function (value) { this.setAttribute(attribute, String(value)); });
+  reflectKeyword(html, 'enterKeyHint', 'enterkeyhint',
+    ['enter', 'done', 'go', 'next', 'previous', 'search', 'send']);
+  reflectKeyword(html, 'inputMode', 'inputmode',
+    ['none', 'text', 'tel', 'url', 'email', 'numeric', 'decimal', 'search']);
   getter(html, 'hidden', function () { return this.hasAttribute('hidden'); },
     function (value) { this.toggleAttribute('hidden', !!value); });
   getter(html, 'tabIndex', function () {
     const value = parseInt(this.getAttribute('tabindex'), 10);
-    if (!Number.isNaN(value)) return value;
+    if (!Number.isNaN(value)) return value || 0;
     return /^(a|area|button|input|select|textarea|iframe|summary)$/.test(this.localName) ? 0 : -1;
   }, function (value) { this.setAttribute('tabindex', String(value)); });
   // without layout-aware text collection this is the text content

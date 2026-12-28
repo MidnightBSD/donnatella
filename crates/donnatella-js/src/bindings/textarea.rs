@@ -1,4 +1,4 @@
-//! HTMLTextAreaElement value and dimension properties.
+//! HTMLTextAreaElement value properties.
 
 use super::metadata::{Interface, receiver};
 use super::{
@@ -12,7 +12,6 @@ enum Property {
     DefaultValue,
     Type,
     TextLength,
-    Dimension(&'static str, u32),
 }
 
 pub(super) fn install(prototype: &JsObject, ctx: &mut Context) -> JsResult2<()> {
@@ -21,8 +20,6 @@ pub(super) fn install(prototype: &JsObject, ctx: &mut Context) -> JsResult2<()> 
         ("defaultValue", Property::DefaultValue),
         ("type", Property::Type),
         ("textLength", Property::TextLength),
-        ("rows", Property::Dimension("rows", 2)),
-        ("cols", Property::Dimension("cols", 20)),
     ] {
         let get = NativeFunction::from_copy_closure(move |this, _, ctx| {
             let (host, node) = receiver(this, Interface::Textarea, ctx)?;
@@ -33,9 +30,6 @@ pub(super) fn install(prototype: &JsObject, ctx: &mut Context) -> JsResult2<()> 
                 Property::Type => js_string!("textarea").into(),
                 Property::TextLength => {
                     (doc.textarea_value(node).encode_utf16().count() as u32).into()
-                }
-                Property::Dimension(attribute, default) => {
-                    doc.textarea_dimension(node, attribute, default).into()
                 }
             })
         });
@@ -67,25 +61,6 @@ pub(super) fn install(prototype: &JsObject, ctx: &mut Context) -> JsResult2<()> 
                         }
                         drop(doc);
                         super::text_selection::queue_if_changed(&super::ElCap::new(host, node), previous, false, ctx);
-                    }
-                    Property::Dimension(attribute, default) => {
-                        let value = value.to_u32(ctx)?;
-                        if value == 0 {
-                            return Err(crate::dom_exception::new_error(
-                                "IndexSizeError",
-                                "Textarea dimensions must be positive",
-                                ctx,
-                            ));
-                        }
-                        let value = if value > i32::MAX as u32 {
-                            default
-                        } else {
-                            value
-                        };
-                        let (host, node) = receiver(this, Interface::Textarea, ctx)?;
-                        host.doc
-                            .borrow_mut()
-                            .set_attribute(node, attribute, &value.to_string());
                     }
                     _ => unreachable!("read-only textarea property"),
                 }

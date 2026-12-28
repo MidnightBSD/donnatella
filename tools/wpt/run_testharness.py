@@ -32,6 +32,7 @@ REPORT = b"""add_completion_callback(function (tests, status) {
 
 WRAPPED = (".any.js", ".window.js")
 TIMEOUT = 20
+LONG_TIMEOUT = 120  # tests that declare <meta name=timeout content=long>
 
 
 def wrapper(script):
@@ -97,11 +98,19 @@ def tests(root, directory):
                 yield path.relative_to(root).as_posix()
 
 
-def run(dump, port, test):
+def run(dump, root, port, test):
+    path = root / test
+    if not path.is_file():
+        path = path.with_suffix(".js")
+    source = path.read_text(errors="replace")
+    long = re.search(r"timeout[\"']?\s+content=[\"']?long|^// META: timeout=long", source, re.M)
     url = "http://127.0.0.1:%d/%s" % (port, test)
+    limit = LONG_TIMEOUT if long else TIMEOUT
     try:
-        done = subprocess.run([dump, "--run-scripts", "--fetch", url],
-                              capture_output=True, timeout=TIMEOUT)
+        # long enough for testharness's own 10 s limit, so that a test that
+        # never finishes still reports the subtests that did
+        done = subprocess.run([dump, "--run-scripts", "--wait", "12000", "--fetch", url],
+                              capture_output=True, timeout=limit + 12)
     except subprocess.TimeoutExpired:
         return test, None, "timeout", ""
     out = (done.stdout + done.stderr).decode(errors="replace")
@@ -127,8 +136,8 @@ def main():
     server.handle_error = lambda *args: None
     threading.Thread(target=server.serve_forever, daemon=True).start()
     found = [test for directory in sys.argv[4:] for test in tests(root, directory)]
-    with concurrent.futures.ThreadPoolExecutor(16) as pool:
-        results = list(pool.map(functools.partial(run, str(pathlib.Path(dump).resolve()),
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        results = list(pool.map(functools.partial(run, str(pathlib.Path(dump).resolve()), root,
                                                   server.server_port), found))
     with open(out, "w") as report:
         for test, score, status, failures in results:

@@ -78,6 +78,7 @@ pub(crate) enum Interface {
     SelectedContent,
     Template,
     Slot,
+    Marquee,
     Textarea,
 }
 
@@ -157,6 +158,7 @@ impl Interface {
             "template" => Some(Self::Template),
             "slot" => Some(Self::Slot),
             "textarea" => Some(Self::Textarea),
+            "marquee" => Some(Self::Marquee),
             _ => None,
         }
     }
@@ -182,6 +184,13 @@ enum Reflection {
     Unsigned,
     LimitedUnsigned(u32, u32, u32),
     Signed(i32),
+    /// "limited long": a non-negative integer, -1 when absent or invalid.
+    NonNegative,
+    /// "limited unsigned long": positive; setting zero throws.
+    Positive(u32),
+    /// "limited unsigned long with fallback": setting zero stores the default.
+    PositiveFallback(u32),
+    UnsignedDefault(u32),
     NullAsEmptyString,
     Enumerated(&'static [&'static str], &'static str),
     EnumeratedDefaults {
@@ -433,6 +442,16 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
             ("sizes", "sizes", TokenList(token_list::LINK_SIZES)),
             ("hreflang", "hreflang", DomString), ("target", "target", DomString),
             ("charset", "charset", DomString), ("rev", "rev", DomString),
+            ("as", "as", Enumerated(&[
+                "fetch", "audio", "document", "embed", "font", "image", "manifest", "object",
+                "report", "script", "sharedworker", "style", "track", "video", "worker", "xslt",
+            ], "")),
+            ("crossOrigin", "crossorigin", EnumeratedDefaults {
+                keywords: &["anonymous", "use-credentials"], missing: None, empty: "anonymous", invalid: "anonymous",
+            }),
+            referrer_policy, ("integrity", "integrity", DomString),
+            ("fetchPriority", "fetchpriority", Enumerated(&["high", "low", "auto"], "auto")),
+            ("imageSrcset", "imagesrcset", UsvString), ("imageSizes", "imagesizes", DomString),
         ][..]),
         (Interface::Anchor, "HTMLAnchorElement", &[
             target, download, ping, rel, hyperlink_rel, referrer_policy, name, coords, shape,
@@ -505,6 +524,11 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
             ("colorSpace", "colorspace", Enumerated(&["limited-srgb", "display-p3"], "limited-srgb")),
             ("min", "min", DomString), ("max", "max", DomString), ("pattern", "pattern", DomString),
             ("step", "step", DomString), ("defaultValue", "value", DomString),
+            ("accept", "accept", DomString), ("autocomplete", "autocomplete", DomString),
+            ("defaultChecked", "checked", Boolean), ("maxLength", "maxlength", NonNegative),
+            ("minLength", "minlength", NonNegative), ("size", "size", Positive(20)),
+            ("useMap", "usemap", DomString), ("switch", "switch", Boolean), align,
+            ("placeholder", "placeholder", DomString),
             ("type", "type", Enumerated(&[
                 "hidden", "text", "search", "tel", "url", "email", "password", "date", "month",
                 "week", "time", "datetime-local", "number", "range", "color", "checkbox", "radio",
@@ -513,7 +537,7 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
         ][..]),
         (Interface::Select, "HTMLSelectElement", &[
             name, disabled, ("required", "required", Boolean), ("multiple", "multiple", Boolean),
-            ("size", "size", Unsigned),
+            ("size", "size", Unsigned), ("autocomplete", "autocomplete", DomString),
         ][..]),
         (Interface::Option, "HTMLOptionElement", &[
             disabled, ("defaultSelected", "selected", Boolean),
@@ -536,7 +560,10 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
         (Interface::Slot, "HTMLSlotElement", &[name][..]),
         (Interface::Textarea, "HTMLTextAreaElement", &[
             name, disabled, ("placeholder", "placeholder", DomString), ("wrap", "wrap", DomString),
-            ("dirName", "dirname", DomString),
+            ("dirName", "dirname", DomString), ("autocomplete", "autocomplete", DomString),
+            ("maxLength", "maxlength", NonNegative), ("minLength", "minlength", NonNegative),
+            ("cols", "cols", PositiveFallback(20)), ("rows", "rows", PositiveFallback(2)),
+            ("required", "required", Boolean),
         ][..]),
         (Interface::Label, "HTMLLabelElement", &[("htmlFor", "for", DomString)][..]),
         (Interface::Fieldset, "HTMLFieldSetElement", &[name, disabled][..]),
@@ -699,6 +726,14 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
         (Interface::Menu, "HTMLMenuElement", &[compact][..]),
         (Interface::Directory, "HTMLDirectoryElement", &[compact][..]),
         (Interface::ListItem, "HTMLLIElement", &[("value", "value", Signed(0)), media_type][..]),
+        (Interface::Marquee, "HTMLMarqueeElement", &[
+            ("behavior", "behavior", Enumerated(&["scroll", "slide", "alternate"], "scroll")),
+            ("bgColor", "bgcolor", DomString),
+            ("direction", "direction", Enumerated(&["up", "right", "down", "left"], "left")),
+            height, ("hspace", "hspace", Unsigned), ("scrollAmount", "scrollamount", UnsignedDefault(6)),
+            ("scrollDelay", "scrolldelay", UnsignedDefault(85)), ("trueSpeed", "truespeed", Boolean),
+            ("vspace", "vspace", Unsigned), width,
+        ][..]),
     ] {
         if matches!(interface, Interface::BaseFont | Interface::Applet) && !legacy_html_compatibility {
             continue;
@@ -823,6 +858,11 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
                         Ok(number.into())
                     }
                     Signed(default) => Ok(value.and_then(donnatella_dom::parse_html_integer).unwrap_or(default).into()),
+                    NonNegative => Ok(value.and_then(donnatella_dom::parse_html_integer).filter(|&n| n >= 0).unwrap_or(-1).into()),
+                    Positive(default) | PositiveFallback(default) => Ok(value.and_then(parse_unsigned)
+                        .and_then(|n| u32::try_from(n).ok()).filter(|&n| n > 0).unwrap_or(default).into()),
+                    UnsignedDefault(default) => Ok(value.and_then(parse_unsigned)
+                        .and_then(|n| u32::try_from(n).ok()).unwrap_or(default).into()),
                     DomString | NullAsEmptyString | UsvString => Ok(JsString::from(value.unwrap_or("")).into()),
                     Enumerated(keywords, fallback) => {
                         let keyword = value.and_then(|value| {
@@ -861,6 +901,28 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
                     }
                     LimitedUnsigned(_, _, _) => Some(input.to_u32(ctx)?.to_string()),
                     Signed(_) => Some(input.to_i32(ctx)?.to_string()),
+                    NonNegative => {
+                        let number = input.to_i32(ctx)?;
+                        if number < 0 {
+                            return Err(crate::dom_exception::new_error("IndexSizeError", "The value must not be negative", ctx));
+                        }
+                        Some(number.to_string())
+                    }
+                    Positive(default) => {
+                        let number = input.to_u32(ctx)?;
+                        if number == 0 {
+                            return Err(crate::dom_exception::new_error("IndexSizeError", "The value must be positive", ctx));
+                        }
+                        Some(if number > i32::MAX as u32 { default } else { number }.to_string())
+                    }
+                    PositiveFallback(default) => {
+                        let number = input.to_u32(ctx)?;
+                        Some(if number == 0 || number > i32::MAX as u32 { default } else { number }.to_string())
+                    }
+                    UnsignedDefault(default) => {
+                        let number = input.to_u32(ctx)?;
+                        Some(if number > i32::MAX as u32 { default } else { number }.to_string())
+                    }
                     UsvUrl | UsvString | FormActionUrl => Some(input.to_string(ctx)?.to_std_string_lossy()),
                     NullAsEmptyString if input.is_null() => Some(String::new()),
                     EnumeratedDefaults { missing: None, .. } if input.is_null() || input.is_undefined() => None,
@@ -990,6 +1052,11 @@ pub(super) fn parse_unsigned_large(value: &str) -> Option<u64> {
 
 fn parse_unsigned(value: &str) -> Option<i32> {
     let value = value.trim_start_matches([' ', '\t', '\n', '\r', '\x0c']);
+    // "-0" is a valid non-negative integer
+    if let Some(digits) = value.strip_prefix('-') {
+        let zero = digits.starts_with('0') && !digits.trim_start_matches('0').starts_with(|c: char| c.is_ascii_digit());
+        return zero.then_some(0);
+    }
     let value = value.strip_prefix('+').unwrap_or(value);
     let end = value
         .find(|c: char| !c.is_ascii_digit())

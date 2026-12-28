@@ -14,8 +14,9 @@ fn reset_restores_the_latest_default_and_resumes_clean_tracking() {
         textarea.cols = 27;
         textarea.setAttribute('rows', ' +13row');
         if (textarea.getAttribute('cols') !== '27' || textarea.rows !== 13) throw Error('reflected dimensions');
-        try { textarea.rows = 0; throw Error('zero accepted'); }
-        catch (e) { if (!(e instanceof DOMException) || e.name !== 'IndexSizeError') throw e; }
+        textarea.rows = 0;
+        if (textarea.rows !== 2 || textarea.getAttribute('rows') !== '2') throw Error('zero falls back');
+        textarea.rows = 13;
         textarea.cols = -1;
         if (textarea.cols !== 20 || textarea.getAttribute('cols') !== '20') throw Error('bounded dimension');
 

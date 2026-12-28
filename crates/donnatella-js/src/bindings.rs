@@ -927,7 +927,8 @@ fn build_element_object(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsObject> {
         } else if !is_textarea && !is_select && !matches!(metadata, Some(metadata::Interface::OrderedList | metadata::Interface::UnorderedList
             | metadata::Interface::ListItem | metadata::Interface::Source | metadata::Interface::Button
             | metadata::Interface::Link | metadata::Interface::Style | metadata::Interface::Script
-            | metadata::Interface::Output | metadata::Interface::Anchor | metadata::Interface::Area)) {
+            | metadata::Interface::Output | metadata::Interface::Anchor | metadata::Interface::Area
+            | metadata::Interface::Input)) {
             accessor("type", el_get_type, Some(el_set_type))?;
         }
         if host.doc.borrow().template_content(node).is_some() {

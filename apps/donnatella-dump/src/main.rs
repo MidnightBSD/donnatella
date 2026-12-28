@@ -16,9 +16,12 @@
 //!   --width <px>               viewport width for --render (default 800)
 //!   --height <px>              fixed viewport and PNG height for --render
 //!   --device-pixel-ratio <n>   device pixel ratio for responsive images (default 1)
+//!   --wait <ms>                with --run-scripts, keep running timers and
+//!                              animation frames until idle or <ms> pass
 //!   --run-scripts              execute <script> elements (boa) before output
 
 use donnatella_dom::{debug_tree, serialize_document, Document};
+use std::time::{Duration, Instant};
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
@@ -82,6 +85,7 @@ fn main() -> ExitCode {
     let mut viewport_height = None;
     let mut device_pixel_ratio = 1.0;
     let mut run_scripts = false;
+    let mut wait: Option<u64> = None;
     let mut file: Option<String> = None;
 
     while let Some(a) = args.next() {
@@ -117,8 +121,15 @@ fn main() -> ExitCode {
                 device_pixel_ratio = ratio;
             }
             "--run-scripts" => run_scripts = true,
+            "--wait" => {
+                let Some(ms) = args.next().and_then(|value| value.parse().ok()) else {
+                    eprintln!("error: --wait requires a number of milliseconds");
+                    return ExitCode::from(2);
+                };
+                wait = Some(ms);
+            }
             "-h" | "--help" => {
-                eprintln!("usage: donnatella-dump [--mode html5|html4|xhtml] [--serialize] [--no-scripting] [--run-scripts] [--render out.png [--css file.css] [--width px] [--height px] [--device-pixel-ratio n]] ([--url BASE] <file|-> | --fetch URL)");
+                eprintln!("usage: donnatella-dump [--mode html5|html4|xhtml] [--serialize] [--no-scripting] [--run-scripts [--wait ms]] [--render out.png [--css file.css] [--width px] [--height px] [--device-pixel-ratio n]] ([--url BASE] <file|-> | --fetch URL)");
                 return ExitCode::from(2);
             }
             _ => file = Some(a),
@@ -245,6 +256,11 @@ fn main() -> ExitCode {
             }
         };
         engine.set_viewport(width, viewport_height.map(f64::from));
+        // XMLHttpRequest and fetch, restricted to the page's own origin
+        engine.set_requester(donnatella_js::network_requester(donnatella_net::Client {
+            cookies: Some(store()),
+            ..Default::default()
+        }));
         engine.set_stylesheet_resource_loader(Rc::new(move |url| {
             fetch_for_page(&stylesheet_page_url, url).and_then(|response| donnatella_render::stylesheet_resource(&stylesheet_page_url, response))
         }));
@@ -266,6 +282,21 @@ fn main() -> ExitCode {
             engine.allow_layout();
             let _ = engine.pump_animation_frame();
             let _ = engine.pump_timers_until_quiet(50);
+        }
+        if let Some(ms) = wait {
+            let deadline = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < deadline {
+                if engine.pump_timers().is_err() {
+                    break;
+                }
+                let _ = engine.pump_animation_frame();
+                let _ = engine.pump_image_tasks(viewport, &load_image);
+                let _ = engine.pump_stylesheet_tasks();
+                match engine.next_timer_delay() {
+                    None if !engine.has_animation_frames() => break,
+                    delay => std::thread::sleep(delay.unwrap_or_default().min(Duration::from_millis(4))),
+                }
+            }
         }
         for (level, text) in engine.host.take_console() {
             eprintln!("[console.{}] {}", level, text);
