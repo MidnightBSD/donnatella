@@ -92,11 +92,6 @@ impl Document {
         let mut pending = vec![root];
         while let Some(node) = pending.pop() {
             self.enforce_details_group(node, false);
-            if self.is_input_type(node, "radio")
-                && (self.is_connected(node) || self.form_owner(node).is_some())
-            {
-                self.enforce_radio_group(node);
-            }
             self.track_open_dialog(node);
             self.record_frame_initialization(node);
             self.record_inline_stylesheet_association(node);

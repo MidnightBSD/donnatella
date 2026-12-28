@@ -95,6 +95,7 @@ pub struct Document {
     pub(crate) open_popovers: Vec<crate::popover::OpenPopover>,
     pub(crate) textarea_values: BTreeMap<NodeId, crate::forms::TextareaValue>,
     pub(crate) text_selections: BTreeMap<NodeId, crate::text_selection::TextSelection>,
+    pub(crate) radio_inputs: BTreeSet<NodeId>,
     pub(crate) input_check_states: BTreeMap<NodeId, crate::forms::InputCheckState>,
     pub(crate) live_input_values: BTreeMap<NodeId, String>,
     pub(crate) user_edited_text_controls: BTreeSet<NodeId>,
@@ -222,6 +223,7 @@ impl Document {
             open_popovers: Vec::new(),
             textarea_values: BTreeMap::new(),
             text_selections: BTreeMap::new(),
+            radio_inputs: BTreeSet::new(),
             input_check_states: BTreeMap::new(),
             live_input_values: BTreeMap::new(),
             user_edited_text_controls: BTreeSet::new(),
@@ -638,6 +640,9 @@ impl Document {
         if self.is_html_element(id, "track") {
             self.text_track_nodes.insert(id);
         }
+        if self.is_input_type(id, "radio") {
+            self.radio_inputs.insert(id);
+        }
         id
     }
 
@@ -728,7 +733,9 @@ impl Document {
 
     /// Detach `child` from its current parent, if any.
     pub fn detach(&mut self, child: NodeId) {
+        let radios = self.radio_groups_before_tree_change(child);
         self.detach_node(child, true);
+        self.reconcile_radio_groups(radios);
     }
 
     fn detach_node(&mut self, child: NodeId, update_selection: bool) {
@@ -782,10 +789,12 @@ impl Document {
     pub fn remove_children(&mut self, parent: NodeId) -> Vec<NodeId> {
         let parent = self.child_container(parent);
         let children = self.children(parent).to_vec();
+        let radios = self.radio_groups_before_tree_change(parent);
         let select = children.iter().find_map(|&child| self.select_affected_by_option_subtree(child));
         for &child in &children {
             self.detach_node(child, false);
         }
+        self.reconcile_radio_groups(radios);
         if let Some(select) = select {
             self.normalize_select(select);
             self.queue_selectedcontent_update(select);
@@ -845,12 +854,18 @@ impl Document {
             self.insert_fragment_children(parent, child, None);
             return child;
         }
+        // The HTML and XML parsers populate new attributes directly.
+        if self.is_input_type(child, "radio") {
+            self.radio_inputs.insert(child);
+        }
+        let radios = self.radio_groups_before_tree_change(child);
         let old_select = self.select_affected_by_option_subtree(child);
         self.detach_node(child, false);
         self.insert_child_with_slots(parent, child, None);
         self.prune_past_form_names();
         self.textarea_children_changed(parent);
         self.inserted_subtree_steps(child);
+        self.reconcile_radio_groups(radios);
         let new_select = self.select_affected_by_option_subtree(child);
         if let Some(select) = old_select.filter(|select| Some(*select) != new_select) {
             self.normalize_select(select);
@@ -874,6 +889,18 @@ impl Document {
     /// Insert `child` into `parent` before `ref_node` (or append if `ref_node`
     /// is None or not a child of `parent`).
     pub fn insert_before(&mut self, parent: NodeId, child: NodeId, ref_node: Option<NodeId>) {
+        self.insert_before_with_form(parent, child, ref_node, None);
+    }
+
+    /// Insert a node with its parser form owner already established when
+    /// insertion steps run. Foster-parented controls can live outside it.
+    pub fn insert_before_with_form(
+        &mut self,
+        parent: NodeId,
+        child: NodeId,
+        ref_node: Option<NodeId>,
+        parser_form: Option<NodeId>,
+    ) {
         assert!(self.is_live_node(parent) && self.is_live_node(child) && ref_node.is_none_or(|id| self.is_live_node(id)),
             "cannot insert using an invalid or transferred node");
         let parent = self.child_container(parent);
@@ -884,12 +911,21 @@ impl Document {
         if ref_node == Some(child) && self.parent(child) == Some(parent) {
             return;
         }
+        // The HTML and XML parsers populate new attributes directly.
+        if self.is_input_type(child, "radio") {
+            self.radio_inputs.insert(child);
+        }
+        let radios = self.radio_groups_before_tree_change(child);
         let old_select = self.select_affected_by_option_subtree(child);
         self.detach_node(child, false);
         self.insert_child_with_slots(parent, child, ref_node);
+        if let Some(form) = parser_form {
+            self.associate_parser_form(child, form);
+        }
         self.prune_past_form_names();
         self.textarea_children_changed(parent);
         self.inserted_subtree_steps(child);
+        self.reconcile_radio_groups(radios);
         let new_select = self.select_affected_by_option_subtree(child);
         if let Some(select) = old_select.filter(|select| Some(*select) != new_select) {
             self.normalize_select(select);
@@ -948,8 +984,10 @@ impl Document {
             _ => return Err(MoveError::HierarchyRequest),
         }
         let old_parent = self.parent(child).expect("a valid move has an old parent");
+        let radios = self.radio_groups_before_tree_change(child);
         if old_parent == parent && reference == self.next_sibling(child) {
             self.reset_split_parser_form_owners(child);
+            self.reconcile_radio_groups(radios);
             self.prune_past_form_names();
             return Ok(());
         }
@@ -963,6 +1001,7 @@ impl Document {
         let index = siblings.iter().position(|&node| node == child).expect("the old parent owns the node");
         siblings.remove(index);
         self.link_child_before(parent, child, reference);
+        self.reconcile_radio_groups(radios);
         if old_parent != parent {
             self.record_text_track_change(old_parent, child, false);
             self.record_text_track_change(parent, child, true);
@@ -1303,6 +1342,7 @@ impl Document {
             }
             if let Some(value) = source.textarea_values.remove(&id) { self.textarea_values.insert(mapped, value); }
             if let Some(selection) = source.text_selections.remove(&id) { self.text_selections.insert(mapped, selection); }
+            if source.radio_inputs.remove(&id) { self.radio_inputs.insert(mapped); }
             if let Some(state) = source.input_check_states.remove(&id) { self.input_check_states.insert(mapped, state); }
             if let Some(value) = source.live_input_values.remove(&id) { self.live_input_values.insert(mapped, value); }
             if source.user_edited_text_controls.remove(&id) { self.user_edited_text_controls.insert(mapped); }
@@ -1470,6 +1510,7 @@ impl Document {
     /// Set (or add) an attribute on an element. Returns true if replaced.
     pub fn set_attribute(&mut self, id: NodeId, name: &str, value: &str) -> bool {
         let name_lc = name.to_ascii_lowercase();
+        let radios = self.radio_groups_before_id_change(id, &name_lc, Some(value));
         let slots = self.snapshot_slot_attribute_change(id, &name_lc);
         if self.is_element(id) {
             self.log_attribute(id, &name_lc, None);
@@ -1492,8 +1533,9 @@ impl Document {
         if null_namespace {
             self.reflected_target_changed(id, &name_lc);
             self.embedded_resource_attribute_changed(id, &name_lc);
+            self.reconcile_radio_groups(radios);
         }
-        self.update_null_namespace_attribute(id, &name_lc, replaced);
+        self.update_null_namespace_attribute(id, &name_lc, replaced, null_namespace);
         self.finish_slot_assignment_change(slots);
         replaced
     }
@@ -1501,6 +1543,11 @@ impl Document {
     /// Set an attribute by expanded name. Replacing one retains its original prefix.
     pub fn set_attribute_ns(&mut self, id: NodeId, attribute: Attribute) {
         let name = attribute.name.clone();
+        let radios = if attribute.namespace.is_none() {
+            self.radio_groups_before_id_change(id, &name, Some(&attribute.value))
+        } else {
+            Vec::new()
+        };
         let slots = attribute.namespace.is_none().then(|| self.snapshot_slot_attribute_change(id, &name));
         if self.is_element(id) {
             self.log_attribute(id, &name, attribute.namespace.clone());
@@ -1520,12 +1567,13 @@ impl Document {
         if let Some(slots) = slots {
             self.reflected_target_changed(id, &name);
             self.embedded_resource_attribute_changed(id, &name);
-            self.update_null_namespace_attribute(id, &name, replaced);
+            self.update_null_namespace_attribute(id, &name, replaced, true);
+            self.reconcile_radio_groups(radios);
             self.finish_slot_assignment_change(slots);
         }
     }
 
-    fn update_null_namespace_attribute(&mut self, id: NodeId, name_lc: &str, replaced: bool) {
+    fn update_null_namespace_attribute(&mut self, id: NodeId, name_lc: &str, replaced: bool, null_namespace: bool) {
         if name_lc == "popover" { self.popover_attribute_changed(id); }
         if name_lc == "declare" && !replaced {
             self.activated_object_declarations.remove(&id);
@@ -1549,7 +1597,7 @@ impl Document {
             self.enforce_details_group(id, false);
         }
         if self.is_html_element(id, "input") {
-            if name_lc != "checked" || !replaced {
+            if null_namespace && (name_lc != "checked" || !replaced) {
                 self.input_check_attribute_changed(id, name_lc);
             }
             match name_lc {
@@ -1627,6 +1675,7 @@ impl Document {
 
     pub fn remove_attribute(&mut self, id: NodeId, name: &str) -> bool {
         let name_lc = name.to_ascii_lowercase();
+        let radios = self.radio_groups_before_id_change(id, &name_lc, None);
         let slots = self.snapshot_slot_attribute_change(id, &name_lc);
         if self.has_attribute(id, name) {
             self.log_attribute(id, &name_lc, None);
@@ -1635,6 +1684,7 @@ impl Document {
             if let Some(pos) = attributes.iter().position(|a| attribute_matches_qualified_name(a, name, &name_lc)) {
                 let removed = attributes.remove(pos);
                 if removed.namespace.is_none() {
+                    self.reconcile_radio_groups(radios);
                     self.reflected_target_changed(id, &removed.name);
                     if removed.name == "popover" { self.popover_attribute_changed(id); }
                     self.embedded_resource_attribute_changed(id, &removed.name);

@@ -62,3 +62,57 @@ fn checkable_activation_updates_only_live_state_and_restores_cancelled_clicks() 
         }
     }
 }
+
+#[test]
+fn radio_reassociation_uses_the_final_form_owner() {
+    let doc = donnatella_html::parse(
+        "<form id=owner></form><form id=owner><input id=peer type=radio name=g></form>
+         <input id=moving type=radio name=g form=owner><input id=ownerless type=radio name=g>",
+    );
+    let mut engine = JsEngine::new(doc).unwrap();
+    let result = engine.eval(r#"
+        const [first, second] = document.querySelectorAll("form");
+        const moving = document.getElementById("moving");
+        const peer = document.getElementById("peer");
+        const ownerless = document.getElementById("ownerless");
+        peer.checked = moving.checked = ownerless.checked = true;
+        first.id = "old";
+        const renamed = moving.form === second && moving.checked && !peer.checked && ownerless.checked;
+
+        const blocker = document.createElement("div");
+        blocker.id = "owner";
+        document.body.insertBefore(blocker, second);
+        const blocked = moving.form === null && moving.checked && !ownerless.checked;
+        peer.checked = true;
+        blocker.remove();
+        const restored = moving.form === second && moving.checked && !peer.checked;
+
+        const subtree = document.createElement("div");
+        subtree.innerHTML = '<form><input class=ancestor type=radio name=g>' +
+          '<input class=outside type=radio name=g form=owner></form>' +
+          '<input class=unrelated type=radio name=g>';
+        document.body.appendChild(subtree);
+        const [ancestor, outside, unrelated] = subtree.querySelectorAll("input");
+        ancestor.checked = outside.checked = unrelated.checked = true;
+        subtree.remove();
+        const detached = outside.form === ancestor.form && outside.checked &&
+          !ancestor.checked && unrelated.checked;
+        [renamed, blocked, restored, detached].join(",");
+    "#).unwrap();
+    assert_eq!(result.as_string().unwrap().to_std_string_escaped(), "true,true,true,true");
+}
+
+#[test]
+fn foster_parented_radio_does_not_join_the_ownerless_group() {
+    let doc = donnatella_html::parse(
+        "<input id=outside type=radio name=g checked>
+         <table><form id=f><input id=inside type=radio name=g checked></table>",
+    );
+    let inside = doc.get_element_by_id("inside").unwrap();
+    let outside = doc.get_element_by_id("outside").unwrap();
+    let form = doc.get_element_by_id("f").unwrap();
+    assert_eq!(doc.form_owner(inside), Some(form));
+    assert_eq!(doc.form_owner(outside), None);
+    assert!(doc.input_checked(inside));
+    assert!(doc.input_checked(outside));
+}
