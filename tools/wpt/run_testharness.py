@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run WPT testharness.js tests through donnatella-dump.
 
-    python3 -I tools/wpt/run_testharness.py WPT_ROOT DUMP OUT.tsv DIR...
+    python3 -I tools/wpt/run_testharness.py WPT_ROOT DUMP OUT.tsv DIR_OR_FILE...
 
 Serves WPT_ROOT on a local port (including the .any.js and .window.js page
 wrappers that `wpt serve` would generate) and runs each test with
@@ -135,7 +135,8 @@ def wptserve_servers(root):
 
 def tests(root, directory):
     skip = {"support", "resources", "tools", "crashtests"}
-    for path in sorted((root / directory).rglob("*")):
+    start = root / directory
+    for path in [start] if start.is_file() else sorted(start.rglob("*")):
         if skip & set(path.relative_to(root).parts[:-1]) or not path.is_file():
             continue
         name = path.name

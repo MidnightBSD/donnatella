@@ -32,6 +32,10 @@ pub struct ScriptRequest {
     pub page: String,
     pub opaque_origin: bool,
     pub credentials: Credentials,
+    /// `fetch`'s referrer: the page's if `None`, nothing if empty.
+    pub referrer: Option<String>,
+    /// `fetch`'s referrer policy; empty leaves the client's.
+    pub referrer_policy: String,
     pub same_origin_only: bool,
 }
 
@@ -53,7 +57,13 @@ pub fn network_requester(client: donnatella_net::Client) -> Requester {
         let url = donnatella_net::Url::parse(&request.url).ok()?;
         let page = donnatella_net::Url::parse(&request.page).ok()?;
         // the page thread's referrer is not known on this one
-        let client = donnatella_net::Client { referer: Some(request.page.clone()), ..client.clone() };
+        let referrer = request.referrer.clone().unwrap_or_else(|| request.page.clone());
+        let referrer_policy = if referrer.is_empty() {
+            donnatella_net::ReferrerPolicy::NoReferrer
+        } else {
+            donnatella_net::ReferrerPolicy::parse(&request.referrer_policy).unwrap_or(client.referrer_policy)
+        };
+        let client = donnatella_net::Client { referer: Some(referrer), referrer_policy, ..client.clone() };
         let response = donnatella_net::request_for_script(&client, &donnatella_net::PageRequest {
             method: &request.method,
             url: &url,
@@ -258,6 +268,14 @@ fn send(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult
             _ => Credentials::SameOrigin,
         },
         same_origin_only: argument(5).to_boolean(),
+        referrer: match argument(8) {
+            value if value.is_null_or_undefined() => None,
+            value => Some(text(&value, ctx)?),
+        },
+        referrer_policy: match argument(9) {
+            value if value.is_null_or_undefined() => String::new(),
+            value => text(&value, ctx)?,
+        },
     };
     let Some(request) = prepare(&document_url, request) else {
         cap.host.push_console("error", "XMLHttpRequest blocked: only well-formed HTTP(S) requests are supported".into());
@@ -379,7 +397,8 @@ const PRELUDE: &str = r#"(function (global, send) {
         xhr._change(4); xhr._fire('load'); xhr._fire('loadend');
       };
       var credentials = xhr._credentials || (xhr.withCredentials ? 'include' : 'same-origin');
-      var started = send(xhr._method, xhr._url, headers, body, credentials, !!xhr._sameOriginOnly, done, xhr._sync);
+      var started = send(xhr._method, xhr._url, headers, body, credentials, !!xhr._sameOriginOnly, done, xhr._sync,
+        xhr._referrer, xhr._referrerPolicy);
       if (!started) { fail('error'); return; }
       if (!xhr._sync && xhr.timeout > 0) {
         setTimeout(function () { if (active()) { fail('timeout'); } }, xhr.timeout);
@@ -425,6 +444,8 @@ mod tests {
             page: "https://example.test/".into(),
             opaque_origin: false,
             credentials: Credentials::SameOrigin,
+            referrer: None,
+            referrer_policy: String::new(),
             same_origin_only: false,
         })
     }

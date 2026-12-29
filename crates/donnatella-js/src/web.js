@@ -1345,6 +1345,17 @@
       nextHeadersAreForRequest = true;
       this.headers = new Headers(headers);
       this.signal = init.signal || (from && from.signal) || null;
+      // another origin's URL may not be claimed as the referrer
+      let referrer = init.referrer ?? (from ? from.referrer : 'about:client');
+      if (referrer !== '' && referrer !== 'about:client') {
+        const given = new URL(`${referrer}`, document.baseURI);
+        referrer = given.href === 'about:client' || given.origin !== new URL(document.baseURI).origin
+          ? 'about:client' : given.href;
+      }
+      this.referrer = referrer;
+      this.referrerPolicy = `${init.referrerPolicy ?? (from ? from.referrerPolicy : '')}`;
+      if (!/^(|no-referrer|no-referrer-when-downgrade|same-origin|origin|strict-origin|origin-when-cross-origin|strict-origin-when-cross-origin|unsafe-url)$/
+        .test(this.referrerPolicy)) throw new TypeError('Invalid referrer policy');
       this.credentials = init.credentials || (from && from.credentials) || 'same-origin';
       this.mode = init.mode || (from && from.mode) || 'cors';
       this._setType(this.headers);
@@ -1386,6 +1397,8 @@
       xhr.open(request.method, request.url);
       xhr._credentials = request.credentials;
       xhr._sameOriginOnly = request.mode === 'same-origin';
+      xhr._referrer = request.referrer === 'about:client' ? undefined : request.referrer;
+      xhr._referrerPolicy = request.referrerPolicy;
       for (const [name, value] of request.headers) xhr.setRequestHeader(name, value);
       xhr.onload = () => {
         const headers = xhr.getAllResponseHeaders().split('\r\n').filter(Boolean)

@@ -218,6 +218,14 @@ pub fn request_for_script(client: &Client, request: &PageRequest<'_>) -> Result<
                 body = &[];
                 headers.retain(|(name, _)| !name.to_ascii_lowercase().starts_with("content-"));
             }
+            // the next hop starts from what this one sent, under the policy
+            // the redirect asks for
+            let referer = super::referer_for(&hop, &current);
+            hop.referrer_policy = match &referer {
+                None => super::ReferrerPolicy::NoReferrer,
+                Some(_) => response.referrer_policy().unwrap_or(hop.referrer_policy),
+            };
+            hop.referer = referer;
             current = next;
             continue;
         }
