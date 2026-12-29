@@ -1,5 +1,5 @@
 #!/bin/sh
-# run_reftests.sh WPT_ROOT DUMP_BIN OUT_DIR WIDTH [CSS_DIR...]
+# run_reftests.sh WPT_ROOT DUMP_BIN OUT_DIR WIDTH [--run-scripts] [DIR...]
 #
 # Runs Web Platform Tests reftest pairs (HTML files with <link rel="match">)
 # through donnatella-dump --render and pixel-compares test vs reference with
@@ -10,22 +10,27 @@
 #         $OUT_DIR/failures.txt, plus a per-directory summary on stdout.
 #
 # WPT layout assumes an ~800px wide viewport, so pass WIDTH=800.
-# Tests referencing absolute paths (/resources/...) cannot load support
-# files under file:// and will typically fail; they are counted, not hidden.
+# --run-scripts enables scripts on both sides and maps /common/ support files.
 
 set -u
 
-WPT=$1
+WPT=$(cd "$1" && pwd) || exit 1
 DUMP=$2
 # map absolute /fonts/ and /resources/ URLs into the local WPT checkout so
 # file:// rendering can load Ahem etc. (test and ref get the same mapping);
 # both the bare path form (page loaded from a file path) and the file:/// URL
 # form (resolved against a file:// base) are covered
-WPT_ABS=$(cd "$WPT" && pwd)
-export DONNATELLA_URL_MAP="/fonts/=file://$WPT_ABS/fonts/;/resources/=file://$WPT_ABS/resources/;file:///fonts/=file://$WPT_ABS/fonts/;file:///resources/=file://$WPT_ABS/resources/"
+DONNATELLA_URL_MAP="/fonts/=file://$WPT/fonts/;/resources/=file://$WPT/resources/;file:///fonts/=file://$WPT/fonts/;file:///resources/=file://$WPT/resources/"
 OUT=$3
 WIDTH=$4
 shift 4
+run_scripts=
+if [ "${1-}" = --run-scripts ]; then
+    run_scripts=1
+    shift
+    DONNATELLA_URL_MAP="$DONNATELLA_URL_MAP;/common/=file://$WPT/common/;file:///common/=file://$WPT/common/"
+fi
+export DONNATELLA_URL_MAP
 if [ $# -eq 0 ]; then
     set -- css/CSS2
 fi
@@ -45,6 +50,16 @@ match_href() {
            -e 's/.*href="\([^"]*\)"[^>]*rel="match".*/\1/p' \
            -e "s/.*rel='match'[^>]*href='\([^']*\)'.*/\1/p" \
            -e "s/.*href='\([^']*\)'[^>]*rel='match'.*/\1/p" "$1" | head -1
+}
+
+render_case() {
+    if [ -n "$run_scripts" ]; then
+        set -- "$@" --run-scripts --url "file://$2"
+    fi
+    output=$1
+    input=$2
+    shift 2
+    "$DUMP" "$@" --render "$output" --width "$WIDTH" "$input" >/dev/null 2>&1
 }
 
 grand_total=0
@@ -67,9 +82,8 @@ for d in "$@"; do
         total=$((total + 1))
 
         a="$WORK/a.png"; b="$WORK/b.png"
-        "$DUMP" --render "$a" --width "$WIDTH" "$f" >/dev/null 2>&1
-        "$DUMP" --render "$b" --width "$WIDTH" "$ref" >/dev/null 2>&1
-        if [ ! -s "$a" ] || [ ! -s "$b" ]; then
+        if ! render_case "$a" "$f" || ! render_case "$b" "$ref" \
+            || [ ! -s "$a" ] || [ ! -s "$b" ]; then
             echo "$d|$f|render-failed|0" >> "$RESULTS"
             echo "$f (render failed)" >> "$FAILS"
             continue
