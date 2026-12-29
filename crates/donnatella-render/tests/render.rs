@@ -932,6 +932,29 @@ fn positioned_fieldset_covers_an_earlier_positioned_sibling() {
 }
 
 #[test]
+fn paint_containment_clips_a_fixed_descendant_to_the_padding_edge() {
+    let doc = donnatella_html::parse("<!doctype html><div id=container><span id=child></span></div>");
+    let tree = donnatella_layout::build_and_layout(&doc,
+        "body { margin:0 }
+         div { contain:paint; margin:20px; border:4px solid lime; width:100px; height:70px }
+         span { position:fixed; top:-10px; left:-10px; width:40px; height:40px; background:red }",
+        200.0, &donnatella_layout::MockMetrics,
+    );
+    let mut surface = donnatella_render::render_to_surface(200, 120, &tree).unwrap();
+    let stride = surface.stride() as usize;
+    let data = surface.data().unwrap();
+    let pixel = |x: usize, y: usize| {
+        let offset = y * stride + x * 4;
+        u32::from_ne_bytes(data[offset..offset + 4].try_into().unwrap())
+    };
+    assert_eq!(pixel(19, 19), 0xffffffff);
+    assert_eq!(pixel(21, 21), 0xff00ff00);
+    assert_eq!(pixel(25, 25), 0xffff0000);
+    assert_eq!(donnatella_layout::hit_test_visible_overflow(&tree.root, 21.0, 21.0), doc.get_element_by_id("container"));
+    assert_eq!(donnatella_layout::hit_test_visible_overflow(&tree.root, 25.0, 25.0), doc.get_element_by_id("child"));
+}
+
+#[test]
 fn rtl_legacy_character_offset_uses_shaped_run_metrics() {
     fn find(node: &donnatella_layout::BoxNode, id: donnatella_dom::NodeId) -> Option<&donnatella_layout::BoxNode> {
         if node.element == Some(id) { return Some(node); }

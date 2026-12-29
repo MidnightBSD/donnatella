@@ -4111,6 +4111,32 @@ fn positioned_fieldset_reserves_legend_space_for_absolute_content() {
 }
 
 #[test]
+fn contained_fieldset_resolves_fixed_and_absolute_descendants() {
+    let doc = donnatella_html::parse(
+        "<!doctype html><fieldset><legend><span id=caption class=fixed></span></legend>
+         <span id=content class=fixed></span><div><span id=absolute></span></div>
+         </fieldset><span id=viewport class=fixed></span>",
+    );
+    let tree = donnatella_layout::build_and_layout_vh(&doc,
+        "body { margin:0 }
+         fieldset { contain:paint; margin:15px; width:120px; height:100px; border:4px solid; padding:6px }
+         legend { padding:0; width:25px; height:30px }
+         span { display:block; position:absolute; top:0; left:0; width:50%; height:50% }
+         .fixed { position:fixed }
+         fieldset div { position:relative; margin-left:10px }",
+        200.0, Some(150.0), &MockMetrics,
+    );
+    let rect = |id| {
+        let b = find(&tree.root, &|b| b.element == doc.get_element_by_id(id)).unwrap();
+        (b.x, b.y, b.width, b.height)
+    };
+    assert_eq!(rect("caption"), (19.0, 19.0, 66.0, 56.0));
+    assert_eq!(rect("content"), (19.0, 45.0, 66.0, 43.0));
+    assert_eq!(rect("absolute"), (35.0, 51.0, 55.0, 0.0));
+    assert_eq!(rect("viewport"), (0.0, 0.0, 100.0, 75.0));
+}
+
+#[test]
 fn rendered_legend_blockifies_table_parts_before_building_children() {
     let doc = donnatella_html::parse(
         "<!doctype html><fieldset id=field><legend hidden>Hidden</legend>

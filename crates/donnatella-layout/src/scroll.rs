@@ -132,7 +132,7 @@ pub fn apply_scroll_offsets(
                 }
             }
         }
-        let clip = b.overflow_clip_axes();
+        let clip = if b.paint_containment_insets.is_some() { [true; 2] } else { b.overflow_clip_axes() };
         std::array::from_fn(|axis| {
             let inner_extent = if clip[axis] { edge[axis] } else { extent[axis].max(edge[axis]) };
             inner_extent.max(legend_extent[axis])

@@ -526,7 +526,7 @@ pub fn paint_order(b: &BoxNode) -> Vec<&BoxNode> {
             return (true, 0, false, 0, 0);
         }
         let item = participates_in_item_order(child, item_container);
-        let positioned = child.props.position != Position::Static
+        let positioned = child.props.position != Position::Static || child.props.layout_containment
             || (item && child.props.z_index.is_some());
         let order = if item { child.props.order } else { 0 };
         // Layout appends out-of-flow children after laying out the in-flow
@@ -553,6 +553,7 @@ fn participates_in_item_order(b: &BoxNode, item_container: bool) -> bool {
 fn stack_level(b: &BoxNode, item: bool) -> i32 {
     match b.props.z_index {
         Some(z) if item || b.props.position != Position::Static => z,
+        _ if b.props.layout_containment => 0,
         _ => {
             let item_container = flex_or_grid_container(b);
             b.children.iter()
@@ -596,10 +597,13 @@ fn hit_test_box(b: &BoxNode, x: f64, y: f64, visible_overflow: bool) -> Option<N
         (grid_clip_x && (x < left || x >= left + width))
             || (grid_clip_y && (y < top || y >= top + height))
     });
+    let outside_paint_containment = b.paint_containment_rect().is_some_and(|[left, top, width, height]| {
+        x < left || y < top || x >= left + width || y >= top + height
+    });
     // later children paint on top, so the last matching descendant wins
     let mut found = None;
     for c in paint_order(b) {
-        if fieldset_viewport.is_some() && !c.rendered_legend && outside_fieldset_viewport {
+        if outside_paint_containment || !c.rendered_legend && outside_fieldset_viewport {
             continue;
         }
         if c.kind == BoxKind::TableRow {

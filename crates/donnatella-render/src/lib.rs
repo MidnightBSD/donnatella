@@ -1581,6 +1581,9 @@ fn paint_box_inner(
         }
         return;
     }
+    let paint_containment_clip = b.paint_containment_rect().is_some_and(|rect| {
+        clip_overflow_rect(cr, [true; 2], rect)
+    });
     let order = donnatella_layout::paint_order(b);
     let collapsed = !b.collapsed_borders.is_empty();
     if collapsed {
@@ -1608,6 +1611,7 @@ fn paint_box_inner(
         if grid_clip { cr.restore().unwrap(); }
         if fieldset_clip { cr.restore().unwrap(); }
     }
+    if paint_containment_clip { cr.restore().unwrap(); }
     if clip {
         cr.restore().unwrap();
     }

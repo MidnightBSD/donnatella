@@ -284,15 +284,15 @@ impl<'a> Layout<'a> {
         }
         // Out-of-flow boxes are placed after normal flow, when every
         // positioned ancestor's final padding-box geometry is known.
-        let viewport = (0.0, 0.0, viewport_width, viewport_height.unwrap_or(f64::INFINITY));
+        let viewport = ((0.0, 0.0, viewport_width, viewport_height.unwrap_or(f64::INFINITY)), WritingMode::HorizontalTb);
         let picker = tree.root.children.iter().position(|child| child.select_picker_owner().is_some())
             .map(|index| (index, tree.root.children.remove(index)));
-        finalize_positioned_descendants(&mut tree.root, viewport, WritingMode::HorizontalTb, &context);
+        finalize_positioned_descendants(&mut tree.root, viewport, viewport, &context);
         if let Some((index, mut picker)) = picker {
             if let Some(anchor) = picker.select_picker_owner().and_then(|owner| element_box_rect(&tree.root, owner)) {
                 let height = viewport_height.unwrap_or(tree.root.height.max(600.0));
                 layout_select_picker(&mut picker, anchor, viewport_width, height, &context);
-                finalize_positioned_descendants(&mut picker, viewport, WritingMode::HorizontalTb, &context);
+                finalize_positioned_descendants(&mut picker, viewport, viewport, &context);
                 tree.root.height = tree.root.height.max(picker.y + picker.height);
                 tree.root.children.insert(index, picker);
             }
@@ -7495,33 +7495,33 @@ fn outer_max_content_width(b: &BoxNode, l: &Layout) -> f64 {
     width + margins
 }
 
-/// Place out-of-flow descendants against their nearest positioned ancestor.
-/// Normal flow has already established the ancestor's final padding box.
+type PositionedArea = (Cb, WritingMode);
+
+/// Place out-of-flow descendants using the final padding geometry of their
+/// absolute or fixed positioning containing block.
 fn finalize_positioned_descendants(
     b: &mut BoxNode,
-    inherited: Cb,
-    inherited_mode: WritingMode,
+    inherited_absolute: PositionedArea,
+    inherited_fixed: PositionedArea,
     l: &Layout,
 ) {
-    let containing_mode = if b.props.position == Position::Static {
-        inherited_mode
-    } else {
-        b.props.writing_mode
-    };
-    let cb = if b.props.position == Position::Static {
-        inherited
-    } else {
+    let establishes_absolute = b.props.position != Position::Static || b.props.layout_containment;
+    let absolute = if establishes_absolute {
         let edge = b
             .props
             .border_width
             .map(|width| l.resolve_len(&width, &b.props, None));
-        (
+        b.paint_containment_insets = b.props.paint_containment.then(|| Box::new(edge));
+        ((
             b.x + edge[3],
             b.y + edge[0],
             (b.width - edge[1] - edge[3]).max(0.0),
             (b.height - edge[0] - edge[2]).max(0.0),
-        )
+        ), b.props.writing_mode)
+    } else {
+        inherited_absolute
     };
+    let fixed = if b.props.layout_containment { absolute } else { inherited_fixed };
     let mut child_context = l.with_containing_height(l.containing_height);
     child_context.inside_table_cell |= b.kind == BoxKind::TableCell;
     child_context.inside_fieldset |= b.fieldset.is_some();
@@ -7534,24 +7534,28 @@ fn finalize_positioned_descendants(
         container: &b.props,
     });
     let fieldset_positioning = b.fieldset.as_ref().filter(|fieldset| {
-        b.props.position != Position::Static && fieldset.legend_alignment.is_some()
+        establishes_absolute && fieldset.legend_alignment.is_some()
     }).map(|fieldset| {
         let [top, right, bottom, left] = fieldset.legend_reserve;
-        (cb.0 + left, cb.1 + top, (cb.2 - left - right).max(0.0), (cb.3 - top - bottom).max(0.0))
+        let (x, y, width, height) = absolute.0;
+        ((x + left, y + top, (width - left - right).max(0.0), (height - top - bottom).max(0.0)), absolute.1)
     });
+    let fixed_to_fieldset = b.props.layout_containment;
     for (index, child) in b.children.iter_mut().enumerate() {
         // The fieldset content box excludes the legend's reserved space.
         // The rendered legend is a separate child of the outer fieldset.
-        let child_cb = if index == 0 { cb } else { fieldset_positioning.unwrap_or(cb) };
+        let child_absolute = if index == 0 { absolute } else { fieldset_positioning.unwrap_or(absolute) };
+        let child_fixed = if fixed_to_fieldset { child_absolute } else { fixed };
         if matches!(child.props.position, Position::Absolute | Position::Fixed)
             && !matches!(
                 child.dialog_box,
                 Some(DialogBox::Modal | DialogBox::Popover | DialogBox::SelectPicker | DialogBox::Backdrop)
             )
         {
-            layout_absolute(child, child_cb, &child_context, &mut Vec::new(), flex_static, containing_mode);
+            let area = if child.props.position == Position::Fixed { child_fixed } else { child_absolute };
+            layout_absolute(child, area.0, &child_context, &mut Vec::new(), flex_static, area.1);
         }
-        finalize_positioned_descendants(child, child_cb, containing_mode, &child_context);
+        finalize_positioned_descendants(child, child_absolute, child_fixed, &child_context);
     }
 }
 
@@ -7678,21 +7682,7 @@ fn layout_absolute(
     flex_static: Option<FlexStaticPosition<'_>>,
     containing_mode: WritingMode,
 ) {
-    let containing_mode = if b.props.position == Position::Fixed {
-        WritingMode::HorizontalTb
-    } else {
-        containing_mode
-    };
-    let (cbx, cby, cbw, cbh) = if b.props.position == Position::Fixed {
-        (
-            0.0,
-            0.0,
-            l.viewport_width.get(),
-            l.viewport_height.get().unwrap_or(f64::INFINITY),
-        )
-    } else {
-        cb
-    };
+    let (cbx, cby, cbw, cbh) = cb;
     let static_edge = b.static_edge.take();
     let (static_x, static_y) = static_edge.map_or((cbx, cby), |_| (b.x, b.y));
     let props = b.props.clone();

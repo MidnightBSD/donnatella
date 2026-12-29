@@ -975,6 +975,8 @@ pub struct ResolvedProps {
     pub size_containment: bool,
     /// The contents do not contribute to the intrinsic width.
     pub inline_size_containment: bool,
+    pub(crate) layout_containment: bool,
+    pub(crate) paint_containment: bool,
     pub contain_intrinsic_size: [Option<Length>; 2],
     pub margin: [Length; 4],      // top right bottom left
     pub padding: [Length; 4],
@@ -1150,6 +1152,8 @@ impl Default for ResolvedProps {
             inline_embedded_alignment: false,
             size_containment: false,
             inline_size_containment: false,
+            layout_containment: false,
+            paint_containment: false,
             contain_intrinsic_size: [None; 2],
             margin: [Length::Px(0.0); 4],
             padding: [Length::Px(0.0); 4],
@@ -1559,6 +1563,7 @@ pub struct BoxNode {
     /// Identifies this box and its copies during layout; 0 for boxes that
     /// layout itself creates.
     pub(crate) measure_id: usize,
+    pub(crate) paint_containment_insets: Option<Box<[f64; 4]>>,
     pub(crate) dialog_box: Option<DialogBox>,
     pub fieldset: Option<FieldsetLayout>,
     pub rendered_legend: bool,
@@ -1710,6 +1715,15 @@ impl BoxNode {
         self.props.overflow.map(|mode| mode != Overflow::Visible)
     }
 
+    /// The padding rectangle used to clip a paint-contained box's contents.
+    pub fn paint_containment_rect(&self) -> Option<[f64; 4]> {
+        let &[top, right, bottom, left] = self.paint_containment_insets.as_deref()?;
+        Some([
+            self.x + left, self.y + top,
+            (self.width - left - right).max(0.0), (self.height - top - bottom).max(0.0),
+        ])
+    }
+
     /// Padding rectangle of a fieldset's anonymous content box. The
     /// rendered legend, when present, is outside this viewport.
     pub fn fieldset_content_viewport(&self) -> Option<[f64; 4]> {
@@ -1788,6 +1802,7 @@ impl BoxNode {
     pub fn new(kind: BoxKind, element: Option<NodeId>, props: ResolvedProps) -> Self {
         BoxNode {
             measure_id: 0,
+            paint_containment_insets: None,
             kind,
             dialog_box: None,
             fieldset: None,
@@ -2459,6 +2474,16 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
         .any(|keyword| ["size", "inline-size", "strict"].iter().any(|known| keyword.eq_ignore_ascii_case(known)));
     p.size_containment = get("contain").is_some_and(|value| value.split_ascii_whitespace()
         .any(|keyword| keyword.eq_ignore_ascii_case("size") || keyword.eq_ignore_ascii_case("strict")));
+    if matches!(p.display, Display::Block | Display::InlineBlock | Display::ListItem
+        | Display::Table | Display::InlineTable | Display::TableCell | Display::TableCaption
+        | Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid)
+    {
+        let contain = get("contain").unwrap_or_default();
+        let has = |word: &str| contain.split_ascii_whitespace().any(|value| value.eq_ignore_ascii_case(word));
+        let hidden = get("content-visibility").is_some_and(|value| value.eq_ignore_ascii_case("hidden"));
+        p.paint_containment = hidden || has("paint") || has("content") || has("strict");
+        p.layout_containment = p.paint_containment || has("layout");
+    }
     if let Some(value) = get("contain-intrinsic-size") {
         let tokens = Tokenizer::tokenize(value);
         let mut dimensions = tokens.iter().filter(|token| !matches!(token, Token::WhiteSpace));
@@ -2754,7 +2779,7 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
             _ => value,
         });
     }
-    p.separate_margin_context = get("display")
+    p.separate_margin_context = p.layout_containment || get("display")
         .is_some_and(|value| value.split_ascii_whitespace().any(|word| word.eq_ignore_ascii_case("flow-root")))
         || p.overflow.iter().any(|value| !matches!(value, Overflow::Visible | Overflow::Clip));
     // border-radius: values before any `/` (elliptical) expanded per corner
@@ -4068,10 +4093,10 @@ fn inline_svg_size(doc: &Document, node: NodeId) -> ((f64, f64), (f64, f64)) {
     (natural, (width.unwrap_or(0.0), height.unwrap_or(0.0)))
 }
 
-fn skips_until_found_content(doc: &Document, node: NodeId, style: Option<&ComputedStyle>, props: &ResolvedProps) -> bool {
+fn skips_hidden_contents(doc: &Document, node: NodeId, style: Option<&ComputedStyle>, props: &ResolvedProps) -> bool {
     !matches!(props.display, Display::Inline | Display::None)
         && style.and_then(|style| style.get("display")) != Some("contents")
-        && doc.is_hidden_until_found(node)
+        && (props.paint_containment || doc.is_hidden_until_found(node))
         && style.and_then(|style| style.get("content-visibility"))
             .is_some_and(|value| value.eq_ignore_ascii_case("hidden"))
 }
@@ -4099,7 +4124,7 @@ fn build_children_with(
 ) -> Vec<BoxNode> {
     let font = &parent.font;
     let parent_style = styles.get(&node);
-    if skips_until_found_content(doc, node, parent_style, parent) {
+    if skips_hidden_contents(doc, node, parent_style, parent) {
         return Vec::new();
     }
     let css_parent_size_px = css_parent_font_size(styles, node);
@@ -4680,7 +4705,7 @@ fn build_children_with(
                 }
                 let fieldset = fieldset && uses_fieldset_layout(&b.props);
                 let mut legend = None;
-                if skips_until_found_content(doc, child, Some(&style), &b.props) {
+                if skips_hidden_contents(doc, child, Some(&style), &b.props) {
                     b.children.clear();
                     b.outside_marker = None;
                 } else if has_children {
