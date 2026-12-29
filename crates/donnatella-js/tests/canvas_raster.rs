@@ -433,3 +433,65 @@ fn create_image_bitmap_rasterizes_svg_at_requested_size() {
     engine.pump_timers_until_quiet(8).unwrap();
     assert_eq!(engine.eval("okay").unwrap().as_boolean(), Some(true));
 }
+
+#[test]
+fn offscreen_context_shares_canvas_operations_and_resets_with_stable_identity() {
+    let mut engine = engine();
+    engine.eval(r#"
+        const canvas = new OffscreenCanvas(4, 2);
+        const ctx = canvas.getContext('2d');
+        const dest = document.getElementById('dest').getContext('2d');
+        const pixel = (c, x, y) => String(c.getImageData(x, y, 1, 1).data);
+        const matches = ctx === canvas.getContext('2d') && ctx.canvas === canvas &&
+            ctx instanceof OffscreenCanvasRenderingContext2D;
+        ctx.imageSmoothingEnabled = false;
+        ctx.fillStyle = '#0f0';
+        ctx.fillRect(0, 0, 2, 2);
+        ctx.drawImage(canvas, 0, 0, 2, 2, 1, 0, 2, 2);
+        const overlap = pixel(ctx, 2, 0) === '0,255,0,255' && pixel(ctx, 3, 0) === '0,0,0,0';
+        const pattern = dest.createPattern(canvas, 'repeat');
+        const capture = createImageBitmap(canvas);
+        ctx.save();
+        ctx.translate(2, 0);
+        canvas.width = canvas.width;
+        const reset = ctx === canvas.getContext('2d') && ctx.fillStyle === '#000000' &&
+            pixel(ctx, 0, 0) === '0,0,0,0';
+        ctx.fillRect(0, 0, 1, 1);
+        const resetTransform = pixel(ctx, 0, 0) === '0,0,0,255' && pixel(ctx, 2, 0) === '0,0,0,0';
+        dest.fillStyle = pattern;
+        dest.fillRect(0, 0, 8, 2);
+        const frozenPattern = pixel(dest, 6, 0) === '0,255,0,255' && pixel(dest, 7, 0) === '0,0,0,0';
+        var result = false;
+        capture.then(bitmap => {
+            dest.drawImage(bitmap, 0, 2);
+            result = matches && overlap && reset && resetTransform && frozenPattern &&
+                      bitmap.width === 4 && bitmap.height === 2 && pixel(dest, 2, 2) === '0,255,0,255';
+        });
+    "#).unwrap();
+    engine.pump_timers_until_quiet(4).unwrap();
+    assert_eq!(engine.eval("result").unwrap().as_boolean(), Some(true));
+}
+
+#[test]
+fn offscreen_backings_share_document_budget_and_release_it_after_collection() {
+    let mut engine = engine();
+    let result = engine.eval(r#"
+        let owner = new OffscreenCanvas(4096, 4096);
+        let retained = owner.getContext('2d');
+        owner = null;
+        const visible = document.getElementById('dest');
+        visible.width = 4096;
+        visible.height = 4096;
+        const context = visible.getContext('2d');
+        const another = new OffscreenCanvas(1, 1);
+        retained.canvas.width === 4096 && !!context && another.getContext('2d') === null;
+    "#).unwrap();
+    assert_eq!(result.as_boolean(), Some(true));
+    engine.eval("retained = null").unwrap();
+    boa_engine::gc::force_collect();
+    assert_eq!(
+        engine.eval("another.getContext('2d') instanceof OffscreenCanvasRenderingContext2D")
+            .unwrap().as_boolean(),
+        Some(true)
+    );
+}

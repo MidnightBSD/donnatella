@@ -393,6 +393,11 @@ impl Source {
         if is_bitmap(value) {
             return Ok(Self::Captured(snapshot(value, ctx)?));
         }
+        if let Some(backing) = super::offscreen::backing(value) {
+            return super::offscreen::image_source(&backing, Some(target), true, ctx)?
+                .map(Self::Captured)
+                .ok_or_else(|| invalid(ctx));
+        }
         if let Ok((bytes, _)) = with_blob(value, Blob::resource) {
             return Ok(Self::Blob(bytes));
         }

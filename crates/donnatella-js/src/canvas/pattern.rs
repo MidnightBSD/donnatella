@@ -10,11 +10,11 @@ use boa_engine::symbol::JsSymbol;
 use boa_engine::{js_string, Context, JsData, JsNativeError, JsResult, JsValue};
 use cairo::{Context as Drawing, Extend, Filter, Format, ImageSurface, Matrix, SurfacePattern};
 
-use crate::bindings::{ElCap, ElementData};
+use crate::bindings::ElementData;
 use crate::dom_exception::new_error;
 
 use super::raster::{copy_image_surface, surface_from_rgba};
-use super::{ensure_canvas, Canvas};
+use super::{ensure_canvas, Canvas, CanvasTarget};
 
 #[derive(Clone, Copy)]
 enum Repetition {
@@ -112,7 +112,7 @@ pub(super) fn install(ctx: &mut Context) -> JsResult<()> {
 pub(super) fn create(
     _: &JsValue,
     args: &[JsValue],
-    cap: &ElCap,
+    target: &CanvasTarget,
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
     let [source, repeat, ..] = args else {
@@ -120,6 +120,22 @@ pub(super) fn create(
             .with_message("Missing createPattern arguments")
             .into());
     };
+    if let Some(backing) = super::offscreen::backing(source) {
+        let repeat = repetition_string(repeat, ctx)?;
+        let Some(snapshot) =
+            super::offscreen::image_source(&backing, target.owner().as_ref(), true, ctx)?
+        else {
+            return Ok(JsValue::null());
+        };
+        let repetition = Repetition::parse(&repeat, ctx)?;
+        return Ok(pattern_object(
+            snapshot.surface,
+            Matrix::identity(),
+            repetition,
+            snapshot.origin_clean,
+            ctx,
+        ));
+    }
     if super::bitmap::is_bitmap(source) {
         let repeat = repetition_string(repeat, ctx)?;
         let snapshot = super::bitmap::snapshot(source, ctx)?;
@@ -205,7 +221,7 @@ pub(super) fn create(
             .with_message("Expected a canvas image source")
             .into());
     };
-    origin_clean &= super::same_source_origin(&host, &cap.host);
+    origin_clean &= target.shares_origin_with(Some(&host));
     let scale = Matrix::new(
         f64::from(logical_size.0) / f64::from(image.width()),
         0.0,

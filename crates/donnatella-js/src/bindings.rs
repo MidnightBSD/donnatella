@@ -3664,6 +3664,7 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
     table::install_query_list_prototype(ctx)?;
     crate::canvas::install_paints(ctx)?;
     crate::canvas::bitmap::install(&cap, ctx)?;
+    crate::canvas::offscreen::install(host, ctx)?;
     ctx.register_global_class::<crate::canvas::raster::ImageData>()?;
     crate::blob::install(ctx)?;
     crate::form_data::install(ctx)?;

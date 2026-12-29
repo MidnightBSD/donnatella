@@ -2,12 +2,12 @@
 
 use boa_engine::gc::{Finalize, Trace};
 use boa_engine::object::JsObject;
-use boa_engine::{Context, JsResult, JsValue, js_string};
-use donnatella_css::{Token, Tokenizer, parse_length};
+use boa_engine::{js_string, Context, JsResult, JsValue};
+use donnatella_css::{parse_length, Token, Tokenizer};
 use pango::prelude::*;
 use pango::{Direction, FontDescription, Layout, SCALE};
 
-use super::{Canvas, ElCap, ElementCapture, ensure_canvas};
+use super::{Canvas, CanvasTarget, ContextBinding};
 
 #[derive(Clone, Copy)]
 pub(super) enum Operation {
@@ -18,14 +18,14 @@ pub(super) enum Operation {
 
 #[derive(Trace, Finalize)]
 pub(super) struct Binding {
-    cap: ElementCapture,
+    context: ContextBinding,
     #[unsafe_ignore_trace]
     operation: Operation,
 }
 
 impl Binding {
-    pub(super) fn new(cap: ElementCapture, operation: Operation) -> Self {
-        Self { cap, operation }
+    pub(super) fn new(context: ContextBinding, operation: Operation) -> Self {
+        Self { context, operation }
     }
 }
 
@@ -102,8 +102,11 @@ impl TextStyle {
         }
     }
 
-    fn direction(&self, cap: &ElCap) -> Direction {
+    fn direction(&self, target: &CanvasTarget) -> Direction {
         if self.direction == "inherit" {
+            let Some(cap) = target.element() else {
+                return Direction::Ltr;
+            };
             let doc = cap.host.doc.borrow();
             for node in std::iter::successors(Some(cap.node), |node| doc.parent(*node)) {
                 if let Some(value) = doc.get_attribute(node, "dir") {
@@ -409,7 +412,12 @@ fn paint(canvas: &Canvas, line: &TextLine, stroke: bool, x: f64, y: f64, scale: 
     draw.append_path(&path);
 }
 
-pub(super) fn run(args: &[JsValue], binding: &Binding, ctx: &mut Context) -> JsResult<JsValue> {
+pub(super) fn run(
+    this: &JsValue,
+    args: &[JsValue],
+    binding: &Binding,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
     let measure = matches!(binding.operation, Operation::Measure);
     if args.len() < if measure { 1 } else { 3 } {
         return Ok(JsValue::undefined());
@@ -433,32 +441,38 @@ pub(super) fn run(args: &[JsValue], binding: &Binding, ctx: &mut Context) -> JsR
         }
         (x, y, max_width)
     };
-    let cap = binding.cap.resolved();
-    if !ensure_canvas(&cap.host, cap.node) {
+    let target = binding.context.target(this)?;
+    if !target.ensure() {
         return Ok(JsValue::undefined());
     }
-    let canvases = cap.host.canvases.borrow();
-    let canvas = &canvases[&cap.node];
-    let style = &canvas.style.text;
-    let direction = style.direction(&cap);
-    let line = TextLine::new(style, &text, direction);
-    let (anchor_x, anchor_y) = style.position(&line, direction);
-    if measure {
-        return line.metrics(anchor_x, anchor_y, ctx);
-    }
-    if line.width > 0.0 {
-        let scale = (max_width / line.width).min(1.0);
-        if scale > 0.0 && scale.recip().is_finite() {
-            paint(
-                canvas,
-                &line,
-                matches!(binding.operation, Operation::Stroke),
-                x - anchor_x * scale,
-                y - anchor_y - line.ascent,
-                scale,
-            );
-            cap.host.mark_dirty();
-        }
+    let painted = target
+        .with_canvas(|canvas| {
+            let style = &canvas.style.text;
+            let direction = style.direction(&target);
+            let line = TextLine::new(style, &text, direction);
+            let (anchor_x, anchor_y) = style.position(&line, direction);
+            if measure {
+                return Some((line, anchor_x, anchor_y));
+            }
+            if line.width > 0.0 {
+                let scale = (max_width / line.width).min(1.0);
+                if scale > 0.0 && scale.recip().is_finite() {
+                    paint(
+                        canvas,
+                        &line,
+                        matches!(binding.operation, Operation::Stroke),
+                        x - anchor_x * scale,
+                        y - anchor_y - line.ascent,
+                        scale,
+                    );
+                    target.mark_dirty();
+                }
+            }
+            None
+        })
+        .flatten();
+    if let Some((line, x, y)) = painted {
+        return line.metrics(x, y, ctx);
     }
     Ok(JsValue::undefined())
 }

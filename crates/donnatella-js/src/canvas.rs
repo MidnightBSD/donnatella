@@ -16,6 +16,7 @@ use crate::host::DomHost;
 
 pub(crate) mod bitmap;
 pub(crate) mod export;
+pub(crate) mod offscreen;
 mod gradient;
 mod pattern;
 pub(crate) mod raster;
@@ -93,8 +94,100 @@ impl Default for Style {
     }
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct BackingBudget(Rc<Cell<u64>>);
+
+struct BackingLease {
+    budget: BackingBudget,
+    pixels: u64,
+}
+
+impl BackingBudget {
+    fn reserve(&self, (width, height): (u32, u32)) -> Option<BackingLease> {
+        let pixels = u64::from(width) * u64::from(height);
+        let allocated = self.0.get() + pixels;
+        if allocated > 33_554_432 {
+            return None;
+        }
+        self.0.set(allocated);
+        Some(BackingLease { budget: self.clone(), pixels })
+    }
+}
+
+impl Drop for BackingLease {
+    fn drop(&mut self) {
+        self.budget.0.set(self.budget.0.get() - self.pixels);
+    }
+}
+
+#[derive(Clone, Trace, Finalize)]
+enum CanvasTarget {
+    Element(ElementCapture),
+    Offscreen(offscreen::Backing),
+}
+
+impl CanvasTarget {
+    fn element(&self) -> Option<ElCap> {
+        match self {
+            Self::Element(element) => Some(element.resolved()),
+            Self::Offscreen(_) => None,
+        }
+    }
+
+    fn owner(&self) -> Option<Rc<DomHost>> {
+        match self {
+            Self::Element(element) => Some(element.resolved().host.clone()),
+            Self::Offscreen(backing) => backing.borrow().owner(),
+        }
+    }
+
+    fn shares_origin_with(&self, source: Option<&Rc<DomHost>>) -> bool {
+        source.zip(self.owner()).is_some_and(|(source, target)| same_source_origin(source, &target))
+    }
+
+    fn ensure(&self) -> bool {
+        match self {
+            Self::Element(element) => {
+                let cap = element.resolved();
+                ensure_canvas(&cap.host, cap.node)
+            }
+            Self::Offscreen(backing) => backing.borrow_mut().ensure(),
+        }
+    }
+
+    fn with_canvas<T>(&self, read: impl FnOnce(&Canvas) -> T) -> Option<T> {
+        match self {
+            Self::Element(element) => {
+                let cap = element.resolved();
+                let canvases = cap.host.canvases.borrow();
+                canvases.get(&cap.node).map(read)
+            }
+            Self::Offscreen(backing) => backing.borrow().canvas().map(read),
+        }
+    }
+
+    fn with_canvas_mut<T>(&self, edit: impl FnOnce(&mut Canvas) -> T) -> Option<T> {
+        match self {
+            Self::Element(element) => {
+                let cap = element.resolved();
+                let mut canvases = cap.host.canvases.borrow_mut();
+                canvases.get_mut(&cap.node).map(edit)
+            }
+            Self::Offscreen(backing) => backing.borrow_mut().canvas_mut().map(edit),
+        }
+    }
+
+    fn mark_dirty(&self) {
+        if let Some(cap) = self.element() {
+            cap.host.mark_dirty();
+        }
+    }
+}
+
 #[derive(Trace, Finalize)]
 pub(crate) struct Canvas {
+    #[unsafe_ignore_trace]
+    lease: BackingLease,
     origin_clean: Cell<bool>,
     size: (u32, u32),
     #[unsafe_ignore_trace]
@@ -111,14 +204,16 @@ impl Canvas {
         width <= 16384 && height <= 16384 && width * height <= MAX_PIXELS
     }
 
-    fn new(size: (u32, u32)) -> Option<Self> {
+    fn new(size: (u32, u32), budget: &BackingBudget) -> Option<Self> {
         if !Self::supports_size(size) {
             return None;
         }
+        let lease = budget.reserve(size)?;
         let (width, height) = size;
         let surface = ImageSurface::create(Format::ARgb32, width as i32, height as i32).ok()?;
         let draw = Drawing::new(&surface).ok()?;
         Some(Self {
+            lease,
             origin_clean: Cell::new(true),
             size,
             surface,
@@ -126,6 +221,17 @@ impl Canvas {
             style: Style::default(),
             saved: Vec::new(),
         })
+    }
+
+    pub(crate) fn rehome(&mut self, budget: &BackingBudget) -> bool {
+        if Rc::ptr_eq(&self.lease.budget.0, &budget.0) {
+            return true;
+        }
+        let Some(lease) = budget.reserve(self.size) else {
+            return false;
+        };
+        self.lease = lease;
+        true
     }
 
     fn bitmap(&self) -> Option<CanvasBitmap> {
@@ -207,15 +313,7 @@ fn ensure_canvas(host: &DomHost, node: NodeId) -> bool {
         return true;
     }
     canvases.remove(&node);
-    // Limit backing storage per document in addition to the individual size.
-    let allocated = canvases
-        .values()
-        .map(|canvas| u64::from(canvas.size.0) * u64::from(canvas.size.1))
-        .sum::<u64>();
-    if allocated.saturating_add(u64::from(size.0) * u64::from(size.1)) > 33_554_432 {
-        return false;
-    }
-    let Some(canvas) = Canvas::new(size) else {
+    let Some(canvas) = Canvas::new(size, &host.canvas_budget) else {
         return false;
     };
     canvases.insert(node, canvas);
@@ -332,7 +430,28 @@ pub(crate) fn get_context(
         PropertyDescriptor::builder().value(canvas).build(),
         ctx,
     )?;
-    type RasterMethod = fn(&JsValue, &[JsValue], &ElCap, &mut Context) -> JsResult<JsValue>;
+    install_context_methods(&object, ContextBinding::Bound(cap.capture()), ctx)?;
+    cap.host.canvas_contexts.borrow_mut().push((cap.node, object.clone()));
+    Ok(object.into())
+}
+
+#[derive(Clone, Trace, Finalize)]
+enum ContextBinding {
+    Bound(ElementCapture),
+    Offscreen,
+}
+
+impl ContextBinding {
+    fn target(&self, receiver: &JsValue) -> JsResult<CanvasTarget> {
+        match self {
+            Self::Bound(cap) => Ok(CanvasTarget::Element(cap.clone())),
+            Self::Offscreen => offscreen::context_target(receiver),
+        }
+    }
+}
+
+fn install_context_methods(object: &JsObject, binding: ContextBinding, ctx: &mut Context) -> JsResult<()> {
+    type RasterMethod = fn(&JsValue, &[JsValue], &CanvasTarget, &mut Context) -> JsResult<JsValue>;
     for (name, length, method) in [
         ("getImageData", 4, raster::read_pixels as RasterMethod),
         ("createImageData", 1, raster::create_pixels as RasterMethod),
@@ -340,7 +459,17 @@ pub(crate) fn get_context(
         ("drawImage", 3, raster::draw_image as RasterMethod),
         ("createPattern", 2, pattern::create as RasterMethod),
     ] {
-        let native = crate::bindings::element_native(method, cap);
+        let native = NativeFunction::from_copy_closure_with_captures(
+            move |this, args, binding: &ContextBinding, ctx| {
+                let target = binding.target(this)?;
+                let result = method(this, args, &target, ctx);
+                if let Some(element) = target.element() {
+                    crate::bindings::finish_dom_operation(&element.host, ctx);
+                }
+                result
+            },
+            binding.clone(),
+        );
         object.create_data_property_or_throw(
             js_string!(name),
             FunctionObjectBuilder::new(ctx.realm(), native)
@@ -364,8 +493,8 @@ pub(crate) fn get_context(
         ("measureText", text::Operation::Measure),
     ] {
         let native = NativeFunction::from_copy_closure_with_captures(
-            |_, args, binding: &text::Binding, ctx| text::run(args, binding, ctx),
-            text::Binding::new(cap.capture(), operation),
+            |this, args, binding: &text::Binding, ctx| text::run(this, args, binding, ctx),
+            text::Binding::new(binding.clone(), operation),
         );
         object.create_data_property_or_throw(
             js_string!(name),
@@ -398,9 +527,9 @@ pub(crate) fn get_context(
         ("resetTransform", Action::ResetTransform),
     ] {
         let native = NativeFunction::from_copy_closure_with_captures(
-            |_, args, c: &Command, ctx| run(args, &c.cap.resolved(), c.action, ctx),
+            |this, args, c: &Command, ctx| run(args, &c.binding.target(this)?, c.action, ctx),
             Command {
-                cap: cap.capture(),
+                binding: binding.clone(),
                 action,
             },
         );
@@ -422,15 +551,15 @@ pub(crate) fn get_context(
         ("direction", StyleProperty::Text(text::Property::Direction)),
     ] {
         let captures = Property {
-            cap: cap.capture(),
+            binding: binding.clone(),
             property,
         };
         let get = NativeFunction::from_copy_closure_with_captures(
-            |_, _, c: &Property, _| Ok(get_style(&c.cap.resolved(), c.property)),
+            |this, _, c: &Property, _| Ok(get_style(&c.binding.target(this)?, c.property)),
             captures.clone(),
         );
         let set = NativeFunction::from_copy_closure_with_captures(
-            |_, args, c: &Property, ctx| set_style(args, &c.cap.resolved(), c.property, ctx),
+            |this, args, c: &Property, ctx| set_style(args, &c.binding.target(this)?, c.property, ctx),
             captures,
         );
         let descriptor = PropertyDescriptor::builder()
@@ -441,11 +570,7 @@ pub(crate) fn get_context(
             .build();
         object.define_property_or_throw(js_string!(name), descriptor, ctx)?;
     }
-    cap.host
-        .canvas_contexts
-        .borrow_mut()
-        .push((cap.node, object.clone()));
-    Ok(object.into())
+    Ok(())
 }
 
 fn named_error(name: &str, message: &'static str, ctx: &mut Context) -> JsResult<JsError> {
@@ -482,7 +607,7 @@ enum Action {
 
 #[derive(Clone, Trace, Finalize)]
 struct Command {
-    cap: ElementCapture,
+    binding: ContextBinding,
     #[unsafe_ignore_trace]
     action: Action,
 }
@@ -499,37 +624,35 @@ enum StyleProperty {
 
 #[derive(Clone, Trace, Finalize)]
 struct Property {
-    cap: ElementCapture,
+    binding: ContextBinding,
     #[unsafe_ignore_trace]
     property: StyleProperty,
 }
 
-fn get_style(cap: &ElCap, property: StyleProperty) -> JsValue {
-    if !ensure_canvas(&cap.host, cap.node) {
+fn get_style(target: &CanvasTarget, property: StyleProperty) -> JsValue {
+    if !target.ensure() {
         return JsValue::undefined();
     }
-    let canvases = cap.host.canvases.borrow();
-    let canvas = &canvases[&cap.node];
-    match property {
+    target.with_canvas(|canvas| match property {
         StyleProperty::Fill => canvas.style.fill.value(),
         StyleProperty::Stroke => canvas.style.stroke.value(),
         StyleProperty::Alpha => canvas.style.alpha.into(),
         StyleProperty::Smoothing => canvas.style.smoothing.into(),
         StyleProperty::LineWidth => canvas.draw.line_width().into(),
         StyleProperty::Text(property) => JsString::from(canvas.style.text.get(property)).into(),
-    }
+    }).unwrap_or_default()
 }
 
 fn set_style(
     args: &[JsValue],
-    cap: &ElCap,
+    target: &CanvasTarget,
     property: StyleProperty,
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
     let Some(value) = args.first() else {
         return Ok(JsValue::undefined());
     };
-    if !ensure_canvas(&cap.host, cap.node) {
+    if !target.ensure() {
         return Ok(JsValue::undefined());
     }
     match property {
@@ -543,22 +666,18 @@ fn set_style(
                 parse_color(&Tokenizer::tokenize(text.trim())).map(|color| Paint::Solid(text, color))
             };
             if let Some(paint) = paint {
-                if let Some(canvas) = cap.host.canvases.borrow_mut().get_mut(&cap.node) {
+                target.with_canvas_mut(|canvas| {
                     if matches!(property, StyleProperty::Fill) {
                         canvas.style.fill = paint;
                     } else {
                         canvas.style.stroke = paint;
                     }
-                }
+                });
             }
         }
         StyleProperty::Alpha | StyleProperty::LineWidth => {
             let number = value.to_number(ctx)?;
-            let mut canvases = cap.host.canvases.borrow_mut();
-            let Some(canvas) = canvases.get_mut(&cap.node) else {
-                return Ok(JsValue::undefined());
-            };
-            match property {
+            target.with_canvas_mut(|canvas| match property {
                 StyleProperty::Alpha if (0.0..=1.0).contains(&number) => {
                     canvas.style.alpha = number
                 }
@@ -566,24 +685,24 @@ fn set_style(
                     canvas.draw.set_line_width(number)
                 }
                 _ => {}
-            }
+            });
         }
         StyleProperty::Smoothing => {
-            if let Some(canvas) = cap.host.canvases.borrow_mut().get_mut(&cap.node) {
+            target.with_canvas_mut(|canvas| {
                 canvas.style.smoothing = value.to_boolean();
-            }
+            });
         }
         StyleProperty::Text(property) => {
             let value = value.to_string(ctx)?.to_std_string_escaped();
-            if let Some(canvas) = cap.host.canvases.borrow_mut().get_mut(&cap.node) {
+            target.with_canvas_mut(|canvas| {
                 canvas.style.text.set(property, &value);
-            }
+            });
         }
     }
     Ok(JsValue::undefined())
 }
 
-fn run(args: &[JsValue], cap: &ElCap, action: Action, ctx: &mut Context) -> JsResult<JsValue> {
+fn run(args: &[JsValue], target: &CanvasTarget, action: Action, ctx: &mut Context) -> JsResult<JsValue> {
     let count = match action {
         Action::Rotate => 1,
         Action::MoveTo | Action::LineTo | Action::Translate | Action::Scale => 2,
@@ -606,11 +725,10 @@ fn run(args: &[JsValue], cap: &ElCap, action: Action, ctx: &mut Context) -> JsRe
             return Ok(JsValue::undefined());
         }
     }
-    if !ensure_canvas(&cap.host, cap.node) {
+    if !target.ensure() {
         return Ok(JsValue::undefined());
     }
-    let mut canvases = cap.host.canvases.borrow_mut();
-    let canvas = canvases.get_mut(&cap.node).unwrap();
+    target.with_canvas_mut(|canvas| {
     let draw = &canvas.draw;
     let [a, b, c, d, e, f] = numbers;
     match action {
@@ -696,6 +814,7 @@ fn run(args: &[JsValue], cap: &ElCap, action: Action, ctx: &mut Context) -> JsRe
         }
         _ => {}
     }
-    cap.host.mark_dirty();
+    });
+    target.mark_dirty();
     Ok(JsValue::undefined())
 }

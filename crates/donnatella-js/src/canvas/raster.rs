@@ -14,7 +14,7 @@ use cairo::{
     Context as Drawing, Extend, Filter, Format, ImageSurface, Matrix, Operator, SurfacePattern,
 };
 
-use super::{ensure_canvas, named_error, Canvas, ElCap};
+use super::{ensure_canvas, named_error, Canvas, CanvasTarget};
 use crate::bindings::ElementData;
 
 #[derive(Clone, Trace, Finalize, JsData)]
@@ -244,7 +244,7 @@ fn integers<const N: usize>(args: &[JsValue], ctx: &mut Context) -> JsResult<[i3
 pub(super) fn create_pixels(
     _: &JsValue,
     args: &[JsValue],
-    _: &ElCap,
+    _: &CanvasTarget,
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
     let size = if let [source] = args {
@@ -260,22 +260,34 @@ pub(super) fn create_pixels(
 pub(super) fn read_pixels(
     _: &JsValue,
     args: &[JsValue],
-    cap: &ElCap,
+    target: &CanvasTarget,
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
     let [x, y, w, h] = integers::<4>(args, ctx)?;
     check_settings(args.get(4), ctx)?;
     let size = (w.unsigned_abs(), h.unsigned_abs());
     let len = image_data_len(size, ctx)?;
-    super::require_origin_clean(cap, ctx)?;
     let mut rgba = vec![0; len];
-    if ensure_canvas(&cap.host, cap.node) {
-        cap.host.canvases.borrow()[&cap.node].read_region(
-            i64::from(x) + i64::from(w.min(0)),
-            i64::from(y) + i64::from(h.min(0)),
-            size,
-            &mut rgba,
-        );
+    if target.ensure() {
+        let clean = target.with_canvas(|canvas| {
+            if !canvas.origin_clean.get() {
+                return false;
+            }
+            canvas.read_region(
+                i64::from(x) + i64::from(w.min(0)),
+                i64::from(y) + i64::from(h.min(0)),
+                size,
+                &mut rgba,
+            );
+            true
+        });
+        if clean == Some(false) {
+            return Err(named_error(
+                "SecurityError",
+                "Canvas contains cross-origin pixels",
+                ctx,
+            )?);
+        }
     }
     let data = JsUint8ClampedArray::from_iter(rgba, ctx)?.into();
     Ok(ImageData::from_data(ImageData { size, data }, ctx)?.into())
@@ -320,7 +332,7 @@ impl Canvas {
 pub(super) fn put_pixels(
     _: &JsValue,
     args: &[JsValue],
-    cap: &ElCap,
+    target: &CanvasTarget,
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
     let Some((first, rest)) = args.split_first() else {
@@ -351,57 +363,57 @@ pub(super) fn put_pixels(
         )?);
     };
 
-    if !ensure_canvas(&cap.host, cap.node) {
+    if !target.ensure() {
         return Ok(JsValue::undefined());
     }
-    let canvases = cap.host.canvases.borrow();
-    let canvas = &canvases[&cap.node];
-    let right = left + dirty_width.max(0);
-    let bottom = top + dirty_height.max(0);
-    let left = (left + dirty_width.min(0)).max(0).max(-x);
-    let top = (top + dirty_height.min(0)).max(0).max(-y);
-    let right = right.min(width).min(i64::from(canvas.size.0) - x);
-    let bottom = bottom.min(height).min(i64::from(canvas.size.1) - y);
-    if left >= right || top >= bottom {
-        return Ok(JsValue::undefined());
-    }
-    let size = ((right - left) as i32, (bottom - top) as i32);
-    let image = surface_from_rgba(
-        size,
-        (top..bottom).flat_map(|row| {
-            let from = (row * width + left) as usize * 4;
-            rgba[from..from + size.0 as usize * 4].chunks_exact(4)
-        }),
-    );
-    if let Ok(image) = image {
-        let draw = &canvas.draw;
-        if draw.save().is_ok() {
-            draw.identity_matrix();
-            draw.reset_clip();
-            draw.set_operator(Operator::Source);
-            if draw
-                .set_source_surface(image, (x + left) as f64, (y + top) as f64)
-                .is_ok()
-            {
-                // A transparent source outside the image must not clear that part of the canvas.
-                let Ok(path) = draw.copy_path() else {
-                    let _ = draw.restore();
-                    return Ok(JsValue::undefined());
-                };
-                draw.new_path();
-                draw.rectangle(
-                    (x + left) as f64,
-                    (y + top) as f64,
-                    f64::from(size.0),
-                    f64::from(size.1),
-                );
-                let _ = draw.fill();
-                draw.append_path(&path);
-                cap.host.mark_dirty();
-            }
-            let _ = draw.restore();
+    target.with_canvas(|canvas| {
+        let right = left + dirty_width.max(0);
+        let bottom = top + dirty_height.max(0);
+        let left = (left + dirty_width.min(0)).max(0).max(-x);
+        let top = (top + dirty_height.min(0)).max(0).max(-y);
+        let right = right.min(width).min(i64::from(canvas.size.0) - x);
+        let bottom = bottom.min(height).min(i64::from(canvas.size.1) - y);
+        if left >= right || top >= bottom {
+            return;
         }
-    }
+        let size = ((right - left) as i32, (bottom - top) as i32);
+        let image = surface_from_rgba(
+            size,
+            (top..bottom).flat_map(|row| {
+                let from = (row * width + left) as usize * 4;
+                rgba[from..from + size.0 as usize * 4].chunks_exact(4)
+            }),
+        );
+        if let Ok(image) = image {
+            let draw = &canvas.draw;
+            if draw.save().is_ok() {
+                draw.identity_matrix();
+                draw.reset_clip();
+                draw.set_operator(Operator::Source);
+                if draw
+                    .set_source_surface(image, (x + left) as f64, (y + top) as f64)
+                    .is_ok()
+                {
+                    // A transparent source outside the image must not clear that part of the canvas.
+                    let Ok(path) = draw.copy_path() else {
+                        let _ = draw.restore();
+                        return;
+                    };
+                    draw.new_path();
+                    draw.rectangle(
+                        (x + left) as f64,
+                        (y + top) as f64,
+                        f64::from(size.0),
+                        f64::from(size.1),
+                    );
+                    let _ = draw.fill();
+                    draw.append_path(&path);
+                    target.mark_dirty();
+                }
+                let _ = draw.restore();
+            }
+        }
+    });
     Ok(JsValue::undefined())
 }
 
@@ -444,7 +456,7 @@ impl From<[f64; 4]> for Rectangle {
 pub(super) fn draw_image(
     _: &JsValue,
     args: &[JsValue],
-    cap: &ElCap,
+    target: &CanvasTarget,
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
     let count = match args.len() {
@@ -458,12 +470,13 @@ pub(super) fn draw_image(
         }
     };
     let bitmap_source = super::bitmap::is_bitmap(&args[0]);
+    let offscreen = super::offscreen::backing(&args[0]);
     let element = args[0].as_object().and_then(|object| {
         object
             .downcast_ref::<ElementData>()
             .map(|source| source.identity.clone())
     });
-    if !bitmap_source && element.is_none() {
+    if !bitmap_source && offscreen.is_none() && element.is_none() {
         return Err(JsNativeError::typ()
             .with_message("Expected a canvas image source")
             .into());
@@ -475,11 +488,17 @@ pub(super) fn draw_image(
     if coordinates.iter().any(|coordinate| !coordinate.is_finite()) {
         return Ok(JsValue::undefined());
     }
-    if bitmap_source {
-        let source = super::bitmap::snapshot(&args[0], ctx)?;
-        if let Some((rect, matrix)) = image_rectangles(count, coordinates, source.size()) {
-            if ensure_canvas(&cap.host, cap.node) {
-                paint_source(cap, &source.surface, rect, matrix, source.origin_clean);
+    if bitmap_source || offscreen.is_some() {
+        let source = if let Some(backing) = offscreen {
+            let freeze = matches!(target, CanvasTarget::Offscreen(dest)
+                if boa_engine::gc::Gc::ptr_eq(dest, &backing));
+            super::offscreen::image_source(&backing, target.owner().as_ref(), freeze, ctx)?
+        } else {
+            Some(super::bitmap::snapshot(&args[0], ctx)?)
+        };
+        if let Some(source) = source {
+            if let Some((rect, matrix)) = image_rectangles(count, coordinates, source.size()) {
+                paint_source(target, &source.surface, rect, matrix, source.origin_clean);
             }
         }
         return Ok(JsValue::undefined());
@@ -524,12 +543,14 @@ pub(super) fn draw_image(
             .into());
     };
     drop(doc);
-    let same_document = Rc::ptr_eq(&source_host, &cap.host);
-    clean &= super::same_source_origin(&source_host, &cap.host);
+    let same_canvas = target
+        .element()
+        .is_some_and(|dest| Rc::ptr_eq(&source_host, &dest.host) && source_node == dest.node);
+    clean &= target.shares_origin_with(Some(&source_host));
     let Some((rect, mut matrix)) = image_rectangles(count, coordinates, size) else {
         return Ok(JsValue::undefined());
     };
-    if !ensure_canvas(&cap.host, cap.node) {
+    if !target.ensure() {
         return Ok(JsValue::undefined());
     }
     let source = if let Some(bitmap) = raster {
@@ -558,7 +579,7 @@ pub(super) fn draw_image(
         let canvas = &canvases[&source_node];
         clean &= canvas.origin_clean.get();
         let source = canvas.surface.clone();
-        if same_document && source_node == cap.node {
+        if same_canvas {
             let Some(copy) = copy_image_surface(&source, size) else {
                 return Ok(JsValue::undefined());
             };
@@ -567,7 +588,7 @@ pub(super) fn draw_image(
             source
         }
     };
-    paint_source(cap, &source, rect, matrix, clean);
+    paint_source(target, &source, rect, matrix, clean);
     Ok(JsValue::undefined())
 }
 
@@ -587,14 +608,20 @@ fn image_rectangles(
     mapped_rect(src, dst, size)
 }
 
-fn paint_source(cap: &ElCap, source: &ImageSurface, rect: Rectangle, matrix: Matrix, clean: bool) {
-    let mut canvases = cap.host.canvases.borrow_mut();
-    let canvas = canvases
-        .get_mut(&cap.node)
-        .expect("destination canvas ensured");
-    if paint_image(canvas, source, rect, matrix) {
-        canvas.origin_clean.set(canvas.origin_clean.get() && clean);
-        cap.host.mark_dirty();
+fn paint_source(
+    target: &CanvasTarget,
+    source: &ImageSurface,
+    rect: Rectangle,
+    matrix: Matrix,
+    clean: bool,
+) {
+    if target.ensure() {
+        target.with_canvas(|canvas| {
+            if paint_image(canvas, source, rect, matrix) {
+                canvas.origin_clean.set(canvas.origin_clean.get() && clean);
+                target.mark_dirty();
+            }
+        });
     }
 }
 
