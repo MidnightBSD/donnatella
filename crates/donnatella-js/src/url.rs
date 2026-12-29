@@ -54,16 +54,61 @@ fn parse(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> 
     };
     let encode = encoding.as_ref().map(|encode| encode as &dyn Fn(&str) -> Cow<'_, [u8]>);
     let options = Url::options().base_url(base.as_ref()).encoding_override(encode);
+    let Some(input) = adjust_input(&input, base.as_ref()) else { return Ok(JsValue::null()) };
     Ok(match options.parse(&input) {
-        Ok(mut url) => {
-            normalize_drive_letter(&mut url);
-            parts(&url, ctx)
-        }
+        Ok(url) => parts(&conform(url, &input, base.as_ref()), ctx),
         Err(url::ParseError::IdnaError) => mask_punycode(&input)
             .and_then(|masked| options.parse(&masked).ok())
             .map_or_else(JsValue::null, |url| unmasked_parts(&url, ctx)),
         Err(_) => JsValue::null(),
     })
+}
+
+fn has_scheme(input: &str) -> bool {
+    input.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.starts_with(|first: char| first.is_ascii_alphabetic())
+            && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c) || "\t\n\r".contains(c))
+    })
+}
+
+/// Cases the `url` crate reads differently from the standard, settled before
+/// it sees them; `None` when the input is not a URL.
+fn adjust_input<'a>(input: &'a str, base: Option<&Url>) -> Option<Cow<'a, str>> {
+    let trimmed = input.trim_matches(|c: char| c <= ' ');
+    let Some(base) = base.filter(|_| !has_scheme(trimmed)) else { return Some(input.into()) };
+    // only a fragment can be resolved against an opaque path
+    if base.cannot_be_a_base() && !trimmed.starts_with('#') {
+        return None;
+    }
+    // any run of slashes introduces the host of a special URL
+    let after = trimmed.trim_start_matches(['/', '\\']);
+    if matches!(base.scheme(), "http" | "https" | "ws" | "wss" | "ftp") && trimmed.len() - after.len() > 2 {
+        return Some(format!("//{after}").into());
+    }
+    Some(input.into())
+}
+
+/// Cases the `url` crate writes differently, settled in its result.
+fn conform(mut url: Url, input: &str, base: Option<&Url>) -> Url {
+    normalize_drive_letter(&mut url);
+    // a `file:` base keeps its host for a path-only reference
+    if let Some(host) = base.filter(|base| base.scheme() == "file").and_then(Url::host_str) {
+        let slashes = input.chars().take_while(|c| matches!(c, '/' | '\\')).count();
+        if url.scheme() == "file" && url.host_str().is_none() && slashes < 2 && !has_scheme(input) {
+            let _ = url.set_host(Some(host));
+        }
+    }
+    // the space before the query or fragment of an opaque path is encoded
+    if url.cannot_be_a_base() {
+        let path = &url[..url::Position::AfterPath];
+        let rest = &url[url::Position::AfterPath..];
+        if let Some(before) = path.strip_suffix(' ').filter(|_| !rest.is_empty()) {
+            if let Ok(encoded) = Url::parse(&format!("{before}%20{rest}")) {
+                return encoded;
+            }
+        }
+    }
+    url
 }
 
 /// The standard writes a `file:` URL's leading `C|` as `C:`; the `url` crate
