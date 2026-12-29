@@ -755,6 +755,10 @@ Against `0105b3e`, adding Canvas patterns changed median CPU time by less than 0
 
 Against `7d0f945`, reusing vertical ruby row layout lowered median debug CPU time from 0.164 s to 0.116 s on the 24-annotation benchmark in eleven runs. Median CPU changed by less than 1% on the other three workloads in seven runs. All per-test pixel differences stayed identical across 141 pinned static CSS Ruby references, with 49 passing, and the six focused geometry and parsing cases passed 53/53 assertions.
 
+Three debug runs per workload comparing `a7f6f6d` and `b59628f` kept median CPU and elapsed time within 0.3% across the table, mixed flow, positioned boxes and vertical ruby renders. Peak resident memory medians changed by at most 0.1 MiB.
+
+A GTK loopback test used four independent same-origin module entries with two dependencies each and added 150 ms to every script response. Across three debug runs per build, median completion was 2.518 s before the CORS changes, 2.965 s with speculative module loads disabled, and 2.627 s after restoring prefetch with CORS checks in `a7f6f6d`. The four entry requests started within 3 ms of one another in an independent run of that commit.
+
 After the HTML tag audit work is complete, repeat the performance comparison with release builds and check browser startup, live page load, and interaction. Review the audited tag paths for security issues, including parsing, form submission, navigation, and embedded document boundaries.
 
 ### Web Platform Tests
