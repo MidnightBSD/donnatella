@@ -141,6 +141,8 @@ instead of reading the environment. The paths below are the defaults.
 - WPT script (testharness.js) tests:
   `python3 -I tools/wpt/run_testharness.py WPT_ROOT DUMP OUT.tsv <dirs...>`
   runs 8 at a time with `dump --run-scripts --wait`; use a release build.
+  Add `tools` to the sparse checkout (`git sparse-checkout add tools`) so the
+  runner can use WPT's own server, which runs the tests' Python handlers.
   `OUT.tsv` lines are `test, passed/total, status, failures (JSON)`.
 - Work on `master`; keep `COMPLIANCE.md` updated in the same commit as the
   feature/test that changes rendering behavior.

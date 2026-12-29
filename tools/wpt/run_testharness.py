@@ -4,16 +4,20 @@
     python3 -I tools/wpt/run_testharness.py WPT_ROOT DUMP OUT.tsv DIR...
 
 Serves WPT_ROOT on a local port (including the .any.js and .window.js page
-wrappers that wptserve would generate) and runs each test with
+wrappers that `wpt serve` would generate) and runs each test with
 `donnatella-dump --run-scripts --fetch`. OUT.tsv holds one line per file:
 path, passed/total, harness status, and the failing subtests as JSON.
-Tests needing wptserve's Python handlers or substitutions are not run.
+If the checkout has tools/wptserve (`git sparse-checkout add tools`), that
+server is used and the tests' Python handlers run; they are code from the WPT
+repository. Otherwise files are served as they are. Tests needing HTTPS or
+.sub. files in their name are not run either way.
 """
 import concurrent.futures
 import functools
 import html
 import http.server
 import json
+import logging
 import pathlib
 import re
 import subprocess
@@ -82,6 +86,53 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         super().do_GET()
 
 
+def wptserve_servers(root):
+    """WPT's own server, which runs handlers, reads .headers files and fills in
+    .sub. files. Returns its two HTTP ports, or None if it is not checked out.
+
+    The host is `localhost`, so that `127.0.0.1` is another origin without any
+    hosts file entries (see /common/get-host-info.sub.js).
+    """
+    tools = root / "tools"
+    if not (tools / "wptserve").is_dir():
+        return None
+    sys.path[:0] = [str(tools), str(tools / "wptserve")]
+    import localpaths  # noqa: F401  (adds the vendored packages to sys.path)
+    from wptserve import config, handlers, routes, server, stash
+
+    # handlers share state between requests through this; it lives as long as we do
+    global _stash
+    _stash = stash.StashServer()
+    _stash.__enter__()
+
+    class Builder(config.ConfigBuilder):
+        def _get_ports(self, data):
+            # the helper scripts name the HTTPS ports although nothing listens there
+            ports = super()._get_ports(data)
+            ports["https"] = ports["https-public"] = [9, 9]
+            return ports
+
+    @handlers.handler
+    def page(request, response):
+        script = root / (request.url_parts.path.lstrip("/")[:-4] + "js")
+        if script.is_file() and script.resolve().is_relative_to(root):
+            return [("Content-Type", "text/html")], wrapper(script)
+        return handlers.file_handler(request, response)
+
+    own = [("GET", "/resources/testharnessreport.js", handlers.StringHandler(REPORT.decode(), "text/javascript"))]
+    own += [("GET", "*" + suffix[:-2] + "html", page) for suffix in WRAPPED]
+    logger = logging.getLogger("wptserve")
+    logger.addHandler(logging.NullHandler())
+    logger.propagate = False
+    with Builder(logger, subdomains={"www", "www1", "www2"}, browser_host="localhost",
+                 alternate_hosts={"alt": "not-web-platform.test"}, server_host="127.0.0.1",
+                 doc_root=str(root), ports={"http": ["auto", "auto"]}) as settings:
+        for port in settings.ports["http"]:
+            server.WebTestHttpd(host="127.0.0.1", port=port, doc_root=str(root), routes=own + routes.routes,
+                                config=settings).start()
+        return settings.ports["http"]
+
+
 def tests(root, directory):
     skip = {"support", "resources", "tools", "crashtests"}
     for path in sorted((root / directory).rglob("*")):
@@ -101,13 +152,13 @@ def tests(root, directory):
                 yield path.relative_to(root).as_posix()
 
 
-def run(dump, root, port, test):
+def run(dump, root, host, port, test):
     path = root / test
     if not path.is_file():
         path = path.with_suffix(".js")
     source = path.read_text(errors="replace")
     long = re.search(r"timeout[\"']?\s+content=[\"']?long|^// META: timeout=long", source, re.M)
-    url = "http://127.0.0.1:%d/%s" % (port, test)
+    url = "http://%s:%d/%s" % (host, port, test)
     limit = LONG_TIMEOUT if long else TIMEOUT
     try:
         done = subprocess.run([dump, "--run-scripts", "--wait", str(int(limit * 1000)), "--fetch", url],
@@ -131,16 +182,21 @@ def main():
     if len(sys.argv) < 5:
         sys.exit(__doc__)
     root, dump, out = pathlib.Path(sys.argv[1]).resolve(), sys.argv[2], sys.argv[3]
-    server = http.server.ThreadingHTTPServer(
-        ("127.0.0.1", 0), functools.partial(Handler, directory=str(root)))
-    server.daemon_threads = True
-    server.handle_error = lambda *args: None
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    ports = wptserve_servers(root)
+    if ports:
+        host, port = "localhost", ports[0]
+    else:
+        server = http.server.ThreadingHTTPServer(
+            ("127.0.0.1", 0), functools.partial(Handler, directory=str(root)))
+        server.daemon_threads = True
+        server.handle_error = lambda *args: None
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        host, port = "127.0.0.1", server.server_port
     found = [test for directory in sys.argv[4:] for test in tests(root, directory)]
     results = []
     # written as they arrive, so an interrupted run still says something
     with concurrent.futures.ThreadPoolExecutor(8) as pool, open(out, "w") as report:
-        one = functools.partial(run, str(pathlib.Path(dump).resolve()), root, server.server_port)
+        one = functools.partial(run, str(pathlib.Path(dump).resolve()), root, host, port)
         for future in concurrent.futures.as_completed([pool.submit(one, test) for test in found]):
             test, score, status, failures = future.result()
             results.append((test, score, status, failures))
