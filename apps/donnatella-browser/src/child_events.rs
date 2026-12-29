@@ -102,7 +102,7 @@ pub(crate) enum Action {
     MouseMotion(Option<crate::mouse_motion::Motion>, Option<u64>),
     Focus(Option<NodeId>),
     AccessKey(char),
-    CssWheel { hit: NodeId, point: [f64; 2], delta: [f64; 2], viewport: bool },
+    CssWheel { hit: NodeId, wheel: crate::frame_scroll::WheelInput, viewport: bool },
     PointerPress(u64, Box<Action>, Option<NativeFocus>),
     PointerRelease(Option<PointerHit>),
     PointerReleaseOutside { id: u64, input: PointerClick },
@@ -214,12 +214,6 @@ pub(crate) struct RangePress {
     pub thumb_radius: f64,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct WheelRemainder {
-    pub(crate) point: [f64; 2],
-    pub(crate) delta: [f64; 2],
-}
-
 pub(crate) enum Effect {
     None,
     Control(ControlAction),
@@ -227,7 +221,7 @@ pub(crate) enum Effect {
     ServerMap { image: NodeId, suffix: String },
     NestedFragment(frames::NestedFragment),
     Scroll(crate::frame_scroll::Motion),
-    CssWheel(Option<WheelRemainder>),
+    CssWheel(Option<crate::frame_scroll::WheelInput>),
 }
 
 pub(crate) struct RoutedExternalNavigation {
@@ -383,9 +377,9 @@ impl State {
         };
         let effect = match action {
             Action::FocusReveal { .. } | Action::PointerRelease(_) | Action::PointerReleaseOutside { .. } | Action::PointerPress(..) => Effect::None,
-            Action::CssWheel { hit, point, delta, viewport } => {
-                let remainder = engine.scroll_child_wheel(hit, delta, viewport)
-                    .map(|delta| WheelRemainder { point, delta });
+            Action::CssWheel { hit, wheel, viewport } => {
+                let remainder = engine.scroll_child_wheel(hit, wheel.delta, viewport, wheel.discrete)
+                    .map(|delta| crate::frame_scroll::WheelInput { delta, ..wheel });
                 Effect::CssWheel(remainder)
             }
             Action::MouseMotion(motion, sequence) => {
@@ -1553,10 +1547,11 @@ mod tests {
         let mut engine = JsEngine::new(doc).unwrap();
         engine.set_viewport(320.0, Some(240.0));
         let mut state = State::default();
-        let wheel = |delta, viewport| Action::CssWheel { hit, point: [20.0, 30.0], delta, viewport };
+        let wheel = |delta, viewport| Action::CssWheel {
+            hit, wheel: crate::frame_scroll::WheelInput { delta, discrete: true }, viewport,
+        };
         let result = state.interact(&mut engine, wheel([16.0, 50.0], true));
-        assert!(matches!(result.effect, Effect::CssWheel(Some(remainder))
-            if remainder.delta == [16.0, 0.0] && remainder.point == [20.0, 30.0]));
+        assert!(matches!(result.effect, Effect::CssWheel(Some(wheel)) if wheel.delta == [16.0, 0.0]));
         assert!(engine.eval(r#"
             let inner = document.getElementById('inner'), outer = document.getElementById('outer');
             inner.scrollTop === 30 && outer.scrollTop === 20 && inner.scrollLeft === 0 && scrollY === 0
@@ -1564,7 +1559,7 @@ mod tests {
 
         state.interact(&mut engine, wheel([0.0, 120.0], false));
         let result = state.interact(&mut engine, wheel([0.0, 40.0], false));
-        assert!(matches!(result.effect, Effect::CssWheel(Some(remainder)) if remainder.delta == [0.0, 30.0]));
+        assert!(matches!(result.effect, Effect::CssWheel(Some(wheel)) if wheel.delta == [0.0, 30.0]));
         assert!(engine.eval("outer.scrollTop === 150 && scrollY === 0").unwrap().to_boolean());
 
         let result = state.interact(&mut engine, wheel([0.0, 30.0], true));

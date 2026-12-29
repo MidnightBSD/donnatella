@@ -288,7 +288,7 @@ impl JsEngine {
     /// Apply native CSS scrollport input in this realm, using current geometry
     /// so successive wheel input advances even before the next paint.
     pub fn scroll_child_wheel(
-        &self, hit: NodeId, mut delta: [f64; 2], viewport: bool,
+        &self, hit: NodeId, mut delta: [f64; 2], viewport: bool, discrete: bool,
     ) -> Option<[f64; 2]> {
         let doc = self.host.doc.borrow();
         if !doc.is_connected(hit) || !doc.dialog_allows_interaction(hit) {
@@ -311,16 +311,21 @@ impl JsEngine {
             }
         }
         if viewport {
-            delta = self.scroll_viewport_wheel(delta);
+            delta = self.scroll_viewport_wheel(delta, discrete);
         }
         (delta != [0.0; 2]).then_some(delta)
     }
 
-    /// Consume the part of a native wheel delta supported by this viewport.
-    pub fn scroll_viewport_wheel(&self, delta: [f64; 2]) -> [f64; 2] {
+    fn scroll_viewport_wheel(&self, delta: [f64; 2], discrete: bool) -> [f64; 2] {
         let offset = self.host.scroll_position(DOCUMENT_NODE);
         let target = self.host.scroll_to(DOCUMENT_NODE, std::array::from_fn(|axis| offset[axis] + delta[axis]));
-        std::array::from_fn(|axis| delta[axis] - (target[axis] - offset[axis]))
+        std::array::from_fn(|axis| {
+            if discrete && target[axis] != offset[axis] {
+                0.0
+            } else {
+                delta[axis] - (target[axis] - offset[axis])
+            }
+        })
     }
 
     pub fn requested_viewport_scroll(&self) -> Option<ViewportScroll> {

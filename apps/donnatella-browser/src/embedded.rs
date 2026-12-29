@@ -107,6 +107,10 @@ impl LiveHop {
             .all(|(old, new)| old.node == new.node && Arc::ptr_eq(&old.token, &new.token))
     }
 
+    pub(crate) fn is_iframe(&self) -> bool {
+        self.source.is_iframe()
+    }
+
     pub(crate) fn matches(&self, doc: &Document) -> bool {
         self.source.matches(doc, self.node)
             && doc.dialog_allows_interaction(self.node)

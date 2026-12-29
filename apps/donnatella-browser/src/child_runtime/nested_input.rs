@@ -6,8 +6,9 @@ use std::time::Instant;
 use donnatella_dom::NodeId;
 use donnatella_js::{DomHost, JsEngine, NavigationInitiator, NavigationRequest};
 
-use crate::child_events::{Action, Effect, ExternalNavigation, NestedPicker, NestedTarget, WheelRemainder};
+use crate::child_events::{Action, Effect, ExternalNavigation, NestedPicker, NestedTarget};
 use crate::embedded::{self, LiveHop};
+use crate::frame_scroll::WheelInput;
 use crate::{ControlAction, Submission};
 
 use super::{Child, ChildDocuments, Navigation};
@@ -18,7 +19,7 @@ pub(crate) struct InputResult {
     pub(crate) picker: Option<NestedPicker>,
     pub(crate) cursor: Option<(u64, Option<crate::cursor::ResolvedCursor>)>,
     pub(crate) external: Option<ExternalNavigation>,
-    pub(crate) wheel: Option<WheelRemainder>,
+    pub(crate) wheel: Option<WheelInput>,
 }
 
 impl ChildDocuments {
@@ -105,7 +106,7 @@ fn interact_in_child(
                 )?;
                 if route_current() && Arc::ptr_eq(&leaf.token, &hop.token) {
                     result.dirty |= apply_reveal(leaf, offsets.and_then(|offsets| offsets.first()).copied(), engine);
-                    result.dirty |= scroll_enclosing_viewport(engine, containing_viewport, &mut result.wheel);
+                    result.dirty |= scroll_enclosing_document(engine, hop.node, containing_viewport, &mut result.wheel);
                 } else {
                     result.external = None;
                     result.wheel = None;
@@ -292,7 +293,7 @@ fn interact_in_child(
             );
             let current = route_current() && children.slots.get(&hop.node)
                 .is_some_and(|child| Arc::ptr_eq(&child.token, &hop.token));
-            let enclosing_moved = current && scroll_enclosing_viewport(engine, containing_viewport, &mut wheel);
+            let enclosing_moved = current && scroll_enclosing_document(engine, hop.node, containing_viewport, &mut wheel);
             Some(InputResult {
                 focus: result.focus,
                 dirty: result.dirty || changed || revealed || fragment_changed || viewport_changed || enclosing_moved,
@@ -305,15 +306,15 @@ fn interact_in_child(
         .flatten()
 }
 
-fn scroll_enclosing_viewport(engine: &JsEngine, enabled: bool, wheel: &mut Option<WheelRemainder>) -> bool {
-    let Some(remainder) = wheel.as_mut().filter(|_| enabled) else { return false };
-    let before = remainder.delta;
-    remainder.delta = engine.scroll_viewport_wheel(before);
-    if remainder.delta == [0.0; 2] {
-        *wheel = None;
-        return true;
-    }
-    remainder.delta != before
+fn scroll_enclosing_document(
+    engine: &JsEngine, iframe: NodeId, viewport: bool, wheel: &mut Option<WheelInput>,
+) -> bool {
+    let Some(before) = *wheel else { return false };
+    // The embedding element anchors the chain even if the child just scrolled
+    // out from under the original pointer coordinates.
+    *wheel = engine.scroll_child_wheel(iframe, before.delta, viewport, before.discrete)
+        .map(|delta| WheelInput { delta, ..before });
+    wheel.as_ref().is_none_or(|wheel| wheel.delta != before.delta)
 }
 
 pub(super) fn external_destination(target: Option<&str>) -> Option<crate::frames::Target> {
@@ -505,6 +506,29 @@ pub(super) fn targets_current_context(target: Option<&str>, context_name: Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enclosing_iframe_css_scrollport_precedes_its_viewport() {
+        let doc = donnatella_html::parse(r#"
+            <!doctype html><style>
+              body { margin:0; height:420px }
+              #outer { overflow:auto; width:200px; height:100px }
+              iframe { display:block; height:100px; width:150px; border:0 }
+            </style>
+            <div id=outer><iframe id=child></iframe><div style="height:30px"></div></div>
+        "#);
+        let iframe = doc.get_element_by_id("child").unwrap();
+        let mut engine = JsEngine::new(doc).unwrap();
+        engine.set_viewport(260.0, Some(220.0));
+        let mut delta = Some(WheelInput { delta: [0.0, 48.0], discrete: true });
+        assert!(scroll_enclosing_document(&engine, iframe, false, &mut delta));
+        assert_eq!(delta.map(|wheel| wheel.delta), Some([0.0, 18.0]));
+        assert!(engine.eval("document.getElementById('outer').scrollTop === 30 && scrollY === 0").unwrap().to_boolean());
+        assert!(scroll_enclosing_document(&engine, iframe, true, &mut delta));
+        assert!(delta.is_none());
+        assert!(engine.eval("scrollY === 18").unwrap().to_boolean());
+    }
+
     use crate::child_events::{RangePress, Target};
     use crate::child_runtime::{ScriptSettings, Source};
     use crate::frames::{Focus, FrameSlot, InlineTarget};
@@ -1115,7 +1139,9 @@ mod tests {
         stale_path.last_mut().unwrap().token = Arc::new(());
         let mut stale_wheel_target = target.clone();
         stale_wheel_target.path = stale_path.clone();
-        let wheel = || Action::CssWheel { hit: entry, point, delta: [0.0, 48.0], viewport: true };
+        let wheel = || Action::CssWheel {
+            hit: entry, wheel: WheelInput { delta: [0.0, 48.0], discrete: true }, viewport: true,
+        };
         assert!(children.interact_nested(&stale_wheel_target, wheel(), Instant::now(), &mut engine).is_none(),
             "a replaced leaf token must reject queued wheel input");
         assert!(!displayed.install_live_leaf_snapshot(&stale_path, revision + 2, leaf_document, None),

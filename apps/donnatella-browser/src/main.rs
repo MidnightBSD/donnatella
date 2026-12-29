@@ -260,7 +260,7 @@ enum InboxMsg {
     FormFocus { tab_id: usize, navigation: u64, previous: Option<NodeId>, node: Option<NodeId> },
     ChildInteraction { tab_id: usize, navigation: u64, target: child_events::Target, result: child_events::Result, output: child_runtime::HistoryOutput },
     NestedFocus { tab_id: usize, navigation: u64, pointer: u64, target: child_events::NestedTarget, focus: Option<NodeId> },
-    NestedWheel { tab_id: usize, navigation: u64, target: child_events::NestedTarget, remainder: child_events::WheelRemainder },
+    NestedWheel { tab_id: usize, navigation: u64, target: child_events::NestedTarget, remainder: frame_scroll::WheelInput },
     NestedPicker { tab_id: usize, navigation: u64, pointer: Option<u64>, target: child_events::NestedTarget, picker: child_events::NestedPicker },
     NestedExternalNavigations {
         tab_id: usize,
@@ -431,11 +431,12 @@ fn build_ui(app: &Application) {
             let Some((x, y)) = scroll_position(controller, &tab.webview) else {
                 return glib::Propagation::Proceed;
             };
-            let scale = if controller.unit() == gtk4::gdk::ScrollUnit::Wheel { 48.0 } else { 1.0 };
-            let delta = [dx * scale, dy * scale];
-            if offer_child_css_wheel(&tab.page, x, y, delta)
-                || scroll_child(&tab.webview, x, y, delta)
-                || scroll_element(&tab.webview, x, y, delta)
+            let discrete = controller.unit() == gtk4::gdk::ScrollUnit::Wheel;
+            let scale = if discrete { 48.0 } else { 1.0 };
+            let wheel = frame_scroll::WheelInput { delta: [dx * scale, dy * scale], discrete };
+            if offer_child_css_wheel(&tab.page, x, y, wheel)
+                || scroll_child(&tab.webview, x, y, wheel)
+                || scroll_element(&tab.webview, x, y, wheel.delta)
             {
                 glib::Propagation::Stop
             } else {
@@ -1389,7 +1390,7 @@ fn build_ui(app: &Application) {
                     InboxMsg::NestedWheel { tab_id, navigation, target, remainder } => {
                         let tab = current_tab(&tabs, &notebook).filter(|tab| tab.id == tab_id);
                         if let Some(tab) = tab.filter(|tab| with_nested_document(&tab.page, navigation, &target, |_, _| ()).is_some()) {
-                            finish_css_wheel(&tab.webview, remainder);
+                            finish_css_wheel(&tab.webview, target.outer.source.node(), remainder.delta);
                         }
                     }
                     InboxMsg::NestedFocus { tab_id, navigation, pointer, target, focus } => {
@@ -6696,7 +6697,7 @@ fn scroll_position(controller: &gtk4::EventControllerScroll, widget: &WebView) -
     Some((f64::from(position.x()), f64::from(position.y())))
 }
 
-fn scroll_element(widget: &WebView, x: f64, y: f64, mut delta: [f64; 2]) -> bool {
+fn scroll_element(widget: &WebView, x: f64, y: f64, delta: [f64; 2]) -> bool {
     let Some(page) = widget.page() else { return false };
     let hit = {
         let state = page.borrow();
@@ -6706,9 +6707,12 @@ fn scroll_element(widget: &WebView, x: f64, y: f64, mut delta: [f64; 2]) -> bool
         let tree = state.tree.lock().unwrap();
         tree.as_ref().and_then(|tree| donnatella_layout::hit_test_visible_overflow(&tree.root, x, y))
     };
-    let Some(hit) = hit else { return false };
-    let changed = with_document(&page, |doc| {
-        if !doc.dialog_allows_interaction(hit) {
+    hit.is_some_and(|hit| scroll_element_from(widget, &page, hit, delta))
+}
+
+fn scroll_element_from(widget: &WebView, page: &Rc<RefCell<PageState>>, hit: NodeId, mut delta: [f64; 2]) -> bool {
+    let changed = with_document(page, |doc| {
+        if !doc.is_connected(hit) || !doc.dialog_allows_interaction(hit) {
             return false;
         }
         let mut state = page.borrow_mut();
@@ -6732,7 +6736,7 @@ fn scroll_element(widget: &WebView, x: f64, y: f64, mut delta: [f64; 2]) -> bool
         changed
     }).unwrap_or(false);
     if changed {
-        rerender_page(&page);
+        rerender_page(page);
         if delta != [0.0; 2] {
             scroll_outer(widget, frame_scroll::Motion::By(delta));
         }
@@ -6740,7 +6744,7 @@ fn scroll_element(widget: &WebView, x: f64, y: f64, mut delta: [f64; 2]) -> bool
     changed
 }
 
-fn offer_child_css_wheel(page: &Rc<RefCell<PageState>>, x: f64, y: f64, delta: [f64; 2]) -> bool {
+fn offer_child_css_wheel(page: &Rc<RefCell<PageState>>, x: f64, y: f64, wheel: frame_scroll::WheelInput) -> bool {
     let Some(node) = page_hit(page, x, y) else { return false };
     let Some((host, outer_resource)) = with_document(page, |doc| {
         if !doc.is_html_element(node, "iframe") || !doc.dialog_allows_interaction(node) {
@@ -6757,33 +6761,37 @@ fn offer_child_css_wheel(page: &Rc<RefCell<PageState>>, x: f64, y: f64, delta: [
     let target = child_events::Target {
         source: frames::Focus::Inline(node), token: frame.document_token.clone(), host,
     };
-    let point = [x, y];
     let time = Instant::now();
     let command = if let Some(leaf) = frame.live_hit_at(x, y) {
-        if !leaf.document.paint.accepts_wheel(&leaf.document.document, leaf.node, delta) { return false; }
+        if !leaf.path.last().is_some_and(embedded::LiveHop::is_iframe)
+            && !leaf.document.paint.accepts_wheel(&leaf.document.document, leaf.node, wheel.delta)
+        {
+            return false;
+        }
         let target = child_events::NestedTarget { outer: target, outer_resource, path: leaf.path };
-        let action = child_events::Action::CssWheel { hit: leaf.node, point, delta, viewport: true };
+        let action = child_events::Action::CssWheel { hit: leaf.node, wheel, viewport: true };
         PageCmd::NestedInteraction(target, action, time, None)
     } else {
-        let Some(hit) = frame.hit_at(x, y).filter(|&hit| frame.scripted && frame.paint.accepts_wheel(&frame.document, hit, delta))
+        let Some(hit) = frame.hit_at(x, y).filter(|&hit| frame.scripted && frame.paint.accepts_wheel(&frame.document, hit, wheel.delta))
         else { return false };
         // The direct viewport is owned by the GTK retained paint path.
-        let action = child_events::Action::CssWheel { hit, point, delta, viewport: false };
+        let action = child_events::Action::CssWheel { hit, wheel, viewport: false };
         PageCmd::ChildInteraction(target, action, time)
     };
     live.sender.send(command).is_ok()
 }
 
-fn finish_css_wheel(widget: &WebView, remainder: child_events::WheelRemainder) {
-    let [x, y] = remainder.point;
-    let delta = remainder.delta;
-    if !scroll_element(widget, x, y, delta) {
-        scroll_outer(widget, frame_scroll::Motion::By(delta));
+fn finish_css_wheel(widget: &WebView, iframe: NodeId, delta: [f64; 2]) {
+    if delta == [0.0; 2] { return; }
+    if let Some(page) = widget.page() {
+        if !scroll_element_from(widget, &page, iframe, delta) {
+            scroll_outer(widget, frame_scroll::Motion::By(delta));
+        }
     }
 }
 
 fn finish_direct_css_wheel(
-    widget: &WebView, target: child_events::Target, remainder: child_events::WheelRemainder,
+    widget: &WebView, target: child_events::Target, remainder: frame_scroll::WheelInput,
 ) {
     let weak = widget.downgrade();
     let Some(navigation) = widget.page().map(|page| page.borrow().navigation_seq) else { return };
@@ -6797,6 +6805,7 @@ fn finish_direct_css_wheel(
         }).unwrap_or(false) {
             return glib::ControlFlow::Break;
         }
+        let mut wheel = remainder;
         let surfaces = {
             let state = page.borrow();
             if state.navigation_seq != navigation || state.loading_document || state.live.is_none() {
@@ -6809,11 +6818,10 @@ fn finish_direct_css_wheel(
             if frames.presented != frames.generation {
                 return glib::ControlFlow::Continue;
             }
-            frame_scroll::repaint(&mut frames, node, frame_scroll::Motion::By(remainder.delta))
+            frame_scroll::repaint_wheel(&mut frames, node, &mut wheel)
         };
-        if !show_frame_repaint(&widget, surfaces) {
-            finish_css_wheel(&widget, remainder);
-        }
+        show_frame_repaint(&widget, surfaces);
+        finish_css_wheel(&widget, node, wheel.delta);
         glib::ControlFlow::Break
     };
     if attempt() == glib::ControlFlow::Continue {
@@ -6822,7 +6830,7 @@ fn finish_direct_css_wheel(
     }
 }
 
-fn scroll_child(widget: &WebView, x: f64, y: f64, delta: [f64; 2]) -> bool {
+fn scroll_child(widget: &WebView, x: f64, y: f64, mut wheel: frame_scroll::WheelInput) -> bool {
     let Some(page) = widget.page() else { return false };
     let (frames, iframes, tree) = {
         let page = page.borrow();
@@ -6839,15 +6847,24 @@ fn scroll_child(widget: &WebView, x: f64, y: f64, delta: [f64; 2]) -> bool {
         }
         Some(hit)
     };
+    let chain = hit.is_some_and(|node| with_document(&page, |doc| doc.is_html_element(node, "iframe")).unwrap_or(false));
     let state = if is_frameset { frames } else { iframes };
     let mut state = state.lock().unwrap();
     let Some(frame) = state.content.iter().find(|frame| {
         hit.is_none_or(|node| frame.slot.node == node) && frame.contains(x, y)
     }) else { return false };
     let node = frame.slot.node;
-    let surfaces = frame_scroll::repaint(&mut state, node, frame_scroll::Motion::By(delta));
+    let surfaces = if chain {
+        frame_scroll::repaint_wheel(&mut state, node, &mut wheel)
+    } else {
+        frame_scroll::repaint(&mut state, node, frame_scroll::Motion::By(wheel.delta))
+    };
     drop(state);
-    show_frame_repaint(widget, surfaces)
+    let scrolled = show_frame_repaint(widget, surfaces);
+    if scrolled && chain {
+        finish_css_wheel(widget, node, wheel.delta);
+    }
+    scrolled
 }
 
 fn child_scrollbar_at(

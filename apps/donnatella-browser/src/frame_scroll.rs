@@ -14,6 +14,12 @@ pub(crate) type Offsets = HashMap<NodeId, (Option<String>, Arc<()>, [f64; 2])>;
 pub(crate) type Rect = (f64, f64, f64, f64);
 
 #[derive(Clone, Copy)]
+pub(crate) struct WheelInput {
+    pub(crate) delta: [f64; 2],
+    pub(crate) discrete: bool,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) enum Motion {
     By([f64; 2]),
     To([f64; 2]),
@@ -515,6 +521,26 @@ pub(crate) fn repaint(
     }
 }
 
+/// Paint a wheel move and retain the unused delta for the embedding document.
+pub(crate) fn repaint_wheel(
+    state: &mut FrameState, node: NodeId, wheel: &mut WheelInput,
+) -> Option<(ImageSurface, Option<ImageSurface>)> {
+    let before = state.child(node)?.offset;
+    let surfaces = repaint(state, node, Motion::By(wheel.delta))?;
+    let frame = state.child(node)?;
+    let scale = wheel_scale(frame);
+    for axis in 0..2 {
+        let offset = frame.offset[axis] - before[axis];
+        if offset != 0.0 {
+            let delta = wheel.delta[axis];
+            wheel.delta[axis] = if wheel.discrete { 0.0 } else {
+                (delta - offset / scale[axis]).clamp(delta.min(0.0), delta.max(0.0))
+            };
+        }
+    }
+    Some(surfaces)
+}
+
 /// Commit the document location and its painted geometry together. The
 /// original response stays in the child navigation cache.
 pub(crate) fn repaint_fragments(
@@ -588,16 +614,21 @@ pub(crate) fn restore(
     }
 }
 
+fn wheel_scale(frame: &FrameContent) -> [f64; 2] {
+    let [_, _, width, height] = frame.slot.bounds;
+    [f64::from(frame.image.width) / width, f64::from(frame.image.height) / height]
+}
+
 fn destination(frame: &FrameContent, motion: Motion) -> Option<[f64; 2]> {
     let [_, _, width, height] = frame.slot.bounds;
     if !frame.scrolling || width <= 0.0 || height <= 0.0 {
         return None;
     }
     let motion = match motion {
-        Motion::By([dx, dy]) if dx.is_finite() && dy.is_finite() => Motion::By([
-            dx * f64::from(frame.image.width) / width,
-            dy * f64::from(frame.image.height) / height,
-        ]),
+        Motion::By([dx, dy]) if dx.is_finite() && dy.is_finite() => {
+            let [sx, sy] = wheel_scale(frame);
+            Motion::By([dx * sx, dy * sy])
+        }
         Motion::By(_) => return None,
         motion => motion,
     };
@@ -692,6 +723,20 @@ mod tests {
             Some(Some(frames::FrameLink { target: frames::Target::Frame(1), url: "https://example.test/next".into(), download: None })),
         );
         assert_eq!(state.inline_link_at(1, 100.0, 110.0), Some(None));
+        assert!(move_to(&mut state.content[0], [80.0, 70.0], &metrics));
+        state.scene = Some(Scene { width: 180, height: 110, dividers: Vec::new(), page: None });
+        let mut smooth = WheelInput { delta: [10.0, 48.0], discrete: false };
+        assert!(repaint_wheel(&mut state, 1, &mut smooth).is_some());
+        assert_eq!(state.content[0].offset, [80.0, 80.0]);
+        assert_eq!(smooth.delta, [10.0, 28.0], "retain both axes in the embedding viewport's scale");
+        assert!(move_to(&mut state.content[0], [80.0, 70.0], &metrics));
+        let mut tick = WheelInput { delta: [10.0, 48.0], discrete: true };
+        assert!(repaint_wheel(&mut state, 1, &mut tick).is_some());
+        assert_eq!(tick.delta, [10.0, 0.0], "a discrete tick stays in the moving viewport");
+        let mut next_tick = WheelInput { delta: [0.0, 48.0], discrete: true };
+        assert!(repaint_wheel(&mut state, 1, &mut next_tick).is_none());
+        assert_eq!(next_tick.delta, [0.0, 48.0], "a tick at the viewport limit remains available");
+
         state.content[0].scrolling = false;
         assert!(destination(&state.content[0], Motion::By([0.0, -20.0])).is_none());
         assert!(destination(&state.content[0], Motion::Start).is_none());
