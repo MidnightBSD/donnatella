@@ -197,15 +197,6 @@ fn track_sizes_overridden(spec: &[Track], available: f64, override_values: Optio
     track_sizes(spec, available)
 }
 
-fn subtree_frames_resizable(doc: &Document, node: NodeId) -> bool {
-    if doc.is_html_element(node, "frame") {
-        return !doc.has_attribute(node, "noresize");
-    }
-    doc.children(node).iter().copied().filter(|&child| {
-        doc.is_html_element(child, "frame") || doc.is_html_element(child, "frameset")
-    }).all(|child| subtree_frames_resizable(doc, child))
-}
-
 fn explicit_frameborder(doc: &Document, node: NodeId) -> Option<bool> {
     match doc.get_attribute(node, "frameborder").map(str::trim) {
         Some(value) if value.eq_ignore_ascii_case("0") => Some(false),
@@ -236,24 +227,34 @@ fn frame_cell(bounds: [f64; 4], cols: &[f64], rows: &[f64], index: usize) -> [f6
     [bounds[0] + cols[..column].iter().sum::<f64>(), bounds[1] + rows[..row].iter().sum::<f64>(), cols[column], rows[row]]
 }
 
-fn border_edge_segments(
+#[derive(Default)]
+struct FrameEdgeState {
+    border_segments: Vec<[f64; 4]>,
+    resize_locked: bool,
+}
+
+fn collect_frame_edge(
     doc: &Document,
     node: NodeId,
     inherited: FrameBorderMode,
     bounds: [f64; 4],
     edge: FrameEdge,
     overrides: &HashMap<NodeId, TrackOverride>,
-) -> Vec<[f64; 4]> {
+    state: &mut FrameEdgeState,
+) {
     if doc.is_html_element(node, "frame") {
-        if !frame_border_mode(doc, node, inherited).value { return Vec::new(); }
-        return vec![match edge {
-            FrameEdge::Left => [bounds[0] - 2.0, bounds[1], 4.0, bounds[3]],
-            FrameEdge::Right => [bounds[0] + bounds[2] - 2.0, bounds[1], 4.0, bounds[3]],
-            FrameEdge::Top => [bounds[0], bounds[1] - 2.0, bounds[2], 4.0],
-            FrameEdge::Bottom => [bounds[0], bounds[1] + bounds[3] - 2.0, bounds[2], 4.0],
-        }];
+        state.resize_locked |= doc.has_attribute(node, "noresize");
+        if frame_border_mode(doc, node, inherited).value {
+            state.border_segments.push(match edge {
+                FrameEdge::Left => [bounds[0] - 2.0, bounds[1], 4.0, bounds[3]],
+                FrameEdge::Right => [bounds[0] + bounds[2] - 2.0, bounds[1], 4.0, bounds[3]],
+                FrameEdge::Top => [bounds[0], bounds[1] - 2.0, bounds[2], 4.0],
+                FrameEdge::Bottom => [bounds[0], bounds[1] + bounds[3] - 2.0, bounds[2], 4.0],
+            });
+        }
+        return;
     }
-    if !doc.is_html_element(node, "frameset") { return Vec::new(); }
+    if !doc.is_html_element(node, "frameset") { return; }
     let inherited = frameset_border_mode(doc, node, inherited);
     let custom = overrides.get(&node);
     let cols = track_sizes_overridden(&tracks(doc.get_attribute(node, "cols")), bounds[2], custom.and_then(|v| v.columns.as_deref()));
@@ -261,14 +262,13 @@ fn border_edge_segments(
     let children = doc.children(node).iter().copied().filter(|&id| {
         doc.is_html_element(id, "frame") || doc.is_html_element(id, "frameset")
     }).take(cols.len().saturating_mul(rows.len())).collect::<Vec<_>>();
-    let mut out = Vec::new();
     match edge {
         FrameEdge::Left | FrameEdge::Right => {
             let column = if matches!(edge, FrameEdge::Left) { 0 } else { cols.len() - 1 };
             for row in 0..rows.len() {
                 let index = row * cols.len() + column;
                 if let Some(&child) = children.get(index) {
-                    out.extend(border_edge_segments(doc, child, inherited, frame_cell(bounds, &cols, &rows, index), edge, overrides));
+                    collect_frame_edge(doc, child, inherited, frame_cell(bounds, &cols, &rows, index), edge, overrides, state);
                 }
             }
         }
@@ -277,12 +277,11 @@ fn border_edge_segments(
             for column in 0..cols.len() {
                 let index = row * cols.len() + column;
                 if let Some(&child) = children.get(index) {
-                    out.extend(border_edge_segments(doc, child, inherited, frame_cell(bounds, &cols, &rows, index), edge, overrides));
+                    collect_frame_edge(doc, child, inherited, frame_cell(bounds, &cols, &rows, index), edge, overrides, state);
                 }
             }
         }
     }
-    out
 }
 
 /// Lay out nested framesets, exposing track dividers alongside frame slots.
@@ -306,48 +305,38 @@ pub(crate) fn frame_layout(
             doc.is_html_element(id, "frame") || doc.is_html_element(id, "frameset")
         }).take(cols.len().saturating_mul(rows.len())).collect::<Vec<_>>();
         for boundary in 1..cols.len() {
-            let mut border_segments = Vec::new();
-            let adjacent = (0..rows.len()).filter_map(|row| {
+            let mut edge = FrameEdgeState::default();
+            for row in 0..rows.len() {
                 let left_index = row * cols.len() + boundary - 1;
-                let right_index = row * cols.len() + boundary;
-                Some((children.get(left_index)?, children.get(right_index)?))
-            }).collect::<Vec<_>>();
-            for (row, (left, right)) in adjacent.iter().enumerate() {
-                let left_index = row * cols.len() + boundary - 1;
-                let right_index = row * cols.len() + boundary;
-                border_segments.extend(border_edge_segments(doc, **left, inherited_border,
-                    frame_cell(bounds, &cols, &rows, left_index), FrameEdge::Right, overrides));
-                border_segments.extend(border_edge_segments(doc, **right, inherited_border,
-                    frame_cell(bounds, &cols, &rows, right_index), FrameEdge::Left, overrides));
+                let right_index = left_index + 1;
+                let (Some(&left), Some(&right)) = (children.get(left_index), children.get(right_index)) else { continue };
+                collect_frame_edge(doc, left, inherited_border,
+                    frame_cell(bounds, &cols, &rows, left_index), FrameEdge::Right, overrides, &mut edge);
+                collect_frame_edge(doc, right, inherited_border,
+                    frame_cell(bounds, &cols, &rows, right_index), FrameEdge::Left, overrides, &mut edge);
             }
-            let resizable = adjacent.iter().all(|(a, b)| subtree_frames_resizable(doc, **a) && subtree_frames_resizable(doc, **b));
             let coordinate = bounds[0] + cols[..boundary].iter().sum::<f64>();
             dividers.push(FrameDivider { frameset: set, axis: DividerAxis::Columns, boundary, coordinate,
-                start: bounds[1], end: bounds[1] + bounds[3], resizable,
+                start: bounds[1], end: bounds[1] + bounds[3], resizable: !edge.resize_locked,
                 track_sizes: cols.clone(), container: bounds,
-                bounds: [coordinate - 3.0, bounds[1], 6.0, bounds[3]], border_segments });
+                bounds: [coordinate - 3.0, bounds[1], 6.0, bounds[3]], border_segments: edge.border_segments });
         }
         for boundary in 1..rows.len() {
-            let mut border_segments = Vec::new();
-            let adjacent = (0..cols.len()).filter_map(|column| {
+            let mut edge = FrameEdgeState::default();
+            for column in 0..cols.len() {
                 let above_index = (boundary - 1) * cols.len() + column;
-                let below_index = boundary * cols.len() + column;
-                Some((children.get(above_index)?, children.get(below_index)?))
-            }).collect::<Vec<_>>();
-            for (column, (above, below)) in adjacent.iter().enumerate() {
-                let above_index = (boundary - 1) * cols.len() + column;
-                let below_index = boundary * cols.len() + column;
-                border_segments.extend(border_edge_segments(doc, **above, inherited_border,
-                    frame_cell(bounds, &cols, &rows, above_index), FrameEdge::Bottom, overrides));
-                border_segments.extend(border_edge_segments(doc, **below, inherited_border,
-                    frame_cell(bounds, &cols, &rows, below_index), FrameEdge::Top, overrides));
+                let below_index = above_index + cols.len();
+                let (Some(&above), Some(&below)) = (children.get(above_index), children.get(below_index)) else { continue };
+                collect_frame_edge(doc, above, inherited_border,
+                    frame_cell(bounds, &cols, &rows, above_index), FrameEdge::Bottom, overrides, &mut edge);
+                collect_frame_edge(doc, below, inherited_border,
+                    frame_cell(bounds, &cols, &rows, below_index), FrameEdge::Top, overrides, &mut edge);
             }
-            let resizable = adjacent.iter().all(|(a, b)| subtree_frames_resizable(doc, **a) && subtree_frames_resizable(doc, **b));
             let coordinate = bounds[1] + rows[..boundary].iter().sum::<f64>();
             dividers.push(FrameDivider { frameset: set, axis: DividerAxis::Rows, boundary, coordinate,
-                start: bounds[0], end: bounds[0] + bounds[2], resizable,
+                start: bounds[0], end: bounds[0] + bounds[2], resizable: !edge.resize_locked,
                 track_sizes: rows.clone(), container: bounds,
-                bounds: [bounds[0], coordinate - 3.0, bounds[2], 6.0], border_segments });
+                bounds: [bounds[0], coordinate - 3.0, bounds[2], 6.0], border_segments: edge.border_segments });
         }
         for (index, child) in children.into_iter().enumerate() {
             let cell = frame_cell(bounds, &cols, &rows, index);
@@ -408,6 +397,51 @@ mod geometry_tests {
         let nested = dividers.iter().find(|d| d.axis == DividerAxis::Rows).unwrap();
         assert!(nested.resizable);
         assert_eq!(nested.container, [100.0, 0.0, 400.0, 300.0]);
+    }
+
+    #[test]
+    fn nested_noresize_propagates_only_to_shared_frameset_edges() {
+        for (axis_name, axis, cross_axis) in [
+            ("cols", DividerAxis::Columns, "rows"),
+            ("rows", DividerAxis::Rows, "cols"),
+        ] {
+            for nested_first in [true, false] {
+                for (inner_axis, locked_touches_divider, outer_resizes) in [
+                    (axis_name, false, true),
+                    (axis_name, true, false),
+                    (cross_axis, false, false),
+                ] {
+                    let lock = "<frame noresize='noresize' />";
+                    let free = "<frame />";
+                    let lock_first = if nested_first { !locked_touches_divider } else { locked_touches_divider };
+                    let (first, second) = if lock_first { (lock, free) } else { (free, lock) };
+                    let nested = format!("<frameset id='inner' {inner_axis}='*,100'>{first}{second}</frameset>");
+                    let (before, after) = if nested_first { (nested.as_str(), free) } else { (free, nested.as_str()) };
+                    let markup = format!("<frameset id='outer' {axis_name}='*,*' frameborder='0'>
+                        {before}{after}</frameset>");
+                    let documents = [
+                        donnatella_html::parse_with_mode(&markup, donnatella_html::ParserMode::Html4),
+                        donnatella_xml::parse(&format!(
+                            "<html xmlns='http://www.w3.org/1999/xhtml'>{markup}</html>"
+                        )).unwrap(),
+                    ];
+                    for doc in documents {
+                        let (_, dividers) = frame_layout(&doc, 600.0, 400.0, &HashMap::new()).unwrap();
+                        assert_eq!(dividers.len(), 2);
+                        let divider = |id| {
+                            let node = doc.get_element_by_id(id).unwrap();
+                            dividers.iter().find(|divider| divider.frameset == node).unwrap()
+                        };
+                        let outer = divider("outer");
+                        assert_eq!(outer.axis, axis);
+                        assert_eq!(outer.resizable, outer_resizes,
+                            "{axis_name} {inner_axis} {nested_first} {locked_touches_divider}");
+                        assert!(!divider("inner").resizable);
+                        assert!(dividers.iter().all(|divider| divider.border_segments.is_empty()));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
