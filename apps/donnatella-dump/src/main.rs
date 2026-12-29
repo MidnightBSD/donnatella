@@ -488,7 +488,7 @@ fn main() -> ExitCode {
     let image_client = donnatella_net::Client {
         cookies: Some(store()),
         // Browsers send an image-specific Accept; some CDNs negotiate on it.
-        accept: Some("image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8".to_string()),
+        accept: Some("image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8".to_string()),
         referrer_policy: image_referrer_policy,
         ..Default::default()
     };

@@ -2777,7 +2777,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         doc.set_referrer_metadata(referrer_policy, None);
         let image_client = donnatella_net::Client {
             // Browsers send an image-specific Accept; some CDNs negotiate on it.
-            accept: Some("image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8".to_string()),
+            accept: Some("image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8".to_string()),
             ..page_client()
         };
         let object_wake: embedded::ObjectWake = Arc::new(move || {
