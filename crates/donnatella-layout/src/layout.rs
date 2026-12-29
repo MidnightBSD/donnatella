@@ -3603,6 +3603,103 @@ fn table_height_value(
     }
 }
 
+enum FixedTrackAxis {
+    Horizontal,
+    Vertical,
+}
+
+fn fixed_table_tracks<'a>(
+    ncols: usize,
+    col_space: f64,
+    spacing: f64,
+    props: &ResolvedProps,
+    column_widths: &[Length],
+    first_row: impl Iterator<Item = (&'a BoxNode, &'a (usize, usize, usize))>,
+    axis: FixedTrackAxis,
+    l: &Layout,
+) -> Vec<f64> {
+    // Keep the resolved length and percentage contributions separate:
+    // percentage widths yield to length widths if the budget is tight.
+    let hint = |width: Length, style: &ResolvedProps, resolved: f64| {
+        let absolute = if width.has_percent() {
+            l.resolve_len(&width, style, Some(0.0)).clamp(0.0, resolved)
+        } else {
+            resolved
+        };
+        (absolute, resolved - absolute)
+    };
+    let mut widths = vec![None; ncols];
+    for (track, &width) in widths.iter_mut().zip(column_widths) {
+        if width != Length::Auto {
+            let resolved = l.resolve_len(&width, props, Some(col_space)).max(0.0);
+            let (absolute, percentage) = hint(width, props, resolved);
+            *track = Some((absolute, percentage, absolute));
+        }
+    }
+    for (cell, &(col, span, _)) in first_row {
+        let dimension = match axis {
+            FixedTrackAxis::Horizontal => cell.props.width,
+            FixedTrackAxis::Vertical => cell.props.height,
+        };
+        let Some(width) = dimension.filter(|width| *width != Length::Auto) else { continue };
+        let specified = l.resolve_len(&width, &cell.props, Some(col_space));
+        let resolved = match axis {
+            FixedTrackAxis::Horizontal => l.clamp_width(specified, &cell.props, col_space),
+            FixedTrackAxis::Vertical => l.clamp_height(specified, &cell.props, Some(col_space)),
+        }.max(0.0);
+        let (mut absolute, percentage) = hint(width, &cell.props, resolved);
+        let original_absolute = absolute;
+        if !width.has_percent() || cell.props.box_sizing != BoxSizing::BorderBox {
+            let edges = match axis {
+                FixedTrackAxis::Horizontal => horizontal_edges(cell, Some(col_space), l),
+                FixedTrackAxis::Vertical => cell_vertical_edges(cell, l),
+            };
+            absolute = if cell.props.box_sizing == BoxSizing::BorderBox {
+                absolute.max(edges)
+            } else {
+                absolute + edges
+            };
+        }
+        // Length hints describe a cell box that includes the gaps inside
+        // its span. Percentage hints already use the size of the tracks.
+        absolute = (absolute - (span - 1) as f64 * spacing).max(0.0);
+        // Edges added to a percentage hint consume space but do not turn
+        // that column into an absolute-width recipient for extra space.
+        let growth_weight = if width.has_percent() {
+            (original_absolute - (span - 1) as f64 * spacing).max(0.0)
+        } else {
+            absolute
+        };
+        let share = (absolute / span as f64, percentage / span as f64, growth_weight / span as f64);
+        for track in &mut widths[col..col + span] {
+            track.get_or_insert(share);
+        }
+    }
+    let (absolute_total, percentage_total, growth_total) = widths.iter().flatten().fold((0.0, 0.0, 0.0),
+        |(absolute, percentage, growth), &(a, p, g)| (absolute + a, percentage + p, growth + g));
+    let auto_count = widths.iter().filter(|width| width.is_none()).count();
+    let percentage_budget = (col_space - absolute_total).max(0.0);
+    let percentage_scale = if percentage_total > percentage_budget {
+        percentage_budget / percentage_total
+    } else {
+        1.0
+    };
+    let extra = (percentage_budget - percentage_total).max(0.0);
+    widths.into_iter().map(|width| {
+        let Some((absolute, percentage, growth_weight)) = width else { return extra / auto_count as f64 };
+        let growth = if auto_count > 0 {
+            0.0
+        } else if growth_total > 0.0 {
+            extra * growth_weight / growth_total
+        } else if percentage_total > 0.0 {
+            extra * percentage / percentage_total
+        } else {
+            extra / ncols as f64
+        };
+        absolute + percentage * percentage_scale + growth
+    }).collect()
+}
+
 fn cell_vertical_edges(cell: &BoxNode, l: &Layout) -> f64 {
     [0, 2].into_iter().map(|side| {
         l.resolve_len(&cell.props.padding[side], &cell.props, Some(cell.width))
@@ -4516,75 +4613,8 @@ fn layout_table_f(
             l.clamp_width(intrinsic, &props, containing_width)
         });
         let col_space = (width - size_edges).max(0.0);
-        // Keep the resolved length and percentage contributions separate:
-        // percentage widths yield to length widths if the budget is tight.
-        let hint = |width: Length, style: &ResolvedProps, resolved: f64| {
-            let absolute = if width.has_percent() {
-                l.resolve_len(&width, style, Some(0.0)).clamp(0.0, resolved)
-            } else {
-                resolved
-            };
-            (absolute, resolved - absolute)
-        };
-        let mut widths = vec![None; ncols];
-        for (track, &width) in widths.iter_mut().zip(&column_widths) {
-            if width != Length::Auto {
-                let resolved = l.resolve_len(&width, &props, Some(col_space)).max(0.0);
-                let (absolute, percentage) = hint(width, &props, resolved);
-                *track = Some((absolute, percentage, absolute));
-            }
-        }
-        for (cell, &(col, span, _)) in rows[0].children.iter().zip(&placements[0]) {
-            let Some(width) = cell.props.width.filter(|width| *width != Length::Auto) else { continue };
-            let resolved = l.clamp_width(l.resolve_len(&width, &cell.props, Some(col_space)), &cell.props, col_space).max(0.0);
-            let (mut absolute, percentage) = hint(width, &cell.props, resolved);
-            let original_absolute = absolute;
-            if !width.has_percent() || cell.props.box_sizing != BoxSizing::BorderBox {
-                let edges = horizontal_edges(cell, Some(col_space), l);
-                absolute = if cell.props.box_sizing == BoxSizing::BorderBox {
-                    absolute.max(edges)
-                } else {
-                    absolute + edges
-                };
-            }
-            // Length hints describe a cell box that includes the gaps inside
-            // its span. Percentage hints already use the width of the tracks.
-            absolute = (absolute - (span - 1) as f64 * hs).max(0.0);
-            // Edges added to a percentage hint consume space but do not turn
-            // that column into an absolute-width recipient for extra space.
-            let growth_weight = if width.has_percent() {
-                (original_absolute - (span - 1) as f64 * hs).max(0.0)
-            } else {
-                absolute
-            };
-            let share = (absolute / span as f64, percentage / span as f64, growth_weight / span as f64);
-            for track in &mut widths[col..col + span] {
-                track.get_or_insert(share);
-            }
-        }
-        let (absolute_total, percentage_total, growth_total) = widths.iter().flatten().fold((0.0, 0.0, 0.0),
-            |(absolute, percentage, growth), &(a, p, g)| (absolute + a, percentage + p, growth + g));
-        let auto_count = widths.iter().filter(|width| width.is_none()).count();
-        let percentage_budget = (col_space - absolute_total).max(0.0);
-        let percentage_scale = if percentage_total > percentage_budget {
-            percentage_budget / percentage_total
-        } else {
-            1.0
-        };
-        let extra = (percentage_budget - percentage_total).max(0.0);
-        widths.into_iter().map(|width| {
-            let Some((absolute, percentage, growth_weight)) = width else { return extra / auto_count as f64 };
-            let growth = if auto_count > 0 {
-                0.0
-            } else if growth_total > 0.0 {
-                extra * growth_weight / growth_total
-            } else if percentage_total > 0.0 {
-                extra * percentage / percentage_total
-            } else {
-                extra / ncols as f64
-            };
-            absolute + percentage * percentage_scale + growth
-        }).collect()
+        fixed_table_tracks(ncols, col_space, hs, &props, &column_widths,
+            rows[0].children.iter().zip(&placements[0]), FixedTrackAxis::Horizontal, l)
     } else {
         // Automatic layout uses column hints and the cells' intrinsic widths.
         let mut minw = vec![0.0f64; ncols];
@@ -5247,6 +5277,8 @@ fn layout_vertical_measured_grid(
     use crate::box_tree::WritingMode;
     let p = table.props.clone();
     let auto = |v: Option<Length>| v.is_none_or(|v| v == Length::Auto);
+    let table_inline_size = table_height_value(p.height, &p, l.containing_height, l);
+    let fixed = p.table_layout == TableLayout::Fixed && table_inline_size.is_some();
     let auto_block_size = auto(p.width) && auto(p.min_width) && auto(p.max_width);
     let cyclic_cell_width = |v| auto_block_size && matches!(v, Some(Length::Percent(_)));
     let intrinsic_cell = |p: &ResolvedProps| auto(p.width) || cyclic_cell_width(p.width) || auto(p.height);
@@ -5261,7 +5293,6 @@ fn layout_vertical_measured_grid(
             && p.background_image.is_none() && p.background_gradient.is_none()
     };
     if !matches!(p.writing_mode, WritingMode::VerticalRl | WritingMode::VerticalLr)
-        || p.table_layout != TableLayout::Auto
         || p.intrinsic_width.is_some()
         || p.clear != ClearSide::None || !table.table_columns.is_empty() || !table.col_widths.is_empty()
         || p.html_align_hint.is_some() || p.html_align_char
@@ -5280,7 +5311,8 @@ fn layout_vertical_measured_grid(
                     || cell.props.writing_mode != p.writing_mode
                     || !(auto(cell.props.width) || cyclic_cell_width(cell.props.width)
                         || matches!(cell.props.width, Some(Length::Px(_))))
-                    || !(auto(cell.props.height) || matches!(cell.props.height, Some(Length::Px(_))))
+                    || !(auto(cell.props.height) || matches!(cell.props.height, Some(Length::Px(_)))
+                        || (fixed && matches!(cell.props.height, Some(Length::Percent(_)))))
                     || (intrinsic_cell(&cell.props) && vertical_cell_intrinsic(cell, l).is_none())
                     || cell.props.min_width.is_some() || cell.props.max_width.is_some()
                     || cell.props.min_height.is_some() || cell.props.max_height.is_some()
@@ -5402,15 +5434,22 @@ fn layout_vertical_measured_grid(
         &p, containing_width,
     ) + block_inset - block_edges;
     grow_table_span(&mut row_widths, block_minimum, hs, EmptySpanTracks::Even);
-    let mut col_heights = vec![0.0_f64; ncols];
-    let mut cell_heights: Vec<Vec<f64>> = Vec::with_capacity(nrows);
+    let inline_minimum = l.clamp_height(table_inline_size.unwrap_or(0.0), &p, l.containing_height)
+        + inline_inset - inline_edges;
+    let mut col_heights = if fixed {
+        let col_space = (inline_minimum - vs * (ncols - 1) as f64).max(0.0);
+        fixed_table_tracks(ncols, col_space, vs, &p, &[], rows[0].children.iter().zip(&placements[0]),
+            FixedTrackAxis::Vertical, l)
+    } else {
+        vec![0.0; ncols]
+    };
+    let mut column_spans = Vec::new();
     let mut intrinsic_content: Vec<Vec<Option<VerticalIntrinsic>>> = Vec::with_capacity(nrows);
     let mut context = l.with_containing_height(None);
     context.inside_table_cell = true;
     for (r, row) in rows.iter_mut().enumerate() {
-        let mut measured = Vec::with_capacity(row.children.len());
         let mut intrinsic_row = Vec::with_capacity(row.children.len());
-        for (cell, &(_, cs, rs)) in row.children.iter_mut().zip(&placements[r]) {
+        for (cell, &(column, cs, rs)) in row.children.iter_mut().zip(&placements[r]) {
             if !p.border_collapse { cell.suppress_border_paint = false; }
             cell.table_cell_fully_collapsed = false;
             cell.table_cell_clip = false;
@@ -5423,6 +5462,10 @@ fn layout_vertical_measured_grid(
             }
             let width = row_widths[r..r + rs].iter().sum::<f64>() + hs * (rs - 1) as f64;
             layout_cell_content(cell, 0.0, 0.0, width, &context, cb);
+            intrinsic_row.push(intrinsic);
+            // After the first-row size hints, fixed layout ignores both cell
+            // contents and internal borders along the inline axis.
+            if fixed { continue; }
             let edges = cell_vertical_edges(cell, l);
             let specified = cell.props.height.filter(|height| *height != Length::Auto)
                 .map(|height| l.resolve_len(&height, &cell.props, None).max(0.0))
@@ -5437,44 +5480,34 @@ fn layout_vertical_measured_grid(
             } else {
                 specified.max(natural).max(cell.height)
             };
-            measured.push(height);
-            intrinsic_row.push(intrinsic);
             if cs == 1 {
-                let column = placements[r][measured.len() - 1].0;
                 col_heights[column] = col_heights[column].max(height);
+            } else {
+                column_spans.push((column, cs, height));
             }
         }
-        cell_heights.push(measured);
         intrinsic_content.push(intrinsic_row);
     }
-    let mut column_spans = Vec::new();
-    for (r, placement) in placements.iter().enumerate() {
-        for (i, &(column, cs, _)) in placement.iter().enumerate() {
-            if cs > 1 { column_spans.push((column, cs, cell_heights[r][i])); }
-        }
-    }
-    column_spans.sort_by_key(|&(_, span, _)| span);
-    let mut first = 0;
-    while first < column_spans.len() {
-        let span = column_spans[first].1;
-        let end = first + column_spans[first..].partition_point(|&(_, size, _)| size == span);
-        // Equal-length column spans contribute from the same earlier sizing
-        // stage; combine their per-track maximums before the next span size.
-        let previous = col_heights.clone();
-        for &(column, _, minimum) in &column_spans[first..end] {
-            let mut contribution = previous[column..column + span].to_vec();
-            grow_table_span(&mut contribution, minimum, vs, EmptySpanTracks::Even);
-            for (track, value) in col_heights[column..column + span].iter_mut().zip(contribution) {
-                *track = track.max(value);
+    if !fixed {
+        column_spans.sort_by_key(|&(_, span, _)| span);
+        let mut first = 0;
+        while first < column_spans.len() {
+            let span = column_spans[first].1;
+            let end = first + column_spans[first..].partition_point(|&(_, size, _)| size == span);
+            // Equal-length column spans contribute from the same earlier sizing
+            // stage; combine their per-track maximums before the next span size.
+            let previous = col_heights.clone();
+            for &(column, _, minimum) in &column_spans[first..end] {
+                let mut contribution = previous[column..column + span].to_vec();
+                grow_table_span(&mut contribution, minimum, vs, EmptySpanTracks::Even);
+                for (track, value) in col_heights[column..column + span].iter_mut().zip(contribution) {
+                    *track = track.max(value);
+                }
             }
+            first = end;
         }
-        first = end;
+        grow_table_span(&mut col_heights, inline_minimum, vs, EmptySpanTracks::Even);
     }
-    let inline_minimum = l.clamp_height(
-        table_height_value(p.height, &p, l.containing_height, l).unwrap_or(0.0),
-        &p, l.containing_height,
-    ) + inline_inset - inline_edges;
-    grow_table_span(&mut col_heights, inline_minimum, vs, EmptySpanTracks::Even);
     let block_size = row_widths.iter().sum::<f64>() + hs * rows.len().saturating_sub(1) as f64;
     let inline_size = col_heights.iter().sum::<f64>() + vs * ncols.saturating_sub(1) as f64;
     let width = block_size + block_edges;

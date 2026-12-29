@@ -483,6 +483,57 @@ fn vertical_auto_tables_use_row_block_size_before_cyclic_cell_percentages() {
 }
 
 #[test]
+fn vertical_fixed_layout_uses_first_row_inline_hints_and_spacing() {
+    let html = "<!doctype html><table id=table><tr><td id=a colspan=2></td><td id=b></td></tr>
+                <tr><td id=c></td><td id=d></td><td id=e></td></tr></table>";
+    for (mode, direction) in [("vertical-rl", "ltr"), ("vertical-lr", "rtl")] {
+        let css = format!("table {{ writing-mode:{mode}; direction:{direction}; table-layout:fixed;
+                                  height:150px; border-spacing:4px 2px }}
+            tr {{ block-size:50px }} td {{ padding:0 }}
+            #a {{ inline-size:52px }} #b {{ height:25% }} #c, #d, #e {{ height:200px }}");
+        let doc = donnatella_html::parse(html);
+        let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+        let node = |id| element_box(&tree.root, &doc, id);
+        let table = node("table");
+        assert_eq!((table.width, table.height), (106.0, 150.0), "{mode}");
+        assert_eq!(node("a").height, 104.5, "{mode}");
+        assert_eq!(node("b").height, 33.5, "{mode}");
+        assert_eq!(node("c").height, 50.25, "{mode}");
+        assert_eq!(node("d").height, 50.25, "{mode}");
+        assert_eq!(node("e").height, 33.5, "{mode}");
+        assert_eq!(node("c").y > node("e").y, direction == "rtl", "{mode}");
+        assert_eq!(node("a").x > node("c").x, mode == "vertical-rl", "{mode}");
+    }
+}
+
+#[test]
+fn vertical_fixed_layout_with_auto_inline_size_uses_automatic_tracks() {
+    let html = "<!doctype html><table id=table><tr><td id=a></td></tr><tr><td id=b></td></tr></table>";
+    let css = "table { writing-mode:vertical-lr; table-layout:fixed; width:100px; border-spacing:0 }
+               td { width:50px; padding:0 } #a { height:15px } #b { height:40px }";
+    assert_eq!(geometry(html, css, "table"), (100.0, 40.0));
+    assert_eq!(geometry(html, css, "a"), (50.0, 40.0));
+}
+
+#[test]
+fn vertical_fixed_layout_keeps_wide_internal_collapsed_borders_outside_track_sizing() {
+    let html = "<!doctype html><table id=table><tr><td id=a></td><td id=b></td></tr>
+                <tr><td></td><td></td></tr></table>";
+    let css = "table { writing-mode:vertical-rl; table-layout:fixed; height:20px; border-collapse:collapse }
+               tr { width:50px } td { padding:0 } td:first-child { border-bottom:100px solid green }";
+    let doc = donnatella_html::parse(html);
+    let tree = build_and_layout_vh(&doc, css, 640.0, Some(480.0), &MockMetrics);
+    let table = element_box(&tree.root, &doc, "table");
+    let a = element_box(&tree.root, &doc, "a");
+    let b = element_box(&tree.root, &doc, "b");
+    assert_eq!((table.width, table.height), (100.0, 20.0));
+    assert_eq!((a.height, b.height), (10.0, 10.0));
+    let [line] = table.collapsed_borders.as_slice() else { panic!("expected one internal edge") };
+    assert!(line.horizontal);
+    assert_eq!((line.start, line.end, line.center, line.width), (0.0, 100.0, 10.0, 100.0));
+}
+
+#[test]
 fn vertical_fixed_grid_sizes_tracks_from_physical_cell_dimensions() {
     let html = "<table id=table><tr><td id=a>A</td><td id=b>B</td></tr><tr><td id=c>C</td><td id=d>D</td></tr></table>";
     let css = "table { writing-mode: vertical-rl; border-spacing: 3px 5px; border: 1px solid; padding: 2px }
