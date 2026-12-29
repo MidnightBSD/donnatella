@@ -5,7 +5,8 @@
 
 Serves WPT_ROOT on a local port (including the .any.js and .window.js page
 wrappers that `wpt serve` would generate) and runs each test with
-`donnatella-dump --run-scripts --fetch`. OUT.tsv holds one line per file:
+`donnatella-dump --run-scripts --fetch`. OUT.tsv holds one line per file, or per
+<meta name=variant> of a file:
 path, passed/total, harness status, and the failing subtests as JSON.
 If the checkout has tools/wptserve (`git sparse-checkout add tools`), that
 server is used and the tests' Python handlers run; they are code from the WPT
@@ -23,6 +24,7 @@ import re
 import subprocess
 import sys
 import threading
+import urllib.parse
 
 # a test that never finishes is given up after 40% of testharness's own limit,
 # so that the subtests that did run are still reported
@@ -133,6 +135,16 @@ def wptserve_servers(root):
         return settings.ports["http"]
 
 
+def variants(path, source):
+    """The queries a test asks to be run with; one empty one when it names none."""
+    if path.name.endswith(WRAPPED):
+        found = re.findall(r"^// META: variant=(\S*)$", source, re.M)
+    else:
+        found = [html.unescape(value) for value in re.findall(
+            r"""<meta\s+name=["']?variant["']?\s+content=["']([^"']*)["']""", source)]
+    return found or [""]
+
+
 def tests(root, directory):
     skip = {"support", "resources", "tools", "crashtests"}
     start = root / directory
@@ -147,19 +159,25 @@ def tests(root, directory):
             if name.endswith(".any.js") and scope and not {"window", "!default"} & set(
                     s.strip() for s in scope[1].split(",")) - {"!default"}:
                 continue
-            yield path.relative_to(root).as_posix()[:-2] + "html"
+            page = path.relative_to(root).as_posix()[:-2] + "html"
         elif path.suffix in (".html", ".htm", ".xhtml", ".xht"):
-            if "testharness.js" in path.read_text(errors="replace"):
-                yield path.relative_to(root).as_posix()
+            page = path.relative_to(root).as_posix()
+        else:
+            continue
+        source = path.read_text(errors="replace")
+        if not name.endswith(WRAPPED) and "testharness.js" not in source:
+            continue
+        for query in variants(path, source):
+            yield page + query
 
 
 def run(dump, root, host, port, test):
-    path = root / test
+    path = root / test.split("?")[0].split("#")[0]
     if not path.is_file():
         path = path.with_suffix(".js")
     source = path.read_text(errors="replace")
     long = re.search(r"timeout[\"']?\s+content=[\"']?long|^// META: timeout=long", source, re.M)
-    url = "http://%s:%d/%s" % (host, port, test)
+    url = "http://%s:%d/%s" % (host, port, urllib.parse.quote(test, safe="/?&=%#:,+;@()!*'-._~"))
     limit = LONG_TIMEOUT if long else TIMEOUT
     try:
         done = subprocess.run([dump, "--run-scripts", "--wait", str(int(limit * 1000)), "--fetch", url],

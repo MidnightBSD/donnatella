@@ -703,17 +703,17 @@ The fixed-viewport static runner (800×600, per-test fuzz tolerances, includes m
 
 ### Script tests (testharness.js)
 
-`tools/wpt/run_testharness.py` runs testharness.js tests through `donnatella-dump`. With `tools/` checked out it serves them with WPT's own server, so Python handlers and `.sub.` helpers work; tests needing HTTPS, extra host names or workers are skipped or fail, and `testdriver` input actions are not implemented. Subtests passing in the last run (1100033/1113472 in all; 2432 of 5561 files pass completely), at WPT commit 632168c8:
+`tools/wpt/run_testharness.py` runs testharness.js tests through `donnatella-dump`. With `tools/` checked out it serves them with WPT's own server, so Python handlers and `.sub.` helpers work; tests needing HTTPS, extra host names or workers are skipped or fail, and `testdriver` input actions are not implemented. A file that declares `<meta name=variant>` runs once per variant, and each counts as a run. Subtests passing in the last run (1318166/1331766 in all; 3612 of 6835 runs pass completely), at WPT commit 632168c8:
 
 | WPT directory | Subtests passing |
 |---|---:|
-| `dom` | 42302/43655 |
-| `html/dom` | 63973/64485 |
+| `dom` | 42306/43662 |
+| `html/dom` | 64922/65357 |
 | `html/webappapis` | 812/1219 |
-| `html/semantics` | 13686/19246 |
-| `url` | 10385/10690 |
-| `encoding` | 923077/923679 |
-| `selection` | 33678/34140 |
+| `html/semantics` | 13904/19474 |
+| `url` | 10955/11338 |
+| `encoding` | 1139460/1139918 |
+| `selection` | 33687/34428 |
 | `custom-elements` | 3577/5003 |
 | `fetch/api` | 1787/2266 |
 | `shadow-dom` | 546/1121 |
@@ -722,7 +722,7 @@ The fixed-viewport static runner (800×600, per-test fuzz tolerances, includes m
 | `webidl` | 215/339 |
 | `xhr` | 825/1246 |
 | `js` | 112/142 |
-| `webstorage` | 1224/1292 |
+| `webstorage` | 1224/1304 |
 | `streams` | 1143/1302 |
 | `hr-time` | 10/21 |
 | `console` | 7/29 |
