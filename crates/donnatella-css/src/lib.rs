@@ -23,6 +23,8 @@ pub mod logical;
 mod condition;
 pub use condition::supports_condition;
 pub mod cursor;
+mod grid;
+pub use grid::parse_grid_template_areas;
 pub mod math;
 mod media_query;
 pub use media_query::serialize_media_queries;

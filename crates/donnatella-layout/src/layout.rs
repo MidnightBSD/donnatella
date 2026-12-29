@@ -2278,9 +2278,9 @@ fn size_axis_tracks(
     sizes
 }
 
-/// Grow `auto` columns into the space left over (CSS Grid §11.6 and §11.8):
-/// first towards their max-content width, then by equal shares.
-fn stretch_auto_columns(tracks: &[GridTrack], sizes: &mut [f64], content: &[(f64, f64)], avail: f64, gap: f64) {
+/// Grow `auto` tracks into free space, first towards max-content and then by
+/// equal shares (CSS Grid §11.6 and §11.8).
+fn stretch_auto_tracks(tracks: &[GridTrack], sizes: &mut [f64], content: &[(f64, f64)], avail: f64, gap: f64) {
     let auto: Vec<usize> = tracks.iter().enumerate()
         .filter(|(_, t)| match t {
             GridTrack::Auto => true,
@@ -2745,7 +2745,7 @@ fn layout_grid_f(
         |axis| axis.sizes.clone(),
     );
     if inherited_column.is_none() && props.justify_content == crate::box_tree::JustifyContent::FlexStart {
-        stretch_auto_columns(&col_tracks, &mut col_sizes, &col_content, content_width, gap_c);
+        stretch_auto_tracks(&col_tracks, &mut col_sizes, &col_content, content_width, gap_c);
     }
     let col_offsets = inherited_column.as_ref().map_or_else(
         || track_offsets(&col_sizes, gap_c),
@@ -2802,7 +2802,12 @@ fn layout_grid_f(
             b.children = items.into_iter().map(|it| it.b).collect();
             return 0.0;
         }
-        let sizes = size_axis_tracks(row_tracks.clone(), specified_content_height, gap_r, &row_content, l, &props);
+        let mut sizes = size_axis_tracks(row_tracks.clone(), specified_content_height, gap_r, &row_content, l, &props);
+        if matches!(props.align_content, AlignContent::Normal | AlignContent::Stretch) {
+            if let Some(height) = specified_content_height {
+                stretch_auto_tracks(&row_tracks, &mut sizes, &row_content, height, gap_r);
+            }
+        }
         let offsets = track_offsets(&sizes, gap_r);
         (sizes, offsets)
     };

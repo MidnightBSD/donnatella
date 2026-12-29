@@ -127,3 +127,49 @@ fn grid_inherit_reads_the_parents_computed_longhands() {
     assert_eq!(cs.get("grid-row-end"), Some("auto"));
     assert_eq!(cs.get("grid-column-end"), Some("auto"));
 }
+
+#[test]
+fn grid_template_only_sets_explicit_tracks() {
+    let cs = style(r#"
+        #t { grid-auto-rows: 22px; grid-auto-columns: 31px; grid-auto-flow: column;
+             grid-template-areas: "old"; grid-template: 10px auto / repeat(2, 30px);
+             grid-template-rows: 21px; }
+    "#);
+    assert_eq!(cs.get("grid-template-rows"), Some("21px"));
+    assert_eq!(norm(cs.get("grid-template-columns")), "repeat(2, 30px)");
+    assert_eq!(cs.get("grid-template-areas"), Some("none"));
+    assert_eq!(cs.get("grid-auto-rows"), Some("22px"));
+    assert_eq!(cs.get("grid-auto-columns"), Some("31px"));
+    assert_eq!(cs.get("grid-auto-flow"), Some("column"));
+
+    let cs = style("#t { grid-template-columns: 90px; grid-auto-flow: column; grid-template: none }");
+    assert_eq!(cs.get("grid-template-columns"), Some("none"));
+    assert_eq!(cs.get("grid-auto-flow"), Some("column"));
+}
+
+#[test]
+fn grid_template_area_rows_include_default_sizes_and_line_names() {
+    let cs = style(r#"
+        #t { grid-template: [head] "a a" [head-end] [body] "b c" minmax(20px, 1fr) [end] / 35px 1fr; }
+    "#);
+    assert_eq!(norm(cs.get("grid-template-rows")), "[head] auto [head-end body] minmax(20px, 1fr) [end]");
+    assert_eq!(norm(cs.get("grid-template-areas")), r#""a a" "b c""#);
+    assert_eq!(norm(cs.get("grid-template-columns")), "35px 1fr");
+
+    let cs = style(r#"#t { grid-auto-rows: 22px; grid: "a" 20px; }"#);
+    assert_eq!(cs.get("grid-template-rows"), Some("20px"));
+    assert_eq!(cs.get("grid-template-columns"), Some("none"));
+    assert_eq!(cs.get("grid-auto-rows"), Some("auto"));
+}
+
+#[test]
+fn invalid_grid_template_does_not_reset_prior_longhands() {
+    for value in &[
+        "", "auto", "auto / ", "auto / 10px / 20px", r#""a" / none"#,
+        r#""a" repeat(2, auto)"#, r#""a" "b c""#, r#""a a" "a b""#,
+        r#""a" [after] 10px"#, r#""a" / repeat(2, 10px)"#,
+    ] {
+        let cs = style(&format!("#t {{ grid-template-rows: 33px; grid-template: {value}; }}"));
+        assert_eq!(cs.get("grid-template-rows"), Some("33px"), "{value}");
+    }
+}

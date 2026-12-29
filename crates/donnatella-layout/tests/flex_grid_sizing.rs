@@ -145,3 +145,12 @@ fn percentage_heights_use_the_containing_block() {
     assert_eq!([boxes[0][3], boxes[1][3], boxes[2][3]], [30.0, 40.0, 20.0]);
     assert!(boxes[3][3] < 30.0);
 }
+
+#[test]
+fn grid_fieldset_stretches_automatic_template_rows() {
+    let template = "display:grid;width:100px;height:100px;margin:0;border:0;padding:0;                    grid-template:auto / 1fr;grid-template-areas:&quot;a&quot;";
+    let boxes = rects(&format!(
+        "<fieldset style='{template}'><div id=a style='grid-area:a'></div></fieldset>         <fieldset style='{template};align-content:start'><div id=b style='grid-area:a'></div></fieldset>"
+    ));
+    assert_eq!(boxes, [[0.0, 0.0, 100.0, 100.0], [0.0, 100.0, 100.0, 0.0]]);
+}

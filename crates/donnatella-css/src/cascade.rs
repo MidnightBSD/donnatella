@@ -1737,7 +1737,7 @@ fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
     if is_logical_edge_shorthand(&declaration.name) {
         return logical_edge_declarations(declaration);
     }
-    if declaration.name == "grid" {
+    if matches!(declaration.name.as_str(), "grid" | "grid-template") {
         return grid_template_declarations(declaration);
     }
     if matches!(declaration.name.as_str(), "grid-column" | "grid-row") {
@@ -1835,55 +1835,191 @@ fn grid_push(result: &mut Vec<Declaration>, name: &str, value: Vec<Token>, impor
     result.push(Declaration { name: name.into(), value, important });
 }
 
-/// Expand the simple `grid: <rows> / <columns>` form before cascade selection.
-/// `grid-template`, auto-flow, and ASCII template forms remain on their existing path.
-fn grid_template_declarations(declaration: Declaration) -> Vec<Declaration> {
-    let important = declaration.important;
-    let longhands = [
-        "grid-template-rows", "grid-template-columns", "grid-template-areas",
-        "grid-auto-rows", "grid-auto-columns", "grid-auto-flow",
-    ];
-    if let Some(keyword) = grid_single_ident(&declaration.value) {
-        let keyword = keyword.to_owned();
-        let lower = keyword.to_ascii_lowercase();
-        if crate::values::css_wide(&lower) || lower == "none" {
-            let mut result = vec![declaration];
-            for name in longhands {
-                let value = if name == "grid-auto-flow" && lower == "none" {
-                    "row"
-                } else if matches!(name, "grid-auto-rows" | "grid-auto-columns") && lower == "none" {
-                    "auto"
-                } else {
-                    keyword.as_str()
-                };
-                grid_push(&mut result, name, grid_ident(value), important);
+// Split a track list without losing spaces inside calc() or line names.
+fn grid_track_parts(mut tokens: &[Token]) -> Option<Vec<&[Token]>> {
+    let mut parts = Vec::new();
+    while let Some(first) = tokens.first() {
+        let count = match first {
+            Token::WhiteSpace | Token::Eof => {
+                tokens = &tokens[1..];
+                continue;
             }
-            return result;
+            Token::Function(_) => {
+                let mut depth = 1;
+                tokens[1..].iter().position(|token| {
+                    match token {
+                        Token::Function(_) | Token::Delim('(') => depth += 1,
+                        Token::Delim(')') => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 0
+                })? + 2
+            }
+            Token::Delim('[') => {
+                let count = tokens[1..].iter().position(|token| *token == Token::Delim(']'))? + 2;
+                if !tokens[1..count - 1].iter().all(|token| {
+                    *token == Token::WhiteSpace || grid_custom_ident(std::slice::from_ref(token))
+                }) {
+                    return None;
+                }
+                count
+            }
+            _ => 1,
+        };
+        let (part, rest) = tokens.split_at(count);
+        parts.push(part);
+        tokens = rest;
+    }
+    Some(parts)
+}
+
+fn grid_line_names(tokens: &[Token]) -> bool {
+    matches!(tokens.first(), Some(Token::Delim('[')))
+}
+
+fn grid_track_size(tokens: &[Token]) -> bool {
+    match tokens {
+        [Token::Ident(value)] => matches!(value.to_ascii_lowercase().as_str(), "auto" | "min-content" | "max-content"),
+        [Token::Number(value)] => *value == 0.0,
+        [Token::Dimension(value, _)] | [Token::Percentage(value)] => *value >= 0.0,
+        [Token::Function(name), ..] => {
+            matches!(name.to_ascii_lowercase().as_str(), "minmax" | "fit-content" | "var")
+                || crate::math::is_math_function(name)
+        }
+        _ => false,
+    }
+}
+
+fn grid_track_list(tokens: &[Token], named_areas: bool) -> bool {
+    if !named_areas && grid_single_ident(tokens).is_some_and(|word| word.eq_ignore_ascii_case("none")) {
+        return true;
+    }
+    let Some(parts) = grid_track_parts(tokens) else { return false };
+    let repeat = |part: &[Token]| matches!(part.first(), Some(Token::Function(name)) if name.eq_ignore_ascii_case("repeat"));
+    if !named_areas && matches!(parts.first(), Some([Token::Ident(name)]) if name.eq_ignore_ascii_case("subgrid")) {
+        return parts[1..].iter().all(|part| grid_line_names(part) || repeat(part));
+    }
+    let tracks = parts.iter().filter(|part| !grid_line_names(part));
+    tracks.clone().next().is_some() && tracks.into_iter().all(|part| grid_track_size(part) || !named_areas && repeat(part))
+}
+
+fn append_grid_part(out: &mut Vec<Token>, part: &[Token]) {
+    if grid_line_names(part) {
+        let names = part[1..part.len() - 1].iter().filter(|token| **token != Token::WhiteSpace);
+        if names.clone().next().is_none() {
+            return;
+        }
+        if matches!(out.last(), Some(Token::Delim(']'))) {
+            out.pop();
+        } else {
+            if !out.is_empty() {
+                out.push(Token::WhiteSpace);
+            }
+            out.push(Token::Delim('['));
+        }
+        for name in names {
+            if !matches!(out.last(), Some(Token::Delim('['))) {
+                out.push(Token::WhiteSpace);
+            }
+            out.push(name.clone());
+        }
+        out.push(Token::Delim(']'));
+        return;
+    }
+    if !out.is_empty() {
+        out.push(Token::WhiteSpace);
+    }
+    out.extend_from_slice(part);
+}
+
+fn grid_named_template(tokens: &[Token]) -> Option<(Vec<Token>, Vec<Token>)> {
+    let mut parts = grid_track_parts(tokens)?.into_iter().peekable();
+    let mut rows = Vec::new();
+    let mut areas = Vec::new();
+    while parts.peek().is_some() {
+        if let Some(names) = parts.next_if(|part| grid_line_names(part)) {
+            append_grid_part(&mut rows, names);
+        }
+        let row = parts.next()?;
+        if !matches!(row, [Token::Str(_)]) {
+            return None;
+        }
+        append_grid_part(&mut areas, row);
+        if let Some(size) = parts.next_if(|part| grid_track_size(part)) {
+            append_grid_part(&mut rows, size);
+        } else {
+            append_grid_part(&mut rows, &grid_ident("auto"));
+        }
+        if let Some(names) = parts.next_if(|part| grid_line_names(part)) {
+            append_grid_part(&mut rows, names);
         }
     }
-    let parts = grid_parts(&declaration.value);
-    if parts.len() != 2 || tokens_to_string(&parts[0]).trim().is_empty() {
-        return vec![declaration];
+    Some((rows, areas))
+}
+
+fn serialize_grid_tracks(tokens: &[Token]) -> Option<Vec<Token>> {
+    let mut result = Vec::new();
+    for part in grid_track_parts(tokens)? {
+        append_grid_part(&mut result, part);
     }
-    if parts[0].iter().any(|token| match token {
-        Token::Str(_) => true,
-        Token::Ident(value) => value.eq_ignore_ascii_case("auto-flow"),
-        _ => false,
-    }) {
-        return vec![declaration];
+    Some(result)
+}
+
+fn expand_grid_template(tokens: &[Token]) -> Option<[Vec<Token>; 3]> {
+    if let Some(keyword) = grid_single_ident(tokens) {
+        let keyword = keyword.to_ascii_lowercase();
+        if crate::values::css_wide(&keyword) || keyword == "none" {
+            return Some(std::array::from_fn(|_| grid_ident(&keyword)));
+        }
     }
-    let mut result = vec![declaration];
-    grid_push(&mut result, "grid-template-rows", parts[0].clone(), important);
-    let columns = if tokens_to_string(&parts[1]).trim().is_empty() {
-        grid_ident("none")
-    } else {
-        parts[1].clone()
+    let parts = grid_parts(tokens);
+    if parts.len() > 2 {
+        return None;
+    }
+    let named_areas = parts[0].iter().any(|t| matches!(t, Token::Str(_)));
+    if named_areas {
+        let (rows, areas) = grid_named_template(&parts[0])?;
+        if crate::grid::parse_grid_template_areas(&areas).is_empty() {
+            return None;
+        }
+        let columns = match parts.get(1) {
+            Some(columns) if grid_track_list(columns, true) => serialize_grid_tracks(columns)?,
+            Some(_) => return None,
+            None => grid_ident("none"),
+        };
+        return Some([rows, columns, areas]);
+    }
+    let [rows, columns] = parts.as_slice() else { return None };
+    if !grid_track_list(rows, false) || !grid_track_list(columns, false) {
+        return None;
+    }
+    Some([serialize_grid_tracks(rows)?, serialize_grid_tracks(columns)?, grid_ident("none")])
+}
+
+/// Expand the explicit grid forms. The grid shorthand also resets implicit tracks.
+fn grid_template_declarations(declaration: Declaration) -> Vec<Declaration> {
+    let grid = declaration.name == "grid";
+    let important = declaration.important;
+    let Some([rows, columns, areas]) = expand_grid_template(&declaration.value) else {
+        // Keep the unexpanded shorthand available for the existing auto-flow path.
+        return if grid { vec![declaration] } else { Vec::new() };
     };
-    grid_push(&mut result, "grid-template-columns", columns, important);
-    grid_push(&mut result, "grid-template-areas", grid_ident("none"), important);
-    grid_push(&mut result, "grid-auto-rows", grid_ident("auto"), important);
-    grid_push(&mut result, "grid-auto-columns", grid_ident("auto"), important);
-    grid_push(&mut result, "grid-auto-flow", grid_ident("row"), important);
+    let keyword = grid_single_ident(&declaration.value)
+        .map(str::to_ascii_lowercase)
+        .filter(|word| crate::values::css_wide(word));
+    let mut result = vec![declaration];
+    for (name, value) in [
+        ("grid-template-rows", rows),
+        ("grid-template-columns", columns),
+        ("grid-template-areas", areas),
+    ] {
+        grid_push(&mut result, name, value, important);
+    }
+    if grid {
+        for (name, initial) in [("grid-auto-rows", "auto"), ("grid-auto-columns", "auto"), ("grid-auto-flow", "row")] {
+            grid_push(&mut result, name, grid_ident(keyword.as_deref().unwrap_or(initial)), important);
+        }
+    }
     result
 }
 
