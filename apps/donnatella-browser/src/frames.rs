@@ -30,7 +30,7 @@ pub(crate) fn activate_noframes(doc: &mut Document, container: NodeId, fallback:
         let html = donnatella_dom::serialize::serialize_document_replacing(
             doc, container, &doc.text_content(fallback),
         );
-        *doc = donnatella_html::parse_document(&html);
+        *doc = donnatella_html::parse_document_with_scripting(&html, doc.scripting_enabled);
         return Some(html);
     }
 
@@ -69,6 +69,21 @@ mod tests {
         assert!(source.contains("https://example.test/base/"));
         assert!(frameset(&doc).is_none());
     }
+    #[test]
+    fn html_frameset_fallback_keeps_scripting_disabled() {
+        let mut doc = donnatella_html::parse_document_with_scripting(
+            "<frameset><noframes><body><noscript><b id=message>Fallback</b></noscript></body></noframes></frameset>",
+            false,
+        );
+        let container = frameset(&doc).unwrap();
+        let fallback = noframes(&doc, container).unwrap();
+        assert!(activate_noframes(&mut doc, container, fallback).is_some());
+        assert!(!doc.scripting_enabled);
+        let message = doc.get_element_by_id("message").unwrap();
+        assert_eq!(doc.text_content(message), "Fallback");
+        assert!(doc.is_html_element(doc.parent(message).unwrap(), "noscript"));
+    }
+
     #[test]
     fn xhtml_fallback_moves_the_existing_body_and_preserves_namespaces() {
         let mut doc = donnatella_xml::parse(r#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:s="http://www.w3.org/2000/svg"><head><title>Original XML</title></head>

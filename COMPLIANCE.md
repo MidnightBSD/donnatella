@@ -78,7 +78,7 @@ or test-run logs; git history and commit messages hold those.
 - `marquee` has an inline-block viewport with forced overflow clipping and supports legacy size, spacing, and color attributes. Its default width fills the containing block, while the clipped contents contribute no min-content width. GTK pages animate marquees in the main document, live embedded browsing contexts, and retained scriptless previews for `scroll`, `slide`, and `alternate` in all four directions. `start()` and `stop()` resume and freeze playback in live documents. Visual geometry and hit testing follow the moving contents while offset geometry and surrounding layout stay fixed. Scroll and slide endpoints follow Firefox and Chromium.
 - `wbr` is an optional break point. The pinned WPT reference matches pixel for pixel with Ahem loaded.
 - The legacy `nobr` element suppresses soft wrapping across its inline descendants; author `white-space` rules can restore wrapping.
-- `noscript` fallback (dump `--no-scripting`, sandboxed iframes). No browser-wide scripting toggle.
+- `noscript` fallback with `--no-scripting` in the GTK browser and the dump tool, and in sandboxed iframes without script permission. The GTK flag applies to every tab and descendant in that instance.
 
 ### Interactive elements
 

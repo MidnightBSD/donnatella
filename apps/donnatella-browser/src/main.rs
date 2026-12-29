@@ -318,11 +318,30 @@ fn http_cache() -> Option<Arc<donnatella_net::HttpCache>> {
     CACHE.get_or_init(|| donnatella_net::HttpCache::for_user().map(Arc::new)).clone()
 }
 
+/// The document parsing and script setting for this browser process.
+static SCRIPTING_ENABLED: AtomicBool = AtomicBool::new(true);
+
 fn main() {
     let app = Application::new(
         Some("org.midnightbsd.donnatella"),
         gtk4::gio::ApplicationFlags::default(),
     );
+    app.add_main_option(
+        "no-scripting",
+        glib::Char(0),
+        glib::OptionFlags::NONE,
+        glib::OptionArg::None,
+        "Disable page scripting for this browser instance",
+        None,
+    );
+    app.connect_handle_local_options(|app, options| {
+        if options.contains("no-scripting") {
+            SCRIPTING_ENABLED.store(false, Ordering::Relaxed);
+            // Run locally even if the normal, script-enabled browser is open.
+            app.set_flags(app.flags() | gtk4::gio::ApplicationFlags::NON_UNIQUE);
+        }
+        std::ops::ControlFlow::Continue(())
+    });
     app.connect_activate(build_ui);
     app.run();
 }
@@ -2206,8 +2225,9 @@ fn load_request_with_visit(
         };
         let url = response.final_url.to_string();
         let content_type = response.header("content-type").unwrap_or("text/html");
-        let decoded = donnatella_html::decode_markup(
-            &response.body, content_type, content_type.to_ascii_lowercase().contains("xml") || url.ends_with(".xhtml"), None,
+        let decoded = donnatella_html::decode_markup_with_scripting(
+            &response.body, content_type, content_type.to_ascii_lowercase().contains("xml") || url.ends_with(".xhtml"),
+            None, SCRIPTING_ENABLED.load(Ordering::Relaxed),
         );
         inbox().lock().unwrap().push(InboxMsg::Loaded {
             tab_id,
@@ -2729,8 +2749,10 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let try_xml = ctype.to_ascii_lowercase().contains("xml")
             || resource_is_xhtml
             || html.trim_start().starts_with("<?xml");
+        let scripting = SCRIPTING_ENABLED.load(Ordering::Relaxed);
         let mut doc = xml_document::parse(&html, &url, &ctype, try_xml)
-            .unwrap_or_else(|| donnatella_html::parse_document(&html));
+            .unwrap_or_else(|| donnatella_html::parse_document_with_scripting(&html, scripting));
+        doc.scripting_enabled &= scripting;
         let RenderRequest { seq, width, vh, dpr, icon_navigation, forms, .. } = &request;
         let (seq, width, vh, dpr, icon_navigation) = (*seq, *width, *vh, *dpr, *icon_navigation);
         let frameset = frames::frameset(&doc);
