@@ -755,12 +755,49 @@ pub enum TableRules {
     All,
 }
 
-/// `text-decoration` flags.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Lines and their originating colors, propagated through in-flow boxes.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TextDecoration {
     pub underline: bool,
     pub overline: bool,
     pub line_through: bool,
+    origins: Option<Arc<[DecorationOrigin]>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DecorationOrigin {
+    pub underline: bool,
+    pub overline: bool,
+    pub line_through: bool,
+    pub color: Color,
+}
+
+impl TextDecoration {
+    pub fn origins(&self) -> &[DecorationOrigin] {
+        self.origins.as_deref().unwrap_or_default()
+    }
+
+    fn establish_origin(&mut self, color: Color) {
+        if self.underline || self.overline || self.line_through {
+            self.origins = Some(Arc::from([DecorationOrigin {
+                underline: self.underline,
+                overline: self.overline,
+                line_through: self.line_through,
+                color,
+            }]));
+        }
+    }
+
+    fn propagate_from(&mut self, parent: &Self) {
+        let Some(outer) = &parent.origins else { return };
+        self.origins = Some(match &self.origins {
+            Some(own) => outer.iter().chain(own.iter()).copied().collect(),
+            None => outer.clone(),
+        });
+        self.underline |= parent.underline;
+        self.overline |= parent.overline;
+        self.line_through |= parent.line_through;
+    }
 }
 
 /// CSS `white-space` value.
@@ -2760,6 +2797,7 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
                 _ => {}
             }
         }
+        d.establish_origin(p.color);
         p.text_decoration = d;
     }
     let len_prop = |name: &str| get(name).and_then(|v| parse_length_raw(&Tokenizer::tokenize(v)));
@@ -3153,6 +3191,14 @@ pub fn resolve_props_inherited(style: &ComputedStyle, parent: &ResolvedProps) ->
     let mut p = resolve_props(style, &parent.font, parent.color);
     p.bidi_overrides = parent.bidi_overrides.clone();
     p.bidi_scopes = parent.bidi_scopes.clone();
+    if style.get("display") == Some("contents") {
+        p.text_decoration = parent.text_decoration.clone();
+    } else if !matches!(p.position, Position::Absolute | Position::Fixed)
+        && p.float == FloatSide::None
+        && !matches!(p.display, Display::InlineBlock | Display::InlineTable | Display::InlineFlex | Display::InlineGrid)
+    {
+        p.text_decoration.propagate_from(&parent.text_decoration);
+    }
     if style.get("direction").is_none() {
         p.direction_rtl = parent.direction_rtl;
         p.direction = parent.direction;
@@ -3513,7 +3559,7 @@ fn pseudo_box(
             ResolvedProps {
                 font: b.props.font.clone(),
                 color: b.props.color,
-                text_decoration: b.props.text_decoration,
+                text_decoration: b.props.text_decoration.clone(),
                 letter_spacing: b.props.letter_spacing,
                 word_spacing: b.props.word_spacing,
                 line_height: b.props.line_height,
@@ -4047,7 +4093,7 @@ fn inline_text(node: NodeId, text: &str, parent: &ResolvedProps, font: FontSpec,
         bidi_scopes: parent.bidi_scopes.clone(),
         word_break: parent.word_break,
         line_break: parent.line_break,
-        text_decoration: parent.text_decoration,
+        text_decoration: parent.text_decoration.clone(),
         letter_spacing: parent.letter_spacing,
         word_spacing: parent.word_spacing,
         line_height: parent.line_height,

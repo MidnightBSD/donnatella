@@ -443,7 +443,7 @@ Supported: background color; one image layer (`url()`, linear and radial gradien
 - Rectangular `inset`, `outset`, `ridge`, and `groove` borders use relief shading, including the outset table edge and inset cell edges from the HTML `border` attribute. At WPT revision `078ddfbdf`, `ridge-default.html` differs from its solid-border mismatch reference as expected. `dashed`, `dotted` and `double` are drawn.
 - Rounded borders are stroked as a curve only for uniform widths and equal radii.
 - `clip-path: inset()` ignores `round`.
-- `text-decoration` lines span the whole run. A descendant with a different text color can also recolor a line originating on an ancestor. Chromium keeps a green `u` element’s underline green around a red `font` descendant in the same probe. [CSS Text Decoration](https://drafts.csswg.org/css-text-decor-3/#text-decoration-color-property)
+- Text decoration lines keep the originating box’s color through in-flow descendants, including descendants with a legacy `font` color or `text-decoration: none`. Nested decorations can contribute their own lines and colors. The focused pinned propagation reftests improve from 4/10 to 9/10 exact matches, and all four legacy font-color references remain exact with scripts enabled. Lines still paint across entire text runs. [CSS Text Decoration](https://drafts.csswg.org/css-text-decor-3/#text-decoration-color-property)
 
 ### Text and inline layout
 

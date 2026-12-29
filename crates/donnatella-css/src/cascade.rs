@@ -358,7 +358,6 @@ pub fn is_inherited_property(name: &str) -> bool {
             | "word-spacing"
             | "text-align"
             | "text-indent"
-            | "text-decoration"
             | "text-transform"
             | "word-break"
             | "line-break"

@@ -1519,25 +1519,31 @@ fn paint_box_inner(
             let spacing_offset = if directional.is_some() { -ls / 2.0 } else { 0.0 };
             cr.move_to(x + spacing_offset, y + baseline_offset);
             pangocairo::functions::show_layout(cr, &layout);
-            // text-decoration lines
-            let td = b.props.text_decoration;
-            if td.underline || td.overline || td.line_through {
+            let decoration = &b.props.text_decoration;
+            if decoration.underline || decoration.overline || decoration.line_through {
                 let (w, h) = layout.pixel_size();
-                let (w, h) = (w as f64, h as f64);
+                let (w, h) = (f64::from(w), f64::from(h));
                 cr.set_line_width((em / 14.0).max(1.0));
-                let mut line = |y: f64| {
+                let line = |offset: f64| {
+                    let y = y + baseline_offset + offset;
                     cr.move_to(x, y);
                     cr.line_to(x + w, y);
                     cr.stroke().unwrap();
                 };
-                if td.overline {
-                    line(y + baseline_offset + 1.0);
+                let paint = |underline, overline, line_through| {
+                    if overline { line(1.0); }
+                    if line_through { line(h / 2.0); }
+                    if underline { line(h - 2.0); }
+                };
+                if decoration.origins().is_empty() {
+                    paint(decoration.underline, decoration.overline, decoration.line_through);
                 }
-                if td.line_through {
-                    line(y + baseline_offset + h / 2.0);
-                }
-                if td.underline {
-                    line(y + baseline_offset + h - 2.0);
+                for origin in decoration.origins() {
+                    // Existing visited ink can also color a current-color line
+                    // from the same foreground. Keep independent origins fixed.
+                    let color = if origin.color == b.props.color { ink } else { origin.color };
+                    set_color(cr, color);
+                    paint(origin.underline, origin.overline, origin.line_through);
                 }
             }
             if b.vertical_text { cr.restore().unwrap(); }

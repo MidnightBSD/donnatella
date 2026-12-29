@@ -8122,7 +8122,7 @@ impl InlineItem {
             letter_spacing: self.letter_spacing,
             tab_size: self.tab_size,
             word_spacing: self.word_spacing,
-            text_decoration: self.text_decoration,
+            text_decoration: self.text_decoration.clone(),
             visibility: self.visibility,
             bidi_overrides: self.bidi_overrides.clone(),
             bidi_scopes: self.bidi_scopes.clone(),
@@ -8206,7 +8206,7 @@ fn flatten_inline(
                     l.resolve_len(&b.props.letter_spacing, &b.props, None),
                     l.resolve_len(&b.props.word_spacing, &b.props, None),
                 );
-                let deco = b.props.text_decoration;
+                let deco = b.props.text_decoration.clone();
                 let inside_marker = b.kind == BoxKind::Marker;
                 if let Some((w, h)) = b.natural_size.filter(|_| inside_marker) {
                     out.push(InlineItem {
@@ -9255,7 +9255,7 @@ impl<'f> LineBuilder<'f> {
                     item.style.map(|style| *style).unwrap_or(ResolvedProps {
                         font: item.font,
                         color: item.color,
-                        text_decoration: item.text_decoration,
+                        text_decoration: item.text_decoration.clone(),
                         letter_spacing: Length::Px(item.letter_spacing),
                         word_spacing: Length::Px(item.word_spacing),
                         visibility: item.visibility,

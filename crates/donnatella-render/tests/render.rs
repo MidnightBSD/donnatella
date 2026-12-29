@@ -2035,3 +2035,27 @@ fn root_invert_filters_the_canvas_beyond_the_document_boxes() {
         ));
     }).unwrap();
 }
+
+#[test]
+fn legacy_font_color_leaves_its_ancestors_underline_color_intact() {
+    let doc = donnatella_html::parse(
+        "<!doctype html><u style='color:green'>AA<font color=red style='text-decoration:none'>BBBB</font>AA</u>",
+    );
+    let metrics = PangoMetrics::new();
+    let tree = donnatella_layout::build_and_layout(&doc, "body{margin:0;font:40px monospace}", 300.0, &metrics);
+    let mut surface = donnatella_render::render_to_surface(300, 90, &tree).unwrap();
+    let stride = surface.stride() as usize;
+    let data = surface.data().unwrap();
+    let rgb = |pixel: &[u8]| u32::from_ne_bytes(pixel.try_into().unwrap());
+
+    // This band is inside the red word, clear of the green text on either side.
+    let mut widest_green = 0;
+    let mut red_ink = 0;
+    for row in data.chunks_exact(stride) {
+        let band = row[55 * 4..135 * 4].chunks_exact(4);
+        widest_green = widest_green.max(band.clone().filter(|pixel| rgb(pixel) == 0xff008000).count());
+        red_ink += band.filter(|pixel| rgb(pixel) == 0xffff0000).count();
+    }
+    assert!(red_ink > 0, "the font element should still paint red glyphs");
+    assert!(widest_green >= 72, "the green underline should continue through the red word");
+}
