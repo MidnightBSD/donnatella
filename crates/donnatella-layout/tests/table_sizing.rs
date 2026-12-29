@@ -822,6 +822,52 @@ fn vertical_auto_columns_resolve_percentages_against_used_inline_extent() {
 }
 
 #[test]
+fn relative_captions_move_without_changing_table_flow() {
+    let doc = donnatella_html::parse("<!doctype html><table id=table>
+        <caption id=caption>AB</caption><tr><td id=cell><div></div></td></tr>
+        </table><div id=next></div>");
+    for mode in ["horizontal-tb", "vertical-lr", "vertical-rl", "sideways-lr", "sideways-rl"] {
+        for side in ["top", "bottom"] {
+            let css = format!("body {{margin:0}}
+                table {{writing-mode:{mode};border-spacing:0}}
+                caption {{caption-side:{side};width:45px;height:25px}}
+                td {{padding:0}} td div {{width:90px;height:45px}}");
+            let initial = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+            let bounds = |tree: &donnatella_layout::BoxTree, id| {
+                let node = element_box(&tree.root, &doc, id);
+                [node.x, node.y, node.width, node.height]
+            };
+            let caption = bounds(&initial, "caption");
+            let logical_offset = if mode == "horizontal-tb" { (32.5, 0.0) } else { (0.0, 14.0) };
+            for (insets, (dx, dy)) in [
+                ("left:-25px;top:11px", (-25.0, 11.0)),
+                ("left:calc(25% + 10px);top:calc(20% + 5px)", logical_offset),
+            ] {
+                let moved_css = format!("{css} caption {{position:relative;{insets}}}");
+                let moved = build_and_layout_vh(&doc, &moved_css, 640.0, Some(480.0), &MockMetrics);
+                for id in ["table", "cell", "next"] {
+                    assert_eq!(bounds(&moved, id), bounds(&initial, id), "{mode} {side} {id}");
+                }
+                assert_eq!(bounds(&moved, "caption"),
+                    [caption[0] + dx, caption[1] + dy, caption[2], caption[3]],
+                    "{mode} {side} {insets}");
+            }
+        }
+    }
+}
+
+#[test]
+fn relative_caption_on_empty_table_uses_the_caption_sized_wrapper() {
+    let doc = donnatella_html::parse("<!doctype html><table id=table><caption id=caption></caption></table>");
+    let css = "body {margin:0} caption {position:relative;width:100px;height:50px;margin-left:200px;left:-50%}";
+    let tree = build_and_layout_vh(&doc, css, 640.0, Some(480.0), &MockMetrics);
+    let table = element_box(&tree.root, &doc, "table");
+    let caption = element_box(&tree.root, &doc, "caption");
+    assert_eq!((table.width, table.height), (300.0, 50.0));
+    assert_eq!(caption.x - table.x, 50.0);
+}
+
+#[test]
 fn vertical_table_captions_follow_block_order_and_grow_the_grid_inline_size() {
     let doc = donnatella_html::parse("<!doctype html><div id=container>
         <table id=table><caption id=top>ABCD EF</caption><caption id=bottom>G</caption>

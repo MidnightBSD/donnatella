@@ -4735,6 +4735,13 @@ fn layout_side_captions(
     (result, end)
 }
 
+fn offset_table_caption(caption: &mut BoxNode, basis: [Option<f64>; 2], l: &Layout) {
+    if caption.props.position == Position::Relative {
+        let (dx, dy) = relative_offset(&caption.props, l, basis);
+        translate(caption, dx, dy);
+    }
+}
+
 /// Lay out a `display: table` box (CSS 2.1 §17.5): automatic or fixed table
 /// layout, `colspan`/`rowspan`, `border-collapse` with full conflict
 /// resolution (§17.6.2.1), `border-spacing`, `caption-side`, and the HTML
@@ -4846,10 +4853,12 @@ fn layout_table_f(
     if nrows == 0 {
         b.y = y + margin[0];
         let edge_width = border[1] + border[3] + padding[1] + padding[3];
+        let caption_min = captions.iter().map(|caption| outer_min_content_width(caption, l))
+            .fold(0.0, f64::max);
         let grid_width = match specified {
             Some(width) if props.box_sizing == crate::box_tree::BoxSizing::BorderBox => width.max(edge_width),
             _ => specified.unwrap_or(0.0) + edge_width,
-        };
+        }.max(caption_min);
         b.width = grid_width + side_left + side_right;
         b.x = x + margin[3];
         if !side_captions.is_empty() {
@@ -4884,10 +4893,14 @@ fn layout_table_f(
         for cap in &mut bottom {
             cursor_y += layout_block_f(cap, grid_x, cursor_y, grid_width, l, floats, cb);
         }
+        b.height = cursor_y - b.y;
+        let basis = [Some(b.width), resolve_table_height(props.height).map(|_| b.height)];
+        for caption in top.iter_mut().chain(&mut bottom) {
+            offset_table_caption(caption, basis, l);
+        }
         b.children = top;
         b.children.extend(side);
         b.children.extend(bottom);
-        b.height = cursor_y - b.y;
         if has_captions { b.table_grid_rect = Some([side_left, grid_y - b.y, grid_width, grid_height]); }
         return (b.y - y) + b.height + margin[2];
     }
@@ -5698,11 +5711,15 @@ fn layout_table_f(
             column_tracks.extent(0..ncols), row_tracks.extent(group.clone()),
         ])
     });
+    b.height = cap_end - b.y;
+    let basis = [Some(b.width), table_height_definite.then_some(b.height)];
+    for caption in cap_top.iter_mut().chain(&mut cap_bottom) {
+        offset_table_caption(caption, basis, l);
+    }
     b.children = cap_top;
     b.children.extend(rows);
     b.children.extend(side);
     b.children.extend(cap_bottom);
-    b.height = cap_end - b.y;
     if has_captions { b.table_grid_rect = Some([side_left, grid_y - b.y, grid_width, grid_bottom - grid_y]); }
     (b.y - y) + b.height + margin[2]
 }
@@ -6115,7 +6132,7 @@ impl VerticalCaption {
     fn measure(mut node: BoxNode, l: &Layout, cb: Cb) -> Option<Self> {
         let p = &node.props;
         if !matches!(p.caption_side, CaptionSide::Top | CaptionSide::Bottom)
-            || p.position != Position::Static
+            || !matches!(p.position, Position::Static | Position::Relative)
             || p.margin.iter().chain(&p.padding).any(Length::has_percent)
             || [p.width, p.min_width, p.max_width].into_iter().flatten()
                 .any(|length| !matches!(length, Length::Auto | Length::Px(_)))
@@ -6255,6 +6272,8 @@ fn place_vertical_table_wrapper(
     let mut before = 0.0;
     let mut after = start_width + width;
     let reverse_inline = p.writing_mode.inline_reversed(direction_rtl);
+    let block_basis = table_height_value(p.width, p, Some(containing_width), l).map(|_| table.width);
+    let basis = [block_basis, Some(table.height)];
     for caption in captions {
         let outer_width = caption.outer_block_size();
         let block = if caption.node.props.caption_side == CaptionSide::Top { &mut before } else { &mut after };
@@ -6263,6 +6282,7 @@ fn place_vertical_table_wrapper(
             [table.x, table.y], [height, table.width], [inline_start, *block, caption.node.height, outer_width],
         );
         translate(&mut caption.node, caption_x + caption.margin[3], caption_y);
+        offset_table_caption(&mut caption.node, basis, l);
         *block += outer_width;
     }
     table.x + grid_offset
