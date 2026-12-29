@@ -177,6 +177,12 @@ pub(super) fn object(cap: &ElCap, attribute: Metadata, ctx: &mut Context) -> JsR
     }
     let iterate = function(&data, iter, ctx);
     target.create_data_property_or_throw(JsSymbol::iterator(), iterate, ctx)?;
+    // the array methods read the list through `length` and its indices
+    let array = ctx.intrinsics().constructors().array().prototype();
+    for name in ["keys", "values", "entries"] {
+        let method = array.get(js_string!(name), ctx)?;
+        target.create_data_property_or_throw(js_string!(name), method, ctx)?;
+    }
     Ok(JsProxy::builder(target)
         .get(index_get)
         .has(index_has)

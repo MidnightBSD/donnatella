@@ -1040,7 +1040,7 @@ fn build_element_object(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsObject> {
         }
         accessor("ownerDocument", el_get_owner_document, None)?;
         accessor("baseURI", el_get_base_uri, None)?;
-        accessor("classList", el_get_class_list, None)?;
+        accessor("classList", el_get_class_list, Some(el_set_class_list))?;
         accessor("style", el_get_style, Some(el_set_style))?;
         if !is_textarea && !matches!(metadata, Some(metadata::Interface::Data | metadata::Interface::Param
             | metadata::Interface::ListItem | metadata::Interface::Button | metadata::Interface::Output
@@ -3000,7 +3000,13 @@ fn el_set_type(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -
 
 /// `el.classList`, backed by the `class` attribute.
 fn el_get_class_list(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    Ok(token_list::object(cap, token_list::CLASS, ctx)?.into())
+    Ok(token_list::cached(cap, token_list::CLASS, ctx)?.into())
+}
+
+/// `el.classList = "a b"` assigns the list's value.
+fn el_set_class_list(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let list = token_list::cached(cap, token_list::CLASS, ctx)?;
+    token_list::forward_value(&list, args, ctx)
 }
 
 // ---- document / window ------------------------------------------------------
