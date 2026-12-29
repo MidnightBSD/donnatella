@@ -2403,6 +2403,13 @@ fn submit_form_default(cap: &ElCap, submitter: Option<NodeId>, ctx: &mut Context
     if !can_submit_form(cap) {
         return Ok(());
     }
+    let entry_submitter = submitter.map(|node| {
+        crate::form_entries::Submitter::from_document(&cap.host.doc.borrow(), node)
+    });
+    // The formdata listener can change the submission method or detach the form.
+    let Some(entries) = crate::form_data::submission_entries(cap, entry_submitter, ctx)? else {
+        return Ok(());
+    };
     let doc = cap.host.doc.borrow();
     let button = submitter.filter(|&node| doc.is_submit_button(node));
     let method = button.and_then(|node| doc.get_attribute(node, "formmethod"))
@@ -2422,14 +2429,8 @@ fn submit_form_default(cap: &ElCap, submitter: Option<NodeId>, ctx: &mut Context
         if let Some(node) = dialog {
             close_dialog(&ElCap::new(cap.host.clone(), node), value, ctx)?;
         }
-    } else {
-        let entry_submitter = submitter.map(|node| crate::form_entries::Submitter::from_document(&doc, node));
-        drop(doc);
-        if let Some(entries) = crate::form_data::submission_entries(cap, entry_submitter, ctx)? {
-            if let Some(submit) = cap.host.form_submitter.borrow().clone() {
-                submit(&cap.host.doc.borrow(), cap.node, entry_submitter, entries);
-            }
-        }
+    } else if let Some(submit) = cap.host.form_submitter.borrow().clone() {
+        submit(&doc, cap.node, entry_submitter, entries);
     }
     Ok(())
 }

@@ -4982,6 +4982,55 @@ fn submission_keeps_its_encoding_when_formdata_changes_accept_charset() {
 }
 
 #[test]
+fn dialog_submission_uses_method_and_attachment_after_formdata() {
+    let mut e = engine_with(
+        "<!doctype html>
+         <dialog id=stay open><form id=toGet method=dialog action=/target><input name=q value=original></form></dialog>
+         <dialog id=done open><form id=toDialog><button id=send value=accepted>Submit</button></form></dialog>
+         <dialog id=detached open><form id=remove method=dialog></form></dialog>",
+    );
+    let submitted = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let received = submitted.clone();
+    e.set_form_submitter(true, Rc::new(move |doc, form, _, entries| {
+        let value = entries.entries[0].pair_value().to_owned();
+        received.borrow_mut().push((doc.get_attribute(form, "method").unwrap().to_owned(), value));
+    }));
+    e.eval(r#"
+        const toGet = document.getElementById('toGet');
+        const toDialog = document.getElementById('toDialog');
+        const removable = document.getElementById('remove');
+        const send = document.getElementById('send');
+        let seen = [];
+        toGet.addEventListener('submit', () => seen.push('submit-get'));
+        toGet.addEventListener('formdata', event => {
+            seen.push('data-get');
+            event.formData.set('q', 'updated');
+            toGet.method = 'get';
+        });
+        toDialog.addEventListener('submit', () => seen.push('submit-dialog'));
+        toDialog.addEventListener('formdata', () => {
+            seen.push('data-dialog');
+            send.formMethod = 'dialog';
+        });
+        removable.addEventListener('formdata', () => {
+            seen.push('data-remove');
+            removable.remove();
+        });
+
+        toGet.requestSubmit();
+        toDialog.requestSubmit(send);
+        removable.submit();
+        const done = document.getElementById('done');
+        if (!document.getElementById('stay').open || done.open || done.returnValue !== 'accepted'
+            || !document.getElementById('detached').open)
+            throw new Error('submission used stale dialog method or form connection');
+        if (seen.join() !== 'submit-get,data-get,submit-dialog,data-dialog,data-remove')
+            throw new Error('incorrect event order: ' + seen);
+    "#).unwrap();
+    assert_eq!(*submitted.borrow(), [("get".to_owned(), "updated".to_owned())]);
+}
+
+#[test]
 fn form_data_mutations_feed_the_submission_handler() {
     let mut e = engine_with(
         "<!doctype html><form id=f><input name=field value=original><button id=send name=send value=ok></button></form><dialog id=d open><form id=close method=dialog></form></dialog>",
@@ -5023,9 +5072,15 @@ fn form_data_mutations_feed_the_submission_handler() {
         canceled = false;
         form.requestSubmit(button);
         form.submit();
-        document.getElementById('close').submit();
-        if (document.getElementById('d').open) throw new Error('dialog did not close');
-        if (order.join() !== 'submit,submit,formdata,formdata' || bubbled !== 4)
+        const dialog = document.getElementById('d');
+        const closeForm = document.getElementById('close');
+        closeForm.addEventListener('formdata', event => {
+            if (!dialog.open || !event.isTrusted) throw new Error('expected formdata before closing');
+            order.push('dialog-formdata');
+        });
+        closeForm.submit();
+        if (dialog.open) throw new Error('dialog did not close');
+        if (order.join() !== 'submit,submit,formdata,formdata,dialog-formdata' || bubbled !== 6)
             throw new Error('event ordering, cancellation, or recursion');
         form.addEventListener('formdata', () => form.remove(), {once:true});
         form.submit();

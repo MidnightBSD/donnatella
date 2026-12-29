@@ -4640,7 +4640,7 @@ fn native_submission_action(
     form: NodeId,
     submitter: Option<Submitter>,
 ) -> Option<ControlAction> {
-    let dialog = {
+    {
         let doc = engine.host.doc.borrow();
         if !doc.scripting_enabled {
             return None;
@@ -4648,11 +4648,19 @@ fn native_submission_action(
         if !doc.is_connected(form) {
             return Some(ControlAction::None);
         }
+    }
+    let Some(entries) = engine.collect_submission_entries(form, submitter).ok().flatten() else {
+        return Some(ControlAction::None);
+    };
+    let dialog = {
+        let doc = engine.host.doc.borrow();
         let button = submitter.filter(|button| is_submit_button(&doc, button.node));
         let method = button.and_then(|button| doc.get_attribute(button.node, "formmethod"))
             .or_else(|| doc.get_attribute(form, "method"));
-        method.is_some_and(|method| method.eq_ignore_ascii_case("dialog"))
-            .then(|| dialog_submission(&doc, form, button))
+        method.is_some_and(|method| method.eq_ignore_ascii_case("dialog")).then(|| {
+            let button = button.map(|button| Submitter::from_document(&doc, button.node));
+            dialog_submission(&doc, form, button)
+        })
     };
     if let Some(dialog) = dialog {
         if let Some((node, value)) = dialog {
@@ -4660,13 +4668,10 @@ fn native_submission_action(
         }
         return Some(ControlAction::Refresh);
     }
-    let entries = engine.collect_submission_entries(form, submitter).ok().flatten();
-    Some(entries.map_or(ControlAction::None, |entries| {
-        submission_navigation_from_entries(
-            &engine.host.doc.borrow(), form, submitter, entries, engine.allows_local_files(),
-            engine.host.has_transient_activation(),
-        )
-    }))
+    Some(submission_navigation_from_entries(
+        &engine.host.doc.borrow(), form, submitter, entries, engine.allows_local_files(),
+        engine.host.has_transient_activation(),
+    ))
 }
 
 /// Give the page's handlers the action first. False if the page has no thread,

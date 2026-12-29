@@ -1012,8 +1012,10 @@ mod tests {
     fn a_dialog_reopened_by_its_close_handler_stays_visible_in_child_snapshots() {
         let doc = donnatella_html::parse(
             "<dialog id=d><form method=dialog><button id=ok value=accept>Accept</button></form></dialog>
-             <script>var d = document.getElementById('d'), closeEvents = [];
-                 d.onclose = () => { closeEvents.push(d.returnValue); if (closeEvents.length === 1) d.showModal(); };
+             <script>var d = document.getElementById('d'), closeEvents = [], order = [];
+                 d.addEventListener('submit', () => order.push('submit'));
+                 d.addEventListener('formdata', e => { if (e.isTrusted && d.open) order.push('formdata'); });
+                 d.onclose = () => { order.push('close'); closeEvents.push(d.returnValue); if (closeEvents.length === 1) d.showModal(); };
                  d.showModal();
              </script>",
         );
@@ -1036,7 +1038,10 @@ mod tests {
             result.forms.apply(&mut snapshot);
             assert_eq!(snapshot.has_attribute(dialog, "open"), open);
         }
-        assert!(engine.eval("closeEvents.join() === 'accept,accept'").unwrap().to_boolean());
+        assert!(engine.eval(r#"
+            closeEvents.join() === 'accept,accept' &&
+                order.join() === 'submit,formdata,close,submit,formdata,close'
+        "#).unwrap().to_boolean());
     }
 
     #[test]
