@@ -358,7 +358,7 @@ fn padding_px(props: &ResolvedProps, containing: f64) -> [f64; 4] {
 /// element's background if set (propagated to the box-tree root), else white.
 fn paint_canvas(cr: &Context, tree: &BoxTree) {
     match tree.root.props.background {
-        Some(c) if c.a > 0.0 => set_color(cr, c),
+        Some(c) if c.a > 0.0 && filtered_canvas_color(tree).is_none() => set_color(cr, c),
         _ => cr.set_source_rgb(1.0, 1.0, 1.0),
     }
     cr.paint().unwrap();
@@ -386,7 +386,7 @@ pub fn render_tree(cr: &Context, tree: &BoxTree) {
 /// `images` maps element `NodeId` -> decoded image (see [`collect_images`]).
 pub fn render_tree_with(cr: &Context, tree: &BoxTree, images: &HashMap<donnatella_dom::NodeId, Image>) {
     let resources = ImageResources { elements: images, markers: &HashMap::new(), posters: &HashMap::new(), text_ink: None, progress_position: None };
-    paint_box(cr, &tree.root, tree.root.width, &resources, None);
+    paint_root(cr, tree, &resources, None);
 }
 
 /// Like [`render_tree_with`], but text is shaped with `metrics`' fontmap
@@ -398,7 +398,7 @@ pub fn render_tree_with_metrics(
     metrics: &PangoMetrics,
 ) {
     let resources = ImageResources { elements: images, markers: &HashMap::new(), posters: &HashMap::new(), text_ink: None, progress_position: None };
-    paint_box(cr, &tree.root, tree.root.width, &resources, Some(metrics));
+    paint_root(cr, tree, &resources, Some(metrics));
 }
 
 /// Total paintable height: the root box height plus any overflowing
@@ -484,6 +484,25 @@ fn clip_side_caption_grid(cr: &Context, table: &BoxNode, child: &BoxNode) -> boo
     true
 }
 
+fn filtered_canvas_color(tree: &BoxTree) -> Option<Color> {
+    tree.root.props.filter_invert.filter(|amount| *amount > 0.0)?;
+    tree.root.props.background.filter(|color| color.a > 0.0)
+}
+
+fn paint_root(
+    cr: &Context,
+    tree: &BoxTree,
+    images: &ImageResources<'_>,
+    metrics: Option<&PangoMetrics>,
+) {
+    let root = &tree.root;
+    if let Some(color) = filtered_canvas_color(tree) {
+        paint_box_content(cr, root, root.width, images, metrics, Some(color));
+    } else {
+        paint_box(cr, root, root.width, images, metrics);
+    }
+}
+
 /// Paint one box. Handles `visibility` (hidden boxes are skipped, but their
 /// children may override back to `visible`) and `opacity` (paints the subtree
 /// into a group, then composites with alpha).
@@ -502,10 +521,10 @@ fn paint_box(
             cr.save().unwrap();
             cr.rectangle(x, y, width, height);
             cr.clip();
-            paint_box_content(cr, b, containing, images, metrics);
+            paint_box_content(cr, b, containing, images, metrics, None);
             cr.restore().unwrap();
         }
-        None => paint_box_content(cr, b, containing, images, metrics),
+        None => paint_box_content(cr, b, containing, images, metrics, None),
     });
 }
 
@@ -534,44 +553,92 @@ fn paint_box_content(
     containing: f64,
     images: &ImageResources<'_>,
     metrics: Option<&PangoMetrics>,
+    canvas_color: Option<Color>,
 ) {
-    if b.props.visibility != Visibility::Visible {
-        if b.table_cell_clip {
-            cr.save().unwrap();
-            cr.rectangle(b.x, b.y, b.width, b.height);
-            cr.clip();
-        }
-        for c in &b.children {
-            paint_box(cr, c, b.width, images, metrics);
-        }
-        if b.table_cell_clip {
-            cr.restore().unwrap();
-        }
+    let invert = b.props.filter_invert.filter(|amount| *amount > 0.0);
+    let visible = b.props.visibility == Visibility::Visible;
+    let grouped = invert.is_some() || (visible && b.props.opacity < 1.0);
+    if b.props.opacity <= 0.0 && (visible || invert.is_some()) {
         return;
     }
-    if b.props.opacity <= 0.0 {
-        return;
-    }
-    if b.props.opacity < 1.0 {
-        // cairo sizes the group's surface by the current clip, which can be
-        // the whole page: tens of megabytes to clear and composite for a
-        // single translucent icon. Clip to the part that can receive ink.
+    if grouped {
+        // Cairo sizes the group by the current clip. Restrict it to the
+        // vertical band that can receive ink before creating a surface.
         cr.save().unwrap();
-        if let Some([top, bottom]) = ink_band(b) {
+        let ink = if canvas_color.is_none() { ink_band(b) } else { None };
+        if let Some([top, bottom]) = ink {
             let (left, _, right, _) = cr.clip_extents().unwrap();
             cr.rectangle(left, top, right - left, bottom - top);
             cr.clip();
         }
         cr.push_group();
-        paint_box_inner(cr, b, containing, images, metrics, true);
-        paint_outlines(cr, b);
-        cr.pop_group_to_source();
-        cr.paint_with_alpha(b.props.opacity);
-        cr.restore().unwrap();
-        return;
+        if let Some(color) = canvas_color {
+            set_color(cr, color);
+            cr.paint().unwrap();
+        }
     }
-    paint_box_inner(cr, b, containing, images, metrics, true);
-    paint_outlines(cr, b);
+    if visible {
+        paint_box_inner(cr, b, containing, images, metrics, canvas_color.is_none());
+        paint_outlines(cr, b);
+    } else {
+        if b.table_cell_clip {
+            cr.save().unwrap();
+            cr.rectangle(b.x, b.y, b.width, b.height);
+            cr.clip();
+        }
+        for child in &b.children {
+            paint_box(cr, child, b.width, images, metrics);
+        }
+        if b.table_cell_clip {
+            cr.restore().unwrap();
+        }
+    }
+    if grouped {
+        if let Some(amount) = invert {
+            let group = cr.pop_group().unwrap();
+            cr.set_source(invert_group(group, amount)).unwrap();
+        } else {
+            cr.pop_group_to_source().unwrap();
+        }
+        cr.paint_with_alpha(b.props.opacity).unwrap();
+        cr.restore().unwrap();
+    }
+}
+
+fn invert_group(group: cairo::Pattern, amount: f64) -> cairo::Pattern {
+    let pattern = match cairo::SurfacePattern::try_from(group) {
+        Ok(pattern) => pattern,
+        Err(group) => return group,
+    };
+    let Some(mut surface) = pattern.surface().ok().and_then(|surface| ImageSurface::try_from(surface).ok()) else {
+        return pattern.as_ref().clone();
+    };
+    if surface.format() != Format::ARgb32 || surface.width() == 0 || surface.height() == 0 {
+        return pattern.as_ref().clone();
+    }
+    let matrix = pattern.matrix();
+    // Release the pattern's reference so Cairo lets us edit the group
+    // surface in place. This also preserves its device scale and offset.
+    drop(pattern);
+    let width = surface.width() as usize * 4;
+    let stride = surface.stride() as usize;
+    if let Ok(mut data) = surface.data() {
+        let slope = 1.0 - 2.0 * amount;
+        for row in data.chunks_exact_mut(stride) {
+            for pixel in row[..width].chunks_exact_mut(4) {
+                let [alpha, red, green, blue] = u32::from_ne_bytes(pixel.try_into().unwrap()).to_be_bytes();
+                // Cairo stores premultiplied channels. Invert against
+                // alpha so transparent pixels stay transparent.
+                let intercept = f64::from(alpha) * amount;
+                let invert = |channel: u8| (intercept + f64::from(channel) * slope).round() as u8;
+                let argb = u32::from_be_bytes([alpha, invert(red), invert(green), invert(blue)]);
+                pixel.copy_from_slice(&argb.to_ne_bytes());
+            }
+        }
+    }
+    let pattern = cairo::SurfacePattern::create(surface);
+    pattern.set_matrix(matrix);
+    pattern.as_ref().clone()
 }
 
 /// The vertical extent a subtree can paint in, with generous room for glyphs
@@ -1710,7 +1777,7 @@ pub fn render_viewport_with_resources(
     let cr = Context::new(&surface)?;
     paint_canvas(&cr, tree);
     cr.translate(-offset[0], -offset[1]);
-    paint_box(&cr, &tree.root, tree.root.width, &images, Some(metrics));
+    paint_root(&cr, tree, &images, Some(metrics));
     Ok(surface)
 }
 

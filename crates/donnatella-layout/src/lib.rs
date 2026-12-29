@@ -544,6 +544,7 @@ pub fn paint_order(b: &BoxNode) -> Vec<&BoxNode> {
         }
         let item = participates_in_item_order(child, item_container);
         let positioned = child.props.position != Position::Static || child.props.layout_containment
+            || child.props.filter_invert.is_some()
             || (item && child.props.z_index.is_some());
         let order = if item { child.props.order } else { 0 };
         // Layout appends out-of-flow children after laying out the in-flow
@@ -570,7 +571,7 @@ fn participates_in_item_order(b: &BoxNode, item_container: bool) -> bool {
 fn stack_level(b: &BoxNode, item: bool) -> i32 {
     match b.props.z_index {
         Some(z) if item || b.props.position != Position::Static => z,
-        _ if b.props.layout_containment => 0,
+        _ if b.props.layout_containment || b.props.filter_invert.is_some() => 0,
         _ => {
             let item_container = flex_or_grid_container(b);
             b.children.iter()
@@ -594,6 +595,7 @@ fn can_defer_legend_children(b: &BoxNode) -> bool {
         && b.props.clip_inset.is_none()
         && b.props.outline.is_none()
         && !b.props.layout_containment
+        && b.props.filter_invert.is_none()
         && b.overflow_clip_axes() == [false; 2]
         && !flex_or_grid_container(b)
         && (b.props.z_index.is_none() || b.props.position == Position::Static)
@@ -621,8 +623,9 @@ pub(crate) fn defer_legend_positioned_descendants(fieldset: &mut BoxNode) {
     if fieldset.props.visibility != Visibility::Visible {
         return;
     }
+    let contains_fixed = fieldset.establishes_fixed_containing_block();
     if let Some(legend) = fieldset.children.first_mut().filter(|legend| legend.rendered_legend) {
-        defer(legend, fieldset.props.layout_containment);
+        defer(legend, contains_fixed);
     }
 }
 

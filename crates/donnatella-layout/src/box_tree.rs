@@ -1088,6 +1088,8 @@ pub struct ResolvedProps {
     pub border_radius: [Length; 4],
     /// `opacity` (0..1)
     pub opacity: f64,
+    /// Net inversion for a list of CSS invert() filters.
+    pub filter_invert: Option<f64>,
     /// `clip-path: inset(...)`: distances from the edges of the border box.
     /// Other shapes are not supported and do not clip.
     pub clip_inset: Option<[Length; 4]>,
@@ -1229,6 +1231,7 @@ impl Default for ResolvedProps {
             separate_margin_context: false,
             border_radius: [Length::Px(0.0); 4],
             opacity: 1.0,
+            filter_invert: None,
             transform: Vec::new(),
             transform_origin: [Length::Percent(50.0); 2],
             flex_direction: FlexDirection::Row,
@@ -1733,7 +1736,8 @@ impl BoxNode {
 
     /// Whether this box establishes a containing block for fixed descendants.
     pub fn establishes_fixed_containing_block(&self) -> bool {
-        self.props.layout_containment
+        self.props.layout_containment || (self.props.filter_invert.is_some()
+            && (self.element.is_some() || self.generated_from.is_some()))
     }
 
     /// Padding rectangle of a fieldset's anonymous content box. The
@@ -2065,7 +2069,39 @@ fn parse_clip_inset(value: &str) -> Option<[Length; 4]> {
     Some(donnatella_css::expand_box(&lengths))
 }
 
-/// Parse the `border` shorthand (`<width> <style> <color>` in any order).
+fn parse_invert_filter(value: &str) -> Option<f64> {
+    let mut tokens = Tokenizer::tokenize(value).into_iter()
+        .filter(|token| !matches!(token, Token::WhiteSpace | Token::Eof))
+        .peekable();
+    let mut inversion = 0.0;
+    tokens.peek()?;
+    while let Some(Token::Function(name)) = tokens.next() {
+        if !name.eq_ignore_ascii_case("invert") {
+            return None;
+        }
+        let amount = match tokens.next()? {
+            Token::Delim(')') => 1.0,
+            token => {
+                let amount = match token {
+                    Token::Number(amount) => amount,
+                    Token::Percentage(amount) => amount / 100.0,
+                    _ => return None,
+                };
+                if !amount.is_finite() || amount < 0.0 || tokens.next()? != Token::Delim(')') {
+                    return None;
+                }
+                amount.min(1.0)
+            }
+        };
+        // Folding two inversions keeps the combined operation in one pass.
+        inversion += amount * (1.0 - 2.0 * inversion);
+        if tokens.peek().is_none() {
+            return Some(inversion.clamp(0.0, 1.0));
+        }
+    }
+    None
+}
+
 /// Parse a `transform` value into its function list. Returns None when the
 /// value is invalid (a browser would drop the declaration); `none` parses
 /// to an empty list. Supported: translate/translateX/translateY, scale/
@@ -2813,6 +2849,7 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
         .and_then(|v| v.trim().parse::<f64>().ok())
         .map(|o| o.clamp(0.0, 1.0))
         .unwrap_or(1.0);
+    p.filter_invert = get("filter").and_then(parse_invert_filter);
     p.clip_inset = get("clip-path").and_then(parse_clip_inset);
     p.transform = get("transform").and_then(parse_transform).unwrap_or_default();
     p.transform_origin = get("transform-origin")
@@ -3322,6 +3359,9 @@ pub(crate) fn build_box_tree_full_with_counter_styles(
     // canvas, so the renderer can fill the whole viewport with it.
     if let Some(html) = doc.document_element() {
         if let Some(style) = styles.get(&html) {
+            // The root filter paints the canvas with its contents, but
+            // leaves the viewport as the fixed positioning containing block.
+            root.props.filter_invert = style.get("filter").and_then(parse_invert_filter);
             if let Some(bg) = style
                 .get("background-color")
                 .or_else(|| style.get("background"))
@@ -3343,6 +3383,9 @@ pub(crate) fn build_box_tree_full_with_counter_styles(
             // The document's body/root box is laid out directly against the
             // synthetic viewport. Keep its canvas margins separate.
             b.props.separate_margin_context = true;
+            if document_element == Some(body) {
+                b.props.filter_invert = None;
+            }
             let author_font_size = has_author_font_size_ancestor(doc, body, styles);
             if !author_font_size {
                 if let Some(defaults) = legacy_basefonts.0.get(&body) {

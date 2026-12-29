@@ -195,6 +195,32 @@ fn cssom_offset_parent_uses_layout_containment_for_fixed_and_absolute_boxes() {
 }
 
 #[test]
+fn cssom_offset_parent_uses_an_identity_filter_to_contain_positioned_descendants() {
+    let mut engine = engine_with(r#"
+        <!doctype html><style>
+          html, #filtered { filter: invert(0%); }
+          #filtered { margin: 20px; }
+          #fixed, #viewport { position: fixed; left: 0; top: 0; }
+          #absolute { position: absolute; left: 0; top: 0; }
+        </style>
+        <div id=filtered><span id=fixed></span><span id=absolute></span></div>
+        <span id=viewport></span>
+    "#);
+    engine.eval(r#"
+        const byId = id => document.getElementById(id);
+        const filtered = byId("filtered");
+        const ancestorTop = filtered.getBoundingClientRect().top;
+        if (ancestorTop <= 0) throw Error("the filtered ancestor is below the viewport origin");
+        for (const id of ["fixed", "absolute"]) {
+            if (byId(id).offsetParent !== filtered || byId(id).getBoundingClientRect().top !== ancestorTop)
+                throw Error(id + " uses the filtered box");
+        }
+        if (byId("viewport").offsetParent !== null || byId("viewport").getBoundingClientRect().top !== 0)
+            throw Error("root filter leaves the viewport fixed containing block");
+    "#).unwrap();
+}
+
+#[test]
 fn email_idn_value_validation_and_form_data_agree() {
     let mut engine = engine_with(r#"
         <form id=example><input id=email name=email type=email value="test@exämle.com"></form>

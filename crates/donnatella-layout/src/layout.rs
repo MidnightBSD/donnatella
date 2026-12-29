@@ -7506,7 +7506,8 @@ fn finalize_positioned_descendants(
     inherited_fixed: PositionedArea,
     l: &Layout,
 ) {
-    let establishes_absolute = b.props.position != Position::Static || b.props.layout_containment;
+    let establishes_fixed = b.establishes_fixed_containing_block();
+    let establishes_absolute = b.props.position != Position::Static || establishes_fixed;
     let absolute = if establishes_absolute {
         let edge = b
             .props
@@ -7522,7 +7523,6 @@ fn finalize_positioned_descendants(
     } else {
         inherited_absolute
     };
-    let fixed = if b.props.layout_containment { absolute } else { inherited_fixed };
     let mut child_context = l.with_containing_height(l.containing_height);
     child_context.inside_table_cell |= b.kind == BoxKind::TableCell;
     child_context.inside_fieldset |= b.fieldset.is_some();
@@ -7541,12 +7541,11 @@ fn finalize_positioned_descendants(
         let (x, y, width, height) = absolute.0;
         ((x + left, y + top, (width - left - right).max(0.0), (height - top - bottom).max(0.0)), absolute.1)
     });
-    let fixed_to_fieldset = b.props.layout_containment;
     for (index, child) in b.children.iter_mut().enumerate() {
         // The fieldset content box excludes the legend's reserved space.
         // The rendered legend is a separate child of the outer fieldset.
         let child_absolute = if index == 0 { absolute } else { fieldset_positioning.unwrap_or(absolute) };
-        let child_fixed = if fixed_to_fieldset { child_absolute } else { fixed };
+        let child_fixed = if establishes_fixed { child_absolute } else { inherited_fixed };
         if matches!(child.props.position, Position::Absolute | Position::Fixed)
             && !matches!(
                 child.dialog_box,

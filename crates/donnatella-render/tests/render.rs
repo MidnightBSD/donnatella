@@ -1983,3 +1983,55 @@ fn fieldset_paints_positioned_legend_descendants_above_in_flow_content() {
         }
     }
 }
+
+#[test]
+fn invert_filter_composites_a_positioned_subtree_with_its_alpha() {
+    let doc = donnatella_html::parse(
+        "<!doctype html><fieldset><legend></legend><div></div></fieldset>",
+    );
+    let css = "body { margin:0 }
+        fieldset { margin:10px; padding:0; border:0; width:16px; height:16px;
+                   overflow:hidden; filter:invert(25%) invert(100%); opacity:.5 }
+        legend { padding:0 }
+        div { position:fixed; left:4px; top:2px; width:20px; height:5px;
+              background:rgb(255 0 0 / .5) }";
+    let tree = donnatella_layout::build_and_layout(&doc, css, 40.0, &PangoMetrics::new());
+    for scale in [1, 2] {
+        let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 40 * scale, 40 * scale).unwrap();
+        surface.set_device_scale(f64::from(scale), f64::from(scale));
+        {
+            let cr = cairo::Context::new(&surface).unwrap();
+            cr.set_source_rgb(1.0, 1.0, 1.0);
+            cr.paint().unwrap();
+            donnatella_render::render_tree(&cr, &tree);
+        }
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        let pixel = |x: usize, y: usize| {
+            let offset = (y * stride + x * 4) * scale as usize;
+            u32::from_ne_bytes(data[offset..offset + 4].try_into().unwrap()).to_be_bytes()
+        };
+        // The composed 75% inversion maps red to (64, 191, 191). Source
+        // alpha and group opacity each contribute half, over a white canvas.
+        let [alpha, red, green, blue] = pixel(15, 14);
+        assert_eq!(alpha, 255);
+        assert!(red.abs_diff(207) <= 1 && green.abs_diff(239) <= 1 && blue.abs_diff(239) <= 1,
+            "unexpected filtered pixel at scale {scale}: {red}, {green}, {blue}");
+        assert_eq!(pixel(13, 14), [255; 4]);
+        assert_eq!(pixel(26, 14), [255; 4]);
+        assert_eq!(pixel(5, 3), [255; 4]);
+    }
+}
+
+#[test]
+fn root_invert_filters_the_canvas_beyond_the_document_boxes() {
+    let doc = donnatella_html::parse("<!doctype html><body></body>");
+    let css = "html { background:red; filter:invert() } body { margin:0 }";
+    let tree = donnatella_layout::build_and_layout(&doc, css, 40.0, &PangoMetrics::new());
+    let surface = donnatella_render::render_to_surface(40, 40, &tree).unwrap();
+    surface.with_data(|pixels| {
+        assert!(pixels.chunks_exact(4).all(|pixel|
+            u32::from_ne_bytes(pixel.try_into().unwrap()) == 0xff00ffff
+        ));
+    }).unwrap();
+}
