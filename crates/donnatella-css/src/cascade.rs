@@ -142,6 +142,8 @@ pub struct ComputedStyle {
     pub text_align_declared: bool,
     /// A local cursor declaration overrides the cursor inherited by a map region.
     pub cursor_declared: bool,
+    /// A local color value takes precedence over inherited first-line color.
+    pub color_declared: bool,
     /// The original pixel dimensions for the image, before author CSS.
     pub image_attr_size: Option<(f64, f64)>,
     /// The winning background image URL uses the document's HTML encoding.
@@ -182,11 +184,12 @@ impl ComputedStyle {
     }
 }
 
-const BOX_PSEUDOS: [PseudoElement; 13] = [
+const BOX_PSEUDOS: [PseudoElement; 14] = [
     PseudoElement::Before,
     PseudoElement::After,
     PseudoElement::Marker,
     PseudoElement::FirstLetter,
+    PseudoElement::FirstLine,
     PseudoElement::Backdrop,
     PseudoElement::DetailsContent,
     PseudoElement::DetailsContentBefore,
@@ -911,6 +914,7 @@ impl StyleEngine {
                 vertical_align_declared: false,
                 text_align_declared: false,
                 cursor_declared: false,
+                color_declared: false,
                 author_font_size: matched.iter()
                     .filter(|declaration| declaration.decl.name == "font-size")
                     .max_by_key(|declaration| declaration.rank())
@@ -961,6 +965,7 @@ impl StyleEngine {
             cs.cursor_declared = cs.get("cursor").is_some_and(|value| {
                 value.eq_ignore_ascii_case("initial") || crate::cursor::CursorValue::parse(value).is_some()
             });
+            cs.color_declared = declares_color(&cs);
             resolve_inherited_keywords(&mut cs, parent_style);
             let box_parent = std::iter::successors(parent, |&parent| {
                 if shadow_dom { doc.flat_parent(parent).or_else(|| doc.parent(parent)) }
@@ -1030,8 +1035,8 @@ impl StyleEngine {
                     props: resolve_winners(&ms),
                     ..Default::default()
                 };
-                // First-letter color inherits from the selected inline content.
-                if pe == PseudoElement::FirstLetter {
+                // Typographic pseudo colors are applied by inline layout.
+                if matches!(pe, PseudoElement::FirstLetter | PseudoElement::FirstLine) {
                     resolve_variables(&mut pcs, out.get(&el), &mut custom_properties);
                     pcs.props.retain(|name, _| name == "color");
                     if !pcs.props.is_empty() {
@@ -1079,6 +1084,7 @@ impl StyleEngine {
                     _ => out.get(&el),
                 };
                 resolve_variables(&mut pcs, element_style, &mut custom_properties);
+                pcs.color_declared = declares_color(&pcs);
                 apply_background_image(&mut pcs, &ms, element_style);
                 apply_background_clip(&mut pcs, &ms, element_style);
                 resolve_inherited_keywords(&mut pcs, element_style);
@@ -2239,6 +2245,13 @@ fn resolve_text_align(style: &mut ComputedStyle, parent: Option<&ComputedStyle>)
         "start"
     };
     style.props.insert("text-align".into(), resolved.into());
+}
+
+fn declares_color(style: &ComputedStyle) -> bool {
+    style.get("color").is_some_and(|color| {
+        color.eq_ignore_ascii_case("initial")
+            || crate::parse_color(&crate::Tokenizer::tokenize(color)).is_some()
+    })
 }
 
 fn resolve_inherited_keywords(style: &mut ComputedStyle, parent: Option<&ComputedStyle>) {

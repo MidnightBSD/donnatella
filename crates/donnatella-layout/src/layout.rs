@@ -1041,13 +1041,10 @@ fn layout_block_with_child_height_context(
             } else {
                 0.0
             };
-            let first_letter_color = if first_content {
-                match b.first_letter_color.as_deref() {
-                    Some(crate::box_tree::FirstLetterColor::Line(color)) => Some(*color),
-                    _ => None,
-                }
+            let line_colors = if first_content {
+                InitialLineColors::from_inline_run(b)
             } else {
-                None
+                InitialLineColors::default()
             };
             first_content = false;
             let (lines, run_height, _) = layout_inline_run_f(
@@ -1067,7 +1064,7 @@ fn layout_block_with_child_height_context(
                 indent,
                 cb,
                 InlineFlow::Horizontal(Some(&b.props)),
-                first_letter_color,
+                line_colors,
             );
             let line_count = lines.len();
             b.children.splice(start..start, lines);
@@ -6320,15 +6317,12 @@ fn vertical_cell_intrinsic(cell: &BoxNode, l: &Layout) -> Option<VerticalIntrins
 fn measure_vertical_inline(
     wrapper: &mut BoxNode, p: &ResolvedProps, inline: f64, l: &Layout, cb: Cb,
 ) -> (f64, Option<f64>) {
-    let first_letter_color = match wrapper.first_letter_color.as_deref() {
-        Some(crate::box_tree::FirstLetterColor::Line(color)) => Some(*color),
-        _ => None,
-    };
+    let line_colors = InitialLineColors::from_inline_run(wrapper);
     let (lines, block_size, first_baseline) = layout_inline_run_f(
         std::mem::take(&mut wrapper.children),
         0.0, 0.0, inline, l, p.text_align, p.text_align_last, p.direction,
         false, false, p.white_space, &[], 0.0, cb, InlineFlow::Vertical(p),
-        first_letter_color,
+        line_colors,
     );
     wrapper.children = lines;
     (block_size, first_baseline)
@@ -8782,6 +8776,7 @@ struct InlineItem {
     soft_break: bool,  // <wbr>
     inside_marker: bool,
     preserve_whitespace: bool,
+    own_inline_color: bool,
     can_wrap: bool,
     nowrap: bool,
     break_spaces: bool,
@@ -8821,6 +8816,7 @@ impl InlineItem {
             soft_break: false,
             inside_marker: false,
             preserve_whitespace: false,
+            own_inline_color: false,
             can_wrap: true,
             nowrap: false,
             break_spaces: false,
@@ -8861,6 +8857,7 @@ impl InlineItem {
             soft_break: false,
             inside_marker: self.inside_marker,
             preserve_whitespace: self.preserve_whitespace,
+            own_inline_color: self.own_inline_color,
             can_wrap: self.can_wrap,
             nowrap: self.nowrap,
             break_spaces: self.break_spaces,
@@ -9017,6 +9014,7 @@ fn flatten_inline(
                         soft_break: false,
                         inside_marker,
                         preserve_whitespace: true,
+                        own_inline_color: false,
                         can_wrap: b.props.white_space.wraps(),
                         nowrap: false,
                         break_spaces: false,
@@ -9063,6 +9061,7 @@ fn flatten_inline(
                     soft_break: b.soft_break,
                     inside_marker,
                     preserve_whitespace: b.props.white_space_pre,
+                    own_inline_color: b.own_inline_color,
                     can_wrap: b.props.white_space.wraps(),
                     nowrap: b.props.white_space == crate::box_tree::WhiteSpace::Nowrap,
                     break_spaces: b.props.white_space == crate::box_tree::WhiteSpace::BreakSpaces,
@@ -9149,6 +9148,7 @@ fn flatten_inline(
                     soft_break: false,
                     inside_marker: false,
                     preserve_whitespace: false,
+                    own_inline_color: false,
                     can_wrap: true,
                     nowrap: false,
                     break_spaces: false,
@@ -9778,6 +9778,22 @@ impl VerticalLineStrut {
     }
 }
 
+#[derive(Default)]
+struct InitialLineColors {
+    line: Option<donnatella_css::Color>,
+    letter: Option<donnatella_css::Color>,
+}
+
+impl InitialLineColors {
+    fn from_inline_run(run: &BoxNode) -> Self {
+        let letter = match run.first_letter_color.as_deref() {
+            Some(crate::box_tree::FirstLetterColor::Line(color)) => Some(*color),
+            _ => None,
+        };
+        Self { line: run.first_line_color.as_deref().copied(), letter }
+    }
+}
+
 struct LineBuilder<'f> {
     lines: Vec<BoxNode>,
     cur: Vec<(InlineItem, f64)>,
@@ -9804,7 +9820,7 @@ struct LineBuilder<'f> {
     horizontal_parent: Option<&'f ResolvedProps>,
     vertical_strut: Option<VerticalLineStrut>,
     first_vertical_baseline: Option<f64>,
-    first_letter_color: Option<donnatella_css::Color>,
+    line_colors: InitialLineColors,
 }
 
 /// Find the initial letter in logical order after line breaking, before
@@ -9877,7 +9893,7 @@ impl<'f> LineBuilder<'f> {
             horizontal_parent: None,
             vertical_strut: None,
             first_vertical_baseline: None,
-            first_letter_color: None,
+            line_colors: InitialLineColors::default(),
         }
     }
 
@@ -9974,7 +9990,7 @@ impl<'f> LineBuilder<'f> {
         if self.cur.is_empty() && line_break.is_none() {
             return;
         }
-        if self.lines.is_empty() && self.first_letter_color.is_some() {
+        if self.lines.is_empty() && self.line_colors.letter.is_some() {
             mark_first_letter(&mut self.cur);
         }
         let isolated = self.paragraph_bidi;
@@ -10154,7 +10170,12 @@ impl<'f> LineBuilder<'f> {
                 b.inline_baseline_shift = item.baseline_shift;
                 if b.kind == BoxKind::TextRun {
                     b.props.background = item.background;
-                    if let (Some(bytes), Some(color)) = (item.first_letter_bytes, self.first_letter_color) {
+                    if first && !item.own_inline_color {
+                        if let Some(color) = self.line_colors.line {
+                            b.props.color = color;
+                        }
+                    }
+                    if let (Some(bytes), Some(color)) = (item.first_letter_bytes, self.line_colors.letter) {
                         if *bytes == (0..b.text.len()) {
                             b.props.color = color;
                         } else if b.props.color != color {
@@ -10458,7 +10479,7 @@ pub fn layout_inline_run(
         0.0,
         (0.0, 0.0, width, f64::INFINITY),
         InlineFlow::Horizontal(None),
-        None,
+        InitialLineColors::default(),
     );
     (lines, height)
 }
@@ -10484,7 +10505,7 @@ fn layout_inline_run_f(
     first_indent: f64,
     cb: Cb,
     flow: InlineFlow<'_>,
-    first_letter_color: Option<donnatella_css::Color>,
+    line_colors: InitialLineColors,
 ) -> (Vec<BoxNode>, f64, Option<f64>) {
     let mut items = Vec::new();
     flatten_inline(run, l, width, cb, 0.0, None, None, matches!(flow, InlineFlow::Vertical(_)), &mut items);
@@ -10519,7 +10540,7 @@ fn layout_inline_run_f(
     });
     let can_wrap = white_space.wraps();
     let mut lb = LineBuilder::new(x, y, width, align, align_last, direction, break_all, can_wrap, floats, first_indent);
-    lb.first_letter_color = first_letter_color;
+    lb.line_colors = line_colors;
     match flow {
         InlineFlow::Horizontal(parent) => lb.horizontal_parent = parent,
         InlineFlow::Vertical(p) => {

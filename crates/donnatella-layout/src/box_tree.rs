@@ -1665,6 +1665,10 @@ pub struct BoxNode {
     pub(crate) measure_id: usize,
     /// First-letter styling on an unlaid inline run or a laid-out text fragment.
     pub first_letter_color: Option<Box<FirstLetterColor>>,
+    /// Foreground color applied after breaking the initial inline run into lines.
+    pub(crate) first_line_color: Option<Box<Color>>,
+    /// The local or inherited inline color takes precedence over first-line color.
+    pub(crate) own_inline_color: bool,
     pub(crate) paint_containment_insets: Option<Box<[f64; 4]>>,
     pub(crate) dialog_box: Option<DialogBox>,
     pub fieldset: Option<FieldsetLayout>,
@@ -1922,6 +1926,8 @@ impl BoxNode {
         BoxNode {
             measure_id: 0,
             first_letter_color: None,
+            first_line_color: None,
+            own_inline_color: false,
             paint_containment_insets: None,
             kind,
             dialog_box: None,
@@ -3648,6 +3654,7 @@ fn pseudo_box(
     let kind = generated_box_kind(props.display);
     let mut b = BoxNode::new(kind, None, props);
     b.generated_from = Some(owner);
+    b.own_inline_color = pcs.color_declared;
     b.table_row_group_kind = TableRowGroupKind::from_style(pcs);
     // Counter output is already resolved in document order. Keep the legacy
     // string path for other generated content until more functions are supported.
@@ -4590,9 +4597,15 @@ fn build_children_with(
                     if is_gauge {
                         continue;
                     }
+                    let first = out.len();
                     out.extend(generated_box(child, PseudoElement::Before, &props, pseudo, counters));
                     out.extend(build_children_with(doc, child, styles, pseudo, &props, images, counters, counter_styles, legacy_basefonts, child_font));
                     out.extend(generated_box(child, PseudoElement::After, &props, pseudo, counters));
+                    if style.color_declared {
+                        for b in &mut out[first..] {
+                            b.own_inline_color = true;
+                        }
+                    }
                     continue;
                 }
                 let canvas = doc.is_html_element(child, "canvas");
@@ -4640,6 +4653,7 @@ fn build_children_with(
                 let is_cell = kind == BoxKind::TableCell;
                 let is_table = matches!(props.display, Display::Table | Display::InlineTable);
                 let mut b = BoxNode::new(kind, Some(child), props.clone());
+                b.own_inline_color = style.color_declared;
                 b.horizontal_marquee = doc.marquee(child).is_some_and(|settings| {
                     !settings.direction.is_vertical()
                 });
@@ -4971,6 +4985,9 @@ fn build_children_with(
                 }
                 if let Some(first_letter) = pseudo.get(&(child, PseudoElement::FirstLetter)) {
                     crate::first_letter::apply_color(&mut b, first_letter);
+                }
+                if let Some(first_line) = pseudo.get(&(child, PseudoElement::FirstLine)) {
+                    crate::first_line::apply_color(&mut b, first_line);
                 }
                 if doc.is_input_type(child, "file") {
                     file_control_content(doc, child, &mut b, pseudo);

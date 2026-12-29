@@ -12,17 +12,7 @@ use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
 pub(crate) fn apply_color(container: &mut BoxNode, style: &ComputedStyle) {
-    if !matches!(
-        container.kind,
-        BoxKind::Block | BoxKind::InlineBlock | BoxKind::TableCell
-    ) || !matches!(
-        container.props.display,
-        Display::Block
-            | Display::ListItem
-            | Display::InlineBlock
-            | Display::TableCell
-            | Display::TableCaption
-    ) {
+    if !supports_initial_line(container) {
         return;
     }
     let Some(color) = resolved_color(style) else {
@@ -34,6 +24,20 @@ pub(crate) fn apply_color(container: &mut BoxNode, style: &ComputedStyle) {
     if run.first_letter_color.is_none() {
         run.first_letter_color = Some(Box::new(FirstLetterColor::Line(color)));
     }
+}
+
+pub(crate) fn supports_initial_line(container: &BoxNode) -> bool {
+    matches!(
+        container.kind,
+        BoxKind::Block | BoxKind::InlineBlock | BoxKind::TableCell
+    ) && matches!(
+        container.props.display,
+        Display::Block
+            | Display::ListItem
+            | Display::InlineBlock
+            | Display::TableCell
+            | Display::TableCaption
+    )
 }
 
 pub(crate) fn initial_inline_run(container: &mut BoxNode) -> Option<&mut BoxNode> {
@@ -48,7 +52,7 @@ pub(crate) fn initial_inline_run(container: &mut BoxNode) -> Option<&mut BoxNode
     }
 }
 
-fn resolved_color(style: &ComputedStyle) -> Option<Color> {
+pub(crate) fn resolved_color(style: &ComputedStyle) -> Option<Color> {
     let value = style.get("color")?;
     if value.eq_ignore_ascii_case("initial") {
         Some(Color::BLACK)
