@@ -1295,6 +1295,11 @@ impl JsEngine {
         self.ctx.run_jobs()
     }
 
+    /// Hit-test the active document when a retained native target has detached.
+    pub fn native_mouse_hit(&self, [x, y]: [i32; 2]) -> Option<NodeId> {
+        self.host.element_at(f64::from(x), f64::from(y), false)
+    }
+
     /// Dispatch a native primary mouse button edge and report whether it was allowed.
     pub fn dispatch_native_mouse_button(&mut self, node: NodeId, input: PointerClick, pressed: bool) -> JsResult<bool> {
         let element = {
@@ -1343,15 +1348,29 @@ impl JsEngine {
             let label = label.current();
             let control = {
                 let doc = label.host.doc.borrow();
-                doc.labeled_control(label.node)
+                (Rc::ptr_eq(&host, &label.host) && doc.is_connected(label.node))
+                    .then(|| doc.labeled_control(label.node)).flatten()
                     .filter(|&node| doc.is_connected(node) && doc.dialog_allows_interaction(node)
                         && !doc.form_control_disabled(node))
             };
             if let Some(control) = control {
                 let control = bindings::ElCap::new(label.host.clone(), control);
-                result = Self::dispatch_trusted_click(&control, input, &mut self.ctx)?;
+                if input.pointer_type == "mouse" {
+                    // Focus the control chosen after the label click. A focus
+                    // listener can change the association for later activations.
+                    focus::focus_element(&control.host, control.node, &mut self.ctx)?;
+                }
+                let control = control.current();
+                let eligible = {
+                    let doc = control.host.doc.borrow();
+                    Rc::ptr_eq(&host, &control.host) && !doc.form_control_disabled(control.node)
+                        && (!doc.is_connected(control.node) || doc.dialog_allows_interaction(control.node))
+                };
+                if eligible {
+                    result = Self::dispatch_trusted_click(&control, input, &mut self.ctx)?;
+                }
                 let current = control.current();
-                if !Rc::ptr_eq(&host, &current.host) || !host.doc.borrow().is_connected(current.node) {
+                if !eligible || !Rc::ptr_eq(&host, &current.host) || !host.doc.borrow().is_connected(current.node) {
                     result = NativeClick::default();
                 } else {
                     result.label_control = Some(current.node);

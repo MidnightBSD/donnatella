@@ -168,7 +168,7 @@ impl MapClick {
 /// What the user did, so the default action can follow the page's handlers.
 #[derive(Debug, Clone)]
 pub(crate) enum Activation {
-    Click { hit: NodeId, x: f64, y: f64, pointer: u64, input: PointerClick, form_button_release: bool },
+    Click { hit: NodeId, x: f64, y: f64, pointer: u64, input: PointerClick, form_mouse_release: Option<NodeId> },
     FormMouseButton { hit: NodeId, input: PointerClick, pressed: bool },
     MapClick(MapClick),
     Keyboard { path: NodePath },
@@ -240,8 +240,8 @@ pub(crate) fn activate_at_with_outcome(
         return outcome(engine.dispatch_ui_event(click.area, UiEvent::cancelable("click")).unwrap_or(false)
             || !click.is_current(&engine.host.doc.borrow()));
     }
-    if let Activation::Click { hit, input, form_button_release: true, .. } = activation {
-        release_form_button(engine, *hit, *input);
+    if let Activation::Click { input, form_mouse_release: Some(release), .. } = activation {
+        release_form_button(engine, *release, *input);
     }
     let previously_open = match activation {
         Activation::Click { hit, .. } => crate::listbox_input::dismiss_outside_picker(engine, *hit),
@@ -349,10 +349,35 @@ pub(crate) fn activate_at_with_outcome(
     }
 }
 
-/// Controls whose native default activation can wait for the button release.
-pub(crate) fn form_mouse_button(doc: &Document, hit: NodeId) -> Option<NodeId> {
-    if !visible_target(doc, hit) || !doc.dialog_allows_interaction(hit) || doc.label_click_target(hit).is_some() {
+#[derive(Clone, Copy)]
+pub(crate) struct FormMousePress {
+    hit: NodeId,
+    owner: NodeId,
+}
+
+impl FormMousePress {
+    pub(crate) fn new(doc: &Document, hit: NodeId) -> Option<Self> {
+        form_mouse_target(doc, hit).map(|owner| Self { hit, owner })
+    }
+
+    pub(crate) fn click_target(self, doc: &Document, release: NodeId) -> Option<NodeId> {
+        if form_mouse_target(doc, self.hit) != Some(self.owner)
+            || form_mouse_target(doc, release) != Some(self.owner)
+        {
+            return None;
+        }
+        std::iter::successors(Some(release), |&node| doc.parent(node))
+            .find(|&node| doc.is_element(node) && doc.is_shadow_including_descendant(self.hit, node))
+    }
+}
+
+/// Form targets whose native default activation waits for the button release.
+fn form_mouse_target(doc: &Document, hit: NodeId) -> Option<NodeId> {
+    if !visible_target(doc, hit) || !doc.dialog_allows_interaction(hit) {
         return None;
+    }
+    if let Some(label) = doc.label_click_target(hit) {
+        return Some(label);
     }
     let node = hit_control(doc, hit).filter(|&node| !is_disabled(doc, node))?;
     (doc.is_html_element(node, "button")
@@ -362,20 +387,39 @@ pub(crate) fn form_mouse_button(doc: &Document, hit: NodeId) -> Option<NodeId> {
 }
 
 pub(crate) fn press_form_button(engine: &mut JsEngine, hit: NodeId, input: PointerClick, time: Instant) {
-    let target = form_mouse_button(&engine.host.doc.borrow(), hit);
-    let Some(target) = target else { return };
+    let (target, was_label) = {
+        let doc = engine.host.doc.borrow();
+        let Some(target) = form_mouse_target(&doc, hit) else { return };
+        (target, doc.is_html_element(target, "label"))
+    };
     engine.notify_user_activation(time);
-    let allowed = engine.dispatch_native_mouse_button(hit, input, true).unwrap_or(false);
-    if allowed && form_mouse_button(&engine.host.doc.borrow(), hit) == Some(target) {
-        let _ = engine.set_native_focus(Some(target));
+    if !engine.dispatch_native_mouse_button(hit, input, true).unwrap_or(false) {
+        return;
     }
+    let focus = {
+        let doc = engine.host.doc.borrow();
+        let current = form_mouse_target(&doc, hit);
+        if current == Some(target) {
+            // A label's control takes focus after the label click listeners.
+            (!was_label || doc.is_focusable(target)).then_some(target)
+        } else if was_label && !doc.is_connected(target) {
+            None
+        } else {
+            return;
+        }
+    };
+    let _ = engine.set_native_focus(focus);
 }
 
 pub(crate) fn release_form_button(engine: &mut JsEngine, hit: NodeId, input: PointerClick) {
+    let connected = engine.host.doc.borrow().is_connected(hit);
+    let target = if connected { Some(hit) } else { engine.native_mouse_hit(input.client) };
+    let Some(hit) = target else { return };
     let allowed = {
         let doc = engine.host.doc.borrow();
         visible_target(&doc, hit) && doc.dialog_allows_interaction(hit)
-            && !hit_control(&doc, hit).is_some_and(|node| is_disabled(&doc, node))
+            && (doc.label_click_target(hit).is_some()
+                || !hit_control(&doc, hit).is_some_and(|node| is_disabled(&doc, node)))
     };
     if allowed {
         let _ = engine.dispatch_native_mouse_button(hit, input, false);
@@ -772,7 +816,7 @@ mod tests {
     }
 
     fn click(engine: &JsEngine, id: &str) -> Activation {
-        Activation::Click { hit: engine.host.doc.borrow().get_element_by_id(id).unwrap(), x: 0.0, y: 0.0, pointer: 0, input: PointerClick::default(), form_button_release: false }
+        Activation::Click { hit: engine.host.doc.borrow().get_element_by_id(id).unwrap(), x: 0.0, y: 0.0, pointer: 0, input: PointerClick::default(), form_mouse_release: None }
     }
 
     const FORM: &str = "<form id=f><input id=u name=u><input id=p type=password name=p>
@@ -903,7 +947,7 @@ mod tests {
             pointer_type: "mouse", pointer_id: 1, detail: 2, client: [21, 33],
             shift: true, alt: true, ..PointerClick::default()
         };
-        let activation = Activation::Click { hit, x: 21.0, y: 33.0, pointer: 0, input, form_button_release: false };
+        let activation = Activation::Click { hit, x: 21.0, y: 33.0, pointer: 0, input, form_mouse_release: None };
         assert!(!activate(&mut engine, &activation));
         assert_eq!(text(&mut engine, "seen.join('|')"),
             "l:true:true:true:mouse:1:true:2:21:33:true:true|c:true:true:true:mouse:1:true:2:21:33:true:true");

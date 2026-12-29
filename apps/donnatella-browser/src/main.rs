@@ -1232,8 +1232,8 @@ fn build_ui(app: &Application) {
                             continue;
                         }
                         match activation {
-                            Activation::Click { hit, x, y, pointer, form_button_release, .. } => {
-                                click_default(&tab.page, &tab.webview, hit, (x, y), pointer, label_control, checkable_default, base_listbox, form_button_release, &url_entry, &status);
+                            Activation::Click { hit, x, y, pointer, form_mouse_release, .. } => {
+                                click_default(&tab.page, &tab.webview, hit, (x, y), pointer, label_control, checkable_default, base_listbox, form_mouse_release.is_some(), &url_entry, &status);
                             }
                             Activation::MapClick(click) => {
                                 click_map_default(&tab.page, &tab.webview, click, &url_entry, &status);
@@ -3367,14 +3367,6 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         } else {
                             page_runtime::activate_at_with_outcome(&mut engine, &activation, input_time)
                         };
-                        if matches!(activation, Activation::FormMouseButton { .. } | Activation::Click { form_button_release: true, .. }) {
-                            let node = engine.focused_node();
-                            if previous_focus != node {
-                                inbox().lock().unwrap().push(InboxMsg::FormFocus {
-                                    tab_id, navigation, previous: previous_focus, node,
-                                });
-                            }
-                        }
                         let canceled = activated.canceled;
                         let text_key = match &activation {
                             _ if listbox_handled => Some(false),
@@ -3419,7 +3411,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         } else {
                             activated.submission.and_then(|(form, button)| {
                                 let submitter = button.map(|node| Submitter::from_document(&engine.host.doc.borrow(), node));
-                                let focus = if matches!(activation, Activation::ImplicitSubmit { .. } | Activation::Click { form_button_release: true, .. }) {
+                                let focus = if matches!(activation, Activation::ImplicitSubmit { .. } | Activation::Click { form_mouse_release: Some(_), .. }) {
                                     None
                                 } else {
                                     button
@@ -3432,6 +3424,14 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         captions.publish(&mut engine, tab_id, navigation);
                         // the default action reads the document the handlers left
                         *dom_slot.lock().unwrap() = (shown, Some(engine.host.doc.borrow().clone()));
+                        if matches!(activation, Activation::FormMouseButton { .. } | Activation::Click { form_mouse_release: Some(_), .. }) {
+                            let node = engine.focused_node();
+                            if previous_focus != node {
+                                inbox().lock().unwrap().push(InboxMsg::FormFocus {
+                                    tab_id, navigation, previous: previous_focus, node,
+                                });
+                            }
+                        }
                         report(&mut engine, tab_id, navigation);
                         let picker = report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
                         let canceled = canceled || picker.is_some_and(|node| {
@@ -5699,7 +5699,7 @@ enum RangeEdit {
 
 pub(crate) struct RangePointer {
     active_element: Option<NodeId>,
-    form_button: Option<NodeId>,
+    form_mouse: Option<page_runtime::FormMousePress>,
     active_child: Option<ActiveChildPointer>,
     input: PointerClick,
     id: u64,
@@ -8605,7 +8605,7 @@ fn clear_active_pointer(
         let (active, child, input) = state.range_pointer.as_mut().map_or((None, None, PointerClick::default()), |pointer| {
             if release.is_none() {
                 pointer.text = None;
-                pointer.form_button = None;
+                pointer.form_mouse = None;
             }
             (pointer.active_element.take(), pointer.active_child.take(), pointer.input)
         });
@@ -8682,16 +8682,17 @@ fn release_link(page: &Rc<RefCell<PageState>>, widget: &WebView, x: f64, y: f64,
     let form_press = {
         let mut state = page.borrow_mut();
         state.range_pointer.as_mut().and_then(|pointer| {
-            pointer.form_button.take().map(|button| (button, pointer.id, pointer.input))
+            pointer.form_mouse.take().map(|press| (press, pointer.id, pointer.input))
         })
     };
-    if let Some((button, pointer, input)) = form_press {
-        if let Some(hit) = page_hit(page, x, y) {
+    if let Some((press, pointer, input)) = form_press {
+        if let Some(release) = page_hit(page, x, y) {
             let input = viewport_click(page, x, y, input);
-            if with_document(page, |doc| page_runtime::form_mouse_button(doc, hit)) == Some(Some(button)) {
-                offer_to_page(page, Activation::Click { hit, x, y, pointer, input, form_button_release: true });
+            let hit = with_document(page, |doc| press.click_target(doc, release)).flatten();
+            if let Some(hit) = hit {
+                offer_to_page(page, Activation::Click { hit, x, y, pointer, input, form_mouse_release: Some(release) });
             } else {
-                offer_to_page(page, Activation::FormMouseButton { hit, input, pressed: false });
+                offer_to_page(page, Activation::FormMouseButton { hit: release, input, pressed: false });
             }
         }
     }
@@ -8711,7 +8712,7 @@ fn release_link(page: &Rc<RefCell<PageState>>, widget: &WebView, x: f64, y: f64,
                 (page.pointer_sequence, page.range_pointer.as_ref().map_or_else(PointerClick::default, |p| p.input))
             };
             let input = viewport_click(page, x, y, input);
-            if !offer_to_page(page, Activation::Click { hit, x, y, pointer, input, form_button_release: false }) {
+            if !offer_to_page(page, Activation::Click { hit, x, y, pointer, input, form_mouse_release: None }) {
                 click_default(page, widget, hit, (x, y), pointer, None, None, None, false, url_entry, status);
             }
         }
@@ -8762,7 +8763,7 @@ fn handle_click(
         state.range_pointer = Some(RangePointer {
             id, input, point: [x, y], viewport_point: press_viewport_point, next_viewport_scroll: None,
             pressed: true, drag: None, child: None, text: None,
-            active_element: None, form_button: None, active_child: None,
+            active_element: None, form_mouse: None, active_child: None,
         });
         id
     };
@@ -8856,16 +8857,16 @@ fn handle_click(
     }
     let input = viewport_click(page, x, y, input);
     if input.pointer_type == "mouse" {
-        if let Some(button) = with_document(page, |doc| page_runtime::form_mouse_button(doc, hit)).flatten() {
+        if let Some(press) = with_document(page, |doc| page_runtime::FormMousePress::new(doc, hit)).flatten() {
             if offer_to_page(page, Activation::FormMouseButton { hit, input, pressed: true }) {
                 if let Some(capture) = page.borrow_mut().range_pointer.as_mut() {
-                    capture.form_button = Some(button);
+                    capture.form_mouse = Some(press);
                 }
                 return;
             }
         }
     }
-    if !interactive || !offer_to_page(page, Activation::Click { hit, x, y, pointer, input, form_button_release: false }) {
+    if !interactive || !offer_to_page(page, Activation::Click { hit, x, y, pointer, input, form_mouse_release: None }) {
         click_default(page, widget, hit, (x, y), pointer, None, None, None, false, url_entry, status);
     }
 }
