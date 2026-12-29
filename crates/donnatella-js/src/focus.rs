@@ -108,14 +108,14 @@ pub(crate) fn focus_element(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context)
     Ok(())
 }
 
+pub(crate) fn remember_dialog_focus(host: &Rc<DomHost>, dialog: NodeId) {
+    let doc = host.doc.borrow();
+    let mut before = host.focus_before_dialog.borrow_mut();
+    before.retain(|&node, _| doc.has_attribute(node, "open") && doc.is_connected(node));
+    before.insert(dialog, host.focused.get());
+}
+
 pub(crate) fn dialog_opened(host: &Rc<DomHost>, dialog: NodeId, ctx: &mut Context) -> JsResult<()> {
-    let previous = host.focused.get();
-    {
-        let doc = host.doc.borrow();
-        let mut before = host.focus_before_dialog.borrow_mut();
-        before.retain(|&node, _| doc.has_attribute(node, "open") && doc.is_connected(node));
-        before.insert(dialog, previous);
-    }
     let target = {
         let doc = host.doc.borrow();
         let styles = host.focus_styles(&doc);

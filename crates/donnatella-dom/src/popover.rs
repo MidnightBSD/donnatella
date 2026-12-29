@@ -164,6 +164,15 @@ impl Document {
             .map(|popover| popover.node)
     }
 
+    /// An opening dialog preserves its flat-tree popover ancestors. A
+    /// popover associated with a dialog's command invoker is not an ancestor.
+    pub fn dialog_popover_ancestor(&self, dialog: NodeId) -> Option<NodeId> {
+        self.open_popovers.iter().rev().find(|popover| {
+            popover.node != dialog && popover.mode != PopoverMode::Manual
+                && self.contains_flat(popover.node, dialog)
+        }).map(|popover| popover.node)
+    }
+
     pub fn dismissible_popovers_above(&self, boundary: Option<NodeId>) -> Vec<NodeId> {
         self.open_popovers
             .iter()

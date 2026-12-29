@@ -2610,7 +2610,8 @@ fn show_dialog(cap: &ElCap, modal: bool, source: Option<&ElCap>, ctx: &mut Conte
     {
         let mut doc = cap.host.doc.borrow_mut();
         if doc.has_attribute(cap.node, "open")
-            || modal && (!doc.is_connected(cap.node) || !cap.host.has_browsing_context.get())
+            || modal && (!doc.is_connected(cap.node) || !cap.host.has_browsing_context.get()
+                || doc.is_popover_open(cap.node))
         {
             return Ok(JsValue::undefined());
         }
@@ -2619,7 +2620,10 @@ fn show_dialog(cap: &ElCap, modal: bool, source: Option<&ElCap>, ctx: &mut Conte
     }
     cap.host.mark_dirty();
     *cap.identity.toggle_source.borrow_mut() = source.map(ElCap::capture);
-    if modal { popover::dismiss(&cap.host, None, ctx)?; }
+    crate::focus::remember_dialog_focus(&cap.host, cap.node);
+    let boundary = cap.host.doc.borrow().dialog_popover_ancestor(cap.node);
+    popover::dismiss(&cap.host, boundary, ctx)?;
+    let cap = cap.current();
     crate::focus::dialog_opened(&cap.host, cap.node, ctx)?;
     Ok(JsValue::undefined())
 }

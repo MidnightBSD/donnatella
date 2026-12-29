@@ -3240,6 +3240,56 @@ fn dialog_show_rechecks_state_and_connection_after_beforetoggle() {
 }
 
 #[test]
+fn opening_dialogs_dismisses_popovers_above_their_ancestor() {
+    let mut engine = engine_with(r#"
+        <div id=parent popover=auto>
+            <button id=prior>Prior focus</button>
+            <div id=child popover=auto>Child popover</div>
+        </div>
+        <div id=manual popover=manual>Manual popover</div>
+        <dialog id=dialog><button id=inside autofocus>Dialog focus</button></dialog>
+    "#);
+    engine.eval(r#"
+        const parent = document.getElementById('parent');
+        const child = document.getElementById('child');
+        const manual = document.getElementById('manual');
+        const dialog = document.getElementById('dialog');
+        const prior = document.getElementById('prior');
+        const inside = document.getElementById('inside');
+        const open = p => p.matches(':popover-open');
+        const events = [];
+        for (const node of [parent, child, manual, dialog])
+            node.addEventListener('beforetoggle', event => events.push(node.id + ':' + event.newState));
+        for (const method of ['show', 'showModal']) {
+            for (const nested of [false, true]) {
+                (nested ? parent : document.body).append(dialog);
+                parent.showPopover();
+                child.showPopover();
+                manual.showPopover();
+                prior.focus();
+                events.length = 0;
+                dialog[method]();
+                if (!dialog.open || dialog.matches(':modal') !== (method === 'showModal') ||
+                    open(parent) !== nested || open(child) || !open(manual) ||
+                    document.activeElement !== inside)
+                    throw Error(method + ': wrong dialog, popover, or focus state');
+                if (events.join(',') !== 'dialog:open,child:closed' + (nested ? '' : ',parent:closed'))
+                    throw Error(method + ': wrong event order ' + events);
+                dialog.close();
+                if (nested && document.activeElement !== prior)
+                    throw Error(method + ': focus was not restored to the ancestor popover');
+            }
+        }
+
+        dialog.popover = 'manual';
+        dialog.addEventListener('beforetoggle', () => dialog.showPopover(), {once: true});
+        dialog.showModal();
+        if (dialog.open || dialog.matches(':modal') || !open(dialog))
+            throw Error('reentrant showPopover did not supersede showModal');
+    "#).unwrap();
+}
+
+#[test]
 fn computed_logical_size_and_margin_follow_the_physical_box() {
     let mut engine = engine_with(r#"
         <style>#box { direction: rtl; inline-size: 70px; block-size: 30px; margin-inline: 8px 2px;
