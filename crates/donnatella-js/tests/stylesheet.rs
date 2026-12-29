@@ -4,6 +4,52 @@ use donnatella_js::JsEngine;
 use donnatella_render::StylesheetResource;
 
 #[test]
+fn detached_documents_deliver_inline_stylesheet_results_without_fetches() {
+    let mut doc = donnatella_html::parse("<!doctype html><p>Active</p>");
+    doc.set_url(Some("https://example.test/page.html".into()));
+    let mut engine = JsEngine::new(doc).unwrap();
+    let fetches = Rc::new(std::cell::Cell::new(0));
+    let count = fetches.clone();
+    engine.set_stylesheet_resource_loader(Rc::new(move |url| {
+        assert_eq!(url, "https://example.test/real.css");
+        count.set(count.get() + 1);
+        Some(StylesheetResource::from_bytes(b"p { color: green }".to_vec(), true))
+    }));
+    engine.eval(r#"
+        const events = [];
+        const detached = document.implementation.createHTMLDocument();
+        const nested = detached.implementation.createHTMLDocument();
+        function style(doc, label, url) {
+            const element = doc.createElement('style');
+            element.textContent = `@import url(${url});`;
+            element.onload = () => events.push(label + ':load');
+            element.onerror = () => events.push(label + ':error');
+            return element;
+        }
+        const relative = style(detached, 'relative', '/missing.css');
+        const absolute = style(nested, 'absolute', 'https://example.test/real.css');
+        const template = detached.createElement('template');
+        template.content.append(style(detached, 'template', 'https://example.test/real.css'));
+        detached.head.append(relative, template);
+        nested.head.append(absolute);
+        if (events.length || detached.baseURI !== 'about:blank' || nested.defaultView !== null)
+            throw Error('detached document state');
+    "#).unwrap();
+    engine.pump_stylesheet_tasks().unwrap();
+    assert_eq!(fetches.get(), 0);
+    engine.eval(r#"
+        if (events.join() !== 'relative:load,absolute:error') throw Error(events.join());
+        document.head.append(document.adoptNode(absolute));
+    "#).unwrap();
+    engine.pump_stylesheet_tasks().unwrap();
+    engine.pump_stylesheet_tasks().unwrap();
+    assert_eq!(fetches.get(), 1);
+    engine.eval(r#"
+        if (events.join() !== 'relative:load,absolute:error,absolute:load') throw Error(events.join());
+    "#).unwrap();
+}
+
+#[test]
 fn initial_frame_stylesheets_dispatch_per_document() {
     let mut doc = donnatella_html::parse("<iframe id=first></iframe><iframe id=second></iframe>");
     doc.set_url(Some("https://example.test/directory/index.html".into()));

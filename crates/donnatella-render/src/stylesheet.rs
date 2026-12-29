@@ -7,6 +7,7 @@ use std::sync::Arc;
 use donnatella_css::{Tokenizer, expand_imports_with_response_url, matches_screen_media};
 use donnatella_dom::{Document, NodeId};
 use donnatella_net::{FetchResponse, Url};
+use donnatella_net::url::ParseError;
 use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE};
 
 use crate::{ImageViewport, resolve_document_base};
@@ -97,7 +98,11 @@ impl AuthorSheet {
         let css = expand_imports_with_response_url(
             override_text.unwrap_or(text), base, encoding, &join, &|url, encoding| {
                 let response = load(url);
-                if response.is_none() {
+                // Without a base, an unresolved relative URL cannot start a fetch.
+                // A caller can still provide a resource through a virtual loader.
+                if response.is_none()
+                    && !matches!(Url::parse(url), Err(ParseError::RelativeWithoutBase | ParseError::Empty))
+                {
                     success.set(false);
                 }
                 response.map(|resource| {

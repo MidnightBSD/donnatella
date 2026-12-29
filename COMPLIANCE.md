@@ -63,6 +63,7 @@ or test-run logs; git history and commit messages hold those.
 - Redirected linked and imported stylesheets resolve nested imports and stylesheet-relative image URLs against the response URL. The linked sheet's CSSOM `href` retains the requested URL.
 - Font sources in `@font-face` resolve relative to the declaring stylesheet, including linked and imported responses reached through redirects.
 - Initial iframe documents process linked stylesheet and preload tasks in their own document. Their stylesheet requests inherit the initiating page's resource policy, and the owning element receives its own load or error event.
+- Inline styles connected to a detached document receive load or error events. Imports with unresolvable URLs are discarded. Detached documents lack a resource loader, so a resolved import reports an error without a request. After adoption into a live document, styles use that document’s loader.
 - XHTML `xml-stylesheet` processing instructions in the prolog load external CSS and expose `ProcessingInstruction.sheet`. CSS honors the instruction's charset fallback, media, and preferred or alternate set. Moving the instruction or editing its pseudo-attributes updates the association. Stylesheet instructions inside the DTD, inside the document element, and after the document element do not load CSS. The three pinned XHTML `xml-stylesheet` WPT fixtures at `078ddfbdf` pass all seven assertions.
 - CSSOM: `sheet`, live `document.styleSheets`, `CSSRuleList` with `insertRule`/`deleteRule`/`addRule`/`removeRule`, `MediaList`; cross-origin rules throw `SecurityError`.
 - An element's `style` returns a stable live declaration. Assigning to `element.style` forwards to that declaration's `cssText`, including when clearing inline styles between layout reads.
@@ -774,6 +775,8 @@ A GTK loopback test used four independent same-origin module entries with two de
 Against `05c4ed5`, horizontal ruby overhang kept median CPU and elapsed time within 1.8% across all four headless workloads in three debug runs. Median peak resident memory differed by at most 0.4 MiB.
 
 Three debug runs per workload from `c53a73e` to `cceb615`, covering the XHTML `isindex`, form reset and base URL fixes, kept median CPU time within 1% across all four headless workloads. Median peak resident memory differed by at most 0.3 MiB.
+
+In three debug runs per workload against `d03c808`, the detached inline stylesheet change kept median CPU and elapsed time within 1.4% across all four headless workloads. Median peak resident memory differed by less than 0.1 MiB.
 
 A synthetic page with 72 articles and repeated split inline words measured 2.299 s of median debug CPU time before cross-fragment kerning and 2.344 s with the bounded joined-measurement cache, across three runs per build. All 141 static Ruby reference results retained the same pixel differences.
 

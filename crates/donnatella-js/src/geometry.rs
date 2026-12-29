@@ -362,7 +362,7 @@ impl crate::JsEngine {
                 }
             }
         };
-        Self::pump_document_stylesheets(&self.host, &mut self.ctx)?;
+        Self::pump_stylesheet_document_group(&self.host, &mut self.ctx)?;
         enqueue_frames(&self.host, &mut frames);
         while let Some((owner, node, epoch)) = frames.pop_front() {
             if owner.retired.get() || !Container::Frame(epoch).is_current(&owner.doc.borrow(), node) {
@@ -372,17 +372,31 @@ impl crate::JsEngine {
                 .filter(|frame| frame.initialization.connection_epoch == epoch)
                 .map(|frame| frame.document.host().clone());
             if let Some(host) = initial {
-                Self::pump_document_stylesheets(&host, &mut self.ctx)?;
+                Self::pump_stylesheet_document_group(&host, &mut self.ctx)?;
                 enqueue_frames(&host, &mut frames);
             }
         }
         Ok(())
     }
 
+    fn pump_stylesheet_document_group(host: &Rc<DomHost>, ctx: &mut boa_engine::Context) -> boa_engine::JsResult<()> {
+        for document in host.task_documents() {
+            if !document.retired.get() {
+                Self::pump_document_stylesheets(&document, ctx)?;
+            }
+        }
+        Ok(())
+    }
+
     fn pump_document_stylesheets(host: &Rc<DomHost>, ctx: &mut boa_engine::Context) -> boa_engine::JsResult<()> {
+        use donnatella_render::AuthorSheet;
+
         host.doc.borrow_mut().start_stylesheet_associations();
         for _ in 0..50 {
-            let sheets = donnatella_render::author_sheets(&host.doc.borrow());
+            let mut sheets = donnatella_render::author_sheets(&host.doc.borrow());
+            if !host.has_browsing_context.get() {
+                sheets.retain(|(_, sheet)| matches!(sheet, AuthorSheet::Inline { .. }));
+            }
             let active: std::collections::HashSet<_> = sheets.iter().map(|(node, _)| *node).collect();
             host.completed_stylesheets.borrow_mut().retain(|node, _| active.contains(node));
             let mut fired = false;
@@ -408,7 +422,9 @@ impl crate::JsEngine {
                 Self::dispatch_stylesheet_result(host, node, success, ctx)?;
                 fired = true;
             }
-            fired |= Self::report_preloads(host, ctx)?;
+            if host.has_browsing_context.get() {
+                fired |= Self::report_preloads(host, ctx)?;
+            }
             if !fired {
                 break;
             }
