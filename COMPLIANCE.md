@@ -418,7 +418,7 @@ Supported: block and inline flow, `inline-block` (shrink-to-fit), `list-item`, `
 - At WPT revision `078ddfbdf`, this makes eight CSS table references pixel exact and gains eleven matches across CSS Position and the CSS2 `abspos` and `positioning` directories. The scripted list-marker reference matches before and after with scripts enabled. It loses its accidental match in the scripts-off sweep.
 - `bottom` against an indefinite containing-block height falls back to that position.
 - `position: fixed` is positioned against the viewport at the document origin.
-- `z-index` (including `calc()`) is a paint-order sort in which a box without one rises with its highest descendant. In block flow, positioned siblings at the same level paint in tree order, including absolute and fixed boxes placed after normal flow. Full stacking contexts remain unsupported.
+- `z-index` (including `calc()`) is a paint-order sort in which a box without one rises with its highest descendant. In block flow, positioned siblings at the same level paint in tree order, including absolute and fixed boxes placed after normal flow. Full stacking contexts and `z-index` on static flex and grid items remain unsupported. The revised order changes the positioned reference for `flexbox-items-as-stacking-contexts-001.xhtml`, taking it from 180 to 225 differing pixels against a 217-pixel allowance.
 - 2D `transform` (`translate`, `scale`, `rotate`, `skew`, `matrix`) and `transform-origin` are **paint-time only**: geometry APIs and hit testing ignore them. No 3D or perspective. `calc()` is unsupported. Non-invertible matrices paint nothing. `getComputedStyle().transform` returns a `matrix()` string, resolving `em` against the default font size.
 
 ### Backgrounds, borders and effects
@@ -441,7 +441,7 @@ Supported: `text-indent` (first line), `letter-spacing`, `word-spacing`, `text-t
 
 - `word-spacing` affects layout widths but is not applied to glyph painting.
 - Unicode break opportunities across styled runs, and some whitespace modes, are partial.
-- Lines mixing text with inline blocks still have incomplete baseline alignment; parent-strut behavior for inline blocks and non-baseline inline `vertical-align` values are incomplete.
+- Adjacent ordinary baseline-aligned inline blocks on a line of their own use their last in-flow baseline or their bottom margin edge. The pinned `legend-position-relative.html` reference matches pixel for pixel. Lines mixing visible text with inline blocks, parent-strut behavior, and non-baseline inline `vertical-align` values remain incomplete.
 - `text-box-trim` is unsupported.
 - Vertical writing modes are incomplete across block, flex, grid, table and ruby layout.
 
@@ -689,6 +689,8 @@ Against `aa97f3e`, the vertical table cell limits and fieldset positioning build
 Against `b382212`, the flex and grid fieldset change kept median CPU and elapsed time within 1% of baseline across the three headless workloads in five runs. Peak resident memory medians differed by at most 0.1 MiB.
 
 Against `09d187e`, the positioned painting change increased median table workload CPU time by 0.020 seconds and elapsed time by 0.024 seconds. The other workloads stayed within 0.006 seconds across five runs. Peak resident memory medians differed by at most 0.2 MiB.
+
+Against the positioned painting build, aligning adjacent inline blocks increased median CPU and elapsed time by at most 0.035 seconds across the three headless workloads in five runs. Peak resident memory medians differed by at most 0.1 MiB.
 
 After the HTML tag audit work is complete, repeat the performance comparison with release builds and check browser startup, live page load, and interaction. Review the audited tag paths for security issues, including parsing, form submission, navigation, and embedded document boundaries.
 

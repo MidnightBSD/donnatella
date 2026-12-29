@@ -5706,6 +5706,19 @@ fn body_defines_link_system_colors_and_pointer_active_selectors() {
 }
 
 #[test]
+fn empty_inline_blocks_align_their_bottom_margin_edges() {
+    let doc = donnatella_html::parse("<!doctype html><div><span id=tall></span> <span id=short></span></div>");
+    let tree = build_and_layout(&doc,
+        "body { margin: 0 } span { display: inline-block; width: 50px }
+         #tall { height: 80px } #short { height: 40px; margin-bottom: 5px }",
+        200.0, &MockMetrics,
+    );
+    let rect = |id| find(&tree.root, &|b| b.element == doc.get_element_by_id(id)).unwrap();
+    assert_eq!(rect("tall").y, 0.0);
+    assert_eq!(rect("short").y, 35.0);
+}
+
+#[test]
 fn inline_table_baseline_aligns_replaced_and_inline_block_neighbors() {
     let html = "<div>OUTER<table id=t><tr><td style='vertical-align:baseline'>TABLE</td></tr></table><img id=img width=20 height=30><span id=visible>FIRST<br>LAST</span><span id=empty></span><span id=clip>CLIPPED</span></div><div id=after>AFTER</div>";
     let doc = donnatella_html::parse(html);

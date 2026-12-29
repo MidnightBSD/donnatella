@@ -4021,12 +4021,18 @@ fn inline_block_last_baseline(node: &BoxNode, l: &Layout) -> Option<f64> {
     node.children.iter().rev().find_map(|child| inline_block_last_baseline(child, l))
 }
 
-/// Align static baseline inline tables, text, replaced boxes and inline blocks.
-/// Non-baseline and positioned inline content uses the existing line path.
-fn align_inline_tables_with_neighbors(
+/// Align static inline tables with their neighbors, and ordinary inline
+/// blocks in lines with no other visible inline content.
+fn align_atomic_inline_baselines(
     items: &mut [BoxNode], heights: &[f64], margins: &[(f64, f64)], line_y: f64, l: &Layout,
 ) -> Option<f64> {
-    if !items.iter().any(|item| item.props.display == Display::InlineTable)
+    let has_inline_table = items.iter().any(|item| item.props.display == Display::InlineTable);
+    let inline_block_line = || {
+        items.iter().filter(|item| item.props.display == Display::InlineBlock).take(2).count() == 2
+            && items.iter().all(|item| item.props.display == Display::InlineBlock
+                || item.kind == BoxKind::TextRun && item.text.trim().is_empty())
+    };
+    if (!has_inline_table && !inline_block_line())
         || items.iter().any(|item| {
             item.props.position != Position::Static || item.props.vertical_align != VAlign::Baseline
                 || !matches!(item.kind, BoxKind::TextRun | BoxKind::Marker | BoxKind::Replaced | BoxKind::InlineBlock)
@@ -9232,7 +9238,7 @@ impl<'f> LineBuilder<'f> {
             }
         }
         if !ruby && self.vertical_strut.is_none() {
-            if let Some(height) = align_inline_tables_with_neighbors(&mut placed, &run_heights, &run_margins, self.line_y, l) {
+            if let Some(height) = align_atomic_inline_baselines(&mut placed, &run_heights, &run_margins, self.line_y, l) {
                 h = h.max(height);
             } else {
                 h = align_inline_embedded(&mut placed, self.line_y, h, other_strut, &run_heights, l);
