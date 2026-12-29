@@ -36,12 +36,12 @@ fn with_clip(cr: &Context, b: &BoxNode, draw: impl FnOnce()) {
     }
 }
 
-pub(crate) fn paint_part_backgrounds(cr: &Context, part: &BoxNode, images: &ImageResources<'_>) {
+pub(crate) fn paint_part_backgrounds(cr: &Context, part: &BoxNode, containing: f64, images: &ImageResources<'_>) {
     with_clip(cr, part, || {
-        paint_box_decoration(cr, part, images);
+        paint_box_decoration(cr, part, containing, images);
         for child in &part.children {
             if is_background_child(part, child) {
-                paint_part_backgrounds(cr, child, images);
+                paint_part_backgrounds(cr, child, part.width, images);
             }
         }
     });

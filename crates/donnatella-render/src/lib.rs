@@ -20,7 +20,7 @@
 
 use cairo::{Context, Format, ImageSurface};
 use donnatella_css::{Color, FontSpec};
-use donnatella_layout::box_tree::{Outline, OutlineOffset, WritingMode};
+use donnatella_layout::box_tree::{BackgroundClip, Outline, OutlineOffset, WritingMode};
 use donnatella_layout::{
     BorderStyle, BoxKind, BoxNode, BoxTree, FontMetrics, ResolvedProps, Visibility,
 };
@@ -1074,7 +1074,57 @@ fn paint_table_backgrounds(cr: &Context, table: &BoxNode, images: &ImageResource
     cr.set_antialias(antialias);
 }
 
-fn paint_box_decoration(cr: &Context, b: &BoxNode, images: &ImageResources<'_>) {
+fn paint_solid_background(
+    cr: &Context, b: &BoxNode, containing: f64, bg: Color, rect: [f64; 4], radius: Option<[f64; 4]>,
+) {
+    let [x, y, width, height] = rect;
+    let clipped = b.props.background_clip != BackgroundClip::BorderBox;
+    if let Some(radius) = radius {
+        if !clipped {
+            set_color(cr, bg);
+            rounded_rect(cr, x, y, width, height, radius);
+            cr.fill().unwrap();
+            return;
+        }
+    }
+    let [top, right, bottom, left] = if clipped {
+        // Collapsed cells still have used half-borders, even though their
+        // borders are painted by the table grid rather than by this box.
+        let mut insets = border_px(&b.props);
+        if b.props.background_clip == BackgroundClip::ContentBox {
+            let basis = if b.kind == BoxKind::TableCell { b.width } else { containing };
+            for (inset, padding) in insets.iter_mut().zip(padding_px(&b.props, basis)) {
+                *inset += padding;
+            }
+        }
+        insets
+    } else {
+        [0.0; 4]
+    };
+    let clip_width = width - left - right;
+    let clip_height = height - top - bottom;
+    if clip_width <= 0.0 || clip_height <= 0.0 { return; }
+    if let Some(radius) = radius {
+        cr.save().unwrap();
+        rounded_rect(cr, x, y, width, height, radius);
+        cr.clip();
+    }
+    set_color(cr, bg);
+    let antialias = (b.kind == BoxKind::TableCell).then(|| cr.antialias());
+    if antialias.is_some() {
+        // Nearby cells share fractional track boundaries. Their
+        // rectangular fills must meet on the same device pixel.
+        cr.set_antialias(cairo::Antialias::None);
+    }
+    cr.rectangle(x + left, y + top, clip_width, clip_height);
+    cr.fill().unwrap();
+    if let Some(antialias) = antialias {
+        cr.set_antialias(antialias);
+    }
+    if radius.is_some() { cr.restore().unwrap(); }
+}
+
+fn paint_box_decoration(cr: &Context, b: &BoxNode, containing: f64, images: &ImageResources<'_>) {
     let border = if b.suppress_border_paint || b.suppress_empty_cell_paint {
         [0.0; 4]
     } else {
@@ -1097,29 +1147,10 @@ fn paint_box_decoration(cr: &Context, b: &BoxNode, images: &ImageResources<'_>) 
     // Backgrounds paint under content, including explicitly styled inline
     // text runs whose boxes were flattened from an inline ancestor.
     let paints_background = !b.table_paints_row_color && !b.suppress_empty_cell_paint;
-    let background_color = if paints_background { b.props.background } else { None };
-    if let Some(bg) = background_color {
-        if bg.a > 0.0 {
-            set_color(cr, bg);
-            if any_radius {
-                rounded_rect(cr, x, y, width, height, radius);
-                cr.fill().unwrap();
-            } else {
-                let antialias = (b.kind == BoxKind::TableCell).then(|| cr.antialias());
-                if antialias.is_some() {
-                    // Nearby cells share fractional track boundaries. Their
-                    // rectangular fills must meet on the same device pixel.
-                    cr.set_antialias(cairo::Antialias::None);
-                }
-                cr.rectangle(x, y, width, height);
-                cr.fill().unwrap();
-                if let Some(antialias) = antialias {
-                    cr.set_antialias(antialias);
-                }
-            }
-        }
-    }
     if paints_background {
+        if let Some(bg) = b.props.background.filter(|color| color.a > 0.0) {
+            paint_solid_background(cr, b, containing, bg, [x, y, width, height], any_radius.then_some(radius));
+        }
         paint_box_background_image(cr, b, images, border, any_radius.then_some(radius), [x, y, width, height]);
     }
     paint_table_backgrounds(cr, b, images);
@@ -1328,7 +1359,7 @@ fn paint_box_inner(
                 return;
             }
             if decorate && b.props.background.is_some() {
-                paint_box_decoration(cr, b, images);
+                paint_box_decoration(cr, b, containing, images);
             }
             let em = b.props.font.size_px;
             let ls = b.props.letter_spacing.to_px(em, 16.0, None);
@@ -1382,7 +1413,7 @@ fn paint_box_inner(
     }
     let clip = clip_overflow(cr, b);
     if decorate {
-        paint_box_decoration(cr, b, images);
+        paint_box_decoration(cr, b, containing, images);
         if b.focused && (b.is_base_select_option() || b.custom_select_picker
             || matches!(b.generated_pseudo(), Some((_, donnatella_css::PseudoElement::FileSelectorButton))))
         {
@@ -1485,7 +1516,7 @@ fn paint_box_inner(
     if collapsed {
         for &child in &order {
             if table_border::is_background_child(b, child) {
-                table_border::paint_part_backgrounds(cr, child, images);
+                table_border::paint_part_backgrounds(cr, child, b.width, images);
             }
         }
         table_border::paint(cr, b);

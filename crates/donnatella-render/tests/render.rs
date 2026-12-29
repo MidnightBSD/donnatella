@@ -231,6 +231,34 @@ fn renders_background_color() {
 }
 
 #[test]
+fn solid_background_clips_to_the_cascaded_geometry_box() {
+    let white = 0xffffff;
+    let green = 0x00ff00;
+    for (declarations, expected) in [
+        ("background:lime", [green, green, green]),
+        ("background:lime; background-clip:padding-box", [white, green, green]),
+        ("background:lime content-box", [white, white, green]),
+        ("background:lime border-box content-box", [white, white, green]),
+        ("background-clip:content-box; background:lime", [green, green, green]),
+        ("background-clip:content-box !important; background:lime padding-box", [white, white, green]),
+        ("--paint:lime content-box; background:var(--paint); background-clip:invalid", [white, white, green]),
+    ] {
+        let doc = donnatella_html::parse("<!doctype html><div></div>");
+        let css = format!("body {{ margin:0 }} div {{ width:20px; height:20px;
+            border:4px solid transparent; padding:5px; {declarations} }}");
+        let tree = donnatella_layout::build_and_layout(&doc, &css, 80.0, &donnatella_layout::MockMetrics);
+        let mut surface = donnatella_render::render_to_surface(80, 40, &tree).unwrap();
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        let actual = [1, 6, 12].map(|x| {
+            let start = 12 * stride + x * 4;
+            u32::from_ne_bytes(data[start..start + 4].try_into().unwrap()) & 0x00ff_ffff
+        });
+        assert_eq!(actual, expected, "{declarations}");
+    }
+}
+
+#[test]
 fn mark_uses_its_default_yellow_text_highlight() {
     let (tree, path) = render(
         "mark-highlight",

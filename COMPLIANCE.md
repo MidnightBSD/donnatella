@@ -413,6 +413,7 @@ Supported: block and inline flow, `inline-block` (shrink-to-fit), `list-item`, `
 
 Supported: background color; one image layer (`url()`, linear and radial gradients, repeating forms) with repeat, position and size; per-side border width, style and color; `border-radius`; `opacity`; `visibility`; `overflow` clipping and scrolling; `clip-path: inset()`; `text-decoration` (underline, overline, line-through).
 
+- Solid backgrounds support rectangular `background-clip` using `border-box`, `padding-box`, or `content-box`, including the geometry keywords in a single-layer `background` shorthand. Image layers, background origins and rounded inner clip edges remain open.
 - Logical border shorthands and longhands map to physical sides using the element's writing mode and direction. Logical and physical declarations share the cascade.
 - No multiple background layers, conic gradients, `box-shadow`, `text-shadow`, `filter` or CSS `outline`.
 - Explicit radial centers and radii and gradient interpolation hints are incomplete.

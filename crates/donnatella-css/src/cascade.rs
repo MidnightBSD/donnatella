@@ -907,6 +907,7 @@ impl StyleEngine {
             // already resolved (elements are processed in tree order)
             resolve_variables(&mut cs, parent_style, &mut custom_properties);
             apply_background_image(&mut cs, &matched, parent_style);
+            apply_background_clip(&mut cs, &matched, parent_style);
             cs.cursor_declared = cs.get("cursor").is_some_and(|value| {
                 value.eq_ignore_ascii_case("initial") || crate::cursor::CursorValue::parse(value).is_some()
             });
@@ -1001,6 +1002,7 @@ impl StyleEngine {
                     // The backdrop has no originating-element inheritance.
                     resolve_variables(&mut pcs, None, &mut custom_properties);
                     apply_background_image(&mut pcs, &ms, None);
+                    apply_background_clip(&mut pcs, &ms, None);
                     resolve_inherited_keywords(&mut pcs, None);
                     resolve_text_align(&mut pcs, None);
                     apply_logical_box_properties(&mut pcs, &ms, None);
@@ -1019,6 +1021,7 @@ impl StyleEngine {
                 };
                 resolve_variables(&mut pcs, element_style, &mut custom_properties);
                 apply_background_image(&mut pcs, &ms, element_style);
+                apply_background_clip(&mut pcs, &ms, element_style);
                 resolve_inherited_keywords(&mut pcs, element_style);
                 resolve_text_align(&mut pcs, element_style);
                 let parent_display = element_style.and_then(|style| style.get("display"));
@@ -1343,6 +1346,56 @@ fn apply_background_image(
     style.props.insert("background-image".into(), value);
 }
 
+const BACKGROUND_BOXES: &[&str] = &["border-box", "padding-box", "content-box"];
+
+fn apply_background_clip(
+    style: &mut ComputedStyle, matched: &[MatchedDeclaration], parent: Option<&ComputedStyle>,
+) {
+    if style.get("background").is_none() && style.get("background-clip").is_none() { return; }
+    let candidates = || matched.iter()
+        .filter(|entry| matches!(entry.decl.name.as_str(), "background" | "background-clip"));
+    let Some(winner) = candidates().max_by_key(|entry| entry.rank_for(true)) else { return };
+    let winner = if is_revert(winner) {
+        candidates().filter(|entry| entry.user_agent && !is_revert(entry))
+            .max_by_key(|entry| entry.rank_for(true))
+    } else { Some(winner) };
+    let value = winner.and_then(|entry| {
+        let raw = tokens_to_string(&entry.decl.value);
+        substitute_vars(&raw, &mut |name| style.custom.get(name).cloned())
+    }).unwrap_or_default();
+    let initial = "border-box";
+    let value = value.trim().to_ascii_lowercase();
+    let clip = match value.as_str() {
+        "inherit" => parent.and_then(|parent| parent.get("background-clip")).unwrap_or(initial),
+        "" | "initial" | "unset" => initial,
+        _ if winner.is_some_and(|entry| entry.decl.name == "background") => {
+            // One geometry box sets both origin and clip. With two, the
+            // second is the clip. Only a single background layer is painted.
+            let mut depth = 0usize;
+            let mut boxes = 0;
+            let mut clip = initial;
+            for token in Tokenizer::tokenize(&value) {
+                match token {
+                    Token::Function(_) | Token::Delim('(') => depth += 1,
+                    Token::Delim(')') => depth = depth.saturating_sub(1),
+                    Token::Delim(',') if depth == 0 => { clip = initial; break; }
+                    Token::Ident(name) if depth == 0 => {
+                        if let Some(&geometry) = BACKGROUND_BOXES.iter().find(|&&box_name| box_name == name) {
+                            boxes += 1;
+                            clip = geometry;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if boxes <= 2 { clip } else { initial }
+        }
+        _ if BACKGROUND_BOXES.contains(&value.as_str()) => value.as_str(),
+        _ => initial,
+    };
+    style.props.insert("background-clip".into(), clip.into());
+}
+
 fn background_image_from_shorthand(value: &str) -> String {
     let mut images = Vec::new();
     let mut depth = 0;
@@ -1605,6 +1658,7 @@ fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
             ("border", Token::Ident("initial".into())),
             ("outline", Token::Ident("initial".into())),
             ("outline-offset", Token::Ident("initial".into())),
+            ("background-clip", Token::Ident("initial".into())),
             ("min-width", Token::Ident("auto".into())),
             ("object-fit", Token::Ident("initial".into())),
             ("object-position", Token::Ident("initial".into())),
@@ -1626,6 +1680,7 @@ fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
         "empty-cells" => &["hide", "show"],
         "overflow-x" | "overflow-y" => &["visible", "hidden", "clip", "scroll", "auto", "overlay"],
         "ruby-align" => RUBY_ALIGN_KEYWORDS,
+        "background-clip" => BACKGROUND_BOXES,
         "visibility" => &["visible", "hidden", "collapse"],
         "direction" => &["ltr", "rtl"],
         "writing-mode" => &["horizontal-tb", "vertical-rl", "vertical-lr", "sideways-rl", "sideways-lr"],

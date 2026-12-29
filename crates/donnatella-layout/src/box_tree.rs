@@ -636,6 +636,14 @@ pub enum BgRepeat {
     NoRepeat,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BackgroundClip {
+    #[default]
+    BorderBox,
+    PaddingBox,
+    ContentBox,
+}
+
 /// CSS `border-style` (per side).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BorderStyle {
@@ -1050,6 +1058,7 @@ pub struct ResolvedProps {
     pub background_gradient: Option<(std::sync::Arc<[donnatella_css::Token]>, BgRepeat)>,
     pub background_position: [Length; 2],
     pub background_size: BackgroundSize,
+    pub background_clip: BackgroundClip,
     /// `border-collapse: collapse` (table boxes)
     pub border_collapse: bool,
     /// Whether separated empty cells suppress their backgrounds and borders.
@@ -1206,6 +1215,7 @@ impl Default for ResolvedProps {
             background_gradient: None,
             background_position: [Length::Percent(0.0); 2],
             background_size: BackgroundSize::default(),
+            background_clip: BackgroundClip::default(),
             border_collapse: false,
             empty_cells_hide: false,
             border_spacing: [Length::Px(0.0); 2],
@@ -2478,6 +2488,11 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
         .or_else(|| background.iter().find_map(|component| parse_color(component)));
     p.background_declared = get("background").is_some() || get("background-color").is_some();
     resolve_background_image(&mut p, style, &background);
+    p.background_clip = match get("background-clip") {
+        Some("padding-box") => BackgroundClip::PaddingBox,
+        Some("content-box") => BackgroundClip::ContentBox,
+        _ => BackgroundClip::BorderBox,
+    };
     p.border_collapse = matches!(get("border-collapse"), Some("collapse"));
     p.empty_cells_hide = get("empty-cells").is_some_and(|value| value.eq_ignore_ascii_case("hide"));
     p.border_spacing = match get("border-spacing") {
