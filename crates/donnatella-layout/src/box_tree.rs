@@ -3485,7 +3485,7 @@ pub(crate) fn build_box_tree_full_with_counter_styles(
                 }
             }
             children.extend(build_children_with(doc, body, styles, pseudo, &b.props, &images, &counters, counter_styles, &legacy_basefonts, LegacyFontContext { author: author_font_size, ..Default::default() }));
-            let children = ruby::fixup(doc, body, children, &b.props, styles);
+            let children = ruby::fixup(doc, body, children, &b.props, styles, false);
             b.children = fixup_children(children, b.props.display, &b.props);
             root.children = vec![b];
         }
@@ -4829,9 +4829,7 @@ fn build_children_with(
                     if fieldset {
                         legend = take_rendered_legend(&mut b.children);
                     }
-                    if !rendered_legend || !matches!(style.get("display"), Some("ruby-base" | "ruby-text" | "ruby-base-container" | "ruby-text-container")) {
-                        b.children = ruby::fixup(doc, child, b.children, &b.props, styles);
-                    }
+                    b.children = ruby::fixup(doc, child, b.children, &b.props, styles, rendered_legend);
                 }
                 let formatted_fieldset = fieldset_content_display(&b.props);
                 if fieldset {

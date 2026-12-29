@@ -324,9 +324,12 @@ pub(super) fn fixup(
     mut boxes: Vec<BoxNode>,
     props: &ResolvedProps,
     styles: &BTreeMap<NodeId, ComputedStyle>,
+    rendered_legend: bool,
 ) -> Vec<BoxNode> {
     let style = styles.get(&element);
-    let parent = style_role(style);
+    // A rendered legend no longer has an internal ruby role after
+    // blockification. Its children can still form anonymous ruby boxes.
+    let parent = if rendered_legend { Role::Normal } else { style_role(style) };
     let container = style.is_some_and(is_container);
     if parent != Role::Normal || container {
         suppress_markup_breaks(&mut boxes);

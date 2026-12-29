@@ -4164,6 +4164,40 @@ fn rendered_legend_blockifies_table_parts_before_building_children() {
 }
 
 #[test]
+fn blockified_internal_ruby_legends_group_their_base_and_annotation() {
+    for display in ["ruby-base", "ruby-text", "ruby-base-container", "ruby-text-container"] {
+        let doc = donnatella_html::parse(&format!(
+            "<!doctype html><fieldset id=field><legend id=label style='display:{display}'>
+             <span class=base>AAAA</span><span class=note>BBBB</span></legend><div id=content></div></fieldset>",
+        ));
+        let css = "
+            body, fieldset { margin: 0 }
+            fieldset { border: 4px solid; padding: 6px; width: 280px }
+            legend { width: 170px; box-sizing: border-box; border: 2px solid; padding: 4px; line-height: 20px }
+            .base { display: ruby-base }
+            .note { display: ruby-text }
+            #content { height: 6px }
+        ";
+        let tree = build_and_layout(&doc, css, 800.0, &MockMetrics);
+        let element = |id| {
+            let node = doc.get_element_by_id(id).unwrap();
+            find(&tree.root, &|b| b.element == Some(node)).unwrap()
+        };
+        let fieldset = element("field");
+        let legend = element("label");
+        let text = |word| {
+            find(legend, &|b| b.kind == BoxKind::TextRun && b.text == word).unwrap()
+        };
+        assert_eq!(legend.width, 170.0);
+        assert_eq!(fieldset.fieldset.as_ref().unwrap().legend_gap.unwrap()[2], legend.width);
+        assert!(text("BBBB").y < text("AAAA").y, "{display}");
+        assert!(element("content").y >= legend.y + legend.height, "{display}");
+        let styles = donnatella_layout::style_document(&doc, css);
+        assert_eq!(styles[&doc.get_element_by_id("label").unwrap()].get("display"), Some(display));
+    }
+}
+
+#[test]
 fn legacy_bottom_legend_reserves_space_at_the_bottom_border() {
     let markup = "<fieldset id='field'><legend id='cap' align='bottom'></legend><div id='inside'></div></fieldset>";
     let xhtml = format!("<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Transitional//EN' 'http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd'><html xmlns='http://www.w3.org/1999/xhtml'><body>{markup}</body></html>");
