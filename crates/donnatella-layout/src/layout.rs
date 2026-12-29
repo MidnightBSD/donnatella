@@ -4593,9 +4593,11 @@ fn layout_table_f(
     // minimums separate from preferred widths in definite auto layout so
     // they can grow the table without making every track with a minimum fixed.
     let (column_widths, column_minimums): (Vec<_>, Vec<_>) = b.col_widths.iter().enumerate().map(|(index, &width)| {
-        let Some(style) = b.table_columns.get(index).and_then(|column| {
-            column.column.as_ref().or(column.group.as_ref())
-        }).map(|style| &style.props) else { return (width, 0.0) };
+        let Some(column) = b.table_columns.get(index) else { return (width, 0.0) };
+        let width = if fixed { width } else { column.auto_width_fallback.unwrap_or(width) };
+        let Some(style) = column.column.as_ref().or(column.group.as_ref()).map(|style| &style.props) else {
+            return (width, 0.0);
+        };
         let definite = |length: Option<Length>| length.filter(|value| *value != Length::Auto && !value.has_percent())
             .map(|value| l.resolve_len(&value, style, None).max(0.0));
         if specified.is_some() {
@@ -4612,15 +4614,6 @@ fn layout_table_f(
             };
             return (preferred, minimum);
         }
-        // A mixed length/percentage column width is cyclic when the table
-        // itself has no definite width. It cannot establish a track hint.
-        let width = if matches!(width, Length::Linear(_)) && width.has_percent()
-            && l.resolve_len(&width, style, Some(0.0)) != 0.0
-        {
-            Length::Auto
-        } else {
-            width
-        };
         if width.has_percent() || (style.min_width.is_none() && style.max_width.is_none()) {
             return (width, 0.0);
         }

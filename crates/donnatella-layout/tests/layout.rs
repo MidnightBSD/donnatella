@@ -5850,6 +5850,36 @@ fn definite_column_limits_constrain_explicit_automatic_tables() {
 }
 
 #[test]
+fn mixed_calculations_are_auto_column_width_hints_in_both_modes() {
+    for (columns, cell, automatic, fixed) in [
+        ("<col style='width:calc(20% + 80px)'>", "", 100.0, 100.0),
+        ("<col style='width:calc(75% - 40px)'>", "", 100.0, 100.0),
+        ("<colgroup span=1 style='width:calc(20% + 80px)'></colgroup>", "", 100.0, 100.0),
+        ("<colgroup style='width:60px'><col style='width:calc(20% + 80px)'></colgroup>", "", 60.0, 100.0),
+        ("<colgroup style='width:calc(20% + 80px)'><col style='width:75px'></colgroup>", "", 75.0, 75.0),
+        ("<col style='width:calc(20% + 0px)'>", "", 40.0, 40.0),
+        ("<col style='width:calc(70px + 0%)'>", "", 100.0, 100.0),
+        ("<col style='width:calc(60px + 10px)'>", "", 70.0, 70.0),
+        ("<col style='width:min(20%,80px)'>", "", 100.0, 100.0),
+        ("<col style='width:min(20%,50%)'>", "", 40.0, 40.0),
+        ("<col style='width:calc(20% + 80px)'>", " style='width:75px'", 75.0, 75.0),
+    ] {
+        for (mode, expected) in [("auto", automatic), ("fixed", fixed)] {
+            let html = format!("<!doctype html><table>{columns}<tr><td id=a{cell}></td><td id=b></td></tr></table>");
+            let doc = donnatella_html::parse(&html);
+            let css = format!("table {{width:200px;table-layout:{mode};border-spacing:0}} td {{padding:0}}");
+            let tree = build_and_layout(&doc, &css, 800.0, &MockMetrics);
+            let width = |id| {
+                let node = doc.get_element_by_id(id).unwrap();
+                find(&tree.root, &|b| b.element == Some(node)).unwrap().width
+            };
+            assert_eq!(width("a"), expected, "{mode} {columns} {cell}");
+            assert_eq!(width("b"), 200.0 - expected, "{mode} {columns} {cell}");
+        }
+    }
+}
+
+#[test]
 fn cyclic_mixed_column_widths_do_not_force_an_auto_table() {
     for collapse in ["separate", "collapse"] {
         for width in ["calc(100px + 1%)", "calc(100px - 1%)"] {

@@ -1431,6 +1431,9 @@ pub(crate) struct TableTrackStyle {
 pub(crate) struct TableColumnStyle {
     pub(crate) column: Option<std::sync::Arc<TableTrackStyle>>,
     pub(crate) group: Option<std::sync::Arc<TableTrackStyle>>,
+    /// Automatic layout can use the group hint when a child column's
+    /// mixed length-percentage width resolves to automatic sizing.
+    pub(crate) auto_width_fallback: Option<Length>,
 }
 
 /// Lower table background layers clipped to an originating cell's border box.
@@ -5035,6 +5038,7 @@ fn collect_table_columns(
     styles: &BTreeMap<NodeId, ComputedStyle>,
     table_props: &ResolvedProps,
 ) -> (Vec<Length>, Vec<TableColumnStyle>) {
+    use donnatella_css::{Token, Tokenizer, parse_length_raw};
     use std::sync::Arc;
 
     let legacy_track = |node| {
@@ -5045,10 +5049,22 @@ fn collect_table_columns(
         styles
             .get(&node)
             .and_then(|style| style.get("width"))
-            .and_then(|value| donnatella_css::parse_length_raw(&donnatella_css::Tokenizer::tokenize(value)))
+            .and_then(|value| {
+                let tokens = Tokenizer::tokenize(value);
+                let width = parse_length_raw(&tokens)?;
+                let mixes_units = tokens.iter().any(|token| matches!(token, Token::Percentage(_)))
+                    && match width {
+                        Length::Percent(_) => false,
+                        Length::Linear(terms) => [terms.px, terms.em, terms.rem] != [0.0; 3],
+                        Length::Math(_) => tokens.iter().any(|token| matches!(token, Token::Dimension(length, _) if *length != 0.0)),
+                        _ => true,
+                    };
+                Some((if mixes_units { Length::Auto } else { width }, mixes_units))
+            })
             .or_else(|| doc.get_attribute(node, "width")
                 .filter(|_| legacy_track(node) && doc.element_name(node) == Some("colgroup"))
-                .and_then(parse_html_length))
+                .and_then(parse_html_length)
+                .map(|width| (width, false)))
     };
     let span_of = |node| {
         if !legacy_track(node) {
@@ -5074,33 +5090,36 @@ fn collect_table_columns(
     };
     let mut widths = Vec::new();
     let mut columns = Vec::new();
-    let mut push_columns = |width, span, column, group| {
+    let mut push_columns = |width, span, column, group, auto_width_fallback| {
         widths.extend(std::iter::repeat_n(width, span));
-        columns.extend(std::iter::repeat_n(TableColumnStyle { column, group }, span));
+        columns.extend(std::iter::repeat_n(TableColumnStyle { column, group, auto_width_fallback }, span));
     };
     for &node in doc.children(table) {
         match styles.get(&node).map(display_of) {
             Some(Display::TableColumn) => push_columns(
-                width_of(node).unwrap_or(Length::Auto),
+                width_of(node).map_or(Length::Auto, |(width, _)| width),
                 span_of(node),
                 Some(track_style(node)),
+                None,
                 None,
             ),
             Some(Display::TableColumnGroup) => {
                 let group = track_style(node);
-                let width = width_of(node).unwrap_or(Length::Auto);
+                let width = width_of(node).map_or(Length::Auto, |(width, _)| width);
                 let mut children = doc.children(node).iter().copied()
                     .filter(|child| styles.get(child).is_some_and(|style| display_of(style) == Display::TableColumn))
                     .peekable();
                 if children.peek().is_none() {
-                    push_columns(width, span_of(node), None, Some(group));
+                    push_columns(width, span_of(node), None, Some(group), None);
                 } else {
                     for child in children {
+                        let (child_width, mixed) = width_of(child).unwrap_or((width, false));
                         push_columns(
-                            width_of(child).unwrap_or(width),
+                            child_width,
                             span_of(child),
                             Some(track_style(child)),
                             Some(Arc::clone(&group)),
+                            mixed.then_some(width),
                         );
                     }
                 }
