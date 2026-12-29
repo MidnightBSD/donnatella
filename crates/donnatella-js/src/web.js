@@ -1550,7 +1550,8 @@
       for (const [name, value] of request.headers) xhr.setRequestHeader(name, value);
       xhr._manualRedirect = request.redirect !== 'follow';
       xhr.onload = () => {
-        if (xhr._manualRedirect && [301, 302, 303, 307, 308].includes(xhr.status)) {
+        // the engine hands over an unfollowed redirect as an empty status 0
+        if (xhr._manualRedirect && xhr.status === 0) {
           if (request.redirect === 'error') {
             reject(new TypeError('Redirected although the request refuses redirects'));
             return;

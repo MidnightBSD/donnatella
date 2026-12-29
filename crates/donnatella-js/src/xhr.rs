@@ -82,6 +82,18 @@ pub fn network_requester(client: donnatella_net::Client) -> Requester {
             credentials: request.credentials,
             same_origin_only: request.same_origin_only,
         }).ok()?;
+        // a redirect that was asked not to be followed tells the script nothing:
+        // not where it leads, nor what the server sent with it. Status 0 is how
+        // `fetch` knows it apart. Filtered here, out of the page's reach.
+        if request.manual_redirect && response.is_redirect() {
+            return Some(ScriptResponse {
+                url: request.url.clone(),
+                status: 0,
+                status_text: String::new(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            });
+        }
         Some(ScriptResponse {
             url: response.final_url.to_string(),
             status: response.status,
@@ -536,6 +548,37 @@ pub(crate) fn install(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unfollowed_redirect_tells_the_script_nothing() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            let _ = stream.read(&mut request).unwrap();
+            stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: /token?secret=1\r\nX-Secret: 2\r\n\
+                Content-Length: 6\r\nConnection: close\r\n\r\nsecret").unwrap();
+        });
+        let request = ScriptRequest {
+            url: format!("{origin}/from"),
+            method: "GET".into(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            credentials: Credentials::SameOrigin,
+            referrer: None,
+            referrer_policy: String::new(),
+            manual_redirect: true,
+            same_origin_only: false,
+            page: format!("{origin}/page"),
+            opaque_origin: false,
+        };
+        let response = network_requester(donnatella_net::Client::default())(&request).unwrap();
+        server.join().unwrap();
+        assert_eq!((response.status, response.url), (0, format!("{origin}/from")));
+        assert!(response.status_text.is_empty() && response.headers.is_empty() && response.body.is_empty());
+    }
 
     #[test]
     fn only_the_pages_own_origin_can_be_named_as_referrer() {
