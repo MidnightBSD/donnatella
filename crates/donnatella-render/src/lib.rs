@@ -1535,15 +1535,18 @@ fn paint_box_inner(
                     if line_through { line(h / 2.0); }
                     if underline { line(h - 2.0); }
                 };
-                if decoration.origins().is_empty() {
+                let mut origins = decoration.origins();
+                if let Some(inner) = origins.next() {
+                    let outer: Vec<_> = origins.collect();
+                    for origin in outer.into_iter().rev().chain([inner]) {
+                        // Visited ink can also color a line from the same
+                        // foreground. Keep independent origins fixed.
+                        let color = if origin.color == b.props.color { ink } else { origin.color };
+                        set_color(cr, color);
+                        paint(origin.underline, origin.overline, origin.line_through);
+                    }
+                } else {
                     paint(decoration.underline, decoration.overline, decoration.line_through);
-                }
-                for origin in decoration.origins() {
-                    // Existing visited ink can also color a current-color line
-                    // from the same foreground. Keep independent origins fixed.
-                    let color = if origin.color == b.props.color { ink } else { origin.color };
-                    set_color(cr, color);
-                    paint(origin.underline, origin.overline, origin.line_through);
                 }
             }
             if b.vertical_text { cr.restore().unwrap(); }

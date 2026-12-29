@@ -761,7 +761,7 @@ pub struct TextDecoration {
     pub underline: bool,
     pub overline: bool,
     pub line_through: bool,
-    origins: Option<Arc<[DecorationOrigin]>>,
+    origin: Option<Arc<DecorationLayer>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -772,28 +772,41 @@ pub struct DecorationOrigin {
     pub color: Color,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct DecorationLayer {
+    line: DecorationOrigin,
+    outer: Option<Arc<DecorationLayer>>,
+}
+
 impl TextDecoration {
-    pub fn origins(&self) -> &[DecorationOrigin] {
-        self.origins.as_deref().unwrap_or_default()
+    pub fn origins(&self) -> impl Iterator<Item = DecorationOrigin> + '_ {
+        std::iter::successors(self.origin.as_deref(), |layer| layer.outer.as_deref())
+            .map(|layer| layer.line)
     }
 
     fn establish_origin(&mut self, color: Color) {
         if self.underline || self.overline || self.line_through {
-            self.origins = Some(Arc::from([DecorationOrigin {
-                underline: self.underline,
-                overline: self.overline,
-                line_through: self.line_through,
-                color,
-            }]));
+            self.origin = Some(Arc::new(DecorationLayer {
+                line: DecorationOrigin {
+                    underline: self.underline,
+                    overline: self.overline,
+                    line_through: self.line_through,
+                    color,
+                },
+                outer: None,
+            }));
         }
     }
 
     fn propagate_from(&mut self, parent: &Self) {
-        let Some(outer) = &parent.origins else { return };
-        self.origins = Some(match &self.origins {
-            Some(own) => outer.iter().chain(own.iter()).copied().collect(),
-            None => outer.clone(),
-        });
+        let Some(outer) = &parent.origin else { return };
+        if let Some(own) = &mut self.origin {
+            // Nested boxes share the ancestor chain instead of copying its
+            // entire list of decorations at each depth.
+            Arc::make_mut(own).outer = Some(outer.clone());
+        } else {
+            self.origin = Some(outer.clone());
+        }
         self.underline |= parent.underline;
         self.overline |= parent.overline;
         self.line_through |= parent.line_through;
@@ -3191,13 +3204,15 @@ pub fn resolve_props_inherited(style: &ComputedStyle, parent: &ResolvedProps) ->
     let mut p = resolve_props(style, &parent.font, parent.color);
     p.bidi_overrides = parent.bidi_overrides.clone();
     p.bidi_scopes = parent.bidi_scopes.clone();
-    if style.get("display") == Some("contents") {
-        p.text_decoration = parent.text_decoration.clone();
-    } else if !matches!(p.position, Position::Absolute | Position::Fixed)
-        && p.float == FloatSide::None
-        && !matches!(p.display, Display::InlineBlock | Display::InlineTable | Display::InlineFlex | Display::InlineGrid)
-    {
-        p.text_decoration.propagate_from(&parent.text_decoration);
+    if p.text_decoration.origin.is_some() || parent.text_decoration.origin.is_some() {
+        if style.get("display") == Some("contents") {
+            p.text_decoration = parent.text_decoration.clone();
+        } else if !matches!(p.position, Position::Absolute | Position::Fixed)
+            && p.float == FloatSide::None
+            && !matches!(p.display, Display::InlineBlock | Display::InlineTable | Display::InlineFlex | Display::InlineGrid)
+        {
+            p.text_decoration.propagate_from(&parent.text_decoration);
+        }
     }
     if style.get("direction").is_none() {
         p.direction_rtl = parent.direction_rtl;
