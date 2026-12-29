@@ -233,7 +233,7 @@ Gaps:
 
 ### Framesets
 
-- HTML 4.01 and XHTML framesets, nested, with pixel, percentage and relative tracks; named targets; scripts, `contentWindow`/`contentDocument` and `frame.src` navigation as for iframes. The top-level frameset provides the alternate markup when the browser uses its `noframes` fallback. The normal UA stylesheet hides `noframes` in HTML and XHTML, and author CSS can override its display.
+- HTML 4.01 and XHTML framesets, nested, with pixel, percentage and relative tracks; named targets; scripts, `contentWindow`/`contentDocument` and `frame.src` navigation as for iframes. The top-level frameset provides the alternate body when the browser uses its `noframes` fallback. The alternate body keeps the original document head and response metadata. XHTML fallback retains XML parsing and namespaces. The normal UA stylesheet hides `noframes` in HTML and XHTML, and author CSS can override its display.
 - Draggable dividers (`noresize` disables), per-edge `frameborder`. A `frameset frameborder` overrides descendants (browser-compatibility behaviour, not HTML 4).
 
 ### Child navigation, history and window access

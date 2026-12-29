@@ -41,32 +41,49 @@ fn escape_attr(out: &mut String, s: &str) {
 
 /// Serialize the whole document as HTML (doctype + nodes).
 pub fn serialize_document(doc: &Document) -> String {
+    serialize_document_with_options(doc, ShadowSerialization::default())
+}
+
+/// Serialize a document with one subtree replaced by raw HTML source.
+pub fn serialize_document_replacing(doc: &Document, node: NodeId, markup: &str) -> String {
+    serialize_document_with_options(doc, ShadowSerialization {
+        replacement: Some((node, markup)),
+        ..ShadowSerialization::default()
+    })
+}
+
+fn serialize_document_with_options(doc: &Document, options: ShadowSerialization<'_>) -> String {
     let mut out = String::new();
     for &c in doc.children(DOCUMENT_NODE) {
-        serialize_node(doc, c, &mut out);
+        serialize_node_with_shadow(doc, c, &mut out, options);
     }
     out
 }
 
 /// Serialize a single node and its subtree as HTML.
 pub fn serialize_node(doc: &Document, id: NodeId, out: &mut String) {
-    serialize_node_with_shadow(doc, id, out, ShadowSerialization { serializable: false, roots: &[] });
+    serialize_node_with_shadow(doc, id, out, ShadowSerialization::default());
 }
 
 /// Serialize children with the shadow roots requested by getHTML.
 pub fn serialize_fragment(doc: &Document, id: NodeId, serializable: bool, roots: &[NodeId]) -> String {
     let mut output = String::new();
-    serialize_children(doc, id, &mut output, ShadowSerialization { serializable, roots });
+    serialize_children(doc, id, &mut output, ShadowSerialization { serializable, roots, replacement: None });
     output
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct ShadowSerialization<'a> {
     serializable: bool,
     roots: &'a [NodeId],
+    replacement: Option<(NodeId, &'a str)>,
 }
 
 fn serialize_node_with_shadow(doc: &Document, id: NodeId, out: &mut String, options: ShadowSerialization<'_>) {
+    if let Some((_, markup)) = options.replacement.filter(|(node, _)| *node == id) {
+        out.push_str(markup);
+        return;
+    }
     match doc.kind(id) {
         NodeKind::Transferred => {}
         NodeKind::Document => {

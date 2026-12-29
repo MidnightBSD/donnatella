@@ -2624,12 +2624,18 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             || html.trim_start().starts_with("<?xml");
         let mut doc = xml_document::parse(&html, &url, &ctype, try_xml)
             .unwrap_or_else(|| donnatella_html::parse_document(&html));
-        let is_xml = doc.is_xml;
+        let RenderRequest { seq, width, vh, dpr, icon_navigation, forms, .. } = &request;
+        let (seq, width, vh, dpr, icon_navigation) = (*seq, *width, *vh, *dpr, *icon_navigation);
+        let frameset = frames::frameset(&doc);
+        let fallback = frameset.and_then(|container| frames::noframes(&doc, container));
+        let use_frameset = vh > 0.0 && frameset.is_some()
+            && (fallback.is_none()
+                || frames::frame_slots(&doc, width, vh).is_some_and(|slots| !slots.is_empty()));
+        let fallback_html = frameset.zip(fallback).filter(|_| !use_frameset)
+            .and_then(|(container, fallback)| frames::activate_noframes(&mut doc, container, fallback));
         doc.character_encoding = character_encoding;
         doc.initialize_preferred_stylesheet_set(default_style);
         doc.set_referrer_metadata(referrer_policy, None);
-        let RenderRequest { seq, width, vh, dpr, icon_navigation, forms, .. } = &request;
-        let (seq, width, vh, dpr, icon_navigation) = (*seq, *width, *vh, *dpr, *icon_navigation);
         let image_client = donnatella_net::Client {
             // Browsers send an image-specific Accept; some CDNs negotiate on it.
             accept: Some("image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8".to_string()),
@@ -2646,14 +2652,6 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         children.set_object_wake(object_wake.clone());
         let mut object_cache = embedded::ObjectResourceCache::default();
         let mut restored_object_loads = HashMap::<NodeId, Arc<()>>::new();
-        let fallback = frames::fallback_markup(&doc, is_xml);
-        let use_frameset = vh > 0.0 && frames::frameset(&doc).is_some()
-            && (fallback.is_none()
-                || frames::frame_slots(&doc, width, vh).is_some_and(|slots| !slots.is_empty()));
-        let fallback = fallback.filter(|_| !use_frameset);
-        if let Some(markup) = fallback.as_deref() {
-            doc = donnatella_html::parse(markup);
-        }
         doc.set_url(Some(url.clone()));
         fragment::activate_declared_object(&mut doc, &url);
         if icon_navigation.is_none() {
@@ -2748,7 +2746,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         // with a parser that can pause at scripts and accept document.write.
         let restored_disclosures = forms.disclosure_open.clone();
         let reconstructed = icon_navigation.is_none();
-        let parser = live_html::start(fallback.as_deref().unwrap_or(&html), &mut doc, move |doc, first_node| {
+        let parser = live_html::start(fallback_html.as_deref().unwrap_or(&html), &mut doc, move |doc, first_node| {
             form_state::apply_disclosures_from(doc, &restored_disclosures, first_node);
             if reconstructed {
                 doc.discard_details_toggles_from(first_node);
@@ -2823,7 +2821,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         if let Err(e) = script_result {
             eprintln!("[donnatella] script error: {}", e);
         }
-        let use_frameset = if streamed_html && fallback.is_none() {
+        let use_frameset = if streamed_html && fallback_html.is_none() {
             vh > 0.0 && frames::frameset(&engine.host.doc.borrow()).is_some()
         } else {
             use_frameset

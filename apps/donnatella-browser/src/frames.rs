@@ -19,42 +19,71 @@ pub(crate) fn frameset(doc: &Document) -> Option<NodeId> {
     })
 }
 
-/// Return the fallback source for the HTML parser.
-/// HTML noframes is raw text; XHTML noframes contains parsed XML children.
-pub(crate) fn fallback_markup(doc: &Document, is_xml: bool) -> Option<String> {
-    let root = frameset(doc)?;
-    let node = doc.children(root).iter().copied().find(|&id| {
-        doc.element_name(id) == Some("noframes") && doc.element_namespace(id) == Some(&Namespace::Html)
-    })?;
-    let html = if is_xml {
-        let mut html = String::new();
-        for &child in doc.children(node) {
-            donnatella_dom::serialize::serialize_node(doc, child, &mut html);
+pub(crate) fn noframes(doc: &Document, container: NodeId) -> Option<NodeId> {
+    doc.children(container).iter().copied().find(|&node| doc.is_html_element(node, "noframes"))
+}
+
+/// Activate the alternate body and keep the document head and root. HTML
+/// returns the source for the live parser. XHTML already has parsed nodes.
+pub(crate) fn activate_noframes(doc: &mut Document, container: NodeId, fallback: NodeId) -> Option<String> {
+    if !doc.is_xml {
+        let html = donnatella_dom::serialize::serialize_document_replacing(
+            doc, container, &doc.text_content(fallback),
+        );
+        *doc = donnatella_html::parse_document(&html);
+        return Some(html);
+    }
+
+    let body = doc.children(fallback).iter().copied().find(|&node| doc.is_html_element(node, "body"));
+    let body = body.unwrap_or_else(|| {
+        let body = doc.create_element("body", Namespace::Html);
+        for child in doc.children(fallback).to_vec() {
+            doc.append_child(body, child);
         }
-        html
-    } else {
-        doc.text_content(node)
-    };
-    Some(html)
+        body
+    });
+    let root = doc.document_element().expect("frameset has a document element");
+    doc.insert_before(root, body, Some(container));
+    doc.remove_child(root, container);
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn html_fallback_is_parsed_as_markup() {
-        let doc = donnatella_html::parse("<frameset><frame src='a'><noframes><body><a href='next'>Fallback</a></body></noframes></frameset>");
-        let fallback = donnatella_html::parse(&fallback_markup(&doc, false).unwrap());
-        let link = fallback.get_elements_by_tag_name("a")[0];
-        assert_eq!(fallback.get_attribute(link, "href"), Some("next"));
-        assert_eq!(fallback.text_content(link), "Fallback");
+    fn html_fallback_keeps_the_head_and_parser_mode() {
+        let mut doc = donnatella_html::parse_document(r#"<!doctype html PUBLIC "-//W3C//DTD HTML 4.01 Frameset//EN" "http://www.w3.org/TR/html4/frameset.dtd">
+            <html lang=fr><head><title>Original head</title><base href="https://example.test/base/">
+            <style>a { color: red }</style><script>var head = 2 < 3;</script></head>
+            <frameset><noframes><body id=alternative><a href=next>Fallback</a></body></noframes></frameset></html>"#);
+        let container = frameset(&doc).unwrap();
+        let fallback = noframes(&doc, container).unwrap();
+        let source = activate_noframes(&mut doc, container, fallback).unwrap();
+        assert!(doc.legacy_html_compatibility);
+        assert_eq!(doc.text_content(doc.get_elements_by_tag_name("title")[0]), "Original head");
+        assert_eq!(doc.get_attribute(doc.document_element().unwrap(), "lang"), Some("fr"));
+        assert_eq!(doc.get_attribute(doc.body().unwrap(), "id"), Some("alternative"));
+        assert_eq!(doc.text_content(doc.get_elements_by_tag_name("a")[0]), "Fallback");
+        assert!(source.contains("var head = 2 < 3;"));
+        assert!(source.contains("https://example.test/base/"));
+        assert!(frameset(&doc).is_none());
     }
     #[test]
-    fn xhtml_fallback_and_ordinary_page() {
-        let doc = donnatella_xml::parse("<html xmlns='http://www.w3.org/1999/xhtml'><frameset><frame src='a'/><noframes><body><p>Fallback</p></body></noframes></frameset></html>").unwrap();
-        let fallback = donnatella_html::parse(&fallback_markup(&doc, true).unwrap());
-        assert_eq!(fallback.text_content(fallback.get_elements_by_tag_name("p")[0]), "Fallback");
-        assert!(fallback_markup(&donnatella_html::parse("<body>normal</body>"), false).is_none());
+    fn xhtml_fallback_moves_the_existing_body_and_preserves_namespaces() {
+        let mut doc = donnatella_xml::parse(r#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:s="http://www.w3.org/2000/svg"><head><title>Original XML</title></head>
+            <frameset><noframes><body id="alternate"><s:svg/><p>Fallback</p></body></noframes></frameset></html>"#).unwrap();
+        let container = frameset(&doc).unwrap();
+        let fallback = noframes(&doc, container).unwrap();
+        let body = doc.children(fallback)[0];
+        let svg = doc.children(body)[0];
+        assert!(activate_noframes(&mut doc, container, fallback).is_none());
+        assert!(doc.is_xml);
+        assert_eq!(doc.text_content(doc.get_elements_by_tag_name("title")[0]), "Original XML");
+        assert_eq!(doc.body(), Some(body));
+        assert_eq!(doc.element_namespace(svg), Some(&Namespace::Svg));
+        assert_eq!(doc.text_content(body), "Fallback");
+        assert!(frameset(&doc).is_none());
     }
 
     #[test]
@@ -62,7 +91,7 @@ mod tests {
         let doc = donnatella_html::parse("<head><noframes>Ignored head fallback</noframes></head>
             <frameset><frameset><frame src='nested'><noframes>Inner fallback</noframes></frameset>
             <noframes>Outer fallback</noframes></frameset>");
-        assert_eq!(fallback_markup(&doc, false).as_deref(), Some("Outer fallback"));
+        assert_eq!(doc.text_content(noframes(&doc, frameset(&doc).unwrap()).unwrap()), "Outer fallback");
     }
 }
 
