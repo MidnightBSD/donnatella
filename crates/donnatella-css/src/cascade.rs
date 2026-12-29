@@ -698,7 +698,10 @@ impl StyleEngine {
     ) {
         let mut out: BTreeMap<NodeId, ComputedStyle> = BTreeMap::new();
         let mut ruby_inline_flows = BTreeSet::new();
-        let mut custom_properties = CustomPropertyCache::default();
+        let mut custom_properties = CustomPropertyCache {
+            registry: registered::Registry::new(self.user_agent_sheet.iter().chain(&self.sheets)),
+            ..CustomPropertyCache::default()
+        };
         let mut pseudo_out: BTreeMap<(NodeId, selector::PseudoElement), ComputedStyle> = BTreeMap::new();
         let body_link_colors = crate::presentational::BodyLinkColors::new(doc);
         let inset_quirks = doc.quirks_mode == donnatella_dom::QuirksMode::Quirks;
@@ -1274,6 +1277,8 @@ fn take_custom_properties(props: &mut BTreeMap<String, String>) -> BTreeMap<Stri
     custom
 }
 
+mod registered;
+
 type CustomProperties = BTreeMap<String, String>;
 
 /// Results of [`inherit_custom_properties`] in one pass over a page. Utility
@@ -1286,10 +1291,12 @@ struct CustomPropertyCache {
     results: HashMap<(usize, CustomProperties), (Arc<CustomProperties>, Arc<CustomProperties>)>,
     /// One map for each content.
     maps: HashSet<Arc<CustomProperties>>,
+    registry: registered::Registry,
 }
 
 impl CustomPropertyCache {
     fn inherit(&mut self, own: CustomProperties, inherited: Arc<CustomProperties>) -> Arc<CustomProperties> {
+        let inherited = self.registry.base(inherited);
         if own.is_empty() {
             return inherited;
         }

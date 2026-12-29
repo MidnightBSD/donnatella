@@ -1280,3 +1280,40 @@ fn calc_multiplies_and_divides_lengths_by_numbers() {
     assert_eq!(px("calc(8px / 0)"), None);
     assert_eq!(px("calc(8px / 2px)"), None);
 }
+
+#[test]
+fn perceptual_and_mixed_colors_resolve_to_srgb() {
+    let color = |text: &str| {
+        let c = donnatella_css::parse_color(&donnatella_css::Tokenizer::tokenize(text)).unwrap();
+        (c.r, c.g, c.b, (c.a * 100.0).round() as u8)
+    };
+    assert_eq!(color("oklch(1 0 0)"), (255, 255, 255, 100));
+    assert_eq!(color("oklch(62.8% 0.25768 29.23)"), (255, 0, 0, 100));
+    assert_eq!(color("oklab(0 0 0 / 50%)"), (0, 0, 0, 50));
+    assert_eq!(color("lab(100 0 0)"), (255, 255, 255, 100));
+    assert_eq!(color("hwb(0 0% 0%)"), (255, 0, 0, 100));
+    assert_eq!(color("color-mix(in srgb, red 50%, blue)"), (128, 0, 128, 100));
+    assert_eq!(color("color-mix(in oklab, rgb(255, 0, 0) 40%, transparent)"), (255, 0, 0, 40));
+    assert_eq!(color("color-mix(in oklch, white, white)"), (255, 255, 255, 100));
+}
+
+#[test]
+fn registered_properties_have_initial_values() {
+    let doc = donnatella_html::parse(
+        "<div id=outer style='--shared: 5px; --own: 9px'><p id=inner>x</p></div>",
+    );
+    let styles = donnatella_css::compute_styles(&doc,
+        "@property --line { syntax: '*'; inherits: false; initial-value: solid }
+         @property --own { syntax: '*'; inherits: false; initial-value: 1px }
+         @property --shared { syntax: '*'; inherits: true; initial-value: 2px }
+         div, p { border-left-style: var(--line); width: var(--own); height: var(--shared) }");
+    let value = |id: &str, name: &str| {
+        let node = doc.style_order().into_iter()
+            .find(|&node| doc.get_attribute(node, "id") == Some(id)).unwrap();
+        styles[&node].get(name).unwrap().to_string()
+    };
+    assert_eq!(value("outer", "border-left-style"), "solid");
+    assert_eq!(value("outer", "width"), "9px");
+    assert_eq!(value("inner", "width"), "1px");
+    assert_eq!(value("inner", "height"), "5px");
+}
