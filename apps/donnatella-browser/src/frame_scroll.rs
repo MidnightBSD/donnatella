@@ -298,7 +298,7 @@ impl Scene {
         let visible_images = children.iter().map(|child| {
             (child, update_for(child).map_or(&child.image, |paint| &paint.image))
         });
-        let visible = self.render_phase(visible_images.clone(), metrics, false)?;
+        let visible = self.render_phase(visible_images.clone(), metrics, false, None)?;
         let alternates: Vec<_> = children.iter().map(|child| {
             if let Some(paint) = update_for(child) {
                 paint.blink_image.clone()
@@ -316,7 +316,7 @@ impl Scene {
         let hidden_images = visible_images.zip(&alternates).map(|((child, image), alternate)| {
             (child, alternate.as_ref().unwrap_or(image))
         });
-        let hidden = match self.render_phase(hidden_images, metrics, true) {
+        let hidden = match self.render_phase(hidden_images, metrics, true, None) {
             Ok(surface) => Some(surface),
             Err(error) => {
                 eprintln!("[donnatella] blink render error: {error}");
@@ -326,11 +326,41 @@ impl Scene {
         Ok((visible, hidden))
     }
 
+    pub(crate) fn render_progress_frame(
+        &self,
+        children: &[FrameContent],
+        metrics: &PangoMetrics,
+        position: f64,
+        blink: bool,
+    ) -> Result<(ImageSurface, Option<ImageSurface>), cairo::Error> {
+        let position = Some(position);
+        let render_children = |hide_blink| -> Vec<_> {
+            children.iter().map(|child| child.paint.render_indicator_frame(
+                &child.document, &child.tree, &child.nested, child.offset, metrics, hide_blink, position,
+            )).collect()
+        };
+        let visible = render_children(false);
+        let animated = self.render_phase(children.iter().zip(&visible).map(|(child, image)| {
+            (child, image.as_ref().unwrap_or(&child.image))
+        }), metrics, false, position)?;
+
+        let alternate = if blink {
+            let hidden = render_children(true);
+            self.render_phase(children.iter().zip(&hidden).map(|(child, image)| {
+                (child, image.as_ref().unwrap_or(&child.image))
+            }), metrics, true, position).ok()
+        } else {
+            None
+        };
+        Ok((animated, alternate))
+    }
+
     fn render_phase<'a>(
         &self,
         children: impl Iterator<Item = (&'a FrameContent, &'a Image)>,
         metrics: &PangoMetrics,
         hidden: bool,
+        progress_position: Option<f64>,
     ) -> Result<ImageSurface, cairo::Error> {
         if let Some(page) = &self.page {
             let mut images = page.images.clone();
@@ -355,6 +385,7 @@ impl Scene {
             let resources = ImageResources {
                 elements: &images, markers: &page.markers, posters: &page.posters,
                 text_ink: (!crate::visited_links::is_private()).then_some(&page.text_ink),
+                progress_position,
             };
             let surface = donnatella_render::render_to_surface_with_resources(
                 self.width, self.height, tree, resources, metrics,

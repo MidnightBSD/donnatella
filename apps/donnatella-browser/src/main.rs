@@ -45,6 +45,7 @@ mod frame_loading;
 mod nested_iframes;
 mod mouse_motion;
 mod marquee_animation;
+mod progress_animation;
 mod image_map;
 mod lazy_images;
 mod link_focus;
@@ -232,7 +233,7 @@ enum InboxMsg {
     },
     /// A picture of the page to look at while its scripts load and run.
     EarlyPaint { tab_id: usize, navigation: u64, paint: early_paint::EarlyPaint },
-    MarqueePaint {
+    AnimationPaint {
         tab_id: usize,
         seq: u64,
         tree: Option<Arc<donnatella_layout::BoxTree>>,
@@ -875,6 +876,9 @@ fn build_ui(app: &Application) {
         // Every step of a page load passes through here, so a slow tick is
         // added latency. The developer tools need no more than 10 Hz.
         let mut devtools_due = Instant::now();
+        let animation_start = Instant::now();
+        let mut animation_due = animation_start;
+        let settings = gtk4::Settings::default();
         glib::timeout_add_local(Duration::from_millis(16), move || {
             if Instant::now() >= devtools_due {
                 devtools_due = Instant::now() + Duration::from_millis(100);
@@ -1518,7 +1522,7 @@ fn build_ui(app: &Application) {
                             tab.tab_title.set_text(&paint.title);
                         }
                     }
-                    InboxMsg::MarqueePaint { tab_id, seq, tree, pixels, blink_pixels, size } => {
+                    InboxMsg::AnimationPaint { tab_id, seq, tree, pixels, blink_pixels, size } => {
                         if let Some(tab) = tabs.borrow().iter().find(|tab| {
                             tab.id == tab_id && tab.page.borrow().render_seq.get() == seq
                         }) {
@@ -1642,6 +1646,18 @@ fn build_ui(app: &Application) {
                 tab.webview.update_blink(now);
                 if tab.webview.is_mapped() {
                     tick_text_autoscroll(&tab.page, now);
+                }
+            }
+            if now >= animation_due {
+                animation_due = now + progress_animation::INTERVAL;
+                let enabled = settings.as_ref().is_none_or(|settings| {
+                    settings.is_gtk_enable_animations()
+                        && settings.gtk_interface_reduced_motion() != gtk4::ReducedMotion::Reduce
+                });
+                if enabled {
+                    if let Some(tab) = current_tab(&tabs, &notebook).filter(|tab| tab.webview.is_mapped()) {
+                        progress_animation::request(&tab.page.borrow(), animation_start, now);
+                    }
                 }
             }
             glib::ControlFlow::Continue
@@ -2484,6 +2500,7 @@ impl RenderRequest {
 }
 
 enum PageCmd {
+    ProgressFrame { seq: u64, position: f64 },
     Render(RenderRequest),
     SelectStylesheetSet(Option<String>),
     #[cfg(feature = "media")]
@@ -2933,6 +2950,11 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     let mut dirty = false;
                     match command {
                         Ok(PageCmd::Render(next)) => { request = next; break; }
+                        Ok(PageCmd::ProgressFrame { seq, position }) => {
+                            progress_animation::paint(tab_id, seq, &frame_state, position,
+                                marquee_metrics.get_or_insert_with(donnatella_render::PangoMetrics::new));
+                            continue;
+                        }
                         Ok(PageCmd::SelectStylesheetSet(title)) => {
                             dirty = engine.select_stylesheet_set(title);
                         }
@@ -3102,6 +3124,11 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 };
                 match command {
                     Ok(PageCmd::Render(request)) => request,
+                    Ok(PageCmd::ProgressFrame { seq, position }) => {
+                        progress_animation::paint(tab_id, seq, &iframe_state, position,
+                            page_metrics.get_or_insert_with(donnatella_render::PangoMetrics::new));
+                        continue;
+                    }
                     Ok(PageCmd::SelectStylesheetSet(title)) => {
                         repaint |= engine.select_stylesheet_set(title);
                         continue;
@@ -3858,6 +3885,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         };
         let w = surface.width();
         let pixels = packed_pixels(surface);
+        let progress = progress_animation::Animation::for_scene(Some(&tree), &child_content, blink_surface.is_some());
         let blink_pixels = blink_surface.map(packed_pixels);
         let title = doc.document_title();
         let visual_tree = scene.page.as_ref().map_or_else(|| tree.clone(), |page| page.visual_tree());
@@ -3883,7 +3911,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             state.publish_history(&child_content);
             state.slots = child_slots;
             state.reset_on_render.clear();
-            state.scene = (!child_content.is_empty() || marquees.next_frame().is_some()).then_some(scene);
+            state.scene = (!child_content.is_empty() || marquees.next_frame().is_some() || progress.is_some()).then_some(scene);
+            state.progress_animation = progress;
             state.content = child_content;
             restarted_objects.clear();
             *dom_slot.lock().unwrap() = (seq, Some(doc));
@@ -3970,8 +3999,8 @@ fn repaint_marquees(
     if let Ok((surface, blink)) = scene.render(content, metrics) {
         let size = [surface.width(), surface.height()];
         let mut messages = inbox().lock().unwrap();
-        messages.retain(|message| !matches!(message, InboxMsg::MarqueePaint { tab_id: id, .. } if *id == tab_id));
-        messages.push(InboxMsg::MarqueePaint {
+        messages.retain(|message| !matches!(message, InboxMsg::AnimationPaint { tab_id: id, .. } if *id == tab_id));
+        messages.push(InboxMsg::AnimationPaint {
             tab_id, seq, tree, pixels: packed_pixels(surface), blink_pixels: blink.map(packed_pixels), size,
         });
     }
@@ -4327,6 +4356,7 @@ fn render_frameset(
         state.slots = slots;
         state.dividers = dividers;
         state.reset_on_render.clear();
+        state.progress_animation = progress_animation::Animation::for_scene(None, &content, blink.is_some());
         state.scene = Some(scene);
         state.content = content;
     }

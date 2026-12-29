@@ -1674,7 +1674,7 @@ impl ChildPaint {
     }
 
     pub(crate) fn render(&self, tree: &BoxTree, offset: [f64; 2], metrics: &PangoMetrics) -> Option<Image> {
-        self.render_with_images(tree, offset, &self.images, metrics)
+        self.render_with_images(tree, offset, &self.images, metrics, None)
     }
 
     pub(crate) fn render_blink_phase(
@@ -1685,23 +1685,40 @@ impl ChildPaint {
         offset: [f64; 2],
         metrics: &PangoMetrics,
     ) -> Option<Image> {
-        let hidden = crate::blink::hidden_phase(document, tree);
+        self.render_indicator_frame(document, tree, nested, offset, metrics, true, None)
+    }
+
+    pub(crate) fn render_indicator_frame(
+        &self,
+        document: &Document,
+        tree: &BoxTree,
+        nested: &HashMap<NodeId, EmbeddedDocument>,
+        offset: [f64; 2],
+        metrics: &PangoMetrics,
+        hide_blink: bool,
+        position: Option<f64>,
+    ) -> Option<Image> {
+        let hidden = hide_blink.then(|| crate::blink::hidden_phase(document, tree)).flatten();
         let mut alternate_images = None;
         for (&node, child) in nested {
-            if let Some(image) = child.paint.render_blink_phase(
-                &child.document, &child.tree, &child.nested, child.offset, metrics,
+            if let Some(image) = child.paint.render_indicator_frame(
+                &child.document, &child.tree, &child.nested, child.offset, metrics, hide_blink, position,
             ) {
                 alternate_images.get_or_insert_with(|| self.images.clone()).insert(node, image);
             }
         }
-        if hidden.is_none() && alternate_images.is_none() {
+        let tree = hidden.as_ref().unwrap_or(tree);
+        if hidden.is_none() && alternate_images.is_none()
+            && !position.is_some_and(|_| crate::progress_animation::has_pulse(&tree.root))
+        {
             return None;
         }
         self.render_with_images(
-            hidden.as_ref().unwrap_or(tree),
+            tree,
             offset,
             alternate_images.as_ref().unwrap_or(&self.images),
             metrics,
+            position,
         )
     }
 
@@ -1711,9 +1728,10 @@ impl ChildPaint {
         offset: [f64; 2],
         images: &HashMap<NodeId, Image>,
         metrics: &PangoMetrics,
+        progress_position: Option<f64>,
     ) -> Option<Image> {
         let [width, height] = self.viewport;
-        let resources = ImageResources { elements: images, markers: &self.markers, posters: &self.posters, text_ink: None };
+        let resources = ImageResources { elements: images, markers: &self.markers, posters: &self.posters, text_ink: None, progress_position };
         let surface = donnatella_render::render_viewport_with_resources(
             width as i32, height as i32, tree, offset, resources, metrics,
         ).ok()?;

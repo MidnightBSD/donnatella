@@ -656,7 +656,7 @@ fn list_marker_images_use_distinct_resources_and_fall_back() {
         assert!(find(&tree.root, &|b| b.kind == BoxKind::Marker && b.text == text).is_some());
     }
 
-    let resources = ImageResources { elements: &element_images, markers: &markers, posters: &std::collections::HashMap::new(), text_ink: None };
+    let resources = ImageResources { elements: &element_images, markers: &markers, posters: &std::collections::HashMap::new(), text_ink: None, progress_position: None };
     let mut surface = donnatella_render::render_to_surface_with_resources(
         240, 100, &tree, resources, &metrics,
     ).unwrap();
@@ -708,7 +708,7 @@ fn size_less_gradient_and_svg_markers_use_marker_font_size() {
     collect_markers(&tree.root, &mut boxes);
     assert_eq!(boxes.iter().map(|b| (b.width, b.height)).collect::<Vec<_>>(),
                [(30.0, 30.0), (30.0, 30.0), (20.0, 10.0)]);
-    let resources = ImageResources { elements: &elements, markers: &markers, posters: &std::collections::HashMap::new(), text_ink: None };
+    let resources = ImageResources { elements: &elements, markers: &markers, posters: &std::collections::HashMap::new(), text_ink: None, progress_position: None };
     let mut surface = donnatella_render::render_to_surface_with_resources(
         240, 160, &tree, resources, &metrics,
     ).unwrap();
@@ -1823,7 +1823,7 @@ fn visited_text_paint_reuses_unvisited_alpha_and_background() {
     let raster = |text_ink| {
         let images = HashMap::new();
         let resources = donnatella_render::ImageResources {
-            elements: &images, markers: &HashMap::new(), posters: &images, text_ink,
+            elements: &images, markers: &HashMap::new(), posters: &images, text_ink, progress_position: None,
         };
         let mut surface = donnatella_render::render_to_surface_with_resources(160, 40, &tree, resources, &metrics).unwrap();
         let pixels = surface.data().unwrap().to_vec();

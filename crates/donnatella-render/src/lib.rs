@@ -373,6 +373,8 @@ pub struct ImageResources<'a> {
     /// A foreground-only overlay selected by browser history. Layout and
     /// resource selection always use the normal styles in the box tree.
     pub text_ink: Option<&'a HashMap<donnatella_dom::NodeId, Color>>,
+    /// Position of the native indeterminate progress pulse, from zero to one.
+    pub progress_position: Option<f64>,
 }
 
 /// Paint the whole tree into a cairo context. Origin is the context origin.
@@ -383,7 +385,7 @@ pub fn render_tree(cr: &Context, tree: &BoxTree) {
 /// Paint the tree, drawing decoded images for `<img>` replaced boxes.
 /// `images` maps element `NodeId` -> decoded image (see [`collect_images`]).
 pub fn render_tree_with(cr: &Context, tree: &BoxTree, images: &HashMap<donnatella_dom::NodeId, Image>) {
-    let resources = ImageResources { elements: images, markers: &HashMap::new(), posters: &HashMap::new(), text_ink: None };
+    let resources = ImageResources { elements: images, markers: &HashMap::new(), posters: &HashMap::new(), text_ink: None, progress_position: None };
     paint_box(cr, &tree.root, tree.root.width, &resources, None);
 }
 
@@ -395,7 +397,7 @@ pub fn render_tree_with_metrics(
     images: &HashMap<donnatella_dom::NodeId, Image>,
     metrics: &PangoMetrics,
 ) {
-    let resources = ImageResources { elements: images, markers: &HashMap::new(), posters: &HashMap::new(), text_ink: None };
+    let resources = ImageResources { elements: images, markers: &HashMap::new(), posters: &HashMap::new(), text_ink: None, progress_position: None };
     paint_box(cr, &tree.root, tree.root.width, &resources, Some(metrics));
 }
 
@@ -741,6 +743,7 @@ fn paint_gauge(
     b: &BoxNode,
     gauge: donnatella_layout::box_tree::GaugeAppearance,
     containing: f64,
+    progress_position: Option<f64>,
 ) {
     let border = border_px(&b.props);
     let padding = padding_px(&b.props, containing);
@@ -758,7 +761,12 @@ fn paint_gauge(
     let (offset, fill) = match gauge.fraction {
         Some(fraction) if reverse => (1.0 - fraction, fraction),
         Some(fraction) => (0.0, fraction),
-        None => (0.32, 0.36),
+        None => {
+            let fill = 0.36;
+            let position = progress_position.unwrap_or(0.5).clamp(0.0, 1.0);
+            let position = if reverse { 1.0 - position } else { position };
+            ((1.0 - fill) * position, fill)
+        }
     };
     set_color(cr, gauge.accent);
     if b.props.writing_mode.is_vertical() {
@@ -1478,7 +1486,7 @@ fn paint_box_inner(
             cr.restore().unwrap();
         }
         if let Some(gauge) = b.gauge {
-            paint_gauge(cr, b, gauge, containing);
+            paint_gauge(cr, b, gauge, containing, images.progress_position);
         }
     }
     if b.kind == BoxKind::Replaced {
@@ -1655,7 +1663,7 @@ pub fn render_to_surface_with_metrics(
     metrics: &PangoMetrics,
 ) -> Result<ImageSurface, cairo::Error> {
     render_to_surface_with_resources(
-        width, height, tree, ImageResources { elements: images, markers: &HashMap::new(), posters: &HashMap::new(), text_ink: None }, metrics,
+        width, height, tree, ImageResources { elements: images, markers: &HashMap::new(), posters: &HashMap::new(), text_ink: None, progress_position: None }, metrics,
     )
 }
 
@@ -1698,7 +1706,7 @@ pub fn render_to_png_with_metrics<P: AsRef<std::path::Path>>(
     metrics: &PangoMetrics,
 ) -> std::io::Result<()> {
     render_to_png_with_resources(
-        path, width, height, tree, ImageResources { elements: images, markers: &HashMap::new(), posters: &HashMap::new(), text_ink: None }, metrics,
+        path, width, height, tree, ImageResources { elements: images, markers: &HashMap::new(), posters: &HashMap::new(), text_ink: None, progress_position: None }, metrics,
     )
 }
 

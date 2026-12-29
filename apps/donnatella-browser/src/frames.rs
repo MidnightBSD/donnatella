@@ -900,6 +900,7 @@ pub(crate) struct FrameState {
     pub inline_sources: HashMap<NodeId, InlineSource>,
     pub inline_posts: InlinePosts,
     pub scene: Option<crate::frame_scroll::Scene>,
+    pub progress_animation: Option<crate::progress_animation::Animation>,
     pub dividers: Vec<FrameDivider>,
     pub track_overrides: HashMap<NodeId, TrackOverride>,
     pub presented: u64,
