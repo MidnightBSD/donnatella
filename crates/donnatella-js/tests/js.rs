@@ -5727,6 +5727,57 @@ fn image_map_area_can_focus_through_a_rendered_image_without_a_css_box() {
 }
 
 #[test]
+fn image_map_legacy_uri_references_require_the_current_document() {
+    use donnatella_html::{ParserMode, parse_with_mode};
+
+    let image = r#"<img id="image" width="40" height="30" alt=""
+        src="data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw=="/>"#;
+    let region = r##"<area id="region" href="#destination" alt="Target" shape="default"/>"##;
+    let html = format!("<!doctype html><head><base id='base' href='./'></head><body>{image}<map name='regions'>{region}</map></body>");
+    let xhtml = format!(r#"<html xmlns="http://www.w3.org/1999/xhtml"><head><base id="base" href="./"/></head>
+        <body>{image}<map id="regions">{region}</map></body></html>"#);
+    for (legacy, mut doc) in [
+        (true, parse_with_mode(&html, ParserMode::Html4)),
+        (true, donnatella_xml::parse(&xhtml).unwrap()),
+        (false, donnatella_html::parse(&html)),
+    ] {
+        doc.set_url(Some("https://example.com/local/case?mode=1#old".into()));
+        let mut e = JsEngine::new(doc).unwrap();
+        e.eval(&format!(r##"
+            const legacy = {legacy};
+            const image = document.getElementById('image');
+            const region = document.getElementById('region');
+            const base = document.getElementById('base');
+            function check(reference, expected) {{
+                image.useMap = reference;
+                const rect = image.getBoundingClientRect();
+                const hit = document.elementFromPoint(rect.left + 5, rect.top + 5);
+                if (hit !== (expected ? region : image)) throw Error(`incorrect hit for ${{reference}}`);
+                region.focus();
+                if ((document.activeElement === region) !== expected) throw Error(`incorrect focus for ${{reference}}`);
+                region.blur();
+            }}
+            check('#regions', true);
+            for (const ref of ['case?mode=1#regions', 'sub/../case?mode=1#regions',
+                '/local/case?mode=1#regions', '//example.com/local/case?mode=1#regions',
+                'https://EXAMPLE.com:443/local/case?mode=1#%72egions']) check(ref, legacy);
+            for (const ref of ['case?mode=2#regions', 'other?mode=1#regions', 'case?mode=1#',
+                'case?mode=1#Regions', 'regions', '#%72egions',
+                'https://example.net/local/case?mode=1#regions']) check(ref, false);
+            base.href = '/other/';
+            check('case?mode=1#regions', false);
+            check('../local/case?mode=1#regions', legacy);
+            base.href = 'https://example.net/local/';
+            check('/local/case?mode=1#regions', false);
+            check('https://example.com/local/case?mode=1#regions', legacy);
+            check('#regions', true);
+            base.remove();
+            check('?mode=1#regions', legacy);
+        "##)).unwrap();
+    }
+}
+
+#[test]
 fn hidden_embed_cssom_preserves_zero_dimensions_and_author_overrides() {
     let mut e = engine_with(r#"
         <embed id=empty hidden>

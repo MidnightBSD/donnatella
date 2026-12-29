@@ -1,4 +1,6 @@
 //! Image-map association and geometry shared by CSSOM and native interaction.
+use std::borrow::Cow;
+
 use crate::{BoxKind, BoxNode, Visibility};
 use donnatella_dom::{Document, ImageMapLength, NodeId, parse_html_float_list, parse_legacy_image_map_lengths};
 
@@ -39,15 +41,25 @@ pub fn has_map(doc: &Document, image: NodeId) -> bool {
                 || doc.is_input_type(image, "image") && !doc.form_control_disabled(image)))
 }
 
-/// Find the map for an image in its tree. XHTML maps can use an XML ID.
-pub fn map_for_image(doc: &Document, image: NodeId) -> Option<NodeId> {
+/// Extract the local map name for a supported image-map reference.
+pub fn map_reference_name(doc: &Document, image: NodeId) -> Option<Cow<'_, str>> {
     if !has_map(doc, image) {
         return None;
     }
-    let name = doc.get_attribute(image, "usemap")?.strip_prefix('#')?;
-    if name.is_empty() {
-        return None;
+    let value = doc.get_attribute(image, "usemap")?;
+    if let Some(name) = value.strip_prefix('#') {
+        return (!name.is_empty()).then_some(Cow::Borrowed(name));
     }
+    if legacy_map(doc) && value.contains('#') {
+        return doc.same_document_uri_fragment(value).map(Cow::Owned);
+    }
+    None
+}
+
+/// Find the map for an image in its tree. XHTML maps can use an XML ID.
+pub fn map_for_image(doc: &Document, image: NodeId) -> Option<NodeId> {
+    let name = map_reference_name(doc, image)?;
+    let name = name.as_ref();
     doc.get_elements_by_tag_name_in_tree(doc.tree_root(image), "map")
         .into_iter()
         .find(|&map| {

@@ -15,6 +15,26 @@ pub enum AncestorReveal {
 }
 
 impl Document {
+    /// Resolve a URI to a fragment of this document without fetching anything.
+    pub fn same_document_uri_fragment(&self, reference: &str) -> Option<String> {
+        let mut current = url::Url::parse(self.url.as_deref()?).ok()?;
+        let fallback = self
+            .frozen_base_fallback()
+            .or(self.inherited_base_url.as_deref())
+            .and_then(|value| url::Url::parse(value).ok());
+        let fallback = fallback.as_ref().unwrap_or(&current);
+        let base = self
+            .first_base_href()
+            .and_then(|(_, href)| fallback.join(href).ok())
+            .filter(|url| !matches!(url.scheme(), "data" | "javascript"));
+        let mut target = base.as_ref().unwrap_or(fallback).join(reference).ok()?;
+        let fragment = target.fragment().filter(|fragment| !fragment.is_empty())?;
+        let fragment = percent_decode(fragment);
+        target.set_fragment(None);
+        current.set_fragment(None);
+        (target == current).then_some(fragment)
+    }
+
     /// Set the current document address and the element matched by `:target`.
     pub fn set_url(&mut self, url: Option<String>) {
         self.set_url_without_fragment_target(url);

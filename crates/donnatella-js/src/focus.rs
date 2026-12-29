@@ -174,16 +174,17 @@ pub(crate) fn visible_for_focus(doc: &Document, styles: &BTreeMap<NodeId, Comput
 
 // An image-map area owns a focusable shape on the image and has no CSS box.
 fn area_has_visible_image(doc: &Document, styles: &BTreeMap<NodeId, ComputedStyle>, area: NodeId) -> bool {
-    use donnatella_layout::image_map::{containing_map, map_for_image};
+    use donnatella_layout::image_map::{containing_map, map_for_image, map_reference_name};
 
     let Some(map) = containing_map(doc, area) else { return false };
     let root = doc.tree_root(map);
     let name = doc.get_attribute(map, "name");
     let id = doc.is_xml.then(|| doc.get_attribute(map, "id")).flatten();
     styles.keys().copied().any(|image| {
-        let Some(reference) = doc.get_attribute(image, "usemap").and_then(|value| value.strip_prefix('#')) else {
+        let Some(reference) = map_reference_name(doc, image) else {
             return false;
         };
+        let reference = reference.as_ref();
         (name == Some(reference) || id == Some(reference)) && doc.tree_root(image) == root
             && map_for_image(doc, image) == Some(map) && doc.focus_allowed(image) && visible_for_focus(doc, styles, image)
     })
