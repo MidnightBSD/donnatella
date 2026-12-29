@@ -125,7 +125,7 @@ img[sizes="auto" i], img[sizes^="auto," i] {
     contain: size !important;
     contain-intrinsic-size: 300px 150px;
 }
-li { display: list-item }
+li { display: list-item; text-align: match-parent }
 ol { list-style-type: decimal }
 ul, menu, dir { list-style-type: disc }
 :is(dir, menu, ol, ul) :is(dir, menu, ul) { list-style-type: circle }

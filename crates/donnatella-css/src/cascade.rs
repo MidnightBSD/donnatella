@@ -823,8 +823,8 @@ impl StyleEngine {
             // `rem` on the root element itself refers to the initial size.
             let root_px = font_size_px(doc.document_element().and_then(|root| out.get(&root)));
             compute_font_size(&mut cs, parent_style, root_px);
-            cs.text_align_declared = cs.props.contains_key("text-align");
-            if !cs.text_align_declared && doc.is_html_element(el, "th")
+            resolve_text_align(&mut cs, parent_style);
+            if cs.get("text-align").is_none() && doc.is_html_element(el, "th")
                 && parent_style.and_then(|parent| parent.get("text-align")).is_none_or(|value| value == "start")
             {
                 cs.props.insert("text-align".into(), "center".into());
@@ -893,6 +893,7 @@ impl StyleEngine {
                     // The backdrop has no originating-element inheritance.
                     resolve_variables(&mut pcs, None, &mut custom_properties);
                     resolve_inherited_keywords(&mut pcs, None);
+                    resolve_text_align(&mut pcs, None);
                     apply_logical_box_properties(&mut pcs, &ms, None);
                     body_link_colors.resolve(&mut pcs);
                     self.resolve_viewport_lengths(&mut pcs);
@@ -908,7 +909,7 @@ impl StyleEngine {
                 };
                 resolve_variables(&mut pcs, element_style, &mut custom_properties);
                 resolve_inherited_keywords(&mut pcs, element_style);
-                pcs.text_align_declared = pcs.props.contains_key("text-align");
+                resolve_text_align(&mut pcs, element_style);
                 let parent_display = element_style.and_then(|style| style.get("display"));
                 resolve_ruby_display(
                     &mut pcs, parent_display,
@@ -1832,6 +1833,31 @@ fn is_revert(declaration: &MatchedDeclaration) -> bool {
         declaration.decl.value.as_slice(),
         [Token::Ident(value)] if value.eq_ignore_ascii_case("revert") || value.eq_ignore_ascii_case("revert-layer")
     )
+}
+
+fn resolve_text_align(style: &mut ComputedStyle, parent: Option<&ComputedStyle>) {
+    let Some(alignment) = style.get("text-align") else { return };
+    if !alignment.eq_ignore_ascii_case("match-parent") {
+        style.text_align_declared = true;
+        return;
+    }
+
+    // Report the computed value, while allowing a parent’s legacy table
+    // alignment to propagate when it is applied during grid placement.
+    let resolved = if let Some(parent) = parent {
+        let rtl = parent.get("direction").is_some_and(|value| value.eq_ignore_ascii_case("rtl"));
+        let alignment = parent.get("text-align").unwrap_or("start");
+        match alignment.to_ascii_lowercase().as_str() {
+            "start" if rtl => "right",
+            "start" => "left",
+            "end" if rtl => "left",
+            "end" => "right",
+            _ => alignment,
+        }
+    } else {
+        "start"
+    };
+    style.props.insert("text-align".into(), resolved.into());
 }
 
 fn resolve_inherited_keywords(style: &mut ComputedStyle, parent: Option<&ComputedStyle>) {

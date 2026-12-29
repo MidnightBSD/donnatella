@@ -444,6 +444,43 @@ fn text_align_center() {
 }
 
 #[test]
+fn html_list_items_align_with_their_parents_direction() {
+    let markup = "<body><ul dir='rtl'><li id='right' dir='ltr'>Right</li></ul>\
+                  <ul dir='ltr'><li id='left' dir='rtl'>Left</li></ul></body>";
+    let xhtml = format!("<html xmlns='http://www.w3.org/1999/xhtml'>{markup}</html>");
+    for doc in [
+        donnatella_html::parse(markup),
+        donnatella_html::parse_with_mode(markup, donnatella_html::ParserMode::Html4),
+        donnatella_xml::parse(&xhtml).unwrap(),
+    ] {
+        let tree = build_and_layout(&doc, "ul { list-style: none }", 400.0, &MockMetrics);
+        let item = |id| {
+            let node = doc.get_element_by_id(id).unwrap();
+            find(&tree.root, &|b| b.element == Some(node)).unwrap()
+        };
+        let right = item("right");
+        let right_text = find(right, &|b| b.kind == BoxKind::TextRun).unwrap();
+        assert_eq!(right_text.x + right_text.width, right.x + right.width);
+        let left = item("left");
+        let left_text = find(left, &|b| b.kind == BoxKind::TextRun).unwrap();
+        assert_eq!(left_text.x, left.x);
+    }
+}
+
+#[test]
+fn html4_list_item_alignment_follows_its_table_column() {
+    let doc = donnatella_html::parse_with_mode(
+        "<table><col align=right><tr><td><ul><li id=entry>Right</li></ul></td></tr></table>",
+        donnatella_html::ParserMode::Html4,
+    );
+    let tree = build_and_layout(&doc, "table { width: 300px } ul { list-style: none }", 400.0, &MockMetrics);
+    let entry = doc.get_element_by_id("entry").unwrap();
+    let item = find(&tree.root, &|b| b.element == Some(entry)).unwrap();
+    let text = find(item, &|b| b.kind == BoxKind::TextRun).unwrap();
+    assert_eq!(text.x + text.width, item.x + item.width);
+}
+
+#[test]
 fn br_forces_line_break() {
     let tree = layout("<body><p>one<br>two</p></body>", "", 400.0);
     let mut lines = Vec::new();

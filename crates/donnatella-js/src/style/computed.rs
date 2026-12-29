@@ -81,6 +81,7 @@ pub(crate) fn computed(element: ElCap, pseudo: &JsValue, ctx: &mut Context) -> J
     }
     let proxy = JsProxyBuilder::new(target)
         .get(get_trap)
+        .has(has_trap)
         .set(read_only)
         .build(ctx)?;
     Ok(JsObject::from(proxy).into())
@@ -128,6 +129,34 @@ fn get_trap(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
     Ok(JsString::from(view.value(&css_name(&name))).into())
 }
 
+fn has_trap(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let target = args
+        .get_or_undefined(0)
+        .as_object()
+        .ok_or_else(|| JsNativeError::typ().with_message("Missing computed style target"))?;
+    let key = args.get_or_undefined(1);
+    if target.has_own_property(key.to_property_key(ctx)?, ctx)? {
+        return Ok(true.into());
+    }
+    if key.is_symbol() {
+        return Ok(false.into());
+    }
+    let view = target
+        .downcast_ref::<View>()
+        .ok_or_else(|| JsNativeError::typ().with_message("Invalid computed style target"))?
+        .clone();
+    let name = text(key, ctx)?;
+    if matches!(name.as_str(), "length" | "cssText") {
+        return Ok(true.into());
+    }
+    let names = view.names();
+    let supported = match name.parse::<usize>() {
+        Ok(index) => index < names.len(),
+        Err(_) => names.binary_search(&css_name(&name)).is_ok(),
+    };
+    Ok(supported.into())
+}
+
 const INITIAL: &[(&str, &str)] = &[
     ("background-color", "transparent"),
     ("box-sizing", "content-box"),
@@ -146,6 +175,7 @@ const INITIAL: &[(&str, &str)] = &[
     ("min-width", "auto"),
     ("opacity", "1"),
     ("position", "static"),
+    ("text-align", "start"),
     ("transform", "none"),
     ("visibility", "visible"),
     ("white-space", "normal"),

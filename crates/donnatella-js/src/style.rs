@@ -258,6 +258,7 @@ fn computed_value(cap: &ElCap, name: &str) -> String {
         "vertical-align" => Some("baseline"),
         "unicode-bidi" => Some("normal"),
         "white-space" => Some("normal"),
+        "text-align" => Some("start"),
         "text-transform" => Some("none"),
         "visibility" | "content-visibility" => Some("visible"),
         "z-index" => Some("auto"),
