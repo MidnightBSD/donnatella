@@ -4832,6 +4832,8 @@ fn layout_table_f(
         }
     }
     let captions = ordinary_captions;
+    let caption_min = captions.iter().map(|caption| outer_min_content_width(caption, l))
+        .fold(0.0, f64::max);
     let group_starts: Vec<_> = groups.iter().map(|group| group.start).collect();
     if collapse {
         for cell in rows.iter_mut().flat_map(|row| &mut row.children) {
@@ -4853,8 +4855,6 @@ fn layout_table_f(
     if nrows == 0 {
         b.y = y + margin[0];
         let edge_width = border[1] + border[3] + padding[1] + padding[3];
-        let caption_min = captions.iter().map(|caption| outer_min_content_width(caption, l))
-            .fold(0.0, f64::max);
         let grid_width = match specified {
             Some(width) if props.box_sizing == crate::box_tree::BoxSizing::BorderBox => width.max(edge_width),
             _ => specified.unwrap_or(0.0) + edge_width,
@@ -5076,6 +5076,7 @@ fn layout_table_f(
     // pass 2: column widths
     let spacing_total = (ncols + 1) as f64 * hs;
     let table_edges = spacing_total + padding[1] + padding[3] + border[1] + border[3];
+    let caption_track_minimum = (caption_min - table_edges).max(0.0);
     let size_edges = if props.box_sizing == BoxSizing::BorderBox { table_edges } else { spacing_total };
     let mut cols: Vec<f64> = 'table_tracks: {
         if fixed {
@@ -5087,7 +5088,7 @@ fn layout_table_f(
                 } else { size_edges };
                 l.clamp_width(intrinsic, &props, containing_width)
             });
-            let col_space = (width - size_edges).max(0.0);
+            let col_space = (width - size_edges).max(caption_track_minimum);
             break 'table_tracks fixed_table_tracks(ncols, col_space, hs, &props, &column_widths,
                 rows[0].children.iter().zip(&placements[0]), FixedTrackAxis::Horizontal, l);
         }
@@ -5285,7 +5286,7 @@ fn layout_table_f(
         let width = specified.unwrap_or_else(|| {
             l.clamp_width(tracks + size_edges, &props, containing_width)
         });
-        let col_space = (width - size_edges).max(minimum);
+        let col_space = (width - size_edges).max(minimum).max(caption_track_minimum);
         if percentage_sizing {
             break 'table_tracks percentage_table_used_tracks(&auto_tracks, &minw, &pref, &constrained, col_space);
         }

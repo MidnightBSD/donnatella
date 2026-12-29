@@ -2058,6 +2058,26 @@ fn table_caption_top_and_bottom() {
 }
 
 #[test]
+fn table_caption_minimum_grows_auto_and_fixed_grids() {
+    let doc = donnatella_html::parse(
+        "<table id=t><caption id=c><div></div></caption><tr><td id=cell></td></tr></table>",
+    );
+    for mode in ["auto", "fixed"] {
+        let css = format!("body {{ margin:0 }}
+            table {{ table-layout:{mode}; width:65px; box-sizing:content-box;
+                     border:3px solid; padding:0 11px; border-spacing:5px }}
+            caption {{ padding:0 8px; margin:0 6px; border:2px solid }}
+            caption div {{ width:140px; height:18px }}
+            td {{ padding:0 }}");
+        let tree = build_and_layout(&doc, &css, 240.0, &MockMetrics);
+        let locate = |id| find(&tree.root, &|b| b.element == doc.get_element_by_id(id)).unwrap();
+        let (table, caption, cell) = (locate("t"), locate("c"), locate("cell"));
+        assert_eq!((table.width, caption.width, cell.width), (172.0, 160.0, 134.0), "{mode}");
+        assert_eq!((caption.x - table.x, cell.x - table.x), (6.0, 19.0), "{mode}");
+    }
+}
+
+#[test]
 fn legacy_side_captions_share_a_wrapper_and_respect_css_override() {
     for (side, dir) in [("left", "ltr"), ("left", "rtl"), ("right", "ltr"), ("right", "rtl")] {
         let markup = format!("<table id='t' dir='{dir}'><caption id='cap' align='{side}'>CAP</caption><tr><td id='cell'>X</td></tr></table><p id='after'>after</p>");
