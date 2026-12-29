@@ -1367,6 +1367,14 @@ impl JsEngine {
         Ok(canceled)
     }
 
+    /// Dispatch a native reset event before the front end restores controls.
+    /// Returns whether the reset was canceled.
+    pub fn dispatch_reset_event(&mut self, form: NodeId) -> JsResult<bool> {
+        let allowed = bindings::dispatch_reset_event(&self.host, form, &mut self.ctx)?;
+        self.ctx.run_jobs()?;
+        Ok(!allowed)
+    }
+
     /// Notify a document whose embedded representation is about to be discarded.
     pub fn dispatch_pagehide(&mut self) -> JsResult<()> {
         events::dispatch_pagehide(&mut self.ctx, &self.host)
@@ -1801,16 +1809,6 @@ pub(crate) fn dispatch_click(ctx: &mut Context, host: &Rc<DomHost>, node: NodeId
         bindings::fire_click(ctx, host, node, PointerClick::default(), false)
     })?;
     Ok(!allowed)
-}
-
-/// Dispatch a bubbling, cancelable event and report whether it was canceled.
-pub(crate) fn dispatch_cancelable_event(
-    ctx: &mut Context,
-    host: &Rc<DomHost>,
-    node: NodeId,
-    ty: &'static str,
-) -> JsResult<bool> {
-    events::dispatch_with_trust(ctx, host, node, UiEvent::cancelable(ty), events::EventDetail::None, false)
 }
 
 fn call_event_listeners(

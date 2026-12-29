@@ -330,7 +330,7 @@ pub(crate) fn activate_at_with_outcome(
     };
     let reset = reset_form(&engine.host.doc.borrow());
     if let Some(form) = reset {
-        let canceled = engine.dispatch_ui_event(form, UiEvent::cancelable("reset")).unwrap_or(true)
+        let canceled = engine.dispatch_reset_event(form).unwrap_or(true)
             || reset_form(&engine.host.doc.borrow()) != reset;
         return ActivationOutcome { canceled, label_control: click.label_control, ..ActivationOutcome::default() };
     }
@@ -1614,9 +1614,14 @@ mod tests {
     fn native_live_value_edits_and_resets_preserve_the_markup_default() {
         let mut page = engine(
             "<form id=f action=/result><textarea id=t name=note>seed</textarea><button id=reset type=reset>Reset</button></form>",
-            "var f = document.getElementById('f'), t = document.getElementById('t'), seen = [];
+            "var f = document.getElementById('f'), t = document.getElementById('t'), seen = [], resets = [];
              t.addEventListener('input', () => seen.push([t.value, t.defaultValue, t.textContent].join(':')));
-             f.onreset = e => { t.defaultValue = 'latest'; if (seen.length === 1) e.preventDefault(); };",
+             f.onreset = e => {
+                 resets.push(e instanceof Event && e.isTrusted && e.bubbles && e.cancelable &&
+                     !e.composed && e.target === f);
+                 t.defaultValue = 'latest';
+                 if (seen.length === 1) e.preventDefault();
+             };",
         );
         let (form, textarea, path) = {
             let doc = page.host.doc.borrow();
@@ -1650,6 +1655,7 @@ mod tests {
         live.apply(&mut page, &forms);
         assert_eq!(text(&mut page, "t.value"), "script default");
         assert_eq!(text(&mut page, "seen.length"), "3");
+        assert_eq!(text(&mut page, "resets.join()"), "true,true,true");
         forms.values.insert(path, "script default".into());
         live.apply(&mut page, &forms);
         assert_eq!(text(&mut page, "seen.length"), "3");

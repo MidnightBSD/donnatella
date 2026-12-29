@@ -3106,6 +3106,34 @@ fn load_runs_window_onload_or_the_body_attribute() {
 }
 
 #[test]
+fn form_reset_dispatches_a_trusted_event_even_on_a_detached_form() {
+    let mut e = engine_with("<!doctype html><main></main>");
+    e.eval(r#"
+        const form = document.createElement("form");
+        const field = document.createElement("input");
+        form.appendChild(field);
+        field.defaultValue = "original";
+        field.value = "edited";
+        let reset;
+        form.onreset = event => {
+            reset = event;
+            event.preventDefault();
+        };
+        form.reset();
+        if (!(reset instanceof Event && reset.isTrusted && reset.bubbles &&
+            reset.cancelable && reset.defaultPrevented && !reset.composed && reset.target === form))
+            throw Error("wrong reset event");
+        if (field.value !== "edited") throw Error("canceled reset changed the field");
+
+        form.onreset = event => { reset = event; };
+        if (!form.dispatchEvent(new Event("reset"))) throw Error("unexpected cancellation");
+        if (reset.isTrusted || field.value !== "edited") throw Error("synthetic reset changed the field");
+        form.reset();
+        if (field.value !== "original") throw Error("reset did not restore the field");
+    "#).unwrap();
+}
+
+#[test]
 fn data_transfer_file_list_updates_assigned_inputs_until_reset() {
     let mut engine = engine_with("<form id='form'><input id='input' type='file' required></form>");
     let result = engine.eval(r#"

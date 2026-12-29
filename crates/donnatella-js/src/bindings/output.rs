@@ -68,13 +68,21 @@ pub(super) fn reset(
     Ok(JsValue::undefined())
 }
 
-pub(super) fn reset_form(cap: &ElCap, ctx: &mut Context) -> JsResult2<()> {
-    if !cap.host.resetting_forms.borrow_mut().insert(cap.node) {
-        return Ok(());
+/// Fire the form's reset event. Returns whether the reset may proceed.
+pub(crate) fn dispatch_reset_event(
+    host: &std::rc::Rc<crate::DomHost>, form: donnatella_dom::NodeId, ctx: &mut Context,
+) -> JsResult2<bool> {
+    if !host.resetting_forms.borrow_mut().insert(form) {
+        return Ok(false);
     }
-    let canceled = crate::dispatch_cancelable_event(ctx, &cap.host, cap.node, "reset");
-    cap.host.resetting_forms.borrow_mut().remove(&cap.node);
-    if !canceled? {
+    let reset = super::simple_event_with_options(ctx, host, "reset", (true, true, false), true)
+        .and_then(|event| crate::events::dispatch_object(ctx, host, form, &event));
+    host.resetting_forms.borrow_mut().remove(&form);
+    reset
+}
+
+pub(super) fn reset_form(cap: &ElCap, ctx: &mut Context) -> JsResult2<()> {
+    if dispatch_reset_event(&cap.host, cap.node, ctx)? {
         let mut doc = cap.host.doc.borrow_mut();
         doc.reset_form_outputs(cap.node);
         doc.reset_form_textareas(cap.node);

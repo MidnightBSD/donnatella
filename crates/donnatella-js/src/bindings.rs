@@ -4,6 +4,7 @@
 pub(crate) mod metadata;
 mod marquee;
 mod output;
+pub(crate) use output::dispatch_reset_event;
 mod hyperlink;
 pub(crate) mod command;
 pub(crate) mod popover;
@@ -3972,9 +3973,15 @@ fn initialize_event(
 pub(crate) fn simple_event(
     ctx: &mut Context, host: &DomHost, kind: &str, bubbles: bool, trusted: bool,
 ) -> JsResult2<JsObject> {
+    simple_event_with_options(ctx, host, kind, (bubbles, false, false), trusted)
+}
+
+fn simple_event_with_options(
+    ctx: &mut Context, host: &DomHost, kind: &str, options: (bool, bool, bool), trusted: bool,
+) -> JsResult2<JsObject> {
     let proto = ctx.realm().host_defined().get::<EventPrototypes>().expect("installed Event prototypes").event.clone();
     let object = JsObject::from_proto_and_data(proto, boa_engine::builtins::object::OrdinaryObject);
-    initialize_event(&object, ctx, host, kind, (bubbles, false, false), trusted)?;
+    initialize_event(&object, ctx, host, kind, options, trusted)?;
     Ok(object)
 }
 
