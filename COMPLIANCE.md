@@ -172,7 +172,7 @@ Supported:
 
 - GET and POST (URL-encoded, multipart, plain text), externally associated controls, `formtarget`/`target`/`base target`, new and named tabs, named iframes and objects. Top-level forms can submit to a connected named iframe before its first paint.
 - URL-encoded submissions use the first encoding in `accept-charset`, else the document's (UTF-16 pages send UTF-8), with numeric character references for unmappable characters; multipart and plain text are UTF-8. In the CLI dump tool only `GET` submissions into a named frame navigate.
-- `submit` event with `submitter`, `requestSubmit()`, `submit()`, `method=dialog`, `FormData` and the `formdata` event. Changing a submitter’s form owner in either event keeps the original form and the submitter’s active overrides. The entry list reflects ownership when it is constructed.
+- Native activation and `requestSubmit()` dispatch a trusted `SubmitEvent` with a read-only `submitter`. Direct `submit()` bypasses that event. The constructor, `method=dialog`, `FormData` and the `formdata` event are supported. Changing a submitter’s form owner during either event keeps the original form and the submitter’s active overrides. The entry list reflects ownership when it is constructed.
 - Submissions use the selected `accept-charset` or document encoding, including the encoding name in hidden `_charset_` controls. HTML4 and XHTML accept comma-separated encoding lists. `new FormData(form)` uses UTF-8 for `_charset_`.
 - `form.elements`, `document.forms`, `labels`, `RadioNodeList`, named access; form ownership set by the parser survives table foster placement and moves.
 - Constraint validation: required, custom errors, email/URL type, user-edited text length, number and date/time ranges, step, `pattern`; `checkValidity()`, `reportValidity()`, `invalid` events, `:in-range`/`:out-of-range` and validity selectors. Interactive validation focuses an uncanceled invalid control and shows a browser prompt in top-level and live embedded documents. Queued embedded prompts are discarded if later script changes make their document snapshot stale; unrelated document changes can also suppress a queued prompt.
@@ -181,6 +181,8 @@ Gaps:
 
 - `FormData` cannot preserve unpaired UTF-16 surrogates.
 - Synthetic mouse coordinates on image submitters are not handled.
+- The pinned `SubmitEvent.window.js` passes 6/7 assertions. Trusted submit events stay inside their shadow tree under the published algorithm. The remaining test expects composed dispatch from the [WHATWG reference-target proposal](https://github.com/whatwg/html/pull/10995).
+- In GTK, the full pinned `form-submission-algorithm.html` reaches 9/14 before timing out on navigation after the form entry list is constructed. The two reassociation cases pass together when run as a pair.
 - POST is sent over HTTP/1.x only. A GET into an embedded target may be re-fetched on relayout.
 
 ### Shadow DOM, commands and related DOM APIs

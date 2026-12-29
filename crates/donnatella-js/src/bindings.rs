@@ -7,6 +7,7 @@ mod hyperlink;
 pub(crate) mod command;
 pub(crate) mod popover;
 pub(crate) mod command_event;
+pub(crate) mod submit_event;
 mod token_list;
 pub(crate) mod table;
 pub(crate) mod text_tracks;
@@ -2333,7 +2334,7 @@ fn el_form_request_submit(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut 
 
 fn can_submit_form(cap: &ElCap) -> bool {
     cap.host.has_browsing_context.get() && cap.host.forms_allowed.get()
-        && cap.host.doc.borrow().is_in_subtree(cap.node, DOCUMENT_NODE)
+        && cap.host.doc.borrow().is_connected(cap.node)
 }
 
 pub(crate) fn submission_canceled(cap: &ElCap, submitter: Option<NodeId>, ctx: &mut Context) -> JsResult2<bool> {
@@ -2348,8 +2349,7 @@ pub(crate) fn submission_canceled(cap: &ElCap, submitter: Option<NodeId>, ctx: &
         if !skip && !validation::validate_form(cap, ctx, true)? {
             return Ok(true);
         }
-        crate::events::dispatch(ctx, &cap.host, cap.node, crate::UiEvent::cancelable("submit"),
-            crate::events::EventDetail::Submit(submitter))
+        submit_event::fire(cap, submitter, ctx).map(|allowed| !allowed)
     })();
     cap.host.firing_submission_events.borrow_mut().remove(&cap.node);
     result
@@ -3586,6 +3586,7 @@ fn install_event_interfaces(ctx: &mut Context, cap: &Cap) -> JsResult2<()> {
     }
     ui_events::install(ctx, cap, &event_proto)?;
     command_event::install(ctx, cap, &event_proto)?;
+    submit_event::install(ctx, cap, &event_proto)?;
     ctx.realm().host_defined_mut().insert(EventPrototypes { event: event_proto, custom: custom_proto, form_data: form_data_proto });
     Ok(())
 }
@@ -3733,6 +3734,9 @@ fn initialize_event(
         PropertyDescriptor::builder().get(get).enumerable(true).build()
     } else if ev.is::<command_event::CommandEventData>() {
         let get = nf(NativeFunction::from_fn_ptr(command_event::get_is_trusted), ctx);
+        PropertyDescriptor::builder().get(get).enumerable(true).build()
+    } else if ev.is::<submit_event::SubmitEventData>() {
+        let get = nf(NativeFunction::from_fn_ptr(submit_event::get_is_trusted), ctx);
         PropertyDescriptor::builder().get(get).enumerable(true).build()
     } else {
         PropertyDescriptor::builder().value(trusted).enumerable(true).build()

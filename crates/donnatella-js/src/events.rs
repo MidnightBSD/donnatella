@@ -62,7 +62,6 @@ pub(crate) enum EventDetail<'a> {
     None,
     Keyboard { key: &'a str, shift: bool, control: bool },
     TextInput { input_type: &'static str, data: Option<&'a str> },
-    Submit(Option<NodeId>),
 }
 
 pub(crate) fn dispatch(
@@ -132,16 +131,6 @@ pub(crate) fn dispatch_with_trust(
             let data = data.map_or_else(JsValue::null, |text| JsString::from(text).into());
             object.create_data_property_or_throw(js_string!("data"), data, ctx)?;
             object.create_data_property_or_throw(js_string!("isComposing"), false, ctx)?;
-        }
-        EventDetail::Submit(submitter) => {
-            let submitter = submitter.map(|node| target_object(ctx, host, node))
-                .transpose()?.unwrap_or_else(JsValue::null);
-            object.define_property_or_throw(
-                js_string!("submitter"),
-                boa_engine::property::PropertyDescriptor::builder()
-                    .value(submitter).enumerable(true).build(),
-                ctx,
-            )?;
         }
     }
     for (name, method) in [

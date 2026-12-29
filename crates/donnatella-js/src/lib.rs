@@ -1484,6 +1484,9 @@ pub fn dispatch_event_object(
     if let Some(command) = event.downcast_ref::<bindings::command_event::CommandEventData>() {
         command.trusted.set(false);
     }
+    if let Some(submit) = event.downcast_ref::<bindings::submit_event::SubmitEventData>() {
+        submit.trusted.set(false);
+    }
     let target = if window { hashchange::WINDOW_TARGET } else { node };
     let mouse = event.downcast_ref::<bindings::RelatedEvent>().is_some_and(|data| data.mouse);
     if !window && mouse && event.get(js_string!("type"), ctx)?.as_string()

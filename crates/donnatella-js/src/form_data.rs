@@ -11,7 +11,7 @@ use boa_engine::object::{JsObject, ObjectInitializer};
 use boa_engine::property::{Attribute, PropertyDescriptor};
 use boa_engine::symbol::JsSymbol;
 use boa_engine::{Context, JsData, JsNativeError, JsResult, JsString, JsValue, js_string};
-use donnatella_dom::{DOCUMENT_NODE, FormFile, Namespace, NodeKind};
+use donnatella_dom::{FormFile, Namespace, NodeKind};
 
 use crate::bindings::{ElCap, element_cap, formdata_event};
 use crate::blob::{Blob, File};
@@ -266,7 +266,7 @@ pub(crate) fn submission_entries(
             .host
             .doc
             .borrow()
-            .is_in_subtree(form.node, DOCUMENT_NODE)
+            .is_connected(form.node)
     {
         return Ok(None);
     }

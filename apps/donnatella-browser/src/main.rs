@@ -4278,7 +4278,7 @@ fn native_submission_action(
         if !doc.scripting_enabled {
             return None;
         }
-        if !doc.is_in_subtree(form, donnatella_dom::DOCUMENT_NODE) {
+        if !doc.is_connected(form) {
             return Some(ControlAction::None);
         }
         let button = submitter.filter(|button| is_submit_button(&doc, button.node));

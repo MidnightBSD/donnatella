@@ -677,6 +677,52 @@ fn request_submit_validates_and_uses_its_optional_submitter() {
 }
 
 #[test]
+fn submit_event_preserves_its_brand_submitter_and_trust() {
+    let mut e = engine_with("<!doctype html><form id=form><button id=go>Send</button></form><div id=host></div>");
+    e.eval(r#"
+        const form = document.getElementById('form'), button = document.getElementById('go');
+        let event;
+        form.addEventListener('submit', e => { event = e; e.preventDefault(); });
+        function check(expected) {
+            if (!(event instanceof SubmitEvent) || !(event instanceof Event) || event.submitter !== expected ||
+                !event.isTrusted || !event.bubbles || !event.cancelable || event.composed || !event.defaultPrevented)
+                throw new Error('incorrect platform SubmitEvent');
+        }
+        form.requestSubmit();
+        check(null);
+        button.click();
+        check(button);
+        document.createElement('div').dispatchEvent(event);
+        if (event.isTrusted) throw new Error('redispatched event remained trusted');
+        class Child extends SubmitEvent {}
+        const synthetic = new Child('submit', { submitter: button, composed: true });
+        if (!(synthetic instanceof Child) || !synthetic.composed || synthetic.submitter !== button || synthetic.isTrusted ||
+            new SubmitEvent('submit').submitter !== null) throw new Error('incorrect constructed SubmitEvent');
+        for (const value of ['button', document.createElementNS('http://www.w3.org/2000/svg', 'svg')]) {
+            let threw = false;
+            try { new SubmitEvent('submit', { submitter: value }); } catch (e) { threw = e instanceof TypeError; }
+            if (!threw) throw new Error('accepted a non-HTMLElement submitter');
+        }
+        const host = document.getElementById('host');
+        const shadow = host.attachShadow({ mode: 'open' });
+        shadow.innerHTML = '<form id=inside><button id=send>Send</button></form>';
+        const inside = shadow.getElementById('inside'), send = shadow.getElementById('send');
+        let leaked = false;
+        host.addEventListener('submit', () => { leaked = true; });
+        inside.addEventListener('submit', e => { event = e; e.preventDefault(); });
+        send.click();
+        check(send);
+        if (leaked) throw new Error('submit crossed its shadow boundary');
+    "#).unwrap();
+    let (form, button) = {
+        let doc = e.host.doc.borrow();
+        (doc.get_element_by_id("form").unwrap(), doc.get_element_by_id("go").unwrap())
+    };
+    assert!(e.dispatch_submit_event(form, Some(button)).unwrap());
+    e.eval("check(button)").unwrap();
+}
+
+#[test]
 fn form_submit_snapshots_values_and_bypasses_submit_event() {
     let mut e = engine_with("<!doctype html><form id=f action='/original'><input id=q name=q value=first required></form><dialog id=d open><form id=inside method=dialog></form></dialog>");
     let submitted = Rc::new(std::cell::RefCell::new(Vec::new()));
