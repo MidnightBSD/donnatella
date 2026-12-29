@@ -5,6 +5,40 @@ use donnatella_dom::DOCUMENT_NODE;
 use donnatella_js::{JsEngine, Loader, ScriptResource};
 
 #[test]
+fn fetched_javascript_modules_require_a_javascript_mime_type() {
+    let mut doc = donnatella_html::parse(r#"
+        <script>globalThis.events = [];</script>
+        <script src=/classic.js></script>
+        <script type=module src=/plain.js onerror="events.push('plain-error')"></script>
+        <script type=module src=/missing.js onerror="events.push('missing-error')"></script>
+        <script type=module src=/entry.js onerror="events.push('dependency-error')"></script>
+        <script type=module src=/javascript.js></script>
+    "#);
+    doc.set_url(Some("https://example.test/index.html".into()));
+    let mut engine = JsEngine::new(doc).unwrap();
+    engine.set_script_resource_loader(Rc::new(|url| {
+        let (body, content_type) = match url.strip_prefix("https://example.test")? {
+            "/classic.js" => ("events.push('classic');", Some("text/plain")),
+            "/entry.js" => ("import './plain.js'; events.push('entry');", Some("text/javascript")),
+            "/plain.js" => ("events.push('plain-module');", Some("text/plain")),
+            "/missing.js" => ("events.push('missing-mime');", None),
+            "/javascript.js" => ("events.push('module');", Some("Text/JavaScript; charset=utf-8")),
+            _ => return None,
+        };
+        Some(ScriptResource {
+            body: body.as_bytes().to_vec(),
+            content_type: content_type.map(str::to_owned),
+            final_url: Some(url.to_owned()),
+            crossed_origin: false,
+        })
+    }));
+    engine.run_document_scripts().unwrap();
+    assert!(engine.eval(r#"
+        events.join(',') === 'classic,plain-error,missing-error,dependency-error,module'
+    "#).unwrap().to_boolean(), "{:?}", engine.host.take_console());
+}
+
+#[test]
 fn classic_script_bom_overrides_the_response_and_element_encodings() {
     let mut doc = donnatella_html::parse(
         "<!doctype html><script src=bom.js charset=windows-1252></script>",

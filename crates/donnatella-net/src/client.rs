@@ -194,6 +194,11 @@ pub struct FetchResponse {
 }
 
 impl FetchResponse {
+    /// Check for an explicit `no-store` or `no-cache` response directive.
+    pub fn disallows_unvalidated_reuse(&self) -> bool {
+        cache::disallows_unvalidated_reuse(&self.headers)
+    }
+
     pub fn header(&self, name: &str) -> Option<&str> {
         let name = name.to_ascii_lowercase();
         self.headers

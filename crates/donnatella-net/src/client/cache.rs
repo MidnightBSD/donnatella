@@ -311,6 +311,11 @@ fn values<'a>(headers: &'a [(String, String)], name: &'a str) -> impl Iterator<I
     headers.iter().filter(move |(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim())
 }
 
+pub(super) fn disallows_unvalidated_reuse(headers: &[(String, String)]) -> bool {
+    let directives = Directives::new(headers);
+    directives.has("no-store") || directives.has("no-cache")
+}
+
 /// The parsed `Cache-Control` header.
 struct Directives(Vec<(String, String)>);
 

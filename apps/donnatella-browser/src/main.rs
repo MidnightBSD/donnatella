@@ -2906,8 +2906,11 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             let response = script_prefetch.response(u).unwrap_or_else(|| fetch_url(u));
             script_waited.set(script_waited.get() + asked.elapsed());
             let response = response.filter(|response| (200..300).contains(&response.status))?;
+            let reusable = !response.disallows_unvalidated_reuse();
             let resource = donnatella_js::ScriptResource::from(response);
-            js_cache.lock().unwrap().push((u.to_string(), resource.clone()));
+            if reusable {
+                js_cache.lock().unwrap().push((u.to_string(), resource.clone()));
+            }
             Some(resource)
         }));
         engine.publish_focus_to(focus);

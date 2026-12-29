@@ -88,6 +88,17 @@ pub(crate) fn load_url(url: &str, realm: &Realm, ctx: &mut Context) -> JsResult<
     let Some(resource) = loader.and_then(|load| load(url)) else {
         return Ok(None);
     };
+    let javascript = match resource.content_type.as_deref() {
+        Some(content_type) => {
+            let essence = content_type.split(';').next().unwrap_or_default().trim_ascii();
+            crate::script::is_javascript_mime_essence(essence)
+        }
+        // Raw embedder loaders and local file responses have no MIME metadata.
+        None => resource.final_url.as_deref().is_none_or(|url| url.starts_with("file:")),
+    };
+    if !javascript {
+        return Ok(None);
+    }
     let code = encoding_rs::UTF_8.decode_with_bom_removal(&resource.body).0;
     let base = resource.final_url.as_deref().unwrap_or(url);
     let module = Module::parse(

@@ -110,9 +110,10 @@ pub(crate) fn is_script(doc: &Document, node: NodeId) -> bool {
 
 fn script_kind(doc: &Document, node: NodeId) -> Option<Kind> {
     let language;
-    let kind = match doc.get_attribute(node, "type") {
+    let explicit_type = doc.get_attribute(node, "type");
+    let kind = match explicit_type {
         Some("") => return Some(Kind::Classic),
-        Some(value) => value.trim_matches(|c| matches!(c, '\t' | '\n' | '\u{000C}' | '\r' | ' ')),
+        Some(value) => value,
         None => {
             let Some(value) = doc
                 .get_attribute(node, "language")
@@ -127,6 +128,13 @@ fn script_kind(doc: &Document, node: NodeId) -> Option<Kind> {
     if kind.eq_ignore_ascii_case("module") {
         return Some(Kind::Module);
     }
+    let classic_type = explicit_type.map_or(kind, |value| {
+        value.trim_matches(|c| matches!(c, '\t' | '\n' | '\u{000C}' | '\r' | ' '))
+    });
+    is_javascript_mime_essence(classic_type).then_some(Kind::Classic)
+}
+
+pub(crate) fn is_javascript_mime_essence(essence: &str) -> bool {
     const JAVASCRIPT_TYPES: &[&str] = &[
         "application/ecmascript",
         "application/javascript",
@@ -147,8 +155,7 @@ fn script_kind(doc: &Document, node: NodeId) -> Option<Kind> {
     ];
     JAVASCRIPT_TYPES
         .iter()
-        .any(|known| kind.eq_ignore_ascii_case(known))
-        .then_some(Kind::Classic)
+        .any(|known| essence.eq_ignore_ascii_case(known))
 }
 
 fn resolve_script_url(doc: &Document, node: NodeId, source: &str) -> Option<String> {
