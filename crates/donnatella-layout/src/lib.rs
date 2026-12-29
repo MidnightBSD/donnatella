@@ -515,7 +515,24 @@ pub fn hit_test_visible_overflow(b: &BoxNode, x: f64, y: f64) -> Option<NodeId> 
 
 /// The children of a box from bottom to top.
 pub fn paint_order(b: &BoxNode) -> Vec<&BoxNode> {
-    let mut order: Vec<&BoxNode> = b.children.iter().collect();
+    let mut order: Vec<&BoxNode> = b.children.iter()
+        .filter(|child| child.legend_paint_parent_width.is_none())
+        .collect();
+    if let Some(legend) = rendered_legend(b) {
+        fn collect<'a>(b: &'a BoxNode, order: &mut Vec<&'a BoxNode>) {
+            if !can_defer_legend_children(b) {
+                return;
+            }
+            for child in &b.children {
+                if child.legend_paint_parent_width.is_some() {
+                    order.push(child);
+                } else if child.props.position == Position::Static {
+                    collect(child, order);
+                }
+            }
+        }
+        collect(legend, &mut order);
+    }
     let item_container = flex_or_grid_container(b);
     order.sort_by_cached_key(|child| {
         if matches!(child.dialog_box, Some(
@@ -563,6 +580,52 @@ fn stack_level(b: &BoxNode, item: bool) -> i32 {
     }
 }
 
+fn rendered_legend(b: &BoxNode) -> Option<&BoxNode> {
+    b.fieldset.as_ref()?;
+    b.children.first().filter(|legend| legend.rendered_legend)
+}
+
+fn can_defer_legend_children(b: &BoxNode) -> bool {
+    matches!(b.kind, BoxKind::Block | BoxKind::InlineBlock | BoxKind::AnonymousBlock | BoxKind::Inline | BoxKind::Line)
+        && b.fieldset.is_none()
+        && b.props.visibility == Visibility::Visible
+        && b.props.opacity == 1.0
+        && b.props.transform.is_empty()
+        && b.props.clip_inset.is_none()
+        && b.props.outline.is_none()
+        && !b.props.layout_containment
+        && b.overflow_clip_axes() == [false; 2]
+        && !flex_or_grid_container(b)
+        && (b.props.z_index.is_none() || b.props.position == Position::Static)
+}
+
+/// Transfer zero-level positioned legend descendants to the fieldset's
+/// positioned paint phase. The layout tree still owns them in the legend
+/// so inherited style, positioning and scroll adjustments stay in place.
+pub(crate) fn defer_legend_positioned_descendants(fieldset: &mut BoxNode) {
+    fn defer(b: &mut BoxNode, contains_fixed: bool) {
+        if !can_defer_legend_children(b) {
+            return;
+        }
+        for child in &mut b.children {
+            let position = child.props.position;
+            let positioned_here = position == Position::Absolute || (contains_fixed && position == Position::Fixed);
+            if positioned_here && child.dialog_box.is_none() && stack_level(child, false) == 0 {
+                child.legend_paint_parent_width = Some(b.width);
+            } else if position == Position::Static {
+                defer(child, contains_fixed);
+            }
+        }
+    }
+
+    if fieldset.props.visibility != Visibility::Visible {
+        return;
+    }
+    if let Some(legend) = fieldset.children.first_mut().filter(|legend| legend.rendered_legend) {
+        defer(legend, fieldset.props.layout_containment);
+    }
+}
+
 fn hit_test_box(b: &BoxNode, x: f64, y: f64, visible_overflow: bool) -> Option<NodeId> {
     let in_x = x >= b.x && x <= b.x + b.width;
     let in_y = y >= b.y && y <= b.y + b.height;
@@ -603,7 +666,7 @@ fn hit_test_box(b: &BoxNode, x: f64, y: f64, visible_overflow: bool) -> Option<N
     // later children paint on top, so the last matching descendant wins
     let mut found = None;
     for c in paint_order(b) {
-        if outside_paint_containment || !c.rendered_legend && outside_fieldset_viewport {
+        if outside_paint_containment || !c.paints_with_fieldset_legend() && outside_fieldset_viewport {
             continue;
         }
         if c.kind == BoxKind::TableRow {

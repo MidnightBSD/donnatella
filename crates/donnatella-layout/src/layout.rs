@@ -185,6 +185,7 @@ fn prepare_boxes(node: &mut BoxNode, count: &mut usize, layout: &Layout) {
     }
     *count += 1;
     node.measure_id = *count;
+    node.legend_paint_parent_width = None;
     for child in &mut node.children {
         prepare_boxes(child, count, layout);
     }
@@ -7556,6 +7557,9 @@ fn finalize_positioned_descendants(
             layout_absolute(child, area.0, &child_context, &mut Vec::new(), flex_static, area.1);
         }
         finalize_positioned_descendants(child, child_absolute, child_fixed, &child_context);
+    }
+    if fieldset_positioning.is_some() {
+        crate::defer_legend_positioned_descendants(b);
     }
 }
 

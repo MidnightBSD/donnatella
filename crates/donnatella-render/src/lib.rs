@@ -1596,7 +1596,7 @@ fn paint_box_inner(
     }
     for &child in &order {
         let fieldset_clip = fieldset_viewport.is_some_and(|rect| {
-            !child.rendered_legend && clip_overflow_rect(cr, axes, rect)
+            !child.paints_with_fieldset_legend() && clip_overflow_rect(cr, axes, rect)
         });
         let grid_clip = clip_side_caption_grid(cr, b, child);
         let prepainted = (collapsed || !decorate) && table_border::is_background_child(b, child);
@@ -1606,7 +1606,8 @@ fn paint_box_inner(
                 paint_outlines(cr, child);
             });
         } else {
-            paint_box(cr, child, b.width, images, metrics);
+            let containing = child.legend_paint_parent_width.unwrap_or(b.width);
+            paint_box(cr, child, containing, images, metrics);
         }
         if grid_clip { cr.restore().unwrap(); }
         if fieldset_clip { cr.restore().unwrap(); }

@@ -1567,6 +1567,8 @@ pub struct BoxNode {
     pub(crate) dialog_box: Option<DialogBox>,
     pub fieldset: Option<FieldsetLayout>,
     pub rendered_legend: bool,
+    /// Original parent width of a legend descendant painted with the fieldset.
+    pub legend_paint_parent_width: Option<f64>,
     /// The base row of an inline ruby column, used for baseline alignment.
     pub(crate) ruby_base_row: Option<usize>,
     /// A ruby segment row with one cell per shared column or separator track.
@@ -1724,6 +1726,11 @@ impl BoxNode {
         ])
     }
 
+    /// Whether this box paints in the legend branch outside the content clip.
+    pub fn paints_with_fieldset_legend(&self) -> bool {
+        self.rendered_legend || self.legend_paint_parent_width.is_some()
+    }
+
     /// Padding rectangle of a fieldset's anonymous content box. The
     /// rendered legend, when present, is outside this viewport.
     pub fn fieldset_content_viewport(&self) -> Option<[f64; 4]> {
@@ -1807,6 +1814,7 @@ impl BoxNode {
             dialog_box: None,
             fieldset: None,
             rendered_legend: false,
+            legend_paint_parent_width: None,
             ruby_base_row: None,
             ruby_track_row: false,
             element,

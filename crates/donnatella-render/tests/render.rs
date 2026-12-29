@@ -1944,3 +1944,42 @@ fn scrolled_fieldset_clips_its_contents_while_painting_legend_overflow() {
     assert_eq!(pixel(60, 35), [0, 255, 0, 255]);
     assert_eq!(pixel(60, 76), [255, 0, 0, 255]);
 }
+
+#[test]
+fn fieldset_paints_positioned_legend_descendants_above_in_flow_content() {
+    let doc = donnatella_html::parse(
+        "<!doctype html><fieldset><legend id=legend><div class=wrapper><span id=positioned></span>
+         <span id=edge></span></div></legend><div id=flow></div></fieldset>",
+    );
+    let (legend, positioned, edge, flow) = ("legend", "positioned", "edge", "flow");
+    for (container_style, kind) in [("position:relative", "absolute"), ("contain:paint", "fixed")] {
+        let css = format!(
+            "body {{ margin:0; background-color:white }}
+             fieldset {{ {container_style}; margin:0; border:0; padding:0; width:100px }}
+             legend {{ padding:0; width:70px; height:20px; background-color:blue }}
+             #flow {{ margin-top:-14px; width:80px; height:25px; background-color:red }}
+             #positioned, #edge {{ display:block; position:{kind}; top:5px; width:15px;
+                                   height:15px; background-color:lime }}
+             #positioned {{ left:20px }} #edge {{ left:95px }}"
+        );
+        let tree = donnatella_layout::build_and_layout(&doc, &css, 140.0, &PangoMetrics::new());
+        let hit = |x, y| donnatella_layout::hit_test_visible_overflow(&tree.root, x, y);
+        assert_eq!(hit(2.0, 2.0), doc.get_element_by_id(legend), "{kind}");
+        assert_eq!(hit(2.0, 9.0), doc.get_element_by_id(flow), "{kind}");
+        assert_eq!(hit(22.0, 9.0), doc.get_element_by_id(positioned), "{kind}");
+        assert_eq!(hit(97.0, 9.0), doc.get_element_by_id(edge), "{kind}");
+
+        let mut surface = donnatella_render::render_to_surface(140, 35, &tree).unwrap();
+        let stride = surface.stride() as usize;
+        let pixels = surface.data().unwrap();
+        let pixel = |x: usize, y: usize| &pixels[y * stride + x * 4..][..4];
+        assert_eq!(pixel(2, 2), [255, 0, 0, 255], "{kind}");
+        assert_eq!(pixel(2, 9), [0, 0, 255, 255], "{kind}");
+        assert_eq!(pixel(22, 9), [0, 255, 0, 255], "{kind}");
+        assert_eq!(pixel(97, 9), [0, 255, 0, 255], "{kind}");
+        if kind == "fixed" {
+            assert_ne!(hit(105.0, 9.0), doc.get_element_by_id(edge));
+            assert_eq!(pixel(105, 9), [255, 255, 255, 255]);
+        }
+    }
+}
