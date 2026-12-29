@@ -4638,19 +4638,16 @@ fn layout_table_f(
                 let mut maximum = max_content_width(cell, l);
                 let definite = fixed_width(&cell.props).is_some();
                 constrained[col] |= definite;
-                if definite && cell.props.box_sizing != BoxSizing::BorderBox {
-                    if intrinsic_sizing {
-                        maximum += inline_padding_and_border(&cell.props, l);
-                    } else if collapse {
-                        // Fixed-width cells must include their winning half
-                        // borders even in the ordinary auto table algorithm.
-                        maximum += [1, 3].into_iter().map(|side| {
-                            l.resolve_len(&cell.props.border_width[side], &cell.props, None)
-                        }).sum::<f64>();
-                    }
+                if definite && cell.props.box_sizing != BoxSizing::BorderBox && (intrinsic_sizing || collapse) {
+                    // The preferred track includes cell padding and the
+                    // winning half borders after collapsed border resolution.
+                    maximum += inline_padding_and_border(&cell.props, l);
                 }
-                pref[col] = pref[col].max(maximum);
-                minw[col] = minw[col].max(min_content_width(cell, l));
+                // A small definite width contributes at least the cell's
+                // own min-content width, even if the other tracks are auto.
+                let minimum = min_content_width(cell, l);
+                pref[col] = pref[col].max(maximum.max(minimum));
+                minw[col] = minw[col].max(minimum);
             }
         }
         // Character-aligned cells share an axis: the widest prefix and the

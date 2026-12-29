@@ -5696,6 +5696,28 @@ fn definite_column_min_max_constrain_intrinsic_grid_tracks() {
 }
 
 #[test]
+fn automatic_collapsed_table_cells_keep_intrinsic_width_above_small_hints() {
+    for (table_css, preferred) in [("auto", None), ("100%", Some(300.0)), ("100px", Some(100.0))] {
+        for (hint, cell_width) in [(0, 11.0), (2, 11.0), (20, 23.0)] {
+            let html = format!("<!doctype html><table id=t><tr><td id=a style='width:{hint}px'>1</td><td id=b>2</td></tr></table>");
+            let doc = donnatella_html::parse(&html);
+            let css = format!(
+                "body {{margin:0}} table {{width:{table_css};border-collapse:collapse;border:2px solid black}} td {{padding:1px;font-size:16px}}",
+            );
+            let tree = build_and_layout(&doc, &css, 300.0, &MockMetrics);
+            let width = |id| {
+                let node = doc.get_element_by_id(id).unwrap();
+                find(&tree.root, &|b| b.element == Some(node)).unwrap().width
+            };
+            let table_width = preferred.unwrap_or(cell_width + 13.0);
+            assert_eq!(width("t"), table_width, "{table_css}, {hint}");
+            assert_eq!(width("a"), cell_width, "{table_css}, {hint}");
+            assert_eq!(width("b"), table_width - cell_width - 2.0, "{table_css}, {hint}");
+        }
+    }
+}
+
+#[test]
 fn definite_column_limits_constrain_explicit_automatic_tables() {
     for (columns, content, table_width, widths) in [
         ("<col style='min-width:90px'><col><col>", "", 240.0, [240.0, 0.0, 0.0]),
