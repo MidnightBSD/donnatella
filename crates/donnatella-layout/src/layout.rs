@@ -1156,12 +1156,12 @@ fn layout_fieldset_legend(
     } else {
         0.0
     };
-    let centered_top = (border_top - legend.height).max(0.0) / 2.0;
-    let static_y = if legend.height < border_top && margin[0] >= 0.0 {
-        margin[0].max(centered_top)
-    } else {
-        margin[0]
-    };
+    // Center the legend on the border when its margins leave room. The
+    // trailing margin limits that shift, while the leading margin sets the
+    // earliest position the legend can occupy.
+    let free_border_space = border_top - legend.height;
+    let centered_top = (free_border_space / 2.0).min(free_border_space - margin[2]);
+    let static_y = margin[0].max(centered_top);
     let extra = (margin[0] + legend.height + margin[2] - border_top).max(0.0);
     let border_offset = (margin[0] + (legend.height - border_top) / 2.0).clamp(0.0, extra);
     let top = (static_y - margin[0]).min(border_offset);

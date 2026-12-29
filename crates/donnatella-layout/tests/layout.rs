@@ -6505,3 +6505,34 @@ fn fieldset_scroll_ranges_include_in_flow_padding_in_block_flex_and_grid_content
         }
     }
 }
+
+#[test]
+fn legend_block_margins_limit_centering_without_changing_the_content_reservation() {
+    let doc = donnatella_html::parse(
+        "<!doctype html><fieldset id=field><legend id=legend></legend><div id=content></div></fieldset>",
+    );
+    for (border, height, top, bottom, legend_top, content_top) in [
+        (2, 20, -30, 0, -18.0, 6.0),
+        (12, 20, -30, 5, -13.0, 16.0),
+        (12, 20, -20, -10, -4.0, 16.0),
+        (12, 6, -20, 0, 3.0, 16.0),
+        (12, 6, -20, 4, 2.0, 16.0),
+        (12, 6, 0, 10, 0.0, 20.0),
+        (12, 6, 8, -10, 8.0, 16.0),
+    ] {
+        let css = format!(
+            "body {{ margin:0 }}
+             fieldset {{ width:40px; margin:0; padding:4px; border:2px solid; border-top-width:{border}px }}
+             legend {{ width:10px; height:{height}px; padding:0; margin:{top}px 0 {bottom}px }}
+             #content {{ height:10px }}"
+        );
+        let tree = build_and_layout(&doc, &css, 200.0, &MockMetrics);
+        let offset = |id| {
+            let node = doc.get_element_by_id(id).unwrap();
+            find(&tree.root, &|b| b.element == Some(node)).unwrap().y
+        };
+        let fieldset_top = offset("field");
+        assert_eq!(offset("legend") - fieldset_top, legend_top, "{border}, {height}, {top}, {bottom}");
+        assert_eq!(offset("content") - fieldset_top, content_top, "{border}, {height}, {top}, {bottom}");
+    }
+}
