@@ -260,7 +260,11 @@ enum InboxMsg {
     ChildInteraction { tab_id: usize, navigation: u64, target: child_events::Target, result: child_events::Result, output: child_runtime::HistoryOutput },
     NestedFocus { tab_id: usize, navigation: u64, pointer: u64, target: child_events::NestedTarget, focus: Option<NodeId> },
     NestedPicker { tab_id: usize, navigation: u64, pointer: Option<u64>, target: child_events::NestedTarget, picker: child_events::NestedPicker },
-    NestedExternalNavigation { tab_id: usize, navigation: u64, target: child_events::NestedTarget, external: child_events::ExternalNavigation },
+    NestedExternalNavigations {
+        tab_id: usize,
+        navigation: u64,
+        requests: Vec<(child_events::NestedTarget, child_events::ExternalNavigation)>,
+    },
     ChildNavigate { tab_id: usize, navigation: u64, target: child_events::Target, output: child_runtime::HistoryOutput },
     ScriptActions { tab_id: usize, navigation: u64, actions: Vec<ControlAction> },
     OpenTarget { tab_id: usize, navigation: u64, request: Submission, name: Option<String> },
@@ -1387,14 +1391,29 @@ fn build_ui(app: &Application) {
                             }
                         }
                     }
-                    InboxMsg::NestedExternalNavigation { tab_id, navigation, target, external } => {
+                    InboxMsg::NestedExternalNavigations { tab_id, navigation, requests } => {
                         let tab = tabs.borrow().iter().find(|tab| tab.id == tab_id
                             && tab.page.borrow().navigation_seq == navigation).cloned();
-                        if let Some(tab) = tab {
-                            if with_nested_document(&tab.page, navigation, &target, |_, _| ()).is_some() {
-                                navigate_child_target(&tab.page, target.outer.source, external.destination,
-                                    external.request, &url_entry, &status);
+                        let Some(tab) = tab else { continue };
+                        let mut top_request = None;
+                        let mut auxiliary_requests = Vec::new();
+                        for (target, external) in requests {
+                            if with_nested_document(&tab.page, navigation, &target, |_, _| ()).is_none() {
+                                continue;
                             }
+                            match external.destination {
+                                frames::Target::Top => top_request = Some(external.request),
+                                frames::Target::New(name) => auxiliary_requests.push((external.request, name)),
+                                frames::Target::Frame(_) => continue,
+                            }
+                        }
+                        // Each source must be current before a top navigation
+                        // advances the generation for its independently queued popups.
+                        if let Some(request) = top_request {
+                            load_request(tab_id, &tab.page, request, &url_entry, &status);
+                        }
+                        for (request, name) in auxiliary_requests {
+                            open_tab_target(tab.context_group, request, name);
                         }
                     }
                     InboxMsg::OpenTarget { tab_id, navigation, request, name } => {
@@ -4130,7 +4149,9 @@ fn dispatch_nested_interaction(
         inbox().lock().unwrap().push(InboxMsg::NestedFocus { tab_id, navigation, pointer, target: target.clone(), focus });
     }
     if let Some(external) = result.external {
-        inbox().lock().unwrap().push(InboxMsg::NestedExternalNavigation { tab_id, navigation, target: target.clone(), external });
+        inbox().lock().unwrap().push(InboxMsg::NestedExternalNavigations {
+            tab_id, navigation, requests: vec![(target.clone(), external)],
+        });
     }
     if let Some(picker) = result.picker {
         inbox().lock().unwrap().push(InboxMsg::NestedPicker { tab_id, navigation, pointer, target, picker });
@@ -4262,11 +4283,11 @@ fn enqueue_nested_external(
     }
     let owner = outer.source.node();
     let outer_resource = embedded::EmbeddedKind::of(document, owner).map(|kind| kind.revision(document, owner));
-    messages.extend(pending.into_iter().map(|pending| InboxMsg::NestedExternalNavigation {
-        tab_id, navigation,
-        target: child_events::NestedTarget { outer: outer.clone(), outer_resource, path: pending.path },
-        external: pending.navigation,
-    }));
+    let requests = pending.into_iter().map(|pending| {
+        let target = child_events::NestedTarget { outer: outer.clone(), outer_resource, path: pending.path };
+        (target, pending.navigation)
+    }).collect();
+    messages.push(InboxMsg::NestedExternalNavigations { tab_id, navigation, requests });
 }
 
 fn scrolling_always(doc: &Document, node: NodeId) -> bool {

@@ -231,6 +231,7 @@ pub(crate) struct ParentPost {
     pub(crate) source: ParentPostSource,
 }
 
+#[derive(Default)]
 pub(crate) struct HistoryOutput {
     pub(crate) edits: Vec<child_history::ScriptEdit>,
     pub(crate) scroll_updates: Vec<(usize, HistoryScrollRestoration)>,
@@ -1187,21 +1188,30 @@ impl ChildDocuments {
         mut accepted: impl FnMut(NodeId, &Arc<()>) -> bool,
         mut agent: Option<&mut JsEngine>,
     ) -> Vec<Navigation> {
-        self.slots
-            .iter_mut()
-            .filter_map(|(&node, child)| {
-                if !accepted(node, &child.token) {
-                    return None;
-                }
-                let output = child.take_history_output(agent.as_deref_mut());
-                (output.request.is_some() || output.action.is_some() || output.parent_post.is_some()
-                    || !output.nested_external.is_empty() || !output.edits.is_empty() || !output.scroll_updates.is_empty()).then(|| Navigation {
+        let mut pending = Vec::new();
+        for (&node, child) in &mut self.slots {
+            if !accepted(node, &child.token) {
+                continue;
+            }
+            let output = child.take_history_output(agent.as_deref_mut());
+            let explicit_navigation = output.request.is_some();
+            if explicit_navigation || output.action.is_some() || output.parent_post.is_some()
+                || !output.nested_external.is_empty() || !output.edits.is_empty() || !output.scroll_updates.is_empty()
+            {
+                pending.push(Navigation { node, token: child.token.clone(), output });
+            }
+            // Capture other planned actions before a request can replace this
+            // document. They still undergo the usual source and target checks.
+            let actions = child.events.script_actions.take_all();
+            if !explicit_navigation {
+                pending.extend(actions.map(|action| Navigation {
                     node,
                     token: child.token.clone(),
-                    output,
-                })
-            })
-            .collect()
+                    output: HistoryOutput { action: Some(action), ..HistoryOutput::default() },
+                }));
+            }
+        }
+        pending
     }
 
     pub(crate) fn activate_static_declaration(
@@ -3305,6 +3315,45 @@ mod tests {
         let engine = children.slots.get_mut(&node).unwrap().document.engine_mut().unwrap();
         let expression = if scripted { "history.state.value === 1" } else { "history.state === null" };
         assert!(engine.eval(expression).unwrap().to_boolean());
+    }
+
+    #[test]
+    fn child_reports_all_planned_forms_before_replacing_their_source() {
+        let mut children = ChildDocuments::default();
+        let snapshot = children.render(
+            1,
+            0,
+            Source::Inline {
+                markup: "<form id=f action=/inside></form><form id=g action=/outside target=_blank method=post></form>",
+                inherited_base: "https://example.test/parent",
+            },
+            "https://example.test/parent",
+            None,
+            ScriptSettings::for_frame(true, None),
+            [120, 80],
+            (None, None),
+            &|_| None,
+            &|_| None,
+        ).unwrap();
+        let child = children.slots.get_mut(&1).unwrap();
+        let engine = child.document.engine_mut().unwrap();
+        engine.eval(r#"
+            document.getElementById('f').submit();
+            document.getElementById('g').submit();
+        "#).unwrap();
+
+        let token = &snapshot.document_token;
+        assert!(children.take_navigations(|_, _| false, None).is_empty());
+        let ready = children.take_navigations(|node, current| node == 1 && Arc::ptr_eq(current, token), None);
+        assert_eq!(ready.len(), 2);
+        assert!(ready.iter().all(|entry| Arc::ptr_eq(&entry.token, token)));
+        assert!(matches!(ready[0].output.action.as_ref(),
+            Some(crate::ControlAction::Navigate { request: crate::Submission::Get { url }, target: None, .. })
+                if url == "https://example.test/inside?"));
+        assert!(matches!(ready[1].output.action.as_ref(),
+            Some(crate::ControlAction::Navigate { request: crate::Submission::Post { url, .. }, target: Some(target), .. })
+                if url == "https://example.test/outside" && target == "_blank"));
+        assert!(children.take_navigations(|_, _| true, None).is_empty());
     }
 
     #[test]
