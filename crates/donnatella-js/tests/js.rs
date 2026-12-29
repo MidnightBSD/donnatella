@@ -1983,9 +1983,9 @@ fn import_node_copies_tables_fragments_and_template_content_between_documents() 
         template.innerHTML = '<table><tr><td>inside</td></tr></table>';
         const clonedTemplate = document.importNode(template, true);
         const emptyTemplate = document.importNode(template, false);
-        if (clonedTemplate.content === template.content || clonedTemplate.content.ownerDocument !== document ||
+        if (clonedTemplate.content === template.content || clonedTemplate.content.ownerDocument === document ||
             clonedTemplate.content.querySelector('td').textContent !== 'inside' ||
-            clonedTemplate.content.querySelector('td').ownerDocument !== document ||
+            clonedTemplate.content.querySelector('td').ownerDocument !== clonedTemplate.content.ownerDocument ||
             emptyTemplate.content.firstChild !== null) return false;
         const fragment = foreign.createDocumentFragment();
         fragment.appendChild(foreign.createTextNode('a'));
@@ -2076,7 +2076,7 @@ fn adoption_preserves_template_shadow_and_fragment_identity() {
       const moved = rejected === 'HierarchyRequestError' && !frag.firstChild &&
         frag.ownerDocument === document && root.firstChild === host && host.shadowRoot === shadow &&
         shadow.ownerDocument === xml && template.content === content &&
-        input.ownerDocument === xml && input.value === 'edited';
+        input.ownerDocument === content.ownerDocument && input.ownerDocument !== xml && input.value === 'edited';
       const explicit = xml.createDocumentFragment();
       if (document.adoptNode(explicit) !== explicit || explicit.ownerDocument !== document)
         throw Error('explicit fragment adoption');
@@ -2085,7 +2085,7 @@ fn adoption_preserves_template_shadow_and_fragment_identity() {
       title.innerHTML = {toString() { xml.adoptNode(title); return 'changed'; }};
       if (title.ownerDocument !== xml || title.textContent !== 'changed') throw Error('reentrant setter');
       moved && !xml.documentElement && root.prefix === 'p' && root.namespaceURI === 'urn:test' &&
-        input.ownerDocument === document && content.firstElementChild === input;
+        input.ownerDocument === content.ownerDocument && input.ownerDocument !== document && content.firstElementChild === input;
     "#).unwrap();
     assert!(result.to_boolean());
 }

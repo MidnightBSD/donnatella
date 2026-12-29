@@ -535,7 +535,9 @@ const PRELUDE: &str = r#"(function (global, send) {
 })"#;
 
 pub(crate) fn install(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult<()> {
-    let send = NativeFunction::from_copy_closure_with_captures(send, Cap { host: host.clone() });
+    let send = NativeFunction::from_copy_closure_with_captures(send, Cap {
+        host: host.clone(), template_depth: 0, document_node: donnatella_dom::DOCUMENT_NODE,
+    });
     let send: JsObject = boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), send).build().into();
     let prelude = ctx.eval(Source::from_bytes(PRELUDE))?;
     if let Some(prelude) = prelude.as_callable() {

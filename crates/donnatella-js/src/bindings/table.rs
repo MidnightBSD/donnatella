@@ -859,7 +859,7 @@ pub(super) fn install_document_collections(prototype: &JsObject, ctx: &mut Conte
                 let invalid = || JsNativeError::typ().with_message("Invalid Document receiver");
                 let document = this.as_object().ok_or_else(invalid)?;
                 let data = document.downcast_ref::<DocumentData>().ok_or_else(invalid)?;
-                let cap = ElCap::new(data.cap.host.clone(), DOCUMENT_NODE);
+                let cap = ElCap::new(data.cap.host.clone(), data.cap.document_node);
                 associated_collection(&document, &cap, cache_key, Collection::Document(collection), ctx)
             },
         )).name(js_string!(format!("get {name}"))).build();

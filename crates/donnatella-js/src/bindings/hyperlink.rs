@@ -100,6 +100,13 @@ fn href_and_base(cap: &ElCap) -> Option<(String, String)> {
 }
 
 fn get(cap: &ElCap, property: &str, ctx: &mut Context) -> JsResult2<JsValue> {
+    if super::node_owner_document_depth(&cap.host, cap.node) != 0 {
+        let href = cap.host.doc.borrow().content_attribute(cap.node, "href").map(str::to_owned);
+        if property == "href" {
+            return Ok(js_string!(href.unwrap_or_default()).into());
+        }
+        return Ok(js_string!(if property == "protocol" { ":" } else { "" }).into());
+    }
     if let Some((href, base)) = href_and_base(cap) {
         let value = crate::url::hyperlink(&href, &base, property, None, encoding(cap), ctx)?;
         if !value.is_null() {

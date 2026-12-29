@@ -130,7 +130,7 @@ impl Document {
     }
 
     pub fn is_connected(&self, node: NodeId) -> bool {
-        self.shadow_including_root(node) == DOCUMENT_NODE
+        self.is_document_node(self.shadow_including_root(node))
     }
 
     pub fn is_shadow_including_descendant(&self, mut node: NodeId, ancestor: NodeId) -> bool {

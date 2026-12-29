@@ -60,6 +60,10 @@ pub(crate) type JsResult2<T> = Result<T, JsError>;
 pub struct Cap {
     #[unsafe_ignore_trace]
     pub host: Rc<DomHost>,
+    /// Zero is the active document; one is its shared inert template-owner
+    /// document backed by the same node arena.
+    pub template_depth: u32,
+    pub document_node: NodeId,
 }
 
 #[derive(Clone, Trace, Finalize, JsData)]
@@ -269,6 +273,59 @@ mod identity_tests {
     use super::*;
 
     #[test]
+    fn template_contents_have_their_own_owner_document() {
+        let mut engine = crate::JsEngine::new(donnatella_html::parse(
+            "<base href='https://active.example/root/'><template id=one><span id=inside></span><template id=nested><b id=deep></b></template></template><template id=two><i id=other></i></template>",
+        )).unwrap();
+        let result = engine.eval(r#"
+          const one = document.getElementById('one');
+          const two = document.getElementById('two');
+          const inside = one.content.querySelector('#inside');
+          const nested = one.content.querySelector('#nested');
+          const deep = nested.content.querySelector('#deep');
+          const inert = one.content.ownerDocument;
+          const made = inert.createElement('u');
+          const madeInitiallyOwned = made.ownerDocument === inert;
+          const movedContent = two.content.querySelector('#other');
+          const sameTemplateOwnerBeforeMove = one.content.ownerDocument === two.content.ownerDocument;
+          const other = document.implementation.createHTMLDocument('other');
+          const adopted = other.adoptNode(two);
+          document.body.append(made);
+          const inertRoot = inert.createElement('html');
+          const link = inert.createElement('a');
+          link.setAttribute('href', 'page');
+          inertRoot.append(link);
+          inert.append(inertRoot);
+          const separateRoot = inert.documentElement === inertRoot && document.documentElement !== inertRoot &&
+            inert.querySelector('#one') === null;
+          link.remove();
+          const ownerAfterRemove = link.ownerDocument === inert;
+          inertRoot.append(link);
+          inertRoot.replaceChildren();
+          [
+            inside.ownerDocument === one.content.ownerDocument,
+            sameTemplateOwnerBeforeMove,
+            nested.ownerDocument === one.content.ownerDocument,
+            deep.ownerDocument === nested.content.ownerDocument,
+            nested.content.ownerDocument === inert,
+            inside.ownerDocument !== document,
+            madeInitiallyOwned,
+            made.ownerDocument === document,
+            adopted.ownerDocument === other,
+            adopted.content.ownerDocument !== one.content.ownerDocument,
+            movedContent.ownerDocument === adopted.content.ownerDocument,
+            inert.defaultView === null,
+            inert.baseURI === 'about:blank' && document.baseURI === 'https://active.example/root/',
+            separateRoot,
+            ownerAfterRemove,
+            link.ownerDocument === inert && inertRoot.childNodes.length === 0,
+            link.href === 'page'
+          ].join('|');
+        "#).unwrap();
+        assert_eq!(result.as_string().unwrap().to_std_string_escaped(), "true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true");
+    }
+
+    #[test]
     fn wrappers_and_captures_share_a_weakly_cached_identity() {
         let mut engine = crate::JsEngine::new(Document::new()).unwrap();
         let node = engine.host.doc.borrow_mut().create_element("div", Namespace::Html);
@@ -414,17 +471,17 @@ pub(crate) fn in_document_realm<T>(
 }
 
 pub(crate) fn node_location(value: &JsValue, ctx: &mut Context) -> Option<NodeLocation> {
-    if let Some(document) = value.as_object().and_then(|object| {
-        object.downcast_ref::<DocumentData>().map(|data| data.cap.host.clone())
-    }) {
-        return Some(NodeLocation { host: document, node: DOCUMENT_NODE });
+    if let Some(object) = value.as_object() {
+        if let Some(data) = object.downcast_ref::<DocumentData>() {
+            return Some(NodeLocation { host: data.cap.host.clone(), node: data.cap.document_node });
+        }
     }
     element_cap(value, ctx).map(|cap| cap.identity.location())
 }
 
 fn move_before(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
     let parent = node_location(this, ctx)
-        .filter(|parent| parent.node == DOCUMENT_NODE || parent.host.doc.borrow().is_element(parent.node))
+        .filter(|parent| parent.host.doc.borrow().is_document_node(parent.node) || parent.host.doc.borrow().is_element(parent.node))
         .ok_or_else(|| JsNativeError::typ().with_message("Invalid moveBefore receiver"))?;
     let [node, reference, ..] = args else {
         return Err(JsNativeError::typ().with_message("moveBefore requires two arguments").into());
@@ -480,7 +537,7 @@ fn append_nodes(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult
 fn append_all(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
     let receiver = |ctx: &mut Context| {
         node_location(this, ctx)
-            .filter(|parent| parent.node == DOCUMENT_NODE || parent.host.doc.borrow().is_element(parent.node))
+        .filter(|parent| parent.host.doc.borrow().is_document_node(parent.node) || parent.host.doc.borrow().is_element(parent.node))
             .ok_or_else(|| JsNativeError::typ().with_message("Invalid ParentNode receiver"))
     };
     receiver(ctx)?;
@@ -590,6 +647,49 @@ fn required_string(args: &[JsValue], ctx: &mut Context) -> JsResult2<String> {
 
 fn node_to_js(host: &Rc<DomHost>, node: NodeId, ctx: &mut Context) -> JsResult2<JsValue> {
     Ok(JsValue::from(element_obj(host, node, ctx)?))
+}
+
+pub(crate) fn node_owner_document_depth(host: &Rc<DomHost>, node: NodeId) -> u32 {
+    if let Some(depth) = host.template_node_owner_depths.borrow().get(&node).copied() {
+        return depth;
+    }
+    if host.doc.borrow().is_document_node(node) {
+        return 0;
+    }
+    let (parent, template_host) = {
+        let doc = host.doc.borrow();
+        (doc.parent(node), doc.template_host(node))
+    };
+    if let Some(parent) = parent {
+        node_owner_document_depth(host, parent)
+    } else if template_host.is_some() {
+        1
+    } else {
+        0
+    }
+}
+
+fn set_node_owner_document_depth(host: &Rc<DomHost>, node: NodeId, depth: u32) {
+    let mut owners = host.template_node_owner_depths.borrow_mut();
+    if depth == 0 {
+        owners.remove(&node);
+    } else {
+        owners.insert(node, depth);
+    }
+}
+
+fn clear_subtree_owner_document_depths(host: &Rc<DomHost>, node: NodeId) {
+    let (children, template_content) = {
+        let doc = host.doc.borrow();
+        (doc.children(node).to_vec(), doc.template_content(node))
+    };
+    host.template_node_owner_depths.borrow_mut().remove(&node);
+    if let Some(content) = template_content {
+        clear_subtree_owner_document_depths(host, content);
+    }
+    for child in children {
+        clear_subtree_owner_document_depths(host, child);
+    }
 }
 
 pub(crate) fn element_cap(value: &JsValue, ctx: &mut Context) -> Option<ElCap> {
@@ -1159,11 +1259,15 @@ fn el_append_child(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Contex
 fn el_remove_child(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let child = args.first().and_then(|arg| node_location(arg, ctx))
         .ok_or_else(|| JsNativeError::typ().with_message("Expected a Node"))?;
-    if !Rc::ptr_eq(&child.host, &cap.host) || child.node == DOCUMENT_NODE
-        || cap.host.doc.borrow_mut().remove_child(cap.node, child.node).is_none()
+    if !Rc::ptr_eq(&child.host, &cap.host) || cap.host.doc.borrow().is_document_node(child.node)
+        || cap.host.doc.borrow().parent(child.node) != Some(cap.node)
     {
         return Err(crate::dom_exception::new_error("NotFoundError", "The node is not a child of the parent", ctx));
     }
+    let owner_depth = node_owner_document_depth(&cap.host, child.node);
+    clear_subtree_owner_document_depths(&cap.host, child.node);
+    cap.host.doc.borrow_mut().remove_child(cap.node, child.node);
+    set_node_owner_document_depth(&cap.host, child.node, owner_depth);
     cap.host.mark_dirty();
     Ok(args[0].clone())
 }
@@ -1201,8 +1305,8 @@ fn insert_location(
             "HierarchyRequestError", "Cannot insert this node into the requested parent", ctx,
         );
         if !doc.is_live_node(parent.node) || !source.is_live_node(child.node)
-            || !(parent.node == DOCUMENT_NODE || doc.is_element(parent.node))
-            || child.node == DOCUMENT_NODE
+            || !(doc.is_document_node(parent.node) || doc.is_element(parent.node))
+            || doc.is_document_node(child.node)
             || (same_document && doc.is_host_including_descendant(doc.child_container(parent.node), child.node))
         {
             return Err(hierarchy_error(ctx));
@@ -1214,8 +1318,8 @@ fn insert_location(
             return Err(crate::dom_exception::new_error("NotFoundError", "Reference is not a child of the parent", ctx));
         }
         let reference = reference.map(|reference| reference.node);
-        if parent.node == DOCUMENT_NODE {
-            if !doc.can_insert_document_child((!same_document).then_some(&*source), child.node, reference) {
+        if doc.is_document_node(parent.node) {
+            if !doc.can_insert_document_child_at(parent.node, (!same_document).then_some(&*source), child.node, reference) {
                 return Err(hierarchy_error(ctx));
             }
         } else if matches!(source.kind(child.node), NodeKind::Doctype { .. }) {
@@ -1245,10 +1349,15 @@ fn insert_location(
     let inserted = fragment_children.as_deref().unwrap_or(&individual);
     parent.host.observe_refresh_subtrees(&doc, inserted);
     drop(doc);
+    for &inserted_node in inserted {
+        clear_subtree_owner_document_depths(&parent.host, inserted_node);
+    }
     parent.host.mark_dirty();
     schedule_dom_updates(&parent.host, ctx);
-    crate::script::inserted(&parent.host, inserted, ctx)?;
-    crate::script::changed(&parent.host, parent.node, ctx)?;
+    if node_owner_document_depth(&parent.host, parent.node) == 0 {
+        crate::script::inserted(&parent.host, inserted, ctx)?;
+        crate::script::changed(&parent.host, parent.node, ctx)?;
+    }
     Ok(())
 }
 
@@ -1323,7 +1432,7 @@ fn register_listener(
     let passive = passive.unwrap_or_else(|| {
         matches!(kind, "touchstart" | "touchmove" | "wheel" | "mousewheel") && {
             let doc = host.doc.borrow();
-            node == DOCUMENT_NODE || node == crate::hashchange::WINDOW_TARGET
+            doc.is_document_node(node) || node == crate::hashchange::WINDOW_TARGET
                 || Some(node) == doc.body() || Some(node) == doc.document_element()
         }
     });
@@ -1608,7 +1717,10 @@ fn el_get_template_content(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut 
 fn el_get_parent(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let doc = cap.host.doc.borrow();
     match doc.parent(cap.node) {
-        Some(DOCUMENT_NODE) => el_get_owner_document(_t, _a, cap, ctx),
+        Some(parent) if cap.host.doc.borrow().is_document_node(parent) => {
+            let depth = node_owner_document_depth(&cap.host, parent);
+            document_object_at_depth(&cap.host, depth, ctx).map(JsValue::from)
+        }
         Some(p) => node_to_js(&cap.host, p, ctx),
         None => Ok(JsValue::null()),
     }
@@ -1767,11 +1879,12 @@ fn el_set_character_data(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut C
     Ok(JsValue::undefined())
 }
 
-fn el_get_owner_document(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
-    match &*cap.host.document_obj.borrow() {
-        Some(d) => Ok(JsValue::from(d.clone())),
-        None => Ok(JsValue::null()),
+fn el_get_owner_document(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    if cap.host.doc.borrow().is_document_node(cap.node) {
+        return Ok(JsValue::null());
     }
+    let depth = node_owner_document_depth(&cap.host, cap.node);
+    document_object_at_depth(&cap.host, depth, ctx).map(JsValue::from)
 }
 
 fn el_get_children(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
@@ -1876,11 +1989,14 @@ fn el_contains(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -
 }
 
 fn el_remove(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let owner_depth = node_owner_document_depth(&cap.host, cap.node);
+    clear_subtree_owner_document_depths(&cap.host, cap.node);
     let mut doc = cap.host.doc.borrow_mut();
     if let Some(p) = doc.parent(cap.node) {
         doc.remove_child(p, cap.node);
     }
     drop(doc);
+    set_node_owner_document_depth(&cap.host, cap.node, owner_depth);
     cap.host.mark_dirty();
     schedule_dom_updates(&cap.host, ctx);
     Ok(JsValue::undefined())
@@ -2282,20 +2398,33 @@ fn base_uri(doc: &Document) -> String {
 }
 
 fn el_get_base_uri(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
+    if node_owner_document_depth(&cap.host, cap.node) != 0 {
+        return Ok(js_string!("about:blank").into());
+    }
     Ok(JsString::from(base_uri(&cap.host.doc.borrow())).into())
 }
 
 fn doc_get_base_uri(_: &JsValue, _: &[JsValue], cap: &Cap, _: &mut Context) -> JsResult2<JsValue> {
+    if cap.template_depth != 0 {
+        return Ok(js_string!("about:blank").into());
+    }
     Ok(JsString::from(base_uri(&cap.host.doc.borrow())).into())
 }
 
-fn reflect_url(doc: &Document, node: NodeId, attribute: &str) -> JsResult2<JsValue> {
+pub(crate) fn reflect_url(host: &Rc<DomHost>, doc: &Document, node: NodeId, attribute: &str) -> JsResult2<JsValue> {
+    let inert = node_owner_document_depth(host, node) != 0;
     let is_base = attribute == "href" && doc.is_html_element(node, "base");
     let value = match doc.content_attribute(node, attribute) {
         Some(value) => value,
         None if is_base => "",
         None => return Ok(js_string!("").into()),
     };
+    if inert {
+        let url = donnatella_net::Url::parse(value)
+            .map(|url| url.to_string())
+            .unwrap_or_else(|_| value.to_owned());
+        return Ok(JsString::from(url).into());
+    }
     let fallback = doc.inherited_base_url.as_deref().or(doc.url.as_deref()).unwrap_or("about:blank");
     let fallback_url = donnatella_net::Url::parse(fallback).ok();
     let base = if is_base {
@@ -2826,20 +2955,38 @@ fn el_get_class_list(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Contex
 /// Build a `document`-like JS object for `host` (used for the main document
 /// and for `document.implementation.createHTMLDocument`).
 pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObject> {
-    if let Some(document) = host.document_obj.borrow().clone() {
-        return Ok(document);
+    document_object_at_depth(host, 0, ctx)
+}
+
+fn document_object_at_depth(host: &Rc<DomHost>, template_depth: u32, ctx: &mut Context) -> JsResult2<JsObject> {
+    if template_depth == 0 {
+        if let Some(document) = host.document_obj.borrow().clone() {
+            return Ok(document);
+        }
+    } else if let Some((_, document)) = host.template_document_objs.borrow().iter().find(|(depth, _)| *depth == template_depth) {
+        return Ok(document.clone());
     }
-    let cap = Cap { host: host.clone() };
+    let document_node = if template_depth == 0 {
+        DOCUMENT_NODE
+    } else if let Some(node) = host.template_document_node.get() {
+        node
+    } else {
+        let node = host.doc.borrow_mut().create_document_node();
+        host.template_document_node.set(Some(node));
+        set_node_owner_document_depth(host, node, template_depth);
+        node
+    };
+    let cap = Cap { host: host.clone(), template_depth, document_node };
     let prototype = parser::document_prototype(ctx);
     let document = JsObject::from_proto_and_data(prototype, DocumentData {
         cap: cap.clone(),
         realm: ctx.realm().clone(),
-        global: host.has_browsing_context.get().then(|| ctx.global_object()),
+        global: (template_depth == 0 && host.has_browsing_context.get()).then(|| ctx.global_object()),
         sheets: Default::default(),
     });
     install_parent_node_methods(&document, ctx)?;
     install_is_connected(&document, ctx)?;
-    let root = ElCap::new(host.clone(), DOCUMENT_NODE);
+    let root = ElCap::new(host.clone(), document_node);
     for (name, get) in [
         ("childNodes", el_get_child_nodes as ElementGetter),
         ("firstChild", el_get_first_child),
@@ -2861,11 +3008,11 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
     define_accessor(&document, "onreadystatechange", get, Some(set), ctx)?;
     for &event in ["click", "select", "selectionchange", "visibilitychange"].iter().chain(crate::events::HANDLER_EVENTS) {
         let get = nf(NativeFunction::from_copy_closure_with_captures(
-            move |_, _, cap: &ElCap, _| Ok(cap.host.element_handler(DOCUMENT_NODE, event)), root.clone(),
+            move |_, _, cap: &ElCap, _| Ok(cap.host.element_handler(cap.node, event)), root.clone(),
         ), ctx);
         let set = nf(NativeFunction::from_copy_closure_with_captures(
             move |_, args, cap: &ElCap, _| {
-                cap.host.set_element_handler(DOCUMENT_NODE, event, args.first().cloned().unwrap_or_else(JsValue::null));
+                cap.host.set_element_handler(cap.node, event, args.first().cloned().unwrap_or_else(JsValue::null));
                 Ok(JsValue::undefined())
             }, root.clone(),
         ), ctx);
@@ -2989,7 +3136,11 @@ pub fn document_object(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<JsObj
         )?;
     }
 
-    *host.document_obj.borrow_mut() = Some(document.clone());
+    if template_depth == 0 {
+        *host.document_obj.borrow_mut() = Some(document.clone());
+    } else {
+        host.template_document_objs.borrow_mut().push((template_depth, document.clone()));
+    }
     Ok(document)
 }
 
@@ -3084,7 +3235,7 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
     host.has_browsing_context.set(true);
     crate::module_loader::install(host.loader.clone(), host.mute_errors.clone(), ctx.realm());
     let document = document_object(host, ctx)?;
-    let cap = Cap { host: host.clone() };
+    let cap = Cap { host: host.clone(), template_depth: 0, document_node: DOCUMENT_NODE };
 
     ctx.register_global_property(
         js_string!("document"),
@@ -4238,7 +4389,7 @@ fn history_edit(args: &[JsValue], cap: &Cap, ctx: &mut Context, replace: bool) -
 
 fn doc_get_element_by_id(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     let id = arg_string(args, 0, ctx)?;
-    let node = cap.host.doc.borrow().get_element_by_id(&id);
+    let node = cap.host.doc.borrow().get_element_by_id_in_tree(cap.document_node, &id);
     match node {
         Some(n) => node_to_js(&cap.host, n, ctx),
         None => Ok(JsValue::null()),
@@ -4246,17 +4397,17 @@ fn doc_get_element_by_id(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Co
 }
 
 fn doc_get_elements_by_tag_name_ns(this: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
-    el_get_elements_by_tag_name_ns(this, args, &ElCap::new(cap.host.clone(), DOCUMENT_NODE), ctx)
+    el_get_elements_by_tag_name_ns(this, args, &ElCap::new(cap.host.clone(), cap.document_node), ctx)
 }
 
 fn doc_get_elements_by_tag_name(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     let name = arg_string(args, 0, ctx)?;
-    table::live_list(&ElCap::new(cap.host.clone(), DOCUMENT_NODE), table::LiveList::TagName(name), ctx)
+    table::live_list(&ElCap::new(cap.host.clone(), cap.document_node), table::LiveList::TagName(name), ctx)
 }
 
 fn doc_get_elements_by_class_name(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     let cls = arg_string(args, 0, ctx)?;
-    table::class_collection(&ElCap::new(cap.host.clone(), DOCUMENT_NODE), &cls, ctx)
+    table::class_collection(&ElCap::new(cap.host.clone(), cap.document_node), &cls, ctx)
 }
 
 fn doc_create_element(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
@@ -4276,6 +4427,7 @@ fn doc_create_element(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Conte
         doc.create_element(&name.to_ascii_lowercase(), Namespace::Html)
     };
     drop(doc);
+    set_node_owner_document_depth(&cap.host, n, cap.template_depth);
     cap.host.mark_dirty();
     node_to_js(&cap.host, n, ctx)
 }
@@ -4283,13 +4435,15 @@ fn doc_create_element(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Conte
 fn doc_adopt_node(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     let child = args.first().and_then(|arg| node_location(arg, ctx))
         .ok_or_else(|| JsNativeError::typ().with_message("Expected a Node"))?;
-    if child.node == DOCUMENT_NODE {
+    if child.host.doc.borrow().is_document_node(child.node) {
         return Err(crate::dom_exception::new_error("NotSupportedError", "A document cannot be adopted", ctx));
     }
     if child.host.doc.borrow().shadow_host(child.node).is_some() {
         return Err(crate::dom_exception::new_error("HierarchyRequestError", "A ShadowRoot cannot be adopted directly", ctx));
     }
-    adopt_subtree(&cap.host, child, ctx)?;
+    let adopted = adopt_subtree(&cap.host, child, ctx)?;
+    clear_subtree_owner_document_depths(&cap.host, adopted);
+    set_node_owner_document_depth(&cap.host, adopted, cap.template_depth);
     schedule_dom_updates(&cap.host, ctx);
     Ok(args[0].clone())
 }
@@ -4392,6 +4546,7 @@ fn doc_create_element_ns(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Con
     let name = name.to_string(ctx)?.to_std_string_escaped();
     let (local, ns, prefix) = parse_namespace_name(namespace, &name, ctx)?;
     let node = cap.host.doc.borrow_mut().create_element_with_prefix(local, ns, prefix);
+    set_node_owner_document_depth(&cap.host, node, cap.template_depth);
     cap.host.mark_dirty();
     node_to_js(&cap.host, node, ctx)
 }
@@ -4427,6 +4582,7 @@ fn comment_ctor(new_target: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Con
 fn doc_create_text_node(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     let text = arg_string(args, 0, ctx)?;
     let n = cap.host.doc.borrow_mut().create_text(&text);
+    set_node_owner_document_depth(&cap.host, n, cap.template_depth);
     cap.host.mark_dirty();
     node_to_js(&cap.host, n, ctx)
 }
@@ -4470,6 +4626,13 @@ fn open_document_markup(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<()> 
 
 fn doc_open(this: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     let host = markup_document(this)?;
+    if cap.template_depth != 0 {
+        return if args.len() < 3 {
+            Ok(this.clone())
+        } else {
+            Err(crate::dom_exception::new_error("InvalidAccessError", "The document has no active window", ctx))
+        };
+    }
     if args.len() >= 3 {
         // Window creation has the same refusal behavior as window.open().
         let url = arg_string(args, 0, ctx)?;
@@ -4517,6 +4680,9 @@ fn doc_close(
     cap: &Cap,
     ctx: &mut Context,
 ) -> JsResult2<JsValue> {
+    if cap.template_depth != 0 {
+        return Ok(JsValue::undefined());
+    }
     let host = markup_document(this)?;
     require_html_for_markup(&host, ctx)?;
     crate::script::close_input_stream(&host, ctx)?;
@@ -4527,6 +4693,9 @@ fn doc_close(
 }
 
 fn doc_write(this: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    if cap.template_depth != 0 {
+        return Ok(JsValue::undefined());
+    }
     let host = markup_document(this)?;
     let result = write_html(&host, args, false, ctx);
     if !Rc::ptr_eq(&host, &cap.host) {
@@ -4541,6 +4710,9 @@ fn doc_writeln(
     cap: &Cap,
     ctx: &mut Context,
 ) -> JsResult2<JsValue> {
+    if cap.template_depth != 0 {
+        return Ok(JsValue::undefined());
+    }
     let host = markup_document(this)?;
     let result = write_html(&host, args, true, ctx);
     if !Rc::ptr_eq(&host, &cap.host) {
@@ -4586,20 +4758,25 @@ fn window_add_event_listener(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mu
     add_event_listener(args, cap, ctx, true)
 }
 
-fn listener_target(window: bool) -> NodeId {
-    if window { crate::hashchange::WINDOW_TARGET } else { DOCUMENT_NODE }
+fn listener_target(window: bool, document_node: NodeId) -> NodeId {
+    if window { crate::hashchange::WINDOW_TARGET } else { document_node }
 }
 
 fn add_event_listener(args: &[JsValue], cap: &Cap, ctx: &mut Context, window: bool) -> JsResult2<JsValue> {
     let ty = arg_string(args, 0, ctx)?;
     if let Some(f) = args.get(1) {
-        register_listener(&cap.host, listener_target(window), &ty, f, args.get(2), ctx)?;
+        register_listener(&cap.host, listener_target(window, cap.document_node), &ty, f, args.get(2), ctx)?;
     }
     Ok(JsValue::undefined())
 }
 
 fn doc_get_body(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
-    match cap.host.doc.borrow().body() {
+    let doc = cap.host.doc.borrow();
+    let body = doc.document_element_in(cap.document_node).and_then(|html| {
+        doc.children(html).iter().copied().find(|&child|
+            doc.is_html_element(child, "body") || doc.is_html_element(child, "frameset"))
+    });
+    match body {
         Some(b) => node_to_js(&cap.host, b, ctx),
         None => Ok(JsValue::null()),
     }
@@ -4617,11 +4794,11 @@ fn document_child_argument(args: &[JsValue], ctx: &mut Context) -> JsResult2<Nod
 }
 
 fn doc_append_child(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
-    insert_node(args, &ElCap::new(cap.host.clone(), DOCUMENT_NODE), None, ctx)
+    insert_node(args, &ElCap::new(cap.host.clone(), cap.document_node), None, ctx)
 }
 
 fn doc_insert_before(this: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
-    el_insert_before(this, args, &ElCap::new(cap.host.clone(), DOCUMENT_NODE), ctx)
+    el_insert_before(this, args, &ElCap::new(cap.host.clone(), cap.document_node), ctx)
 }
 
 fn doc_remove_child(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
@@ -4629,12 +4806,15 @@ fn doc_remove_child(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context)
         return Err(crate::dom_exception::new_error("NotFoundError", "A document cannot be a child", ctx));
     }
     let child = document_child_argument(args, ctx)?;
-    let mut doc = cap.host.doc.borrow_mut();
-    if !Rc::ptr_eq(&child.host, &cap.host) || doc.parent(child.node) != Some(DOCUMENT_NODE) {
+    if !Rc::ptr_eq(&child.host, &cap.host) || cap.host.doc.borrow().parent(child.node) != Some(cap.document_node) {
         return Err(crate::dom_exception::new_error("NotFoundError", "The node is not a child of the document", ctx));
     }
+    let owner_depth = cap.template_depth;
+    clear_subtree_owner_document_depths(&cap.host, child.node);
+    let mut doc = cap.host.doc.borrow_mut();
     doc.detach(child.node);
     drop(doc);
+    set_node_owner_document_depth(&cap.host, child.node, owner_depth);
     cap.host.mark_dirty();
     Ok(args[0].clone())
 }
@@ -4654,13 +4834,15 @@ fn doc_set_body(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> 
     };
     let (root, old) = {
         let doc = cap.host.doc.borrow();
-        let Some(root) = doc.document_element() else {
+        let Some(root) = doc.document_element_in(cap.document_node) else {
             return Err(crate::dom_exception::new_error("HierarchyRequestError", "The document has no root element", ctx));
         };
         if Rc::ptr_eq(&replacement.host, &cap.host) && doc.is_shadow_including_descendant(root, replacement.node) {
             return Err(crate::dom_exception::new_error("HierarchyRequestError", "Cannot use an ancestor as the body", ctx));
         }
-        (root, doc.body())
+        let old = doc.children(root).iter().copied().find(|&child|
+            doc.is_html_element(child, "body") || doc.is_html_element(child, "frameset"));
+        (root, old)
     };
     let replacement = if Rc::ptr_eq(&replacement.host, &cap.host) {
         replacement.node
@@ -4678,14 +4860,16 @@ fn doc_set_body(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> 
     cap.host.observe_refresh_subtrees(&doc, &[replacement]);
     drop(doc);
     cap.host.mark_dirty();
-    crate::script::inserted(&cap.host, &[replacement], ctx)?;
+    if cap.template_depth == 0 {
+        crate::script::inserted(&cap.host, &[replacement], ctx)?;
+    }
     Ok(JsValue::undefined())
 }
 
 fn doc_get_svg_root(_: &JsValue, _: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     let node = {
         let doc = cap.host.doc.borrow();
-        doc.document_element().filter(|&root| {
+        doc.document_element_in(cap.document_node).filter(|&root| {
             doc.element_namespace(root) == Some(&Namespace::Svg) && doc.element_name(root) == Some("svg")
         })
     };
@@ -4693,7 +4877,7 @@ fn doc_get_svg_root(_: &JsValue, _: &[JsValue], cap: &Cap, ctx: &mut Context) ->
 }
 
 fn doc_get_document_element(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
-    match cap.host.doc.borrow().document_element() {
+    match cap.host.doc.borrow().document_element_in(cap.document_node) {
         Some(b) => node_to_js(&cap.host, b, ctx),
         None => Ok(JsValue::null()),
     }
@@ -4701,30 +4885,36 @@ fn doc_get_document_element(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &mut C
 
 fn doc_get_doctype(_: &JsValue, _: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     let doc = cap.host.doc.borrow();
-    match doc.children(DOCUMENT_NODE).iter().copied().find(|&node| matches!(doc.kind(node), NodeKind::Doctype { .. })) {
+    match doc.children(cap.document_node).iter().copied().find(|&node| matches!(doc.kind(node), NodeKind::Doctype { .. })) {
         Some(doctype) => node_to_js(&cap.host, doctype, ctx),
         None => Ok(JsValue::null()),
     }
 }
 
 fn doc_get_title(_t: &JsValue, _a: &[JsValue], cap: &Cap, _ctx: &mut Context) -> JsResult2<JsValue> {
-    Ok(JsString::from(cap.host.doc.borrow().document_title()).into())
+    Ok(JsString::from(cap.host.doc.borrow().document_title_in(cap.document_node)).into())
 }
 
 fn doc_set_title(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     let title = arg_string(args, 0, ctx)?;
-    if cap.host.doc.borrow_mut().set_document_title(&title) {
+    if cap.host.doc.borrow_mut().set_document_title_in(cap.document_node, &title) {
         cap.host.mark_dirty();
     }
     Ok(JsValue::undefined())
 }
 
 fn doc_get_compat_mode(_: &JsValue, _: &[JsValue], cap: &Cap, _: &mut Context) -> JsResult2<JsValue> {
+    if cap.template_depth != 0 {
+        return Ok(js_string!("CSS1Compat").into());
+    }
     let quirks = cap.host.doc.borrow().quirks_mode == donnatella_dom::QuirksMode::Quirks;
     Ok(js_string!(if quirks { "BackCompat" } else { "CSS1Compat" }).into())
 }
 
 fn doc_get_url(_t: &JsValue, _a: &[JsValue], cap: &Cap, _ctx: &mut Context) -> JsResult2<JsValue> {
+    if cap.template_depth != 0 {
+        return Ok(js_string!("about:blank").into());
+    }
     let doc = cap.host.doc.borrow();
     Ok(JsValue::from(JsString::from(doc.url.as_deref().unwrap_or("about:blank"))))
 }
@@ -4743,7 +4933,7 @@ fn doc_get_elements_by_name(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut
         .host
         .doc
         .borrow()
-        .get_elements_by_tag_name("*")
+        .get_elements_by_tag_name_in_tree(cap.document_node, "*")
         .into_iter()
         .filter(|&n| cap.host.doc.borrow().get_attribute(n, "name") == Some(name.as_str()))
         .collect::<Vec<_>>();
@@ -4789,19 +4979,21 @@ fn doc_create_cdata(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context)
 fn doc_create_comment(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     let data = arg_string(args, 0, ctx)?;
     let n = cap.host.doc.borrow_mut().create_comment(&data);
+    set_node_owner_document_depth(&cap.host, n, cap.template_depth);
     cap.host.mark_dirty();
     node_to_js(&cap.host, n, ctx)
 }
 
 fn doc_create_document_fragment(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     let n = cap.host.doc.borrow_mut().create_document_fragment();
+    set_node_owner_document_depth(&cap.host, n, cap.template_depth);
     cap.host.mark_dirty();
     node_to_js(&cap.host, n, ctx)
 }
 
 fn doc_query_selector(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     let sel = selector_arg(args, ctx)?;
-    let found = select_first(&cap.host.doc.borrow(), DOCUMENT_NODE, &sel, cap.host.focused.get());
+    let found = select_first(&cap.host.doc.borrow(), cap.document_node, &sel, cap.host.focused.get());
     match found {
         Some(n) => node_to_js(&cap.host, n, ctx),
         None => Ok(JsValue::null()),
@@ -4812,7 +5004,7 @@ fn doc_query_selector_all(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut C
     let sel = selector_arg(args, ctx)?;
     let nodes = {
         let doc = cap.host.doc.borrow();
-        select(&doc, DOCUMENT_NODE, &sel, cap.host.focused.get())
+        select(&doc, cap.document_node, &sel, cap.host.focused.get())
     };
     let items = nodes
         .into_iter()
@@ -4832,7 +5024,7 @@ fn window_remove_event_listener(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: 
 fn remove_event_listener(args: &[JsValue], cap: &Cap, ctx: &mut Context, window: bool) -> JsResult2<JsValue> {
     let ty = arg_string(args, 0, ctx)?;
     if let Some(f) = args.get(1) {
-        cap.host.remove_listener(listener_target(window), &ty, f, listener_capture(args.get(2), ctx)?);
+        cap.host.remove_listener(listener_target(window, cap.document_node), &ty, f, listener_capture(args.get(2), ctx)?);
     }
     Ok(JsValue::undefined())
 }
@@ -4850,10 +5042,10 @@ fn window_dispatch_event(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Co
 
 fn dispatch_event_impl(args: &[JsValue], cap: &Cap, ctx: &mut Context, window: bool) -> JsResult2<JsValue> {
     if let Some(event) = args.first().and_then(JsValue::as_object) {
-        return Ok(JsValue::from(crate::dispatch_event_object(ctx, &cap.host, DOCUMENT_NODE, &event, window)?));
+        return Ok(JsValue::from(crate::dispatch_event_object(ctx, &cap.host, cap.document_node, &event, window)?));
     }
     let ty = arg_string(args, 0, ctx)?;
-    crate::dispatch_event(ctx, &cap.host, DOCUMENT_NODE, &ty)?;
+    crate::dispatch_event(ctx, &cap.host, cap.document_node, &ty)?;
     Ok(JsValue::from(true))
 }
 
@@ -4893,14 +5085,14 @@ fn doc_create_event(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context
 }
 
 fn doc_get_active_element(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
-    match crate::focus::active_element(&cap.host, DOCUMENT_NODE) {
+    match crate::focus::active_element(&cap.host, cap.document_node) {
         Some(node) => node_to_js(&cap.host, node, ctx),
         None => Ok(JsValue::null()),
     }
 }
 
 fn doc_has_focus(_t: &JsValue, _a: &[JsValue], cap: &Cap, _ctx: &mut Context) -> JsResult2<JsValue> {
-    Ok(cap.host.has_browsing_context.get().into())
+    Ok((cap.template_depth == 0 && cap.host.has_browsing_context.get()).into())
 }
 
 fn el_focus(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
@@ -4917,7 +5109,11 @@ fn el_blur(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsRe
 }
 
 fn doc_get_head(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
-    match cap.host.doc.borrow().head() {
+    let doc = cap.host.doc.borrow();
+    let head = doc.document_element_in(cap.document_node).and_then(|html| {
+        doc.children(html).iter().copied().find(|&child| doc.is_html_element(child, "head"))
+    });
+    match head {
         Some(h) => node_to_js(&cap.host, h, ctx),
         None => Ok(JsValue::null()),
     }
@@ -4925,7 +5121,7 @@ fn doc_get_head(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &mut Context) -> J
 
 fn doc_get_node_type(_t: &JsValue, _a: &[JsValue], cap: &Cap, _ctx: &mut Context) -> JsResult2<JsValue> {
     let doc = cap.host.doc.borrow();
-    Ok(JsValue::from(node_type_of(&doc, DOCUMENT_NODE)))
+    Ok(JsValue::from(node_type_of(&doc, cap.document_node)))
 }
 
 fn doc_get_node_name(_t: &JsValue, _a: &[JsValue], _cap: &Cap, _ctx: &mut Context) -> JsResult2<JsValue> {
@@ -4933,10 +5129,16 @@ fn doc_get_node_name(_t: &JsValue, _a: &[JsValue], _cap: &Cap, _ctx: &mut Contex
 }
 
 fn doc_get_ready_state(_t: &JsValue, _a: &[JsValue], cap: &Cap, _ctx: &mut Context) -> JsResult2<JsValue> {
+    if cap.template_depth != 0 {
+        return Ok(js_string!("complete").into());
+    }
     Ok(JsString::from(cap.host.ready_state.get().as_str()).into())
 }
 
 fn doc_get_cookie(_t: &JsValue, _a: &[JsValue], cap: &Cap, _ctx: &mut Context) -> JsResult2<JsValue> {
+    if cap.template_depth != 0 {
+        return Ok(JsValue::from(JsString::from("")));
+    }
     let url = cap.host.doc.borrow().url.clone().unwrap_or_default();
     let s = match &cap.host.store {
         Some(s) => s.document_cookie_get(&url),
@@ -4947,6 +5149,9 @@ fn doc_get_cookie(_t: &JsValue, _a: &[JsValue], cap: &Cap, _ctx: &mut Context) -
 
 fn doc_set_cookie(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
     let value = arg_string(args, 0, ctx)?;
+    if cap.template_depth != 0 {
+        return Ok(JsValue::undefined());
+    }
     if let Some(store) = &cap.host.store {
         let url = cap.host.doc.borrow().url.clone().unwrap_or_default();
         store.document_cookie_set(&url, &value);
@@ -5095,6 +5300,9 @@ fn make_storage_object(cap: &Cap, session: bool, ctx: &mut Context) -> JsResult2
 }
 
 fn doc_get_domain(_t: &JsValue, _a: &[JsValue], cap: &Cap, _ctx: &mut Context) -> JsResult2<JsValue> {
+    if cap.template_depth != 0 {
+        return Ok(JsValue::from(JsString::from("")));
+    }
     let doc = cap.host.doc.borrow();
     let host = doc
         .url
@@ -5114,14 +5322,23 @@ fn doc_get_charset(_t: &JsValue, _a: &[JsValue], cap: &Cap, _ctx: &mut Context) 
 }
 
 fn doc_get_default_view(_t: &JsValue, _a: &[JsValue], cap: &Cap, _: &mut Context) -> JsResult2<JsValue> {
+    if cap.template_depth != 0 {
+        return Ok(JsValue::null());
+    }
     Ok(document_window(&cap.host).map_or_else(JsValue::null, Into::into))
 }
 
 fn doc_get_location(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    if cap.template_depth != 0 {
+        return Ok(JsValue::null());
+    }
     document_global(&cap.host).map_or_else(|| Ok(JsValue::null()), |global| global.get(js_string!("location"), ctx))
 }
 
 fn doc_get_current_script(_t: &JsValue, _a: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    if cap.template_depth != 0 {
+        return Ok(JsValue::null());
+    }
     let script = cap.host.current_script.borrow().clone();
     let Some(script) = script else { return Ok(JsValue::null()) };
     let location = script.location();

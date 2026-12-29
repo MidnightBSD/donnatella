@@ -143,7 +143,7 @@ fn observer_object(ctx: &mut Context, which: &str) -> JsObject {
 }
 
 pub fn install(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult2<()> {
-    let cap = Cap { host: host.clone() };
+    let cap = Cap { host: host.clone(), template_depth: 0, document_node: donnatella_dom::DOCUMENT_NODE };
     ctx.register_global_callable(
         js_string!("matchMedia"),
         1,

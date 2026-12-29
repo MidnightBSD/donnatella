@@ -166,7 +166,9 @@ fn element_receiver(this: &JsValue, ctx: &mut Context) -> JsResult2<ElCap> {
 
 fn from_point(this: &JsValue, args: &[JsValue], all: bool, ctx: &mut Context) -> JsResult2<JsValue> {
     let (cap, _) = root_receiver(this, ctx)?;
-    super::geometry::from_point(args, &super::Cap { host: cap.host.clone() }, cap.node, all, ctx)
+    super::geometry::from_point(args, &super::Cap {
+        host: cap.host.clone(), template_depth: 0, document_node: donnatella_dom::DOCUMENT_NODE,
+    }, cap.node, all, ctx)
 }
 
 fn root_receiver(this: &JsValue, ctx: &mut Context) -> JsResult2<(ElCap, donnatella_dom::NodeId)> {

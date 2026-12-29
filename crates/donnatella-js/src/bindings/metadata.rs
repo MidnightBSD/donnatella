@@ -892,9 +892,11 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
                 };
                 match reflection {
                     TokenList(_) => unreachable!("token-list getter uses the live wrapper"),
-                    UsvUrl | DomUrl => reflect_url(&doc, node, attribute),
-                    FormActionUrl if value.is_none_or(str::is_empty) => Ok(JsString::from(doc.url.as_deref().unwrap_or("")).into()),
-                    FormActionUrl => reflect_url(&doc, node, attribute),
+                    UsvUrl | DomUrl => reflect_url(&host, &doc, node, attribute),
+                    FormActionUrl if value.is_none_or(str::is_empty) => Ok(JsString::from(
+                        if super::node_owner_document_depth(&host, node) != 0 { "about:blank" } else { doc.url.as_deref().unwrap_or("") }
+                    ).into()),
+                    FormActionUrl => reflect_url(&host, &doc, node, attribute),
                     ButtonType => Ok(js_string!(if doc.is_submit_button(node) {
                         "submit"
                     } else if value.is_some_and(|value| value.eq_ignore_ascii_case("reset")) {

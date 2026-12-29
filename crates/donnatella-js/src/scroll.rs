@@ -49,12 +49,16 @@ impl Alignment {
 }
 
 pub(crate) fn scrolling_element(doc: &Document) -> Option<NodeId> {
-    let tag = if doc.quirks_mode == QuirksMode::Quirks {
+    scrolling_element_in(doc, donnatella_dom::DOCUMENT_NODE)
+}
+
+pub(crate) fn scrolling_element_in(doc: &Document, root: NodeId) -> Option<NodeId> {
+    let tag = if root == donnatella_dom::DOCUMENT_NODE && doc.quirks_mode == QuirksMode::Quirks {
         "body"
     } else {
         "html"
     };
-    doc.get_elements_by_tag_name(tag)
+    doc.get_elements_by_tag_name_in_tree(root, tag)
         .into_iter()
         .find(|&node| doc.is_html_element(node, tag))
 }

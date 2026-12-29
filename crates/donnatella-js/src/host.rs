@@ -167,6 +167,10 @@ pub struct DomHost {
     /// Weak canonical identities for node wrappers and their captured operations.
     #[unsafe_ignore_trace]
     node_identities: RefCell<HashMap<NodeId, Weak<crate::bindings::NodeIdentity>>>,
+    /// Nonzero owner-document depth for nodes created by a template owner
+    /// document while they are disconnected from any tree.
+    #[unsafe_ignore_trace]
+    pub(crate) template_node_owner_depths: RefCell<HashMap<NodeId, u32>>,
     #[unsafe_ignore_trace]
     pub(crate) child_documents: RefCell<HashMap<NodeId, crate::bindings::child_document::ChildDocument>>,
     #[unsafe_ignore_trace]
@@ -300,6 +304,11 @@ pub struct DomHost {
     /// The JS `document` object, stored during `bindings::install` so element
     /// `ownerDocument` and `defaultView` can reference it.
     pub document_obj: GcRefCell<Option<JsObject>>,
+    /// One synthetic inert template-contents document shares this host's node
+    /// arena. Templates inside it reuse the same document.
+    pub(crate) template_document_objs: GcRefCell<Vec<(u32, JsObject)>>,
+    #[unsafe_ignore_trace]
+    pub(crate) template_document_node: Cell<Option<NodeId>>,
     /// The `<script>` element currently executing (for `document.currentScript`).
     #[unsafe_ignore_trace]
     #[unsafe_ignore_trace]
@@ -458,6 +467,7 @@ impl DomHost {
         Rc::new(DomHost {
             doc: Rc::new(RefCell::new(doc)),
             node_identities: RefCell::new(HashMap::new()),
+            template_node_owner_depths: RefCell::new(HashMap::new()),
             child_documents: RefCell::new(HashMap::new()),
             initial_frames: RefCell::default(),
             realm_agent: RefCell::default(),
@@ -531,6 +541,8 @@ impl DomHost {
             history_scroll_restoration: Cell::new(None),
             history_scroll_updates: RefCell::new(Vec::new()),
             document_obj: GcRefCell::new(None),
+            template_document_objs: GcRefCell::new(Vec::new()),
+            template_document_node: Cell::new(None),
             current_script: RefCell::default(),
             requester: RefCell::new(None),
             requests: RefCell::default(),

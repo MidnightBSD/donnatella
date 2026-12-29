@@ -254,7 +254,7 @@ fn within(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResu
 
 /// The two functions handed to `range.js`.
 pub(crate) fn range_sources(host: &Rc<DomHost>, ctx: &mut Context) -> [JsValue; 2] {
-    let cap = Cap { host: host.clone() };
+    let cap = Cap { host: host.clone(), template_depth: 0, document_node: donnatella_dom::DOCUMENT_NODE };
     [child_changes as fn(&JsValue, &[JsValue], &Cap, &mut Context) -> JsResult<JsValue>, within].map(|method| {
         let native = NativeFunction::from_copy_closure_with_captures(method, cap.clone());
         FunctionObjectBuilder::new(ctx.realm(), native).build().into()
@@ -264,7 +264,7 @@ pub(crate) fn range_sources(host: &Rc<DomHost>, ctx: &mut Context) -> [JsValue; 
 /// The object handed to `web.js`.
 pub(crate) fn source(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult<JsObject> {
     let object = JsObject::with_null_proto();
-    let cap = Cap { host: host.clone() };
+    let cap = Cap { host: host.clone(), template_depth: 0, document_node: donnatella_dom::DOCUMENT_NODE };
     for (name, method) in [("watch", watch as fn(&JsValue, &[JsValue], &Cap, &mut Context) -> JsResult<JsValue>), ("take", take), ("sync", sync), ("defined", defined), ("states", states)] {
         let native = NativeFunction::from_copy_closure_with_captures(method, cap.clone());
         let function = FunctionObjectBuilder::new(ctx.realm(), native).name(js_string!(name)).build();

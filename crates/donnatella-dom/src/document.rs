@@ -804,6 +804,17 @@ impl Document {
         })
     }
 
+    /// Create an additional detached Document node in this arena. Used for
+    /// inert documents whose nodes must still share the owning host arena.
+    pub fn create_document_node(&mut self) -> NodeId {
+        self.alloc(NodeKind::Document)
+    }
+
+    /// Whether `id` is a Document node, including detached inert documents.
+    pub fn is_document_node(&self, id: NodeId) -> bool {
+        self.arena.get(id as usize).is_some_and(|node| matches!(node.kind, NodeKind::Document))
+    }
+
     /// The detached content fragment belonging to an HTML `<template>`.
     pub fn template_content(&self, id: NodeId) -> Option<NodeId> {
         self.template_contents.get(&id).copied()
@@ -1120,7 +1131,7 @@ impl Document {
     pub fn move_before(&mut self, parent: NodeId, child: NodeId, reference: Option<NodeId>) -> Result<(), MoveError> {
         self.touch_tree();
         if !self.is_live_node(parent) || !self.is_live_node(child)
-            || !(parent == DOCUMENT_NODE || self.is_element(parent) || self.is_document_fragment(parent))
+            || !(self.is_document_node(parent) || self.is_element(parent) || self.is_document_fragment(parent))
             || self.shadow_including_root(parent) != self.shadow_including_root(child)
             || self.is_shadow_including_descendant(parent, child)
         {
@@ -1132,7 +1143,7 @@ impl Document {
         }
         match self.kind(child) {
             NodeKind::Element { .. } if !self.is_document_fragment(child) => {
-                if parent == DOCUMENT_NODE && (self.document_element().is_some()
+                if self.is_document_node(parent) && (self.document_element_in(parent).is_some()
                     || reference.is_some_and(|node| self.children(parent).iter().copied()
                         .skip_while(|&sibling| sibling != node)
                         .any(|sibling| matches!(self.kind(sibling), NodeKind::Doctype { .. }))))
@@ -1140,7 +1151,7 @@ impl Document {
                     return Err(MoveError::HierarchyRequest);
                 }
             }
-            NodeKind::Text { .. } | NodeKind::Cdata { .. } if parent != DOCUMENT_NODE => {}
+            NodeKind::Text { .. } | NodeKind::Cdata { .. } if !self.is_document_node(parent) => {}
             NodeKind::Comment { .. } | NodeKind::ProcessingInstruction { .. } => {}
             _ => return Err(MoveError::HierarchyRequest),
         }
@@ -2070,9 +2081,14 @@ impl Document {
     /// All descendant elements with the given tag name (`*` matches all).
     /// HTML tag names are compared case-insensitively.
     pub fn get_elements_by_tag_name(&self, name: &str) -> Vec<NodeId> {
+        self.get_elements_by_tag_name_in_tree(DOCUMENT_NODE, name)
+    }
+
+    /// All descendant elements under a particular root with the given tag name.
+    pub fn get_elements_by_tag_name_in_tree(&self, root: NodeId, name: &str) -> Vec<NodeId> {
         let mut out = Vec::new();
         let name_lc = name.to_ascii_lowercase();
-        self.collect_elements(DOCUMENT_NODE, &name_lc, &mut out);
+        self.collect_elements(root, &name_lc, &mut out);
         out
     }
 
@@ -2130,7 +2146,13 @@ impl Document {
 
     /// The root element (`<html>`), i.e. first element child of the document.
     pub fn document_element(&self) -> Option<NodeId> {
-        self.children(DOCUMENT_NODE)
+        self.document_element_in(DOCUMENT_NODE)
+    }
+
+    /// First element child of a particular Document node.
+    pub fn document_element_in(&self, document: NodeId) -> Option<NodeId> {
+        if !self.is_document_node(document) { return None; }
+        self.children(document)
             .iter()
             .copied()
             .find(|&c| self.is_element(c))
@@ -2152,6 +2174,14 @@ impl Document {
     pub fn can_insert_document_child(
         &self, source: Option<&Document>, child: NodeId, reference: Option<NodeId>,
     ) -> bool {
+        self.can_insert_document_child_at(DOCUMENT_NODE, source, child, reference)
+    }
+
+    /// Check a particular Document node's child sequence before inserting.
+    pub fn can_insert_document_child_at(
+        &self, document: NodeId, source: Option<&Document>, child: NodeId, reference: Option<NodeId>,
+    ) -> bool {
+        if !self.is_document_node(document) { return false; }
         let same_document = source.is_none();
         let source = source.unwrap_or(self);
         let inserted = if source.is_document_fragment(child) {
@@ -2159,7 +2189,7 @@ impl Document {
         } else {
             std::slice::from_ref(&child)
         };
-        let children = self.children(DOCUMENT_NODE);
+        let children = self.children(document);
         let index = reference.map_or(children.len(), |reference| {
             children.iter().position(|&node| node == reference).expect("validated reference")
         });
@@ -2204,12 +2234,17 @@ impl Document {
                 self.element_namespace(child) == Some(&Namespace::Svg) && self.element_name(child) == Some("title")
             })
         } else {
-            self.get_elements_by_tag_name("title").into_iter().find(|&id| self.is_html_element(id, "title"))
+            self.get_elements_by_tag_name_in_tree(root, "title").into_iter().find(|&id| self.is_html_element(id, "title"))
         }
     }
 
     pub fn document_title(&self) -> String {
-        let Some(title) = self.document_element().and_then(|root| self.title_element(root)) else {
+        self.document_title_in(DOCUMENT_NODE)
+    }
+
+    /// Title text from a particular Document node in this arena.
+    pub fn document_title_in(&self, document: NodeId) -> String {
+        let Some(title) = self.document_element_in(document).and_then(|root| self.title_element(root)) else {
             return String::new();
         };
         self.child_text_content(title).split(['\t', '\n', '\x0c', '\r', ' '])
@@ -2218,7 +2253,12 @@ impl Document {
 
     /// Update the document title and return whether its element was written.
     pub fn set_document_title(&mut self, text: &str) -> bool {
-        let Some(root) = self.document_element() else { return false };
+        self.set_document_title_in(DOCUMENT_NODE, text)
+    }
+
+    /// Update the title inside a particular Document node in this arena.
+    pub fn set_document_title_in(&mut self, document: NodeId, text: &str) -> bool {
+        let Some(root) = self.document_element_in(document) else { return false };
         let svg = self.element_namespace(root) == Some(&Namespace::Svg) && self.element_name(root) == Some("svg");
         if !svg && self.element_namespace(root) != Some(&Namespace::Html) {
             return false;
@@ -2229,7 +2269,7 @@ impl Document {
             let title = self.create_element("title", Namespace::Svg);
             self.insert_before(root, title, self.children(root).first().copied());
             title
-        } else if let Some(head) = self.head() {
+        } else if let Some(head) = self.children(root).iter().copied().find(|&child| self.is_html_element(child, "head")) {
             let title = self.create_element("title", Namespace::Html);
             self.append_child(head, title);
             title

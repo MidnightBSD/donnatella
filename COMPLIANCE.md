@@ -19,7 +19,7 @@ or test-run logs; git history and commit messages hold those.
 - A table start tag can stay inside an open paragraph in quirks mode. In standards and limited quirks modes it closes the paragraph when it is in button scope.
 - HTML tree construction in the GTK browser and `donnatella-dump --run-scripts` pauses to run blocking scripts, including in live HTML frames. GTK uses an initial snapshot for prefetch and early painting. Parsing resumes in the source document when a script adopts an open element into another document. `document.write()` and `writeln()` throw on XML documents.
 - HTML4 mode expands `isindex` into a form (browser selects it for HTML 4.0/4.01 public doctypes). XHTML 1.0 Transitional keeps the element and adds a prompt and field. Submission uses the form submission encoding. HTML5 and XHTML Strict leave it alone.
-- `<template>` contents live in an inert `DocumentFragment` (`template.content`).
+- `<template>` contents live in an inert `DocumentFragment` (`template.content`). All 127 pinned template tree-builder cases match with scripting enabled and disabled, for 254 checks. The pinned template owner-document fixture passes 123/123 assertions across the four ordinary-document cases, the 112 HTML-element cases without a browsing context, and the three fetched iframe-resource cases. Its generated browsing-context sweep times out in the headless runner on both `90bca36` and the template owner-document build.
 
 ### Character encoding
 
@@ -40,7 +40,7 @@ or test-run logs; git history and commit messages hold those.
 - `DocumentFragment`, `importNode` (documents rejected). Open: Attr-node imports, scoped custom element registries.
 - `element.attributes` is a `NamedNodeMap` of `Attr` nodes (`getAttributeNode`, `setAttributeNode`, `createAttribute` and their namespace forms). `childNodes`, `children` and `getElementsByTagName`/`ClassName` are live.
 - URL parsing gaps (anchor/area setters): special vs non-special URLs, IPv4 normalization, IDNA, percent-encoding.
-- `createElementNS`, `adoptNode` and `importNode` keep wrapper identity (listeners are not copied). Open: separate template content documents, importing or adopting `Attr` nodes, cross-realm iframe adoption.
+- `createElementNS`, `adoptNode` and `importNode` keep wrapper identity (listeners are not copied). Template contents use one inert owner `Document` per associated `Document`; nested templates and nodes created through that inert document reuse it. Its `defaultView` is null and its URL/base URI are `about:blank`. Creating, querying, removing and replacing children through the inert document stay separate from the active document. Adoption and import give template descendants the destination template owner document. Open: importing or adopting `Attr` nodes, cross-realm iframe adoption.
 
 #### Window named access and window relationships
 

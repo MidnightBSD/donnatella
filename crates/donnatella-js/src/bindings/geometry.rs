@@ -517,7 +517,7 @@ pub(super) fn document_scrolling_element(
     cap: &Cap,
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
-    let node = scrolling_element(&cap.host.doc.borrow());
+    let node = crate::scroll::scrolling_element_in(&cap.host.doc.borrow(), cap.document_node);
     match node {
         Some(node) => node_to_js(&cap.host, node, ctx),
         None => Ok(JsValue::null()),

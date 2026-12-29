@@ -70,7 +70,7 @@ pub(super) fn install_user_activation(
             } else {
                 cap.host.sticky_activation.get()
             }.into()),
-            Cap { host: host.clone() },
+            Cap { host: host.clone(), template_depth: 0, document_node: donnatella_dom::DOCUMENT_NODE },
         );
         let get = FunctionObjectBuilder::new(ctx.realm(), get)
             .name(js_string!(format!("get {name}"))).build();
