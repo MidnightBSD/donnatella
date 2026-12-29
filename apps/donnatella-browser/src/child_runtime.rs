@@ -462,7 +462,10 @@ impl Child {
                 realm.ok().map(ScriptRuntime::Shared)
             } else {
                 JsEngine::for_embedded_document(runtime_document, Some(loader), scripts.opaque_origin)
-                    .ok().map(|engine| ScriptRuntime::Independent(Box::new(engine)))
+                    .ok().map(|engine| {
+                        engine.set_requester(donnatella_js::network_requester(crate::page_client()));
+                        ScriptRuntime::Independent(Box::new(engine))
+                    })
             }
         } else {
             None

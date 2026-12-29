@@ -15,6 +15,67 @@ fn holds(html: &str, script: &str) {
 }
 
 #[test]
+fn embedded_http_documents_use_the_requester_with_their_own_origin_policy() {
+    use donnatella_js::{Credentials, ScriptResponse};
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    let mut parent = parse("<iframe></iframe>");
+    parent.set_url(Some("https://parent.test/page.html".into()));
+    let mut engine = JsEngine::new(parent).unwrap();
+    let (capture, requests) = mpsc::channel();
+    engine.set_requester(Arc::new(move |request| {
+        capture.send(request.clone()).unwrap();
+        Some(ScriptResponse {
+            url: request.url.clone(),
+            status: 200,
+            status_text: "OK".into(),
+            headers: vec![],
+            body: b"child response".to_vec(),
+        })
+    }));
+
+    for opaque_origin in [false, true] {
+        let mut child = parse("<body></body>");
+        let page = "https://child.test/nested/frame.html";
+        child.set_url(Some(page.into()));
+        let mut realm = engine.create_document_realm(child, None, opaque_origin, None).unwrap();
+        engine.with_document(&mut realm, |child| {
+            child.eval(r#"
+                let xhrText = '', fetchText = '';
+                const xhr = new XMLHttpRequest();
+                xhr.open('GET', 'xhr.txt');
+                xhr.onload = () => xhrText = xhr.responseText;
+                xhr.onerror = () => xhrText = 'request failed';
+                xhr.send();
+                fetch('fetch.txt', {credentials: 'omit', mode: 'same-origin'})
+                    .then(response => response.text())
+                    .then(text => fetchText = text, error => fetchText = String(error));
+            "#).unwrap();
+            child.pump_timers_until_quiet(10).unwrap();
+            child.pump_requests(Duration::from_secs(2)).unwrap();
+            let responses = child.eval("xhrText + ' / ' + fetchText").unwrap();
+            assert_eq!(responses.to_string(&mut child.ctx).unwrap().to_std_string_lossy(),
+                "child response / child response");
+        });
+
+        let mut sent: Vec<_> = requests.try_iter().collect();
+        sent.sort_by(|a, b| a.url.cmp(&b.url));
+        assert_eq!(sent.len(), 2);
+        for (request, file, credentials, same_origin_only) in [
+            (&sent[0], "fetch.txt", Credentials::Omit, true),
+            (&sent[1], "xhr.txt", Credentials::SameOrigin, false),
+        ] {
+            assert_eq!(request.url, format!("https://child.test/nested/{file}"));
+            assert_eq!(request.page, page);
+            assert_eq!(request.opaque_origin, opaque_origin);
+            assert_eq!(request.credentials, credentials);
+            assert_eq!(request.same_origin_only, same_origin_only);
+        }
+    }
+}
+
+#[test]
 fn collections_are_live() {
     holds(
         "<div id=host><p id=a>x</p><p class=c>y</p></div>",

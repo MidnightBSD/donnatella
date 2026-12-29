@@ -350,6 +350,9 @@ impl RealmAgent {
         .and_then(|host| {
             if let Some(owner) = window.owner_host() {
                 host.navigation_sandbox.set(owner.navigation_sandbox.get());
+                // Share the transport. Requests still use this document's URL
+                // and origin policy when scripts call fetch or XHR.
+                *host.requester.borrow_mut() = owner.requester.borrow().clone();
             }
             window.install_location(&host, ctx)?;
             Ok(host)
