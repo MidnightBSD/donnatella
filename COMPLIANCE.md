@@ -568,6 +568,7 @@ Other vertical tables still place rows and columns on horizontal-table axes; aut
 
 #### Table DOM
 
+- CSSOM validates and serializes `border-collapse`, `border-spacing`, `caption-side`, `empty-cells` and `table-layout`. Computed values account for inheritance, and computed border spacing uses absolute lengths. At WPT revision `078ddfbdf`, the 15 table-property parsing and computed-value fixtures improve from 17/40 to 40/40 assertions. The CSS and HTML table reftest results remain 143/192 and 35/37.
 - Table, row-group, row and cell interfaces expose their members on the corresponding prototypes. Live `rows`, `tBodies` and `cells` maintain collection identity, including across adoption. Row and cell edits and caption/section replacement use DOM exceptions for invalid indices and hierarchies.
 - Geometry reads on newly inserted HTML rows and cells can refresh a paused layout once per cooldown so the measurements include their complete table grid. At WPT revision `078ddfbdf`, `span-limits.html` passes all six assertions with an extended GTK debug timeout.
 - Some other DOM APIs return array snapshots.

@@ -14,6 +14,7 @@
 //! assert_eq!(styles[&p].get("color"), Some("red"));
 //! ```
 
+pub mod table_values;
 pub mod cascade;
 pub mod colors;
 pub mod counters;

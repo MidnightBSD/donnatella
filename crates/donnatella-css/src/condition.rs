@@ -151,6 +151,12 @@ fn known_unsupported(property: &str, value: &[Token]) -> bool {
             crate::parse_overscroll_behavior(&property, &text).is_none()
         });
     }
+    if crate::table_values::initial(&property).is_some() {
+        return value.iter().position(|token| *token == Token::Delim(':')).is_none_or(|colon| {
+            let declaration = crate::values::tokens_to_string(&value[colon + 1..]);
+            !crate::table_values::valid(&property, &crate::Tokenizer::tokenize(&declaration))
+        });
+    }
     if property == "grid-template" {
         return value.iter().position(|token| *token == Token::Delim(':')).is_none_or(|colon| {
             let tokens = &value[colon + 1..];

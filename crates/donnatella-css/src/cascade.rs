@@ -1778,12 +1778,15 @@ fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
         };
         return valid.then_some(declaration).into_iter().collect();
     }
+    if crate::table_values::initial(&declaration.name).is_some() {
+        return crate::table_values::valid(&declaration.name, &declaration.value)
+            .then_some(declaration).into_iter().collect();
+    }
     if declaration.name == "ruby-position" {
         return parse_ruby_position_tokens(&declaration.value).is_some()
             .then_some(declaration).into_iter().collect();
     }
     let keywords: &[_] = match declaration.name.as_str() {
-        "empty-cells" => &["hide", "show"],
         "overflow-x" | "overflow-y" => &["visible", "hidden", "clip", "scroll", "auto", "overlay"],
         "overscroll-behavior-x" | "overscroll-behavior-y" | "overscroll-behavior-inline" | "overscroll-behavior-block" =>
             &["auto", "contain", "none", "chain"],
@@ -2165,29 +2168,17 @@ fn compute_line_height(style: &mut ComputedStyle, root_px: f64) {
 fn compute_border_spacing(style: &mut ComputedStyle, parent: Option<&ComputedStyle>, root_px: f64) {
     let Some(value) = style.get("border-spacing") else { return };
     let font_px = font_size_px(Some(&*style).filter(|style| style.get("font-size").is_some()).or(parent));
-    let parts = split_shorthand(&Tokenizer::tokenize(value));
-    let resolve = |part: &[Token]| {
-        if matches!(part, [Token::Number(value) | Token::Dimension(value, _)] if *value < 0.0)
-            || matches!(part, [Token::Number(value)] if *value != 0.0)
-        {
-            return None;
-        }
-        let length = crate::parse::parse_length_raw(part)?;
-        if length == crate::parse::Length::Auto || length.has_percent() {
-            return None;
-        }
-        let px = length.to_px(font_px, root_px, None);
-        px.is_finite().then_some(px.max(0.0))
-    };
-    let spacing = match parts.as_slice() {
-        [part] => resolve(part).map(|px| format!("{px}px")),
-        [first, second] => resolve(first).zip(resolve(second)).map(|(first, second)| {
+    let spacing = crate::table_values::spacing_lengths(&Tokenizer::tokenize(value)).and_then(|lengths| {
+        let [first, second] = lengths.map(|length| length.to_px(font_px, root_px, None));
+        (first.is_finite() && second.is_finite()).then(|| {
+            let (first, second) = (first.max(0.0), second.max(0.0));
             if first == second { format!("{first}px") } else { format!("{first}px {second}px") }
-        }),
-        _ => None,
-    };
+        })
+    });
     if let Some(spacing) = spacing {
         style.props.insert("border-spacing".into(), spacing);
+    } else if let Some(inherited) = parent.and_then(|parent| parent.get("border-spacing")) {
+        style.props.insert("border-spacing".into(), inherited.into());
     } else {
         style.props.remove("border-spacing");
     }
@@ -2239,7 +2230,7 @@ fn resolve_inherited_keywords(style: &mut ComputedStyle, parent: Option<&Compute
         ("quotes", "auto"), ("direction", "ltr"), ("writing-mode", "horizontal-tb"),
         ("ruby-align", "space-around"), ("ruby-position", "alternate"), ("text-align", "start"), ("text-justify", "auto"),
         ("line-height", "normal"),
-        ("empty-cells", "show"), ("visibility", "visible"), ("cursor", "auto"), ("border-spacing", "0px"),
+        ("visibility", "visible"), ("cursor", "auto"),
         ("flex-direction", "row"), ("flex-wrap", "nowrap"), ("row-gap", "normal"), ("column-gap", "normal"),
     ]) {
         let resolved = match style.get(name).map(str::to_ascii_lowercase).as_deref() {
@@ -2251,6 +2242,20 @@ fn resolve_inherited_keywords(style: &mut ComputedStyle, parent: Option<&Compute
             _ => continue,
         };
         style.props.insert(name.into(), resolved.into());
+    }
+    for (name, initial) in crate::table_values::INITIAL {
+        let Some(value) = style.get(name) else { continue };
+        let inherited = || parent.and_then(|parent| parent.get(name)).unwrap_or(initial);
+        let unset = || if is_inherited_property(name) { inherited() } else { initial };
+        let resolved = match value.to_ascii_lowercase().as_str() {
+            "inherit" => inherited().into(),
+            "initial" | "revert" | "revert-layer" => initial.into(),
+            "unset" => unset().into(),
+            _ if name == "border-spacing" => continue,
+            _ => crate::table_values::specified(name, &Tokenizer::tokenize(value))
+                .unwrap_or_else(|| unset().into()),
+        };
+        style.props.insert(name.into(), resolved);
     }
     // These layout properties are not inherited by default. `inherit` still reads the
     // parent's computed value, while `unset` and the revert keywords use the

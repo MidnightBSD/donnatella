@@ -369,3 +369,25 @@ fn xml_stylesheet_instructions_use_prolog_order_and_follow_mutations() {
             throw Error('returning to the prolog must create a new stylesheet');
     "#).unwrap();
 }
+
+#[test]
+fn table_property_cssom_preserves_valid_important_declarations() {
+    let document = donnatella_html::parse(
+        "<table id=example style='table-layout:auto !important; table-layout:fixed;
+                                 border-spacing:3px; border-spacing:10%'></table>",
+    );
+    let mut engine = JsEngine::new(document).unwrap();
+    engine.eval(r#"
+        const table = document.getElementById('example');
+        const style = table.style;
+        if (style.tableLayout !== 'auto' || style.getPropertyPriority('table-layout') !== 'important')
+            throw Error('important table layout lost to a later declaration');
+        if (style.borderSpacing !== '3px' || getComputedStyle(table).borderSpacing !== '3px')
+            throw Error('invalid spacing replaced the prior declaration');
+        style.setProperty('table-layout', 'fixed', 'important');
+        style.setProperty('table-layout', 'none', 'important');
+        if (getComputedStyle(table).tableLayout !== 'fixed' ||
+            style.getPropertyPriority('table-layout') !== 'important')
+            throw Error('invalid write changed the fixed layout declaration');
+    "#).unwrap();
+}

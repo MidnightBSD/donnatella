@@ -164,7 +164,6 @@ fn has_trap(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
 const INITIAL: &[(&str, &str)] = &[
     ("background-color", "transparent"),
     ("background-image", "none"),
-    ("border-spacing", "0px"),
     ("border-top-color", "currentcolor"),
     ("border-right-color", "currentcolor"),
     ("border-bottom-color", "currentcolor"),
@@ -260,7 +259,8 @@ impl View {
             Query::Pseudo(pseudo) => geometry.pseudo_styles.get(&(element.node, pseudo.clone())),
             _ => geometry.styles.get(&element.node),
         };
-        let mut names: BTreeSet<_> = INITIAL.iter().map(|(name, _)| *name).collect();
+        let mut names: BTreeSet<_> = INITIAL.iter().chain(&donnatella_css::table_values::INITIAL)
+            .map(|(name, _)| *name).collect();
         if let Some(style) = style {
             names.extend(
                 style
@@ -320,6 +320,7 @@ fn pseudo_value(element: &ElCap, pseudo: &PseudoElement, name: &str) -> String {
     });
     let initial = INITIAL
         .iter()
+        .chain(&donnatella_css::table_values::INITIAL)
         .find(|(property, _)| *property == name)
         .map_or("", |(_, value)| *value);
     let file_button = *pseudo == PseudoElement::FileSelectorButton

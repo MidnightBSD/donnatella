@@ -116,6 +116,16 @@ fn inset_quirks(cap: &ElCap) -> bool {
     cap.host.doc.borrow().quirks_mode == donnatella_dom::QuirksMode::Quirks
 }
 
+fn table_value(style: &str, name: &str) -> Option<(String, bool)> {
+    donnatella_css::parser::parse_declarations(style).iter()
+        .filter(|decl| decl.name == name)
+        .filter_map(|decl| {
+            donnatella_css::table_values::specified(name, &decl.value)
+                .map(|value| (value, decl.important))
+        })
+        .max_by_key(|(_, important)| *important)
+}
+
 fn value_of(cap: &ElCap, name: &str) -> String {
     let style = attribute(cap);
     if grid_template::handles(name) {
@@ -123,6 +133,9 @@ fn value_of(cap: &ElCap, name: &str) -> String {
     }
     if donnatella_css::inset::properties(name).is_some() {
         return insets::read(&style, name, inset_quirks(cap)).map(|(value, _)| value).unwrap_or_default();
+    }
+    if donnatella_css::table_values::initial(name).is_some() {
+        return table_value(&style, name).map(|(value, _)| value).unwrap_or_default();
     }
     declarations(&style)
         .into_iter()
@@ -177,6 +190,11 @@ fn write(cap: &ElCap, name: &str, value: &str, important: bool) {
         let Some(parsed) = donnatella_css::parse_overscroll_behavior(name, value) else { return };
         validated = parsed;
         validated.as_str()
+    } else if donnatella_css::table_values::initial(name).is_some() && !value.is_empty() {
+        let tokens = donnatella_css::Tokenizer::tokenize(value);
+        let Some(parsed) = donnatella_css::table_values::specified(name, &tokens) else { return };
+        validated = parsed;
+        validated.as_str()
     } else {
         value
     };
@@ -187,7 +205,12 @@ fn write(cap: &ElCap, name: &str, value: &str, important: bool) {
         .map(|d| d.trim().to_string())
         .collect();
     if !value.is_empty() {
-        kept.push(format!("{name}: {value}"));
+        let priority = if important && donnatella_css::table_values::initial(name).is_some() {
+            " !important"
+        } else {
+            ""
+        };
+        kept.push(format!("{name}: {value}{priority}"));
     }
     let merged = kept.join("; ");
     if merged != style {
@@ -206,7 +229,9 @@ fn text(value: &JsValue, ctx: &mut Context) -> JsResult<String> {
 fn set_property(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult<JsValue> {
     let name = text(args.get_or_undefined(0), ctx)?.to_ascii_lowercase();
     let value = text(args.get_or_undefined(1), ctx)?;
-    let priority = if grid_template::handles(&name) || donnatella_css::inset::properties(&name).is_some() {
+    let priority = if grid_template::handles(&name) || donnatella_css::inset::properties(&name).is_some()
+        || donnatella_css::table_values::initial(&name).is_some()
+    {
         text(args.get_or_undefined(2), ctx)?
     } else {
         String::new()
@@ -230,6 +255,8 @@ fn get_property_priority(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut C
         grid_template::read(&style, &name).is_some_and(|(_, important)| important)
     } else if donnatella_css::inset::properties(&name).is_some() {
         insets::read(&style, &name, inset_quirks(cap)).is_some_and(|(_, important)| important)
+    } else if donnatella_css::table_values::initial(&name).is_some() {
+        table_value(&style, &name).is_some_and(|(_, important)| important)
     } else {
         donnatella_css::parser::parse_declarations(&style).iter()
             .any(|declaration| declaration.name == name && declaration.important)
@@ -445,7 +472,6 @@ fn computed_value(cap: &ElCap, name: &str) -> String {
     let initial_keyword = match name {
         "appearance" => Some("none"),
         "background-clip" => Some("border-box"),
-        "border-spacing" => Some("0px"),
         "ruby-align" => Some("space-around"),
         "ruby-position" => Some("alternate"),
         "float" => Some("none"),
@@ -462,7 +488,7 @@ fn computed_value(cap: &ElCap, name: &str) -> String {
         "z-index" => Some("auto"),
         _ => None,
     };
-    if let Some(initial) = initial_keyword {
+    if let Some(initial) = initial_keyword.or_else(|| donnatella_css::table_values::initial(name)) {
         return cap.host.computed_cascaded_value(cap.node, name, initial)
             .unwrap_or_else(|| initial.into());
     }
