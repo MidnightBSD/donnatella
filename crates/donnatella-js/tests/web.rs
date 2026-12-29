@@ -351,13 +351,27 @@ fn request_and_response_bytes_are_not_read_as_text() {
         xhr.responseType = 'arraybuffer';
         xhr.onload = () => log.push('xhr ' + new Uint8Array(xhr.response).join());
         xhr.send(bytes.buffer);
+        const form = new FormData();
+        form.append('a"b', 'one\ntwo');
+        form.append('f', new File(['hi'], 'x.txt', { type: 'text/plain' }));
+        const describe = async (response) => {
+            const type = response.headers.get('content-type');
+            const sent = await response.formData();
+            return `${sent.get('a%22b')} ${sent.get('f').name} ${await sent.get('f').text()}`;
+        };
+        // the reply carries the request's type, so read it as the form it is
+        const request = new Request('/echo', { method: 'POST', body: form });
+        const type = request.headers.get('content-type');
+        fetch(request).then((r) => r.arrayBuffer())
+            .then((b) => new Response(b, { headers: { 'Content-Type': type } }).formData())
+            .then(async (sent) => log.push('form ' + JSON.stringify(sent.get('a%22b')) + ' ' + await sent.get('f').text()));
     "#).unwrap();
     let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
         engine.pump_timers().unwrap();
         let log = engine.eval("log.sort().join(';')").unwrap().to_string(&mut engine.ctx).unwrap().to_std_string_lossy();
-        if log.matches(';').count() == 2 || std::time::Instant::now() > end {
-            assert_eq!(log, "blob 0,255,128,13,10;view 0,255,128,13,10;xhr 0,255,128,13,10");
+        if log.matches(';').count() == 3 || std::time::Instant::now() > end {
+            assert_eq!(log, "blob 0,255,128,13,10;form \"one\\r\\ntwo\" hi;view 0,255,128,13,10;xhr 0,255,128,13,10");
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));

@@ -542,11 +542,14 @@ fn main() -> ExitCode {
         let _ = engine.pump_stylesheet_tasks();
         // Observers see the final layout, and may adjust the page to it in
         // the next animation frame.
+        // with a time limit, these early waits must leave most of it to the
+        // loop below: a response that never ends would otherwise outlast both
+        let request_wait = wait.map_or(REQUEST_WAIT, |ms| REQUEST_WAIT.min(Duration::from_millis(ms / 8)));
         for _ in 0..3 {
             engine.allow_layout();
             let _ = engine.pump_animation_frame();
             let _ = engine.pump_timers_until_quiet(50);
-            let _ = engine.pump_requests(REQUEST_WAIT);
+            let _ = engine.pump_requests(request_wait);
             let _ = engine.pump_image_tasks(viewport, &load_image);
         }
         if let Some(ms) = wait {

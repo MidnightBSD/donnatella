@@ -128,20 +128,6 @@
   // replaces the inert native placeholder
   Object.defineProperty(global, 'AbortController', { value: AbortSignal.controller(), writable: true, configurable: true });
 
-  const send = global.fetch;
-  if (send) {
-    // the request itself still runs to completion; its result is dropped
-    global.fetch = function fetch(input, init) {
-      const signal = (init && init.signal) || (input && input.signal);
-      if (!signal) return send(input, init);
-      if (signal.aborted) return Promise.reject(signal.reason);
-      return new Promise((resolve, reject) => {
-        signal.addEventListener('abort', () => reject(signal.reason));
-        send(input, init).then(resolve, reject);
-      });
-    };
-  }
-
   // ---- tree walking ----
   const NodeFilter = interfaceFor('NodeFilter');
   Object.assign(NodeFilter, {

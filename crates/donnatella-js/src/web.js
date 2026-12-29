@@ -1244,6 +1244,33 @@
     }
     throw bad();
   };
+  // a form as the body it is sent as; the boundary is lowercase because a
+  // Blob's type is
+  const multipart = (form) => {
+    const boundary = `----donnatellaformboundary${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`;
+    const quoted = (text) => text.replace(/\n/g, '%0A').replace(/\r/g, '%0D').replace(/"/g, '%22');
+    const lines = (text) => text.replace(/\r\n|\r|\n/g, '\r\n');
+    const parts = [];
+    for (const [name, value] of form) {
+      parts.push(`--${boundary}\r\nContent-Disposition: form-data; name="${quoted(lines(name))}"`);
+      if (typeof value === 'string') parts.push(`\r\n\r\n${lines(value)}\r\n`);
+      else {
+        parts.push(`; filename="${quoted(value.name)}"\r\nContent-Type: ${value.type || 'application/octet-stream'}\r\n\r\n`,
+          value, '\r\n');
+      }
+    }
+    parts.push(`--${boundary}--\r\n`);
+    return new global.Blob(parts, { type: `multipart/form-data; boundary=${boundary}` });
+  };
+  if (global.XMLHttpRequest) {
+    const sendBytes = global.XMLHttpRequest.prototype.send;
+    Object.defineProperty(global.XMLHttpRequest.prototype, 'send', {
+      value: function send(body) {
+        return sendBytes.call(this, global.FormData && body instanceof global.FormData ? multipart(body) : body);
+      },
+      writable: true, configurable: true, enumerable: true,
+    });
+  }
   class Body {
     #text = '';
     #bytes = null;
@@ -1252,9 +1279,12 @@
     #stream = null;
     #source = false; // the body was given as a stream
     #type = '';
+    #aborted = null; // why the request behind a response was given up
+    #controller = null;
     constructor(body) {
       this.#none = body === null || body === undefined;
       if (this.#none) return;
+      if (global.FormData && body instanceof global.FormData) body = multipart(body);
       if (global.ReadableStream && body instanceof global.ReadableStream) {
         if (body.locked) throw new TypeError('Body stream is locked');
         this.#stream = body;
@@ -1280,16 +1310,23 @@
     get body() {
       if (this.#none) return null;
       if (!this.#stream) {
+        // null prototypes: a page's Object.prototype has no say in the engine's streams
         this.#stream = new global.ReadableStream({
+          __proto__: null,
           type: 'bytes',
           // reading through the stream uses the body up
           pull: (controller) => {
+            this.#controller = controller;
+            if (this.#aborted) {
+              controller.error(this.#aborted.reason);
+              return;
+            }
             this.#used = true;
             const bytes = this.#encode();
             if (bytes.length) controller.enqueue(bytes);
             controller.close();
           },
-        });
+        }, { __proto__: null });
         if (this.#used) this.#stream.getReader();
       }
       return this.#stream;
@@ -1311,7 +1348,20 @@
       this.#stream = kept;
       return copy;
     }
+    // the fetch behind this body was aborted: what is unread is lost
+    _abort(reason) {
+      if (this.#none) return;
+      this.#aborted = { reason };
+      if (this.#controller && !this.#used) this.#controller.error(reason);
+    }
+    // the body moves to a request made from this one
+    _transfer() {
+      const content = this._fork();
+      if (content !== null) this.#used = true;
+      return content;
+    }
     #take(convert) {
+      if (this.#aborted) return Promise.reject(this.#aborted.reason);
       if (this.#used || (this.#stream && this.#stream.locked)) {
         return Promise.reject(new TypeError('Body already read'));
       }
@@ -1327,7 +1377,7 @@
       return Promise.resolve(this.#encode()).then(convert);
     }
     text() { return this.#take((b) => new TextDecoder().decode(b)); }
-    json() { return this.text().then(JSON.parse); }
+    json() { return this.#take((b) => JSON.parse(new TextDecoder().decode(b))); }
     bytes() { return this.#take((b) => b); }
     formData() {
       const type = this.headers.get('content-type') || '';
@@ -1363,7 +1413,7 @@
   };
   const NULL_BODY = [101, 103, 204, 205, 304];
   class Request extends Body {
-    constructor(input, init = {}) {
+    constructor(input, init = {}, copying = false) {
       init = init ?? {};
       const from = input instanceof Request ? input : null;
       const url = from ? null : new URL(String(input), document.baseURI);
@@ -1389,7 +1439,7 @@
         throw new TypeError(`${method} cannot be sent without CORS`);
       }
       const body = init.body ?? null;
-      const inherited = body === null && from ? from._fork() : null;
+      const inherited = body === null && from ? (copying ? from._fork() : from._transfer()) : null;
       if ((body !== null || inherited !== null) && /^(GET|HEAD)$/.test(method)) {
         throw new TypeError(`A ${method} request cannot have a body`);
       }
@@ -1416,11 +1466,13 @@
         destination: '',
         integrity: `${init.integrity ?? (from ? from.integrity : '')}`,
         keepalive: Boolean(init.keepalive ?? (from ? from.keepalive : false)),
-        signal: init.signal || (from && from.signal) || null,
+        // its own signal, which follows the one it is given
+        signal: ((source) => (source ? global.AbortSignal.any([source]) : new global.AbortController().signal))(
+          init.signal !== undefined ? init.signal : from && from.signal),
       });
       this._setType(headers);
     }
-    clone() { return new Request(this); }
+    clone() { return new Request(this, {}, true); }
   }
   class Response extends Body {
     constructor(body, init = {}) {
@@ -1454,12 +1506,40 @@
       return response;
     }
   }
+  Object.defineProperties(Response, {
+    error: { value: function error() {
+      const response = new Response(null);
+      expose(response, { status: 0, type: 'error' });
+      return response;
+    }, writable: true, configurable: true },
+    redirect: { value: function redirect(url, status = 302) {
+      const location_ = new URL(String(url), document.baseURI).href;
+      if (![301, 302, 303, 307, 308].includes(Number(status))) throw new RangeError(`Not a redirect status: ${status}`);
+      return new Response(null, { status: Number(status), headers: { Location: location_ } });
+    }, writable: true, configurable: true },
+  });
   define(global, 'Headers', Headers);
   define(global, 'Request', Request);
   define(global, 'Response', Response);
   if (typeof global.XMLHttpRequest === 'function') {
     define(global, 'fetch', (input, init) => new Promise((resolve, reject) => {
       const request = new Request(input, init);
+      const signal = request.signal;
+      // sending uses the body up, whether or not the request then goes ahead
+      const payload = request.method === 'GET' || request.method === 'HEAD' ? null : request._payload();
+      if (signal && signal.aborted) {
+        if (payload instanceof Promise) payload.catch(() => {});
+        reject(signal.reason);
+        return;
+      }
+      let response = null;
+      // the request itself still runs to completion; its result is dropped
+      if (signal) {
+        signal.addEventListener('abort', () => {
+          reject(signal.reason);
+          if (response) response._abort(signal.reason);
+        });
+      }
       const xhr = new global.XMLHttpRequest();
       xhr.open(request.method, request.url);
       xhr._credentials = request.credentials;
@@ -1475,6 +1555,7 @@
             return;
           }
           const opaque = new Response(null);
+          response = opaque;
           expose(opaque, { status: 0, type: 'opaqueredirect', url: request.url });
           resolve(opaque);
           return;
@@ -1482,7 +1563,7 @@
         const headers = xhr.getAllResponseHeaders().split('\r\n').filter(Boolean)
           .map((line) => [line.slice(0, line.indexOf(':')), line.slice(line.indexOf(':') + 1).trim()]);
         const empty = request.method === 'HEAD' || NULL_BODY.includes(xhr.status);
-        const response = new Response(empty ? null : xhr._bytes, { headers });
+        response = new Response(empty ? null : xhr._bytes, { headers });
         // no type is made up for a response the server sent without one
         if (!headers.some(([name]) => name.toLowerCase() === 'content-type')) response.headers.delete('content-type');
         // the server's status is taken as it is, whatever scripts may construct
@@ -1496,7 +1577,6 @@
         resolve(response);
       };
       xhr.onerror = () => reject(new TypeError('NetworkError when attempting to fetch resource'));
-      const payload = request.method === 'GET' || request.method === 'HEAD' ? null : request._payload();
       // a Blob or stream body has to be read before it can be sent
       if (payload instanceof Promise) payload.then((bytes) => xhr.send(bytes), reject);
       else xhr.send(payload);
