@@ -32,6 +32,14 @@ pub(crate) fn for_element(
         Some("applet") if doc.legacy_html_compatibility => return embedded_hints(doc, node, "applet"),
         Some("font") => return font_hints(doc, node),
         Some("hr") => return horizontal_rule(doc, node),
+        Some(tag @ ("ol" | "ul" | "li")) => {
+            let Some(marker) = doc.content_attribute(node, "type")
+                .and_then(|value| list_type_marker(tag, value))
+            else {
+                return Vec::new();
+            };
+            ("list-style-type", marker.into())
+        }
         Some("table") => {
             let mut hints = table_border_hints(doc, node);
             hints.extend(table_dimension_hints(doc, node, true, false));
@@ -98,6 +106,19 @@ pub(crate) fn for_element(
         _ => return Vec::new(),
     };
     vec![Declaration { name: property.into(), value: vec![Token::Ident(keyword)], important: false }]
+}
+
+fn list_type_marker(tag: &str, value: &str) -> Option<&'static str> {
+    match (tag, value) {
+        ("ol" | "li", "1") => Some("decimal"),
+        ("ol" | "li", "a") => Some("lower-alpha"),
+        ("ol" | "li", "A") => Some("upper-alpha"),
+        ("ol" | "li", "i") => Some("lower-roman"),
+        ("ol" | "li", "I") => Some("upper-roman"),
+        ("ul" | "li", value) => ["none", "disc", "circle", "square"].into_iter()
+            .find(|keyword| value.eq_ignore_ascii_case(keyword)),
+        _ => None,
+    }
 }
 
 /// HTML table and cell dimensions use the nonzero dimension parser for

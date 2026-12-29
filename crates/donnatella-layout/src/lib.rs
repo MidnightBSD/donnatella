@@ -130,10 +130,6 @@ ol { list-style-type: decimal }
 ul, menu, dir { list-style-type: disc }
 :is(dir, menu, ol, ul) :is(dir, menu, ul) { list-style-type: circle }
 :is(dir, menu, ol, ul) :is(dir, menu, ol, ul) :is(dir, menu, ul) { list-style-type: square }
-ol[type="a"] { list-style-type: lower-alpha }
-ol[type="A"] { list-style-type: upper-alpha }
-ol[type="i"] { list-style-type: lower-roman }
-ol[type="I"] { list-style-type: upper-roman }
 a, span, b, i, em, strong, code, kbd, samp, tt, cite, dfn, var, small, big, u, s,
 strike, del, ins, q, abbr, acronym { display: inline }
 ruby { display: ruby }

@@ -632,6 +632,35 @@ fn media_not_negates_feature_query() {
 }
 
 #[test]
+fn html_list_type_uses_element_specific_presentational_hints() {
+    let mut doc = donnatella_html::parse(r#"
+        <ol id="upper" type="A"><li id="lower" type="a"><li id="roman" type="I">
+          <li id="bullet" type="SqUaRe"><li id="override" type="1"></ol>
+        <ol id="invalid-ordered" type="circle"><li>Ordered</ol>
+        <ul id="circle" type="CiRcLe"><li id="disc" type="DiSc"><li id="invalid" type="diſc"></ul>
+        <ul id="invalid-unordered" type="I"><li>Unordered</ul>
+        <dir id="no-hint" type="square"><li>Directory</dir>
+    "#);
+    let mut engine = donnatella_css::StyleEngine::new();
+    engine.set_user_agent_stylesheet_text("ol { list-style-type: decimal } ul, dir { list-style-type: disc }");
+    engine.add_stylesheet_text(":where(#override) { list-style-type: none }");
+    let expected = [
+        ("upper", "upper-alpha"), ("lower", "lower-alpha"), ("roman", "upper-roman"),
+        ("bullet", "square"), ("override", "none"), ("invalid-ordered", "decimal"),
+        ("circle", "circle"), ("disc", "disc"), ("invalid", "circle"),
+        ("invalid-unordered", "disc"), ("no-hint", "disc"),
+    ];
+    for is_xml in [false, true] {
+        doc.is_xml = is_xml;
+        let styles = engine.compute_all(&doc);
+        for (id, marker) in expected {
+            let node = doc.get_element_by_id(id).unwrap();
+            assert_eq!(styles[&node].get("list-style-type"), Some(marker), "{id}, XML={is_xml}");
+        }
+    }
+}
+
+#[test]
 fn list_style_shorthand_participates_in_longhand_cascade() {
     let doc = donnatella_html::parse(
         "<ol><li id=reset>X</li><li id=priority style='list-style: none outside'>Y</li>         <li id=invalid>Z</li><li id=wide style='list-style: revert'>W</li></ol>",
