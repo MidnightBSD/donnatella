@@ -295,7 +295,7 @@ Gaps:
 - No plugins (other than the audio/video path below).
 - Standalone previews rendered without a live browser worker lack standby text. `param` attributes reflect in the DOM. Runtime object references require an implementation that consumes them.
 - Nested content: no POST resubmission on reload. Some navigation targets and resource types, including PDF, audio and video documents, are unsupported.
-- Blob URL consumers include live frame, object, and embed resources and image-map cursors in live documents within the creating page’s same-origin contexts. Top-level blob navigation and general resource fetching remain open.
+- Blob URL consumers include live frame, object, and embed resources, HTML images including picture candidates, and image-map cursors in live documents within the creating page’s same-origin contexts. Loaded HTML images retain their decoded pixels after revocation, while new loads of the revoked URL fail. Top-level blob navigation and general resource fetching remain open.
 
 ### Applets
 

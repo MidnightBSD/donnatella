@@ -485,6 +485,7 @@ fn main() -> ExitCode {
     }
 
     let mut canvas_bitmaps = Vec::new();
+    let mut blob_images = Vec::new();
     let mut scripted_css = None;
     if run_scripts && scripting {
         let mut frames = Frames::default();
@@ -578,6 +579,8 @@ fn main() -> ExitCode {
         }
         if render.is_some() {
             canvas_bitmaps = engine.canvas_bitmaps();
+            let live_doc = engine.host.doc.borrow();
+            blob_images = engine.blob_images(&engine.selected_images(&live_doc, viewport));
             scripted_css = Some(engine.author_stylesheets(&engine.host.doc.borrow(), viewport));
         }
         doc = std::mem::replace(&mut engine.host.doc.borrow_mut(), Document::new());
@@ -626,6 +629,7 @@ fn main() -> ExitCode {
         }
         let sources = donnatella_render::select_images_for_layout(&doc, &css, viewport, &metrics);
         let mut images = donnatella_render::load_selected_images(&sources, &image_loader);
+        images.extend(blob_images);
         let unavailable = donnatella_render::image::unavailable_images(&doc, &images);
         images.extend(canvas_bitmaps.into_iter().map(|(node, bitmap)| {
             (node, donnatella_render::Image::from_rgba(bitmap.width, bitmap.height, bitmap.rgba))

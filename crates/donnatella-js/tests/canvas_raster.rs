@@ -584,3 +584,78 @@ fn offscreen_transfer_reserves_snapshot_storage_until_bitmap_close() {
     "#).unwrap();
     assert_eq!(test.as_boolean(), Some(true));
 }
+
+#[test]
+fn canvas_blob_urls_load_in_img_and_picture_scoped_to_the_effective_origin() {
+    let mut engine = engine();
+    engine.eval(r#"
+        var selected = null;
+        let status = '';
+        const make = document.getElementById('source').getContext('2d');
+        make.fillStyle = '#0f0';
+        make.fillRect(0, 0, 6, 4);
+        make.canvas.toBlob(blob => {
+            selected = URL.createObjectURL(blob);
+            const picture = document.createElement('picture');
+            const candidate = document.createElement('source');
+            const img = new Image();
+            img.onload = () => { status = 'loaded'; };
+            img.onerror = () => { status = 'error'; };
+            img.id = 'pictureImage';
+            candidate.srcset = selected + ' 2x';
+            img.src = 'data:,not-an-image';
+            picture.append(candidate, img);
+            document.body.append(picture);
+        });
+    "#).unwrap();
+    let viewport = donnatella_render::ImageViewport {
+        width: 800.0,
+        height: None,
+        device_pixel_ratio: 2.0,
+    };
+    let load = |url: &str| {
+        assert!(!url.starts_with("blob:"), "Blob URLs must use the local loader");
+        None
+    };
+    engine.pump_image_tasks(viewport, &load).unwrap();
+    let selected = engine.eval("selected").unwrap().as_string().unwrap().to_std_string_lossy();
+    assert!(selected.starts_with("blob:null/"));
+    assert_eq!(
+        engine.eval("status === 'loaded' && pictureImage.naturalWidth === 3")
+            .unwrap().as_boolean(),
+        Some(true)
+    );
+    let mut child_doc = donnatella_html::parse(&format!("<img id=foreign src='{selected}'>"));
+    child_doc.set_url(Some("about:blank".into()));
+    let mut child = engine.create_document_realm(child_doc, None, true, None).unwrap();
+    engine.with_document(&mut child, |child| {
+        child.pump_image_tasks(viewport, &load).unwrap();
+        assert_eq!(
+            child.eval("foreign.complete && foreign.naturalWidth === 0").unwrap().as_boolean(),
+            Some(true)
+        );
+    });
+
+    engine.eval(r#"
+        URL.revokeObjectURL(selected);
+        var failedNewLoad = false;
+        const newImage = new Image();
+        newImage.onload = () => { failedNewLoad = false; };
+        newImage.onerror = () => { failedNewLoad = true; };
+        newImage.src = selected;
+
+        let canceled = '';
+        const replaced = new Image();
+        replaced.onload = () => { canceled += 'load'; };
+        replaced.onerror = () => { canceled += 'error'; };
+        replaced.src = selected;
+        replaced.removeAttribute('src');
+    "#).unwrap();
+    engine.pump_image_tasks(viewport, &load).unwrap();
+    assert_eq!(engine.eval(r#"
+        const dst = document.getElementById('dest').getContext('2d');
+        dst.drawImage(pictureImage, 0, 0);
+        failedNewLoad && canceled === '' && status === 'loaded' &&
+          String(dst.getImageData(0, 0, 1, 1).data) === '0,255,0,255';
+    "#).unwrap().as_boolean(), Some(true));
+}

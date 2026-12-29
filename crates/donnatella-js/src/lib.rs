@@ -980,6 +980,7 @@ impl JsEngine {
         pump_timers: bool,
     ) -> JsResult<()> {
         let mut metrics = None;
+        let blob_loader = self.blob_url_loader();
         let started = Instant::now();
         for _ in 0..50 {
             self.ctx.run_jobs()?;
@@ -1024,13 +1025,34 @@ impl JsEngine {
             };
             let mut selected: Vec<_> = selected.into_iter().collect();
             selected.sort_unstable_by_key(|(node, _)| *node);
-            let count = self.update_image_requests(selected.into_iter().map(|(node, source)| {
-                let resource = load(&source.url);
-                let origin_clean = resource.as_ref().is_some_and(|image| image.origin_clean(document_url.as_ref()));
-                let bitmap = resource.map(|resource| resource.image);
+            let requests: Vec<_> = selected.into_iter().map(|(node, source)| {
+                let (bitmap, origin_clean) = if source.url.starts_with("blob:") {
+                    let bitmap = if self.host.doc.borrow().is_html_element(node, "img")
+                        && self.host.has_browsing_context.get() && !self.host.retired.get()
+                    {
+                        // Loaded images retain their decoded pixels after revocation.
+                        // Mutating src/srcset/picture invalidates the stored request.
+                        let current = self.host.image_requests.borrow().get(&node)
+                            .filter(|request| request.url == source.url)
+                            .and_then(|request| request.bitmap.clone());
+                        current.or_else(|| blob_loader.fetch(&source.url)
+                            .and_then(|resource| donnatella_render::decode_image(&resource.body)))
+                    } else {
+                        None
+                    };
+                    // The registry only returns resources from this document's
+                    // effective origin, including an exact opaque-origin match.
+                    let clean = bitmap.is_some();
+                    (bitmap, clean)
+                } else {
+                    let resource = load(&source.url);
+                    let clean = resource.as_ref().is_some_and(|image| image.origin_clean(document_url.as_ref()));
+                    (resource.map(|resource| resource.image), clean)
+                };
                 let natural_size = bitmap.as_ref().map(|image| source.intrinsic_size(image.width, image.height));
                 (node, ImageRequest { url: source.url, natural_size, bitmap, origin_clean })
-            }).chain(broken))?;
+            }).chain(broken).collect();
+            let count = self.update_image_requests(requests)?;
             let decoded = crate::image_loading::settle_decodes(&self.host, &mut self.ctx)?;
             // Run image selection again after load handlers and their promise
             // jobs, before a timer can resume the newly selected lazy request.
@@ -1054,6 +1076,22 @@ impl JsEngine {
             lazy.apply_held_selections(doc, &mut sources);
         }
         sources
+    }
+
+    /// Pixels of currently selected Blob URL images for frontend painting.
+    pub fn blob_images(
+        &self,
+        sources: &std::collections::HashMap<NodeId, donnatella_render::SelectedImage>,
+    ) -> Vec<(NodeId, donnatella_render::Image)> {
+        if !self.host.has_browsing_context.get() || self.host.retired.get() {
+            return Vec::new();
+        }
+        self.host.image_requests.borrow().iter().filter_map(|(&node, request)| {
+            if !request.url.starts_with("blob:") || sources.get(&node)?.url != request.url {
+                return None;
+            }
+            Some((node, request.bitmap.clone()?))
+        }).collect()
     }
 
     /// Install the current image requests and deliver newly completed image events.

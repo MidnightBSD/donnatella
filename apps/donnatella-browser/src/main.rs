@@ -3657,6 +3657,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let mut deferred = engine.deferred_images(&doc, &sources);
         sources.retain(|node, _| !deferred.contains_key(node));
         let mut images = donnatella_render::load_selected_images(&sources, &image_loader);
+        images.extend(engine.blob_images(&sources));
         let mut unavailable = donnatella_render::image::unavailable_images(&doc, &images);
         unavailable.retain(|node| !deferred.contains_key(node));
         let posted_responses = inline_posts.iter().filter_map(|(target, response)| {
