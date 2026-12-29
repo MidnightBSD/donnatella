@@ -75,7 +75,7 @@ use donnatella_dom::{Document, NodeId, DOCUMENT_NODE};
 pub use events::UiEvent;
 pub use bindings::{MousePosition, PointerClick};
 pub use bindings::media_playback::{MediaCommand, MediaPosition, MediaSeek};
-pub use host::{DomHost, ImageRequest, Loader, NativeFocus, ValidationStamp};
+pub use host::{DomHost, FocusStamp, ImageRequest, Loader, NativeFocus, ValidationStamp};
 pub use history_state::{HistoryEdit, HistoryPosition, HistoryScrollRestoration, HistoryState};
 pub use xhr::{network_requester, Credentials, Requester, ScriptRequest, ScriptResponse};
 
@@ -1446,6 +1446,23 @@ impl JsEngine {
         let canceled = events::dispatch(&mut self.ctx, &self.host, node, event, detail)?;
         self.ctx.run_jobs()?;
         Ok(canceled)
+    }
+
+    /// Dispatch a trusted system clipboard event. A canceled copy or cut can
+    /// supply a plain-text replacement for the default clipboard contents.
+    pub fn dispatch_clipboard_event(
+        &mut self, node: NodeId, kind: &'static str, text: Option<&str>,
+    ) -> JsResult<(bool, Option<String>)> {
+        let host = self.host.clone();
+        let result = bindings::in_document_realm(&host, &mut self.ctx, |ctx| -> JsResult<_> {
+            let data = bindings::data_transfer::clipboard_data(text, ctx)?;
+            let canceled = events::dispatch(ctx, &host, node, UiEvent::cancelable(kind),
+                events::EventDetail::Clipboard(data.clone()));
+            let written = bindings::data_transfer::finish_clipboard_data(data, ctx);
+            Ok((canceled?, written?))
+        })?;
+        self.ctx.run_jobs()?;
+        Ok(result)
     }
 
     /// Notify the page after the browser updates a control's native selection.

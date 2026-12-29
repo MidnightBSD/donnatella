@@ -22,6 +22,7 @@ mod early_paint;
 mod child_runtime;
 mod cursor;
 mod child_events;
+mod clipboard;
 mod child_history;
 mod embedded;
 mod favicon;
@@ -493,6 +494,7 @@ fn build_ui(app: &Application) {
             if let Some(tab) = current_tab(&tabs, &notebook).filter(|tab| tab.webview.has_focus()) {
                 if access_key_characters(controller, key, mods).into_iter().flatten()
                     .any(|key| offer_access_key(&tab.page, key))
+                    || clipboard::shortcut(&tab.webview, key, mods)
                 {
                     return glib::Propagation::Stop;
                 }
@@ -2502,6 +2504,7 @@ enum PageCmd {
     AccessKey(FormState, char, Instant),
     SelectKey(NodeId, gtk4::gdk::Key, bool, bool, Instant),
     SelectText(Option<Box<FormState>>, NodeId, text_edit::Action),
+    Clipboard(clipboard::Request, Instant),
     RequestDialogClose(NodeId, dialog_input::CloseRequest),
     DismissPopovers { hit: Option<NodeId>, top: NodeId },
     ClosePopover(NodeId),
@@ -2951,7 +2954,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         Ok(PageCmd::StaticDeclaration(node, token, fragment)) => {
                             dirty = activate_static_declaration(&mut engine, &frame_state, &mut children, node, &token, &fragment);
                         }
-                        Ok(PageCmd::Activate(..) | PageCmd::MouseMotion(..) | PageCmd::AccessKey(..) | PageCmd::SelectKey(..) | PageCmd::SelectText(..) | PageCmd::RequestDialogClose(..) | PageCmd::DismissPopovers { .. } | PageCmd::ClosePopover(..)) => {}
+                        Ok(PageCmd::Activate(..) | PageCmd::MouseMotion(..) | PageCmd::AccessKey(..) | PageCmd::SelectKey(..) | PageCmd::SelectText(..) | PageCmd::Clipboard(..) | PageCmd::RequestDialogClose(..) | PageCmd::DismissPopovers { .. } | PageCmd::ClosePopover(..)) => {}
                         Ok(PageCmd::ViewportScroll(..)) => {}
                         Ok(PageCmd::ChildViewportScroll(offsets)) => children.sync_viewport_offsets(offsets, Some(&mut engine)),
                         #[cfg(feature = "media")]
@@ -3334,6 +3337,15 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                             checkable_default: activated.checkable_default, picker_focus: activated.picker_focus,
                             text_key, submission,
                         });
+                        repaint |= engine.take_dirty();
+                        continue;
+                    }
+                    Ok(PageCmd::Clipboard(request, input_time)) => {
+                        clipboard::run(&mut engine, &mut live, request, input_time);
+                        let _ = engine.pump_timers();
+                        *dom_slot.lock().unwrap() = (shown, Some(engine.host.doc.borrow().clone()));
+                        report(&mut engine, tab_id, navigation);
+                        report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
                         repaint |= engine.take_dirty();
                         continue;
                     }

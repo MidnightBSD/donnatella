@@ -8,6 +8,8 @@ use unicode_segmentation::UnicodeSegmentation;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
     Insert(String),
+    Paste(String),
+    Cut,
     Backspace,
     Delete,
     Left { extend: bool },
@@ -104,13 +106,18 @@ pub(crate) fn plan(doc: &Document, node: NodeId, action: Action) -> Option<Edit>
             };
             selection = moved(anchor_focus(old).0, destination, extend);
         }
-        Action::Insert(text) if !readonly => {
+        Action::Insert(text) | Action::Paste(text) if !readonly => {
             let inserted = if doc.is_html_element(node, "textarea") {
                 text.replace("\r\n", "\n").replace('\r', "\n")
             } else {
                 text.replace(['\r', '\n'], "")
             };
             let (new_value, caret) = replace(&units, old.start, old.end, &inserted);
+            next_value = new_value;
+            selection = caret_selection(caret);
+        }
+        Action::Cut if !readonly && old.start != old.end && !doc.is_input_type(node, "password") => {
+            let (new_value, caret) = replace(&units, old.start, old.end, "");
             next_value = new_value;
             selection = caret_selection(caret);
         }
@@ -142,6 +149,15 @@ pub(crate) fn plan(doc: &Document, node: NodeId, action: Action) -> Option<Edit>
         value: next_value,
         selection,
     })
+}
+
+pub(crate) fn selected_text(doc: &Document, node: NodeId) -> Option<String> {
+    if doc.is_input_type(node, "password") { return None; }
+    let selection = doc.text_selection(node)?;
+    if selection.start == selection.end { return None; }
+    let units: Vec<_> = doc.text_control_edit_value(node)?.encode_utf16().collect();
+    let selected = units.get(selection.start as usize..selection.end as usize)?;
+    Some(String::from_utf16_lossy(selected))
 }
 
 pub(crate) fn anchor_focus(selection: TextSelection) -> (u32, u32) {

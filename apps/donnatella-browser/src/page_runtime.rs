@@ -442,24 +442,33 @@ impl LiveForms {
         let event = match &action {
             Action::Insert(text) if text == "\n" => Some(("insertLineBreak", None)),
             Action::Insert(text) => Some(("insertText", Some(text.as_str()))),
+            Action::Paste(text) => Some(("insertFromPaste", Some(text.as_str()))),
+            Action::Cut => Some(("deleteByCut", None)),
             Action::Backspace => Some(("deleteContentBackward", None)),
             Action::Delete => Some(("deleteContentForward", None)),
             _ => None,
         };
-        let edit = {
+        let focus_stamp = matches!(&action, Action::Paste(_) | Action::Cut).then(|| engine.host.focus_stamp());
+        let initial_edit = {
             let doc = engine.host.doc.borrow();
             if !visible_target(&doc, node) || !doc.dialog_allows_interaction(node) { return Some(false); }
             plan(&doc, node, action.clone())?
         };
-        if let Some((input_type, data)) = event.filter(|_| edit.value_changed) {
+        if let Some((input_type, data)) = event.filter(|_| initial_edit.value_changed) {
             if engine.dispatch_text_input_event(node, UiEvent::cancelable("beforeinput"), input_type, data).unwrap_or(true) {
                 return Some(false);
             }
+        }
+        if focus_stamp.as_ref().is_some_and(|stamp| !engine.host.matches_focus_stamp(stamp)
+            || engine.focused_node() != Some(node))
+        {
+            return Some(false);
         }
         let (previous, changed) = {
             let mut doc = engine.host.doc.borrow_mut();
             if !visible_target(&doc, node) || !doc.dialog_allows_interaction(node) { return Some(false); }
             let Some(edit) = plan(&doc, node, action.clone()) else { return Some(false); };
+            if matches!(&action, Action::Cut) && edit != initial_edit { return Some(false); }
             if !edit.value_changed && !edit.selection_changed { return Some(false); }
             let previous = doc.text_selection(node)?;
             let value = doc.text_control_edit_value(node)?;

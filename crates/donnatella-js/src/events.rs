@@ -62,6 +62,7 @@ pub(crate) enum EventDetail<'a> {
     None,
     Keyboard { key: &'a str, shift: bool, control: bool },
     TextInput { input_type: &'static str, data: Option<&'a str> },
+    Clipboard(JsObject),
 }
 
 pub(crate) fn dispatch(
@@ -132,6 +133,16 @@ pub(crate) fn dispatch_with_trust(
             object.create_data_property_or_throw(js_string!("data"), data, ctx)?;
             object.create_data_property_or_throw(js_string!("isComposing"), false, ctx)?;
         }
+        EventDetail::Clipboard(data) => {
+            object.define_property_or_throw(js_string!("clipboardData"),
+                boa_engine::property::PropertyDescriptor::builder()
+                    .value(data).enumerable(true).configurable(true), ctx)?;
+            if let Some(constructor) = ctx.global_object().get(js_string!("ClipboardEvent"), ctx)?.as_object() {
+                if let Some(prototype) = constructor.get(js_string!("prototype"), ctx)?.as_object() {
+                    object.set_prototype(Some(prototype));
+                }
+            }
+        }
     }
     for (name, method) in [
         ("preventDefault", NativeFunction::from_fn_ptr(|this, _, ctx| {
@@ -155,7 +166,7 @@ pub(crate) fn dispatch_with_trust(
 fn is_composed_ui_event(kind: &str) -> bool {
     matches!(kind, "click" | "auxclick" | "dblclick" | "contextmenu" | "mousedown" | "mouseup"
         | "mousemove" | "mouseover" | "mouseout" | "keydown" | "keyup"
-        | "input" | "beforeinput" | "focus" | "blur" | "focusin" | "focusout"
+        | "input" | "beforeinput" | "copy" | "cut" | "paste" | "focus" | "blur" | "focusin" | "focusout"
         | "pointerdown" | "pointerup" | "pointermove" | "pointerover" | "pointerout")
 }
 

@@ -20,6 +20,9 @@ impl ValidationStamp {
     pub fn is_current(&self) -> bool { self.0.load(Ordering::Acquire) == self.1 }
 }
 
+/// Identity of a realm's focused element during an asynchronous native action.
+pub struct FocusStamp(Arc<AtomicU64>, u64);
+
 /// Live DOM focus readable by the native UI while the page thread owns the DOM.
 #[derive(Clone, Default)]
 pub struct NativeFocus(Arc<AtomicU64>);
@@ -559,6 +562,14 @@ impl DomHost {
 
     pub fn validation_stamp(&self) -> ValidationStamp {
         ValidationStamp(self.validation_epoch.clone(), self.validation_epoch.load(Ordering::Acquire))
+    }
+
+    pub fn focus_stamp(&self) -> FocusStamp {
+        FocusStamp(self.validation_epoch.clone(), self.focus_sequence.get())
+    }
+
+    pub fn matches_focus_stamp(&self, stamp: &FocusStamp) -> bool {
+        Arc::ptr_eq(&self.validation_epoch, &stamp.0) && self.focus_sequence.get() == stamp.1
     }
 
     pub fn mark_dirty(&self) {

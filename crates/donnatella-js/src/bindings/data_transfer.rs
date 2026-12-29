@@ -37,6 +37,7 @@ struct Store {
     items: Vec<JsObject>,
     files: LiveFileList,
     types: Option<JsObject>,
+    writable: bool,
 }
 
 #[derive(Trace, Finalize, JsData)]
@@ -120,6 +121,7 @@ impl Class for DataTransfer {
             items: Vec::new(),
             files,
             types: None,
+            writable: true,
         };
         let target = DataTransferItemList::from_data(
             DataTransferItemList(Gc::new(GcRefCell::new(store))),
@@ -392,6 +394,41 @@ impl Store {
     }
 }
 
+// Native paste exposes only the text representation received from the system.
+pub(crate) fn clipboard_data(text: Option<&str>, ctx: &mut Context) -> JsResult<JsObject> {
+    let data = DataTransfer::data_constructor(&JsValue::undefined(), &[], ctx)?;
+    let object = DataTransfer::from_data(data, ctx)?.upcast();
+    if let Some(text) = text {
+        let receiver = object.clone().into();
+        set_data(&receiver, &[js_string!("text/plain").into(), JsString::from(text).into()], ctx)?;
+        list(&receiver, ctx)?.borrow().data().0.borrow_mut().writable = false;
+    }
+    Ok(object)
+}
+
+// The store is attached to the event only during dispatch. Read any scripted
+// text override before detaching the data from a retained event or item.
+pub(crate) fn finish_clipboard_data(object: JsObject, ctx: &mut Context) -> JsResult<Option<String>> {
+    let list = list(&object.into(), ctx)?;
+    let state = list.borrow().data().0.clone();
+    let mut store = state.borrow_mut();
+    let format = js_string!("text/plain");
+    let text = store.text_index(&format)
+        .and_then(|index| store.items[index].downcast_ref::<DataTransferItem>())
+        .and_then(|item| match item.0.borrow().as_ref() {
+            Some(Item::Text { value, .. }) => Some(value.to_std_string_lossy()),
+            _ => None,
+        });
+    let old_len = store.items.len();
+    let mut files_changed = false;
+    for item in store.items.drain(..) {
+        files_changed |= matches!(detach(&item), Some(Item::File { .. }));
+    }
+    store.writable = false;
+    store.changed(&list.upcast(), old_len, files_changed, ctx)?;
+    Ok(text)
+}
+
 fn detach(object: &JsObject) -> Option<Item> {
     object
         .downcast_ref::<DataTransferItem>()
@@ -433,6 +470,7 @@ fn set_data(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
     let value = required(args, 1)?.to_string(ctx)?;
     let state = list.borrow().data().0.clone();
     let mut store = state.borrow_mut();
+    if !store.writable { return Ok(JsValue::undefined()); }
     let old_len = store.items.len();
     let existing = store.text_index(&format);
     let item = DataTransferItem::from_data(
@@ -459,6 +497,7 @@ fn clear_data(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<J
         .map(|(format, _)| format);
     let state = list.borrow().data().0.clone();
     let mut store = state.borrow_mut();
+    if !store.writable { return Ok(JsValue::undefined()); }
     let old_len = store.items.len();
     store.items.retain(|object| {
         let item = object
@@ -512,6 +551,7 @@ fn add(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue>
     };
     let state = list.borrow().data().0.clone();
     let mut store = state.borrow_mut();
+    if !store.writable { return Ok(JsValue::null()); }
     if matches!(&item, Item::Text { format, .. } if store.text_index(format).is_some()) {
         return Err(new_error(
             "NotSupportedError",
@@ -532,6 +572,9 @@ fn remove(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVal
     let index = required(args, 0)?.to_u32(ctx)? as usize;
     let state = list.borrow().data().0.clone();
     let mut store = state.borrow_mut();
+    if !store.writable {
+        return Err(new_error("InvalidStateError", "The data store is read-only", ctx));
+    }
     let old_len = store.items.len();
     if index < old_len {
         let files_changed = matches!(detach(&store.items.remove(index)), Some(Item::File { .. }));
@@ -544,6 +587,7 @@ fn clear(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> 
     let list = list_receiver(this, ctx)?;
     let state = list.borrow().data().0.clone();
     let mut store = state.borrow_mut();
+    if !store.writable { return Ok(JsValue::undefined()); }
     let old_len = store.items.len();
     if old_len != 0 {
         let mut files_changed = false;

@@ -133,6 +133,7 @@ pub(crate) enum Action {
         released: bool,
     },
     TextDrag { id: u64, offset: u32 },
+    Clipboard(crate::clipboard::Request),
     Key {
         node: NodeId,
         key: Key,
@@ -401,6 +402,10 @@ impl State {
                         self.live.edit_text(engine, node, crate::text_edit::Action::Drag { anchor, focus: offset });
                     }
                 }
+                Effect::None
+            }
+            Action::Clipboard(request) => {
+                crate::clipboard::run(engine, &mut self.live, request, input_time);
                 Effect::None
             }
             Action::Key { node, key, shift, control, .. }
