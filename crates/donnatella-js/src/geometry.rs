@@ -53,6 +53,7 @@ pub(crate) struct ElementBox {
     /// `None` for inline elements, which have no box of their own.
     pub display: Option<Display>,
     pub(crate) rendered_legend: bool,
+    pub(crate) fieldset_content_viewport: Option<[f64; 4]>,
     pub(crate) base_select_listbox: bool,
     pub(crate) custom_select_picker: bool,
     image_button_offset: Option<[f64; 2]>,
@@ -195,14 +196,26 @@ impl Geometry {
     pub(crate) fn move_cached_descendants(&mut self, doc: &Document, node: NodeId, delta: [f64; 2]) {
         let Some(cache) = &mut self.cache else { return };
         let boxes = Rc::make_mut(cache);
+        let fieldset = boxes.get(&node).is_some_and(|b| b.fieldset_content_viewport.is_some());
+        if fieldset {
+            if let Some(tree) = &mut self.tree {
+                donnatella_layout::shift_fieldset_scrollport(tree, node, delta);
+            }
+        }
         let button = self.pseudo_boxes.contains_key(&(node, PseudoElement::SelectPicker))
             .then(|| doc.select_button(node)).flatten();
         let mut pending = doc.flat_children(node).into_owned();
-        pending.retain(|child| Some(*child) != button);
+        pending.retain(|child| {
+            Some(*child) != button && !(fieldset && boxes.get(child).is_some_and(|b| b.rendered_legend))
+        });
         while let Some(node) = pending.pop() {
             if let Some(rect) = boxes.get_mut(&node) {
                 rect.x -= delta[0];
                 rect.y -= delta[1];
+                if let Some(viewport) = &mut rect.fieldset_content_viewport {
+                    viewport[0] -= delta[0];
+                    viewport[1] -= delta[1];
+                }
             }
             pending.extend_from_slice(&doc.flat_children(node));
         }
@@ -941,6 +954,10 @@ fn collect(
         css_border_style: *border_style,
         display: Some(props.display),
         rendered_legend: node.rendered_legend,
+        fieldset_content_viewport: node.fieldset_content_viewport().filter(|_| {
+            use donnatella_layout::Overflow;
+            node.props.overflow.iter().any(|mode| matches!(mode, Overflow::Auto | Overflow::Scroll | Overflow::Hidden))
+        }),
         base_select_listbox: node.is_base_select_listbox(),
         custom_select_picker: node.custom_select_picker,
         image_button_offset: node.image_button_content_rect().map(|rect| [rect[0] - node.x, rect[1] - node.y]),

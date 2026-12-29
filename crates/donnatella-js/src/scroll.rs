@@ -144,24 +144,24 @@ impl DomHost {
         else {
             return;
         };
+        let mut child = node;
         let mut parent = self.doc.borrow().flat_parent(node);
         while let Some(id) = parent {
-            if self.geometry.borrow().scrollports.contains_key(&id) {
+            let from_legend = boxes.get(&child).is_some_and(|b| b.rendered_legend);
+            if !from_legend && self.geometry.borrow().scrollports.contains_key(&id) {
                 let picker = self.geometry.borrow().pseudo_boxes
                     .get(&(id, donnatella_css::PseudoElement::SelectPicker)).copied();
                 if let Some(port) = picker.or_else(|| boxes.get(&id).copied()) {
+                    let [px, py, pw, ph] = port.fieldset_content_viewport.unwrap_or([
+                        port.x + port.border[3],
+                        port.y + port.border[0],
+                        port.width - port.border[1] - port.border[3],
+                        port.height - port.border[0] - port.border[2],
+                    ]);
                     let [left, top] = self.scroll_position(id);
                     let target = [
-                        left + inline.delta(
-                            x - port.x - port.border[3],
-                            width,
-                            port.width - port.border[1] - port.border[3],
-                        ),
-                        top + block.delta(
-                            y - port.y - port.border[0],
-                            height,
-                            port.height - port.border[0] - port.border[2],
-                        ),
+                        left + inline.delta(x - px, width, pw),
+                        top + block.delta(y - py, height, ph),
                     ];
                     let offset = self.scroll_to(id, target);
                     x -= offset[0] - left;
@@ -171,6 +171,7 @@ impl DomHost {
                     }
                 }
             }
+            child = id;
             parent = self.doc.borrow().flat_parent(id);
         }
         let [left, top] = self.scroll_position(DOCUMENT_NODE);

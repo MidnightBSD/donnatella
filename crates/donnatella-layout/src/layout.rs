@@ -826,6 +826,8 @@ fn layout_block_with_child_height_context(
         fieldset.border_right_offset = 0.0;
         fieldset.legend_gap = None;
         fieldset.legend_reserve = [0.0; 4];
+        fieldset.content_border = border;
+        fieldset.content_end_padding = [padding[1], padding[2]];
         if let Some(align) = fieldset.legend_alignment {
             let mut child = b.children.remove(0);
             legend_at_bottom = fieldset.legend_at_bottom;

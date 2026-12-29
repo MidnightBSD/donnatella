@@ -4,13 +4,35 @@ use std::collections::HashMap;
 
 use donnatella_dom::NodeId;
 
-use crate::{BoxKind, BoxNode, BoxTree, layout::translate};
+use crate::{BoxKind, BoxNode, BoxTree, box_tree::Position, layout::translate};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Scrollport {
     pub offset: [f64; 2],
     pub maximum: [f64; 2],
     pub user_axes: [bool; 2],
+}
+
+fn translate_scroll_contents(b: &mut BoxNode, offset: [f64; 2]) {
+    let fieldset = b.fieldset_content_viewport().is_some();
+    for child in &mut b.children {
+        if !fieldset || !child.rendered_legend {
+            translate(child, -offset[0], -offset[1]);
+        }
+    }
+}
+
+/// Shift a fieldset scrollport in an already scrolled tree for synchronous hit testing.
+pub fn shift_fieldset_scrollport(tree: &mut BoxTree, node: NodeId, delta: [f64; 2]) {
+    fn shift(b: &mut BoxNode, node: NodeId, delta: [f64; 2]) -> bool {
+        if b.element == Some(node) && b.fieldset_content_viewport().is_some() {
+            translate_scroll_contents(b, delta);
+            return true;
+        }
+        b.children.iter_mut().any(|child| shift(child, node, delta))
+    }
+
+    shift(&mut tree.root, node, delta);
 }
 
 /// Apply document-local scroll offsets to a freshly laid out tree. The
@@ -35,8 +57,24 @@ pub fn apply_scroll_offsets(
             extent[0] = extent[0].max(marker.x + marker.width);
             extent[1] = extent[1].max(marker.y + marker.height);
         }
+        let content_viewport = b.fieldset_content_viewport();
+        let end_padding = b.fieldset.as_ref().map_or([0.0; 2], |fieldset| fieldset.content_end_padding);
+        let mut legend_extent = [f64::NEG_INFINITY; 2];
+        let scroll_axes = b.props.overflow.map(|mode| mode.programmatically_scrollable());
         for child in &mut b.children {
             let size = apply(child, requested, ports, root_font_size);
+            if content_viewport.is_some() && child.rendered_legend {
+                legend_extent = size;
+                continue;
+            }
+            if content_viewport.is_some() && !matches!(child.props.position, Position::Absolute | Position::Fixed) {
+                let child_edge = [child.x + child.width, child.y + child.height];
+                for axis in 0..2 {
+                    if scroll_axes[axis] {
+                        extent[axis] = extent[axis].max(child_edge[axis] + end_padding[axis]);
+                    }
+                }
+            }
             for axis in 0..2 {
                 extent[axis] = extent[axis].max(size[axis]);
             }
@@ -47,11 +85,12 @@ pub fn apply_scroll_offsets(
         ) {
             if let Some(id) = b.element.or_else(|| b.select_picker_owner()) {
                 let maximum = std::array::from_fn(|axis| {
-                    if b.props.overflow[axis].programmatically_scrollable() {
+                    if scroll_axes[axis] {
                         let border = b.props.border_width[if axis == 0 { 1 } else { 2 }]
                             .to_px(b.props.font.size_px, root_font_size, None).max(0.0);
                         // The scrollport stops at the padding edge inside its own border.
-                        (extent[axis] - (edge[axis] - border)).max(0.0)
+                        let end = content_viewport.map_or(edge[axis] - border, |rect| rect[axis] + rect[axis + 2]);
+                        (extent[axis] - end).max(0.0)
                     } else {
                         0.0
                     }
@@ -60,9 +99,7 @@ pub fn apply_scroll_offsets(
                     let raw = requested.get(&id).copied().unwrap_or_default();
                     let offset = std::array::from_fn(|axis| raw[axis].clamp(0.0, maximum[axis]));
                     if offset != [0.0; 2] {
-                        for child in &mut b.children {
-                            translate(child, -offset[0], -offset[1]);
-                        }
+                        translate_scroll_contents(b, offset);
                     }
                     ports.insert(
                         id,
@@ -77,7 +114,8 @@ pub fn apply_scroll_offsets(
         }
         let clip = b.overflow_clip_axes();
         std::array::from_fn(|axis| {
-            if clip[axis] { edge[axis] } else { extent[axis].max(edge[axis]) }
+            let inner_extent = if clip[axis] { edge[axis] } else { extent[axis].max(edge[axis]) };
+            inner_extent.max(legend_extent[axis])
         })
     }
 

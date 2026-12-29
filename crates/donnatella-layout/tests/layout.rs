@@ -6387,3 +6387,50 @@ fn visited_foregrounds_use_the_link_cascade_without_changing_normal_styles() {
     let active = styler.link_paint_colors(&doc, &normal)[&legacy].1;
     assert_eq!([active.r, active.g, active.b], [255, 0, 0]);
 }
+
+#[test]
+fn fieldset_scroll_port_excludes_only_the_rendered_legend() {
+    let doc = donnatella_html::parse(
+        "<!doctype html><fieldset id=field><legend id=legend><span id=badge></span>
+         <span id=inner><span id=inner_content></span></span></legend><legend id=other></legend>
+         <div id=content></div></fieldset>",
+    );
+    let mut tree = build_and_layout(&doc, "
+        body { margin: 0 }
+        fieldset { margin: 0; width: 100px; height: 100px; padding: 20px;
+                   border: 10px solid; position: relative; overflow: auto }
+        legend { height: 30px; padding: 0 }
+        #badge { position: absolute; top: 0; left: 40px; width: 180px; height: 15px }
+        #inner { display: block; overflow: auto; width: 20px; height: 20px }
+        #inner_content { display: block; height: 100px }
+        #content { height: 200px }",
+        300.0, &MockMetrics);
+    let node = |id| doc.get_element_by_id(id).unwrap();
+    let position = |tree: &donnatella_layout::BoxTree, id| {
+        let b = find(&tree.root, &|b| b.element == Some(node(id))).unwrap();
+        [b.x, b.y]
+    };
+    let legend = position(&tree, "legend");
+    let badge = position(&tree, "badge");
+    let other = position(&tree, "other");
+    let content = position(&tree, "content");
+    let inner_content = position(&tree, "inner_content");
+    let offsets = std::collections::HashMap::from([
+        (node("field"), [500.0, 70.0]),
+        (node("inner"), [0.0, 10.0]),
+    ]);
+    let ports = donnatella_layout::apply_scroll_offsets(&mut tree, &offsets);
+    assert_eq!(ports[&node("field")].offset, [0.0, 70.0]);
+    assert_eq!(ports[&node("field")].maximum, [0.0, 150.0]);
+    assert_eq!(ports[&node("inner")].offset, [0.0, 10.0]);
+    assert_eq!(position(&tree, "legend"), legend);
+    assert_eq!(position(&tree, "badge"), badge);
+    assert_eq!(position(&tree, "other"), [other[0], other[1] - 70.0]);
+    assert_eq!(position(&tree, "content"), [content[0], content[1] - 70.0]);
+    assert_eq!(position(&tree, "inner_content"), [inner_content[0], inner_content[1] - 10.0]);
+    let hit = |x, y| donnatella_layout::hit_test_visible_overflow(&tree.root, x, y);
+    assert_eq!(hit(170.0, 20.0), Some(node("badge")));
+    assert_ne!(hit(70.0, 27.0), Some(node("content")));
+    assert_eq!(hit(40.0, 35.0), Some(node("content")));
+    assert_eq!(hit(40.0, 155.0), Some(node("field")));
+}

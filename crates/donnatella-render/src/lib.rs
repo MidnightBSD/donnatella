@@ -410,14 +410,17 @@ pub fn content_height(tree: &BoxTree) -> f64 {
             return;
         }
         *acc = acc.max(b.y + b.height);
-        if b.overflow_clip_axes()[1] {
-            return;
+        let clipped = b.overflow_clip_axes()[1];
+        if !clipped {
+            if let Some(marker) = &b.outside_marker {
+                *acc = acc.max(marker.y + marker.height);
+            }
         }
-        if let Some(marker) = &b.outside_marker {
-            *acc = acc.max(marker.y + marker.height);
-        }
+        let fieldset = b.fieldset_content_viewport().is_some();
         for c in &b.children {
-            max_bottom(c, acc);
+            if !clipped || (fieldset && c.rendered_legend) {
+                max_bottom(c, acc);
+            }
         }
     }
     let mut acc = tree.root.height;
@@ -433,11 +436,12 @@ pub fn content_width(tree: &BoxTree) -> f64 {
             return;
         }
         *acc = acc.max(b.x + b.width);
-        if b.overflow_clip_axes()[0] {
-            return;
-        }
+        let clipped = b.overflow_clip_axes()[0];
+        let fieldset = b.fieldset_content_viewport().is_some();
         for c in &b.children {
-            max_right(c, acc);
+            if !clipped || (fieldset && c.rendered_legend) {
+                max_right(c, acc);
+            }
         }
     }
     let mut acc = tree.root.width;
@@ -446,14 +450,17 @@ pub fn content_width(tree: &BoxTree) -> f64 {
 }
 
 fn clip_overflow(cr: &Context, b: &BoxNode) -> bool {
-    let [horizontal, vertical] = b.overflow_clip_axes();
+    clip_overflow_rect(cr, b.overflow_clip_axes(), [b.x, b.y, b.width, b.height])
+}
+
+fn clip_overflow_rect(cr: &Context, [horizontal, vertical]: [bool; 2], [x, y, width, height]: [f64; 4]) -> bool {
     if !horizontal && !vertical {
         return false;
     }
     cr.save().unwrap();
     let (left, top, right, bottom) = cr.clip_extents().unwrap();
-    let (x, w) = if horizontal { (b.x, b.width) } else { (left, right - left) };
-    let (y, h) = if vertical { (b.y, b.height) } else { (top, bottom - top) };
+    let (x, w) = if horizontal { (x, width) } else { (left, right - left) };
+    let (y, h) = if vertical { (y, height) } else { (top, bottom - top) };
     cr.rectangle(x, y, w, h);
     cr.clip();
     true
@@ -1472,7 +1479,9 @@ fn paint_box_inner(
         _ => {}
     }
     if decorate { shadow::paint_outer(cr, b); }
-    let clip = clip_overflow(cr, b);
+    let fieldset_viewport = b.fieldset_content_viewport();
+    let axes = b.overflow_clip_axes();
+    let clip = fieldset_viewport.is_none() && clip_overflow(cr, b);
     if decorate {
         paint_box_decoration(cr, b, containing, images);
         if b.focused && (b.is_base_select_option() || b.custom_select_picker
@@ -1583,6 +1592,9 @@ fn paint_box_inner(
         table_border::paint(cr, b);
     }
     for &child in &order {
+        let fieldset_clip = fieldset_viewport.is_some_and(|rect| {
+            !child.rendered_legend && clip_overflow_rect(cr, axes, rect)
+        });
         let grid_clip = clip_side_caption_grid(cr, b, child);
         let prepainted = (collapsed || !decorate) && table_border::is_background_child(b, child);
         if prepainted {
@@ -1594,6 +1606,7 @@ fn paint_box_inner(
             paint_box(cr, child, b.width, images, metrics);
         }
         if grid_clip { cr.restore().unwrap(); }
+        if fieldset_clip { cr.restore().unwrap(); }
     }
     if clip {
         cr.restore().unwrap();

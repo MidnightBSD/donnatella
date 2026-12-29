@@ -1867,3 +1867,34 @@ fn visited_text_paint_reuses_unvisited_alpha_and_background() {
     }));
     assert_eq!(&normal[159 * 4..160 * 4], &visited[159 * 4..160 * 4]);
 }
+
+#[test]
+fn scrolled_fieldset_clips_its_contents_while_painting_legend_overflow() {
+    let doc = donnatella_html::parse(
+        "<!doctype html><fieldset id=field><legend><span></span></legend><div></div></fieldset>",
+    );
+    let mut tree = donnatella_layout::build_and_layout(&doc, "
+        body { margin: 0; background-color: white }
+        fieldset { position: relative; margin: 0; width: 100px; height: 60px;
+                   padding: 0; border: 10px solid blue; overflow: auto }
+        legend { width: 30px; height: 30px; padding: 0; background-color: red }
+        legend span { position: absolute; left: 5px; top: 0; width: 15px; height: 15px;
+                      background-color: orange }
+        fieldset div { height: 150px; background-color: lime }",
+        160.0, &PangoMetrics::new());
+    let field = doc.get_element_by_id("field").unwrap();
+    let ports = donnatella_layout::apply_scroll_offsets(
+        &mut tree, &std::collections::HashMap::from([(field, [0.0, 50.0])]),
+    );
+    assert_eq!(ports[&field].offset, [0.0, 50.0]);
+    let mut surface = donnatella_render::render_to_surface(160, 100, &tree).unwrap();
+    let stride = surface.stride() as usize;
+    let pixels = surface.data().unwrap();
+    let pixel = |x: usize, y: usize| &pixels[y * stride + x * 4..][..4];
+    assert_eq!(pixel(15, 4), [0, 0, 255, 255]);
+    assert_eq!(pixel(20, 12), [0, 165, 255, 255]);
+    assert_eq!(pixel(60, 25), [255, 255, 255, 255]);
+    assert_eq!(pixel(60, 16), [255, 0, 0, 255]);
+    assert_eq!(pixel(60, 35), [0, 255, 0, 255]);
+    assert_eq!(pixel(60, 76), [255, 0, 0, 255]);
+}

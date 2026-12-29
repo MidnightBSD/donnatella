@@ -309,10 +309,13 @@ pub(super) fn scroll_width(
     cap: &ElCap,
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
-    whole(
-        client_width(t, args, cap, ctx)?.as_number().unwrap_or(0.0)
-            + cap.host.scroll_limit(scrolling_box(cap))[0],
-    )
+    let limit = cap.host.scroll_limit(scrolling_box(cap))[0];
+    if let Some(bounds) = measured(cap) {
+        if let Some([_, _, width, _]) = bounds.fieldset_content_viewport {
+            return whole(bounds.unzoomed(width + limit));
+        }
+    }
+    whole(client_width(t, args, cap, ctx)?.as_number().unwrap_or(0.0) + limit)
 }
 
 pub(super) fn scroll_height(
@@ -321,10 +324,13 @@ pub(super) fn scroll_height(
     cap: &ElCap,
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
-    whole(
-        client_height(t, args, cap, ctx)?.as_number().unwrap_or(0.0)
-            + cap.host.scroll_limit(scrolling_box(cap))[1],
-    )
+    let limit = cap.host.scroll_limit(scrolling_box(cap))[1];
+    if let Some(bounds) = measured(cap) {
+        if let Some([_, _, _, height]) = bounds.fieldset_content_viewport {
+            return whole(bounds.unzoomed(height + limit));
+        }
+    }
+    whole(client_height(t, args, cap, ctx)?.as_number().unwrap_or(0.0) + limit)
 }
 
 fn scroll(

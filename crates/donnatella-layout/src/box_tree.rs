@@ -1539,6 +1539,8 @@ pub struct FieldsetLayout {
     pub(crate) legend_alignment: Option<LegendAlignment>,
     /// Space the legend reserves inside the outer fieldset's border edges.
     pub(crate) legend_reserve: [f64; 4],
+    pub(crate) content_border: [f64; 4],
+    pub(crate) content_end_padding: [f64; 2],
     pub(crate) min_content: bool,
 }
 
@@ -1706,6 +1708,22 @@ impl BoxNode {
             return [false; 2];
         }
         self.props.overflow.map(|mode| mode != Overflow::Visible)
+    }
+
+    /// Padding rectangle of a fieldset's anonymous content box. The
+    /// rendered legend, when present, is outside this viewport.
+    pub fn fieldset_content_viewport(&self) -> Option<[f64; 4]> {
+        let fieldset = self.fieldset.as_ref()?;
+        fieldset.legend_alignment?;
+        let [top, right, bottom, left] = std::array::from_fn(|side| {
+            fieldset.content_border[side] + fieldset.legend_reserve[side]
+        });
+        Some([
+            self.x + left,
+            self.y + top,
+            (self.width - left - right).max(0.0),
+            (self.height - top - bottom).max(0.0),
+        ])
     }
 
     /// Painted image rectangle, excluding border and padding.
@@ -4694,6 +4712,8 @@ fn build_children_with(
                         }),
                         legend_gap: None,
                         legend_reserve: [0.0; 4],
+                        content_border: [0.0; 4],
+                        content_end_padding: [0.0; 2],
                         legend_alignment: legend.as_ref().map(|(node, legend)| {
                             let style = styles.get(node).and_then(|style| style.get("justify-self"));
                             legend_alignment(style, doc.get_attribute(*node, "align"), &b.props, &legend.props)

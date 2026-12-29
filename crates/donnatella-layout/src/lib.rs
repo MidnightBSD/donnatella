@@ -30,7 +30,7 @@ pub use box_tree::{
     Overflow, ResolvedProps, TableLayout, TableRules, TextAlign, TextDecoration, TextTransform, VAlign, Visibility, WritingMode,
 };
 pub use layout::{layout_inline_run, resolve_grid_line, FloatRect, FontMetrics, Layout};
-pub use scroll::{Scrollport, apply_scroll_offsets};
+pub use scroll::{Scrollport, apply_scroll_offsets, shift_fieldset_scrollport};
 
 
 use donnatella_css::{ComputedStyle, StyleEngine};
@@ -542,7 +542,9 @@ fn hit_test_box(b: &BoxNode, x: f64, y: f64, visible_overflow: bool) -> Option<N
     } else {
         [b.table_cell_clip || (b.width > 0.0 && b.height > 0.0); 2]
     };
-    if (clip_x && !in_x) || (clip_y && !in_y) {
+    let outside = (clip_x && !in_x) || (clip_y && !in_y);
+    let fieldset_viewport = b.fieldset_content_viewport();
+    if outside && (!visible_overflow || fieldset_viewport.is_none()) {
         return None;
     }
     if b.table_cell_fully_collapsed {
@@ -559,9 +561,16 @@ fn hit_test_box(b: &BoxNode, x: f64, y: f64, visible_overflow: bool) -> Option<N
         matches!(caption.props.caption_side, CaptionSide::Left | CaptionSide::Right)
     }));
     let [grid_clip_x, grid_clip_y] = b.overflow_clip_axes();
+    let outside_fieldset_viewport = fieldset_viewport.is_some_and(|[left, top, width, height]| {
+        (grid_clip_x && (x < left || x >= left + width))
+            || (grid_clip_y && (y < top || y >= top + height))
+    });
     // later children paint on top, so the last matching descendant wins
     let mut found = None;
     for c in paint_order(b) {
+        if fieldset_viewport.is_some() && !c.rendered_legend && outside_fieldset_viewport {
+            continue;
+        }
         if c.kind == BoxKind::TableRow {
             if let Some([gx, gy, width, height]) = side_grid {
                 let outside_x = x < b.x + gx || x > b.x + gx + width;
