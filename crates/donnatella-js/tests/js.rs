@@ -50,6 +50,36 @@ fn cssom_scroll_preserves_offset_geometry_and_dispatches_one_event_per_target() 
 }
 
 #[test]
+fn mouse_coordinates_use_target_padding_edge_and_root_scroll() {
+    let mut engine = engine_with(
+        "<!doctype html><style>body{height:2000px;margin:0}
+         #container{position:absolute;left:50px;top:150px;padding:10px;border:5px solid}
+         #target{width:80px;height:60px;padding:9px;border:3px solid}</style>
+         <div id=container><div id=target></div></div>",
+    );
+    let values = engine.eval(r#"
+        scrollTo(0, 100);
+        const target = document.getElementById('target');
+        const container = document.getElementById('container');
+        const event = new PointerEvent('test', {bubbles: true, clientX: 85, clientY: 90});
+        const seen = [[event.offsetX, event.offsetY, event.x, event.y]];
+        for (const element of [target, container]) {
+            element.addEventListener('test', event => {
+                seen.push([event.target.id, event.currentTarget.id,
+                    event.offsetX, event.offsetY, event.pageX, event.pageY]);
+            });
+        }
+        target.dispatchEvent(event);
+        seen.push([event.offsetX, event.offsetY]);
+        scrollTo(0, 110);
+        seen.push([event.offsetX, event.offsetY]);
+        JSON.stringify(seen)
+    "#).unwrap();
+    assert_eq!(values.as_string().unwrap().to_std_string_escaped(),
+        r#"[[85,190,85,90],["target","target",17,22,85,190],["target","container",17,22,85,190],[85,190],[85,200]]"#);
+}
+
+#[test]
 fn element_from_point_resolves_live_image_map_regions() {
     let mut engine = engine_with(
         "<!doctype html><style>body{margin:0} img{display:block;border:2px solid;padding:4px}</style>

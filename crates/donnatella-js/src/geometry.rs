@@ -436,7 +436,7 @@ impl DomHost {
         let x = f64::from(x) + scroll_x - rect.x;
         let y = f64::from(y) + scroll_y - rect.y;
         ((0.0..=rect.width).contains(&x) && (0.0..=rect.height).contains(&y))
-            .then(|| ((x - left).floor() as i32, (y - top).floor() as i32))
+            .then(|| ((x - left).round() as i32, (y - top).round() as i32))
     }
 
     pub(crate) fn element_box(&self, node: NodeId) -> Option<ElementBox> {

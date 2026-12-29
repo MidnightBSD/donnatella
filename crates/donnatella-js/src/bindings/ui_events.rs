@@ -1,8 +1,8 @@
 //! UI, focus, mouse, pointer, and wheel events.
 
 use boa_engine::gc::GcRefCell;
-use donnatella_dom::NodeId;
-use std::rc::Rc;
+use donnatella_dom::{DOCUMENT_NODE, NodeId};
+use std::rc::{Rc, Weak};
 
 use crate::{events, host::DomHost};
 
@@ -17,6 +17,9 @@ pub(crate) struct RelatedEvent {
     pub(crate) related: GcRefCell<JsValue>,
     modifiers: u16,
     pub(crate) mouse_client: Option<[i32; 2]>,
+    native_click: bool,
+    #[unsafe_ignore_trace]
+    mouse_document: Weak<DomHost>,
 }
 
 #[derive(Trace, Finalize, JsData)]
@@ -63,7 +66,8 @@ pub(crate) fn fire_click(
         bits | (u16::from(flags.iter().any(|&(name, enabled)| name == *key && enabled)) << i)
     });
     let event = JsObject::from_proto_and_data(proto, RelatedEvent {
-        related: GcRefCell::new(JsValue::null()), modifiers, mouse_client: Some(click.client),
+        related: GcRefCell::new(JsValue::null()), modifiers, mouse_client: Some(click.client), native_click: true,
+        mouse_document: Rc::downgrade(host),
     });
     initialize_event(&event, ctx, host, "click", (true, true, true), trusted)?;
     let view = crate::window_proxy::global_this(ctx);
@@ -71,7 +75,7 @@ pub(crate) fn fire_click(
     define_fields(&event, ctx, [
         ("pointerType", js_string!(click.pointer_type).into()), ("pointerId", click.pointer_id.into()),
         ("isPrimary", (click.pointer_id >= 0).into()), ("detail", click.detail.into()),
-        ("clientX", x.into()), ("clientY", y.into()), ("x", x.into()), ("y", y.into()),
+        ("clientX", x.into()), ("clientY", y.into()),
         ("view", view.into()), ("button", 0.into()), ("buttons", 0.into()),
         ("width", 1.into()), ("height", 1.into()), ("pressure", 0.into()),
         ("tangentialPressure", 0.into()), ("tiltX", 0.into()), ("tiltY", 0.into()), ("twist", 0.into()),
@@ -110,13 +114,14 @@ pub(crate) fn fire_mouse_event(
         bits | (u16::from(flags.iter().any(|&(name, enabled)| name == *key && enabled)) << index)
     });
     let event = JsObject::from_proto_and_data(proto, RelatedEvent {
-        related: GcRefCell::new(related), modifiers, mouse_client: Some(input.client),
+        related: GcRefCell::new(related), modifiers, mouse_client: Some(input.client), native_click: false,
+        mouse_document: Rc::downgrade(host),
     });
     let bubbles = !matches!(kind, "mouseenter" | "mouseleave");
     initialize_event(&event, ctx, host, kind, (bubbles, bubbles, bubbles), true)?;
     let [x, y] = input.client;
     define_fields(&event, ctx, [
-        ("clientX", x.into()), ("clientY", y.into()), ("x", x.into()), ("y", y.into()),
+        ("clientX", x.into()), ("clientY", y.into()),
         ("screenX", 0.into()), ("screenY", 0.into()),
         ("button", 0.into()), ("buttons", input.buttons.into()),
         ("detail", 0.into()), ("view", crate::window_proxy::global_this(ctx).into()),
@@ -131,7 +136,7 @@ pub(crate) fn fire_focus_event(
     let proto = ctx.realm().host_defined().get::<FocusPrototype>().expect("FocusEvent prototype").0.clone();
     let related = related.filter(|&node| host.doc.borrow().is_live_node(node))
         .map(|node| events::target_object(ctx, host, node)).transpose()?.unwrap_or_else(JsValue::null);
-    let event = JsObject::from_proto_and_data(proto, RelatedEvent { related: GcRefCell::new(related), modifiers: 0, mouse_client: None });
+    let event = JsObject::from_proto_and_data(proto, RelatedEvent { related: GcRefCell::new(related), modifiers: 0, mouse_client: None, native_click: false, mouse_document: Weak::new() });
     let bubbles = matches!(kind, "focusin" | "focusout");
     initialize_event(&event, ctx, host, kind, (bubbles, false, true), true)?;
     event.define_property_or_throw(js_string!("detail"),
@@ -215,10 +220,56 @@ pub(super) fn install(ctx: &mut Context, cap: &Cap, parent: &JsObject) -> JsResu
     )).name(js_string!("getModifierState")).length(1).build();
     mouse.define_property_or_throw(js_string!("getModifierState"),
         PropertyDescriptor::builder().value(modifier).writable(true).enumerable(true).configurable(true).build(), ctx)?;
+    for (name, axis, space) in [
+        ("x", 0, CoordinateSpace::Client), ("y", 1, CoordinateSpace::Client),
+        ("pageX", 0, CoordinateSpace::Page), ("pageY", 1, CoordinateSpace::Page),
+        ("offsetX", 0, CoordinateSpace::Target), ("offsetY", 1, CoordinateSpace::Target),
+    ] {
+        let getter = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_copy_closure(
+            move |this, _, ctx| mouse_coordinate(this, axis, space, ctx),
+        )).name(js_string!(format!("get {name}"))).build();
+        mouse.define_property_or_throw(js_string!(name),
+            PropertyDescriptor::builder().get(getter).enumerable(true).configurable(true).build(), ctx)?;
+    }
     ctx.realm().host_defined_mut().insert(MousePrototype(mouse));
     ctx.realm().host_defined_mut().insert(FocusPrototype(focus));
     ctx.realm().host_defined_mut().insert(PointerPrototype(pointer));
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum CoordinateSpace {
+    Client,
+    Page,
+    Target,
+}
+
+fn mouse_coordinate(this: &JsValue, axis: usize, space: CoordinateSpace, ctx: &mut Context) -> JsResult2<JsValue> {
+    let event = this.as_object().ok_or_else(invalid_receiver)?;
+    let (client, document, native_click) = {
+        let data = event.downcast_ref::<RelatedEvent>().ok_or_else(invalid_receiver)?;
+        let client = data.mouse_client.ok_or_else(invalid_receiver)?;
+        (f64::from(client[axis]), data.mouse_document.upgrade(), data.native_click)
+    };
+    if matches!(space, CoordinateSpace::Client) {
+        return Ok(client.into());
+    }
+    let page = client + document.as_ref().map_or(0.0, |host| host.scroll_position(DOCUMENT_NODE)[axis]);
+    if matches!(space, CoordinateSpace::Target) && events::is_dispatching(ctx, &event) {
+        let target = event.get(js_string!("target"), ctx)?;
+        if let Some(target) = node_location(&target, ctx) {
+            if let Some(rect) = target.host.element_box(target.node) {
+                let border_box = [rect.x, rect.y];
+                let border = [rect.border[3], rect.border[0]];
+                let motion = target.host.marquee_content_offset(target.node);
+                let scroll = target.host.scroll_position(DOCUMENT_NODE);
+                let offset = client + scroll[axis] - border_box[axis] - border[axis] - motion[axis];
+                // Native click coordinates retain their integer CSS pixel behavior.
+                return Ok(if native_click { offset.round() } else { offset }.into());
+            }
+        }
+    }
+    Ok(page.into())
 }
 
 fn invalid_receiver() -> JsNativeError {
@@ -320,7 +371,9 @@ fn construct(
         }
     }
     let proto = constructor.get(js_string!("prototype"), ctx)?.as_object().unwrap_or_else(|| default_proto.clone());
-    let event = JsObject::from_proto_and_data(proto, RelatedEvent { related: GcRefCell::new(related), modifiers, mouse_client });
+    let event = JsObject::from_proto_and_data(proto, RelatedEvent { related: GcRefCell::new(related), modifiers, mouse_client, native_click: false,
+        mouse_document: Rc::downgrade(&cap.host),
+    });
     initialize_event(&event, ctx, &cap.host, &ty, base, false)?;
     define_fields(&event, ctx, fields.into_iter().chain([("detail", detail.into()), ("view", view)]))?;
     Ok(event.into())
