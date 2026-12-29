@@ -31,7 +31,7 @@ pub use scroll::{Scrollport, apply_scroll_offsets};
 
 
 use donnatella_css::{ComputedStyle, StyleEngine};
-use donnatella_dom::{Document, NodeId};
+use donnatella_dom::{Document, NodeId, QuirksMode};
 use std::collections::BTreeMap;
 
 /// Minimal user-agent stylesheet (CSS 2.1 Appendix A, trimmed).
@@ -191,12 +191,15 @@ a:link, area:link { color: LinkText }
 a:link:active, area:link:active { color: ActiveText }
 "#;
 
+const QUIRKS_LIST_RULES: &str = r#"
+li { list-style-position: inside }
+li :is(dir, menu, ol, ul) { list-style-position: outside }
+:is(dir, menu, ol, ul) :is(dir, menu, ol, ul, li) { list-style-position: unset }
+"#;
+
 /// Compute styles with the UA sheet plus author CSS.
 pub fn style_document(doc: &Document, author_css: &str) -> BTreeMap<NodeId, ComputedStyle> {
-    let mut engine = StyleEngine::new();
-    engine.set_user_agent_stylesheet_text(UA_STYLESHEET);
-    engine.add_stylesheet_text(author_css);
-    engine.compute_all(doc)
+    document_style_engine(doc.quirks_mode, author_css, None, None).compute_all(doc)
 }
 
 /// Like [`style_document`], but `@media (min/max-width: ...)` rules are
@@ -227,16 +230,21 @@ pub fn style_document_full_vh(
     viewport_width: Option<f64>,
     viewport_height: Option<f64>,
 ) -> (BTreeMap<NodeId, ComputedStyle>, box_tree::PseudoStyles) {
-    document_style_engine(author_css, viewport_width, viewport_height).compute_all_pseudo(doc)
+    document_style_engine(doc.quirks_mode, author_css, viewport_width, viewport_height).compute_all_pseudo(doc)
 }
 
 fn document_style_engine(
+    quirks_mode: QuirksMode,
     author_css: &str,
     viewport_width: Option<f64>,
     viewport_height: Option<f64>,
 ) -> StyleEngine {
     let mut engine = StyleEngine::new();
-    engine.set_user_agent_stylesheet_text(UA_STYLESHEET);
+    if quirks_mode == QuirksMode::Quirks {
+        engine.set_user_agent_stylesheet_text(&format!("{UA_STYLESHEET}{QUIRKS_LIST_RULES}"));
+    } else {
+        engine.set_user_agent_stylesheet_text(UA_STYLESHEET);
+    }
     engine.add_stylesheet_text(author_css);
     if let Some(w) = viewport_width {
         engine.set_viewport_width(w);
@@ -268,7 +276,7 @@ pub fn style_page(
     viewport_width: Option<f64>,
     viewport_height: Option<f64>,
 ) -> PageStyles {
-    let engine = document_style_engine(author_css, viewport_width, viewport_height);
+    let engine = document_style_engine(doc.quirks_mode, author_css, viewport_width, viewport_height);
     let (elements, pseudo) = engine.compute_all_pseudo(doc);
     let counter_styles = counter_style::CounterStyles::from_rules(engine.active_counter_style_rules());
     PageStyles { elements, pseudo, counter_styles }
@@ -292,16 +300,20 @@ pub fn style_page_for_layout(
 /// keeps the parsed stylesheets, and tries the last container sizes first.
 #[derive(Default)]
 pub struct PageStyler {
-    engine: Option<(String, [Option<f64>; 2], StyleEngine)>,
+    engine: Option<(String, [Option<f64>; 2], QuirksMode, StyleEngine)>,
     sizes: std::collections::HashMap<NodeId, [f64; 2]>,
 }
 
 impl PageStyler {
-    fn prepare(&mut self, author_css: &str, viewport_width: f64, viewport_height: Option<f64>) {
+    fn prepare(
+        &mut self, doc: &Document, author_css: &str, viewport_width: f64, viewport_height: Option<f64>,
+    ) {
         let viewport = [Some(viewport_width), viewport_height];
-        if self.engine.as_ref().is_none_or(|(css, size, _)| css != author_css || *size != viewport) {
-            let engine = document_style_engine(author_css, Some(viewport_width), viewport_height);
-            self.engine = Some((author_css.to_owned(), viewport, engine));
+        if self.engine.as_ref().is_none_or(|(css, size, quirks_mode, _)| {
+            css != author_css || *size != viewport || *quirks_mode != doc.quirks_mode
+        }) {
+            let engine = document_style_engine(doc.quirks_mode, author_css, Some(viewport_width), viewport_height);
+            self.engine = Some((author_css.to_owned(), viewport, doc.quirks_mode, engine));
         }
     }
 
@@ -316,8 +328,8 @@ impl PageStyler {
         viewport_width: f64,
         viewport_height: Option<f64>,
     ) -> PageStyles {
-        self.prepare(author_css, viewport_width, viewport_height);
-        let engine = &self.engine.as_ref().unwrap().2;
+        self.prepare(doc, author_css, viewport_width, viewport_height);
+        let engine = &self.engine.as_ref().unwrap().3;
         // Those are for the document as it was then.
         engine.forget_matches();
         let above = |node: NodeId| doc.flat_parent(node).or_else(|| doc.parent(node));
@@ -354,8 +366,8 @@ impl PageStyler {
     ) -> PageStyles {
         // Sizes settle from the outermost container inwards.
         const PASSES: usize = 4;
-        self.prepare(author_css, viewport_width, viewport_height);
-        let engine = &self.engine.as_ref().unwrap().2;
+        self.prepare(doc, author_css, viewport_width, viewport_height);
+        let engine = &self.engine.as_ref().unwrap().3;
         let counter_styles = counter_style::CounterStyles::from_rules(engine.active_counter_style_rules());
         let queries = engine.has_container_queries();
         if queries {

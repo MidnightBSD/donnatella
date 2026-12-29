@@ -444,12 +444,13 @@ The browser toggles `blink` content (generated content and embedded documents in
 - In HTML and XHTML, `type` sets a presentational hint on `ol`, `ul`, and `li`. Numbering codes are case-sensitive and bullet keywords are ASCII case-insensitive. Author CSS overrides the hints, and `getComputedStyle().listStyleType` reports the winning style.
 - HTML lists use logical inline-start padding and omit default block margins when nested. Unordered markers default to disc, circle and square at successive nesting depths.
 - List items default to `text-align: match-parent`. The computed alignment resolves the parent’s logical start or end using the parent’s direction. At WPT revision `078ddfbdf`, `li-text-align.html` passes 2/2 assertions and `text-align-computed.html` passes 7/7.
+- In quirks mode, list items outside a list default to inside markers. Nested lists use normal marker placement and author declarations can override the defaults. The pinned `list-style-position-quirks-mode.html` reftest matches its reference pixel for pixel.
 - Definition lists keep `dt` and `dd` in block flow; `dd` descriptions receive a 40px logical start indent by default, which author margins can override.
 - Quote keywords honor `quotes` and the surrounding language. `quotes: auto` uses the formatting parent (skipping `display: contents`) and resolves its content language through the flat tree, including shadow hosts and slots. Mixed-language nested quote-family inheritance remains incomplete.
 - Counter styles: Latin, Greek, Roman, Armenian, Georgian; author `@counter-style` with `extends` and text-based cyclic, fixed and symbolic systems.
 - Missing: math functions in counter values, non-integer counters, custom `numeric`, `alphabetic` and `additive` counter styles, the `negative`, `pad` and `speak-as` descriptors, image symbols, other gradient syntax, full generated list-item markers, full outside-marker geometry and some writing-mode cases. See the [CSS Lists plan](CSS-LISTS-PLAN.md).
 
-WPT static suite (`tools/wpt/run_css_lists.py`, revision `078ddfbdf50e1444e3de9f3f47de93bee84e28c0`): **134/160** pixel matches. Logical padding fixed `outside-marker-with-text-indent.html`. Outside markers align to the first in-flow line's baseline, including when a descendant block's `align-content` shifts that line. Scripted reftests, testharness assertions, crash tests and manual checks are excluded from this count.
+WPT static suite (`tools/wpt/run_css_lists.py`, revision `078ddfbdf50e1444e3de9f3f47de93bee84e28c0`): **135/160** pixel matches with the pinned WPT assets, including the shared image fixture. Logical padding fixed `outside-marker-with-text-indent.html`. Outside markers align to the first in-flow line's baseline, including when a descendant block's `align-content` shifts that line. Scripted reftests, testharness assertions, crash tests and manual checks are excluded from this count.
 
 ### Flexbox
 

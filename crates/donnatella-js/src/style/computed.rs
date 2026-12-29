@@ -169,6 +169,7 @@ const INITIAL: &[(&str, &str)] = &[
     ("font-size", "16px"),
     ("height", "auto"),
     ("line-height", "normal"),
+    ("list-style-position", "outside"),
     ("list-style-type", "disc"),
     ("max-height", "none"),
     ("max-width", "none"),

@@ -481,6 +481,26 @@ fn html4_list_item_alignment_follows_its_table_column() {
 }
 
 #[test]
+fn reusable_page_styler_distinguishes_list_marker_quirks() {
+    let markup = "<li id='loose'>Loose<ul><li id='under-loose'>Nested</li></ul></li>\
+                  <ul><li id='grouped'>Grouped</li></ul>";
+    let standards = donnatella_html::parse(&format!("<!doctype html>{markup}"));
+    let quirks = donnatella_html::parse(markup);
+    let mut styler = donnatella_layout::PageStyler::default();
+    let css = "li { list-style-position: revert }";
+    for (doc, loose_position) in [(&quirks, "inside"), (&standards, "outside"), (&quirks, "inside")] {
+        let styles = styler.style(doc, css, 400.0, None, &MockMetrics);
+        let position = |id| {
+            styles.elements[&doc.get_element_by_id(id).unwrap()]
+                .get("list-style-position").unwrap_or("outside")
+        };
+        assert_eq!(position("loose"), loose_position);
+        assert_eq!(position("under-loose"), "outside");
+        assert_eq!(position("grouped"), "outside");
+    }
+}
+
+#[test]
 fn br_forces_line_break() {
     let tree = layout("<body><p>one<br>two</p></body>", "", 400.0);
     let mut lines = Vec::new();
