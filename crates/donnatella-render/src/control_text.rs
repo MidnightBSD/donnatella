@@ -62,12 +62,8 @@ impl TextareaGeometry {
         // line when x is at or beyond its trailing edge.
         let line_x = edge.x() - line.index_to_x(line.start_index(), false);
         let (_, bounds) = line.extents();
-        let left = line_x + bounds.x();
-        let at_end = if line.resolved_direction() == pango::Direction::Rtl {
-            x <= left
-        } else {
-            x >= left + bounds.width()
-        };
+        let (end_x, rtl) = trailing_edge(&layout, &line, line_x, bounds.width());
+        let at_end = if rtl { x <= end_x } else { x >= end_x };
         let offset = if at_end {
             line_end(&line, value)
         } else {
@@ -106,6 +102,14 @@ fn line_end(line: &pango::LayoutLine, value: &str) -> usize {
     end - usize::from(end > start && value.as_bytes()[end - 1] == b'\n')
 }
 
+// The strong caret at the start of a line is on its base-direction
+// leading edge, even when the first glyph runs in the opposite direction.
+fn trailing_edge(layout: &pango::Layout, line: &pango::LayoutLine, left: i32, width: i32) -> (i32, bool) {
+    let leading = layout.cursor_pos(line.start_index()).0.x();
+    let rtl = leading > left;
+    (if rtl { left } else { left + width }, rtl)
+}
+
 fn caret_line(layout: &pango::Layout, index: i32, upstream: bool) -> i32 {
     let (row, _) = layout.index_to_line_x(index, false);
     if upstream && row > 0 && layout.line_readonly(row - 1)
@@ -129,7 +133,8 @@ fn caret_rect(layout: &pango::Layout, index: i32, upstream: bool) -> pango::Rect
         iter.next_line();
     }
     let (_, bounds) = iter.line_extents();
-    pango::Rectangle::new(bounds.x() + line_layout.index_to_x(index, false), bounds.y(), 0, bounds.height())
+    let (x, _) = trailing_edge(layout, &line_layout, bounds.x(), bounds.width());
+    pango::Rectangle::new(x, bounds.y(), 0, bounds.height())
 }
 
 fn wrap_width(control: &BoxNode, width: f64) -> Option<i32> {
@@ -453,19 +458,23 @@ mod tests {
     #[test]
     fn vertical_caret_keeps_the_exact_offset_at_the_ends_of_wrapped_rows() {
         let metrics = PangoMetrics::new();
-        let label = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz";
-        let mut control = control(ControlKind::Textarea { cols: 10, rows: 2 }, label, [0, 0]);
-        control.props.font.family = "monospace".into();
-        let geometry = TextareaGeometry::from_box(&control).unwrap();
-        let text = LabelLayout::new(&control, label, metrics.layout_for(label, &control.props.font));
-        let first_end = text.layout.line_readonly(1).unwrap().start_index() as usize;
-        let second_end = text.layout.line_readonly(2).unwrap().start_index() as usize;
-        let x = 1_000 * SCALE;
+        for (label, x) in [
+            ("abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz", 1_000 * SCALE),
+            ("אבגדהוזחטיכלמנסעפצקרשתאבגדהוזחטיכלמנסעפצקרשת", -1_000 * SCALE),
+        ] {
+            let mut control = control(ControlKind::Textarea { cols: 10, rows: 2 }, label, [0, 0]);
+            control.props.font.family = "monospace".into();
+            let geometry = TextareaGeometry::from_box(&control).unwrap();
+            let text = LabelLayout::new(&control, label, metrics.layout_for(label, &control.props.font));
+            let first_end = text.layout.line_readonly(1).unwrap().start_index() as usize;
+            let second_end = text.layout.line_readonly(2).unwrap().start_index() as usize;
 
-        let (second, _) = geometry.vertical_caret(&metrics, label, (0, false), true, Some(x));
-        assert_eq!(second, (second_end, true));
-        assert_eq!(caret_line(&text.layout, second.0 as i32, second.1), 1);
-        assert_eq!(geometry.vertical_caret(&metrics, label, second, false, Some(x)).0, (first_end, true));
+            let (second, _) = geometry.vertical_caret(&metrics, label, (0, false), true, Some(x));
+            assert_eq!(second, (second_end, true));
+            assert_eq!(caret_line(&text.layout, second.0 as i32, second.1), 1);
+            assert_eq!(geometry.vertical_caret(&metrics, label, second, false, Some(x)).0, (first_end, true));
+            assert_eq!(geometry.vertical_caret(&metrics, label, (0, false), true, Some(-x)).0, (first_end, false));
+        }
     }
 
     #[test]
