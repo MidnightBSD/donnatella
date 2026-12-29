@@ -102,7 +102,7 @@ pub(crate) enum Action {
     MouseMotion(Option<crate::mouse_motion::Motion>, Option<u64>),
     Focus(Option<NodeId>),
     AccessKey(char),
-    PointerPress(Box<Action>),
+    PointerPress(u64, Box<Action>),
     PointerRelease(Option<PointerHit>),
     FocusReveal { node: NodeId, offsets: Vec<[f64; 2]> },
     Click {
@@ -132,6 +132,7 @@ pub(crate) enum Action {
         position: Option<f64>,
         released: bool,
     },
+    TextDrag { id: u64, offset: u32 },
     Key {
         node: NodeId,
         key: Key,
@@ -242,6 +243,7 @@ pub(crate) struct State {
     live: LiveForms,
     listbox_keys: crate::listbox_input::Keys,
     range_drag: Option<(u64, RangeDrag)>,
+    text_drag: Option<(u64, NodeId, u32)>,
     pressed_link: Option<NodeId>,
     mouse: crate::mouse_motion::State,
     pub(crate) script_actions: Rc<ScriptActions>,
@@ -262,8 +264,11 @@ impl State {
         let mut cursor = None;
         let mouse_motion = matches!(&action, Action::MouseMotion(..));
         let releasing = matches!(&action, Action::PointerRelease(_));
+        let mut pointer_id = None;
         let action = match action {
-            Action::PointerPress(action) => {
+            Action::PointerPress(id, action) => {
+                self.text_drag = None;
+                pointer_id = Some(id);
                 let link = action.pointer_link(&engine.host.doc.borrow());
                 self.pressed_link = link.map(|(link, _)| link);
                 if let Some((_, hit)) = link {
@@ -276,6 +281,7 @@ impl State {
                 }
             }
             Action::PointerRelease(hit) => {
+                self.text_drag = None;
                 pointer_changed = engine.set_pointer_active(None);
                 let pressed = self.pressed_link.take();
                 let doc = engine.host.doc.borrow();
@@ -287,7 +293,7 @@ impl State {
             action => action,
         };
         let effect = match action {
-            Action::FocusReveal { .. } | Action::PointerRelease(_) | Action::PointerPress(_) => Effect::None,
+            Action::FocusReveal { .. } | Action::PointerRelease(_) | Action::PointerPress(..) => Effect::None,
             Action::MouseMotion(motion, sequence) => {
                 self.mouse.dispatch(engine, motion.as_ref());
                 let page = engine.host.doc.borrow().url.clone().unwrap_or_default();
@@ -332,6 +338,12 @@ impl State {
                     focus_update = Some(focus);
                     if let Some((node, offset)) = caret.filter(|(node, _)| Some(*node) == focus) {
                         self.live.edit_text(engine, node, crate::text_edit::Action::Place(offset));
+                        let doc = engine.host.doc.borrow();
+                        if interactive(&doc, node) && doc.is_html_element(node, "textarea")
+                            && engine.focused_node() == Some(node)
+                        {
+                            self.text_drag = pointer_id.map(|id| (id, node, offset));
+                        }
                     }
                 }
                 effect.unwrap_or(Effect::None)
@@ -381,6 +393,14 @@ impl State {
             }
             Action::RangeMove { id, position, released } => {
                 self.move_range(engine, id, position, released)
+            }
+            Action::TextDrag { id, offset } => {
+                if let Some((_, node, anchor)) = self.text_drag.filter(|(captured, _, _)| *captured == id) {
+                    if engine.focused_node() == Some(node) {
+                        self.live.edit_text(engine, node, crate::text_edit::Action::Drag { anchor, focus: offset });
+                    }
+                }
+                Effect::None
             }
             Action::Key { node, key, shift, control, .. }
                 if self.listbox_keys.interact(engine, node, key, shift, control, input_time) => Effect::None,
@@ -1152,7 +1172,7 @@ mod tests {
         let mut engine = JsEngine::new(doc).unwrap();
         engine.eval("let clicks = 0; document.addEventListener('click', () => clicks++);").unwrap();
         let mut state = State::default();
-        let press = || Action::PointerPress(Box::new(Action::Click {
+        let press = || Action::PointerPress(1, Box::new(Action::Click {
             hit: label, input: PointerClick::default(), focus: Some(link), coordinates: (0, 0),
             range: None, nested_fragment: None, caret: None,
         }));
@@ -1174,6 +1194,34 @@ mod tests {
         assert!(!inside.document.is_pointer_active(link));
         assert!(matches!(inside.effect, Effect::Link(node) if node == label));
         assert!(engine.eval("clicks === 1").unwrap().to_boolean());
+    }
+
+    #[test]
+    fn child_textarea_drag_stays_bound_to_the_accepted_pointer_press() {
+        let doc = donnatella_html::parse("<textarea id=t readonly>a😀\nbc</textarea>");
+        let node = doc.get_element_by_id("t").unwrap();
+        let mut engine = JsEngine::new(doc).unwrap();
+        let mut state = State::default();
+        let press = |id, offset| Action::PointerPress(id, Box::new(Action::Click {
+            hit: node, focus: Some(node), input: PointerClick::default(), coordinates: (0, 0),
+            range: None, nested_fragment: None, caret: Some((node, offset)),
+        }));
+        let drag = |id, offset| Action::TextDrag { id, offset };
+
+        state.interact(&mut engine, press(1, 6));
+        let selected = state.interact(&mut engine, drag(1, 1));
+        let selection = selected.document.text_selection(node).unwrap();
+        assert_eq!((selection.start, selection.end), (1, 6));
+        assert_eq!(selection.direction, donnatella_dom::SelectionDirection::Backward);
+        assert_eq!(selected.document.text_control_edit_value(node).as_deref(), Some("a😀\nbc"));
+        state.interact(&mut engine, Action::PointerRelease(None));
+        let released = state.interact(&mut engine, drag(1, 0));
+        assert_eq!(released.document.text_selection(node), Some(selection));
+
+        engine.eval("document.getElementById('t').onclick = e => e.preventDefault()").unwrap();
+        state.interact(&mut engine, press(2, 0));
+        let canceled = state.interact(&mut engine, drag(2, 3));
+        assert_eq!(canceled.document.text_selection(node), Some(selection));
     }
 
     #[test]

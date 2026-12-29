@@ -2501,7 +2501,7 @@ enum PageCmd {
     MouseMotion(u64, Option<mouse_motion::Motion>),
     AccessKey(FormState, char, Instant),
     SelectKey(NodeId, gtk4::gdk::Key, bool, bool, Instant),
-    PlaceCaret(FormState, NodeId, u32),
+    SelectText(Option<Box<FormState>>, NodeId, text_edit::Action),
     RequestDialogClose(NodeId, dialog_input::CloseRequest),
     DismissPopovers { hit: Option<NodeId>, top: NodeId },
     ClosePopover(NodeId),
@@ -2951,7 +2951,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         Ok(PageCmd::StaticDeclaration(node, token, fragment)) => {
                             dirty = activate_static_declaration(&mut engine, &frame_state, &mut children, node, &token, &fragment);
                         }
-                        Ok(PageCmd::Activate(..) | PageCmd::MouseMotion(..) | PageCmd::AccessKey(..) | PageCmd::SelectKey(..) | PageCmd::PlaceCaret(..) | PageCmd::RequestDialogClose(..) | PageCmd::DismissPopovers { .. } | PageCmd::ClosePopover(..)) => {}
+                        Ok(PageCmd::Activate(..) | PageCmd::MouseMotion(..) | PageCmd::AccessKey(..) | PageCmd::SelectKey(..) | PageCmd::SelectText(..) | PageCmd::RequestDialogClose(..) | PageCmd::DismissPopovers { .. } | PageCmd::ClosePopover(..)) => {}
                         Ok(PageCmd::ViewportScroll(..)) => {}
                         Ok(PageCmd::ChildViewportScroll(offsets)) => children.sync_viewport_offsets(offsets, Some(&mut engine)),
                         #[cfg(feature = "media")]
@@ -3332,9 +3332,10 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         repaint |= engine.take_dirty();
                         continue;
                     }
-                    Ok(PageCmd::PlaceCaret(forms, node, offset)) => {
-                        live.apply(&mut engine, &forms);
-                        live.edit_text(&mut engine, node, text_edit::Action::Place(offset));
+                    Ok(PageCmd::SelectText(forms, node, action)) => {
+                        if let Some(forms) = forms { live.apply(&mut engine, &forms); }
+                        if engine.focused_node() != Some(node) { continue; }
+                        live.edit_text(&mut engine, node, action);
                         let _ = engine.pump_timers();
                         *dom_slot.lock().unwrap() = (shown, Some(engine.host.doc.borrow().clone()));
                         report(&mut engine, tab_id, navigation);
@@ -5107,6 +5108,14 @@ fn with_control_box<T>(
     action: impl FnOnce(&donnatella_layout::BoxNode) -> T,
 ) -> Option<T> {
     let slot = page.borrow().tree.clone();
+    with_control_box_tree(&slot, node, action)
+}
+
+fn with_control_box_tree<T>(
+    slot: &Mutex<Option<Arc<donnatella_layout::BoxTree>>>,
+    node: NodeId,
+    action: impl FnOnce(&donnatella_layout::BoxNode) -> T,
+) -> Option<T> {
     let guard = slot.lock().unwrap();
     control_box(&guard.as_ref()?.root, node).map(action)
 }
@@ -5506,6 +5515,14 @@ pub(crate) struct RangePointer {
     pressed: bool,
     drag: Option<RangeDrag>,
     child: Option<ChildRangeCapture>,
+    text: Option<Box<TextPointer>>,
+}
+
+#[derive(Clone)]
+enum TextPointer {
+    Local { node: NodeId, anchor: u32 },
+    Direct { target: child_events::Target, node: NodeId },
+    Nested { target: child_events::NestedTarget, node: NodeId },
 }
 
 enum ActiveChildPointer {
@@ -5611,7 +5628,7 @@ fn begin_range_pointer(
 }
 
 fn move_range_pointer(page: &Rc<RefCell<PageState>>, widget: &WebView, point: [f64; 2], released: bool) -> bool {
-    let (drag, child, id, moved) = {
+    let (drag, child, text, id, moved) = {
         let mut state = page.borrow_mut();
         let Some(pointer) = state.range_pointer.as_mut().filter(|pointer| pointer.pressed) else {
             return false;
@@ -5621,8 +5638,12 @@ fn move_range_pointer(page: &Rc<RefCell<PageState>>, widget: &WebView, point: [f
         pointer.pressed = !released;
         let drag = if released { pointer.drag.take() } else { pointer.drag };
         let child = if released { pointer.child.take() } else { pointer.child.clone() };
-        (drag, child, pointer.id, moved)
+        let text = if released { pointer.text.take() } else { pointer.text.clone() };
+        (drag, child, text, pointer.id, moved)
     };
+    if let Some(text) = text.filter(|_| moved) {
+        move_text_pointer(page, *text, id, point);
+    }
     if let Some(child) = child {
         let point = moved.then_some(point);
         match child {
@@ -5649,6 +5670,48 @@ fn move_range_pointer(page: &Rc<RefCell<PageState>>, widget: &WebView, point: [f
         rerender_page(page);
     }
     true
+}
+
+fn move_text_pointer(page: &Rc<RefCell<PageState>>, capture: TextPointer, id: u64, point: [f64; 2]) {
+    match capture {
+        TextPointer::Local { node, anchor } => {
+            let focus = with_document(page, |doc| {
+                if !doc.is_html_element(node, "textarea") { return None; }
+                with_control_box(page, node, |control| text_caret_at(doc, node, control, point)).flatten()
+            }).flatten();
+            let Some(focus) = focus else { return };
+            let state = page.borrow();
+            if let Some(live) = state.live.as_ref().filter(|live| live.navigation == state.navigation_seq) {
+                let _ = live.sender.send(PageCmd::SelectText(None, node, text_edit::Action::Drag { anchor, focus }));
+            }
+        }
+        TextPointer::Direct { target, node } => {
+            offer_child_input(page, target.source, |state, frame| {
+                if !state.has_child_document(target.source.node(), &target.token)
+                    || !frame.document.is_html_element(node, "textarea")
+                {
+                    return None;
+                }
+                Some(child_events::Action::TextDrag { id, offset: frame.caret_at(node, point)? })
+            });
+        }
+        TextPointer::Nested { target, node } => {
+            let offset = (|| {
+                let state = page.borrow();
+                let source = target.outer.source;
+                let frames = state.child_frames(source).lock().unwrap();
+                if !frames.has_child_document(source.node(), &target.outer.token) { return None; }
+                let frame = frames.child(source.node())?;
+                let (leaf, point) = frame.live_leaf_at(&target.path, Some(point))?;
+                if !leaf.document.is_html_element(node, "textarea") { return None; }
+                let control = control_box(&leaf.tree.root, node)?;
+                text_caret_at(&leaf.document, node, control, point?)
+            })();
+            if let Some(offset) = offset {
+                send_nested_input(page, target, child_events::Action::TextDrag { id, offset }, None);
+            }
+        }
+    }
 }
 
 fn adjust_range(doc: &mut Document, forms: &mut FormState, node: NodeId, edit: RangeEdit) -> bool {
@@ -7036,7 +7099,7 @@ fn offer_nested_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f
     }).flatten() else {
         return false;
     };
-    let (target, action, previous, range_node) = {
+    let (target, action, previous, range_node, text_node) = {
         let state = page.borrow();
         let frames = state.child_frames(source).lock().unwrap();
         if frames.presented != frames.generation
@@ -7082,6 +7145,8 @@ fn offer_nested_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f
             })
         });
         let is_map = map.is_some() || server_map.is_some();
+        let text_node = caret.filter(|(node, _)| !is_map && doc.is_html_element(*node, "textarea"))
+            .map(|(node, _)| node);
         let action = map.or(server_map).unwrap_or(child_events::Action::Click {
             hit: hit.node, focus, coordinates, range, nested_fragment: None, caret, input,
         });
@@ -7089,15 +7154,16 @@ fn offer_nested_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f
             outer: child_events::Target { source, host, token: frame.document_token.clone() },
             outer_resource,
             path: hit.path,
-        }, action, previous, if is_map { None } else { range.map(|_| hit.node) })
+        }, action, previous, if is_map { None } else { range.map(|_| hit.node) }, text_node)
     };
     if previous {
         clear_nested_focus(page);
     }
     let capture = range_node.map(|node| ChildRangeCapture::Nested { target: target.clone(), node });
-    let offered = send_nested_input(page, target.clone(), child_events::Action::PointerPress(Box::new(action)), Some(pointer));
+    let offered = send_nested_input(page, target.clone(), child_events::Action::PointerPress(pointer, Box::new(action)), Some(pointer));
     if offered {
         if let Some(state) = page.borrow_mut().range_pointer.as_mut().filter(|state| state.id == pointer && state.pressed) {
+            state.text = text_node.map(|node| Box::new(TextPointer::Nested { target: target.clone(), node }));
             state.active_child = Some(ActiveChildPointer::Nested(target));
             state.child = capture;
         }
@@ -7117,6 +7183,7 @@ fn offer_child_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f6
     };
     if !scripted { return false; }
     let mut child_pointer = None;
+    let mut text_node = None;
     let offered = offer_child_input(page, source, |state, frame| {
         if !state.child_was_presented(frame) {
             return None;
@@ -7125,10 +7192,10 @@ fn offer_child_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f6
         let [client_x, client_y] = frame.child_position(x, y)?;
         let input = input.at([client_x - frame.offset[0], client_y - frame.offset[1]]);
         if let Some((image, area, point, rect)) = frame.map_at(x, y) {
-            return Some(child_events::Action::PointerPress(Box::new(child_events::Action::MapClick { image, area, point, rect })));
+            return Some(child_events::Action::PointerPress(pointer, Box::new(child_events::Action::MapClick { image, area, point, rect })));
         }
         if let Some((image, point, rect)) = frame.server_map_at(x, y) {
-            return Some(child_events::Action::PointerPress(Box::new(child_events::Action::ServerMapClick {
+            return Some(child_events::Action::PointerPress(pointer, Box::new(child_events::Action::ServerMapClick {
                 image, focus: frame.link_node(image), point, rect, input,
             })));
         }
@@ -7146,12 +7213,15 @@ fn offer_child_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f6
             None
         };
         let caret = control.and_then(|(node, _)| frame.caret_at(node, [x, y]).map(|offset| (node, offset)));
-        Some(child_events::Action::PointerPress(Box::new(child_events::Action::Click {
+        text_node = caret.filter(|(node, _)| frame.document.is_html_element(*node, "textarea"))
+            .map(|(node, _)| node);
+        Some(child_events::Action::PointerPress(pointer, Box::new(child_events::Action::Click {
             hit, focus, coordinates, range, nested_fragment: None, caret, input,
         })))
     });
     if let Some(target) = offered {
         if let Some(current) = page.borrow_mut().range_pointer.as_mut().filter(|current| current.id == pointer) {
+            current.text = text_node.map(|node| Box::new(TextPointer::Direct { target: target.clone(), node }));
             current.active_child = Some(ActiveChildPointer::Direct(target));
             current.child = child_pointer.map(ChildRangeCapture::Direct);
         }
@@ -8161,7 +8231,8 @@ fn handle_click(
         state.pointer_sequence += 1;
         let id = state.pointer_sequence;
         state.range_pointer = Some(RangePointer {
-            id, input, point: [x, y], pressed: true, drag: None, child: None, active_element: None, active_child: None,
+            id, input, point: [x, y], pressed: true, drag: None, child: None, text: None,
+            active_element: None, active_child: None,
         });
         id
     };
@@ -8367,7 +8438,25 @@ fn click_default(
             let action = activate_control(doc, &mut state.forms, control, image_coordinates, checkable_default);
             if let Some(offset) = caret.filter(|_| state.forms.focus_target(doc) == Some(control)) {
                 if let Some(live) = state.live.as_ref().filter(|live| live.navigation == state.navigation_seq) {
-                    let _ = live.sender.send(PageCmd::PlaceCaret(state.forms.clone(), control, offset));
+                    let sender = live.sender.clone();
+                    let mut selection = text_edit::Action::Place(offset);
+                    if doc.is_html_element(control, "textarea") {
+                        if let Some(capture) = state.range_pointer.as_mut().filter(|capture| capture.id == pointer) {
+                            let point = capture.point;
+                            if capture.pressed {
+                                capture.text = Some(Box::new(TextPointer::Local { node: control, anchor: offset }));
+                            }
+                            if point != [x, y] {
+                                // A fast drag can move or finish before the worker accepts the press.
+                                if let Some(focus) = with_control_box_tree(&state.tree, control, |box_node| {
+                                    text_caret_at(doc, control, box_node, point)
+                                }).flatten() {
+                                    selection = text_edit::Action::Drag { anchor: offset, focus };
+                                }
+                            }
+                        }
+                    }
+                    let _ = sender.send(PageCmd::SelectText(Some(Box::new(state.forms.clone())), control, selection));
                 }
             }
             return action;
