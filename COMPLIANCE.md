@@ -90,6 +90,7 @@ or test-run logs; git history and commit messages hold those.
 
 #### `dialog`
 - `show`/`showModal`/`close`/`requestClose`, `closedBy`, `beforetoggle`/`toggle`, modal top layer and backdrop, `method=dialog`, autofocus and focus restoration.
+- The pinned `dialog-form-submission.html` WPT passes 7/8 assertions. Its remaining case sets `returnValue` to `undefined`, then calls `form.submit()` without a submitter and expects `""`. The current [HTML form submission algorithm](https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-submission-algorithm) supplies a null result with no submitter, and [closing a dialog](https://html.spec.whatwg.org/multipage/interactive-elements.html#close-the-dialog) leaves `returnValue` unchanged for a null result. Because `returnValue` is a `DOMString` ([Web IDL conversion](https://webidl.spec.whatwg.org/#idl-DOMString)), the prior `undefined` assignment becomes `"undefined"`; Donnatella preserves it. Chromium and Firefox return `""` on the same no-submitter probe. This WPT/spec disagreement is tracked in [WHATWG issue 13462](https://github.com/whatwg/html/issues/13462).
 - Open: scroll-aware fixed positioning and continuous animation across dump renders.
 
 ### Links and navigation
