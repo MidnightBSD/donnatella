@@ -22,6 +22,7 @@ pub struct TextSelection {
 pub(crate) struct StoredTextSelection {
     range: TextSelection,
     upstream: bool,
+    view_offset: Option<[u32; 2]>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -194,7 +195,7 @@ impl Document {
             node,
             StoredTextSelection {
                 range: TextSelection { start: start.min(end), end, direction },
-                upstream: false,
+                ..Default::default()
             },
         );
         true
@@ -213,12 +214,23 @@ impl Document {
         }
     }
 
+    /// The control's native text viewport after a pointer scroll, in CSS pixels.
+    pub fn text_control_view_offset(&self, node: NodeId) -> Option<[u32; 2]> {
+        self.text_selections.get(&node)?.view_offset
+    }
+
+    pub fn set_text_control_view_offset(&mut self, node: NodeId, offset: Option<[u32; 2]>) {
+        if let Some(stored) = self.text_selections.get_mut(&node) {
+            stored.view_offset = offset;
+        }
+    }
+
     pub(crate) fn clamp_text_selection(&mut self, node: NodeId) {
         if !self.text_selections.contains_key(&node) {
             return;
         }
         if let Some(selection) = self.text_selection(node) {
-            self.text_selections.insert(node, StoredTextSelection { range: selection, upstream: false });
+            self.text_selections.insert(node, StoredTextSelection { range: selection, ..Default::default() });
         }
     }
 
@@ -258,7 +270,7 @@ impl Document {
                 node,
                 StoredTextSelection {
                     range: TextSelection { start: end, end, direction: SelectionDirection::None },
-                    upstream: false,
+                    ..Default::default()
                 },
             );
         }

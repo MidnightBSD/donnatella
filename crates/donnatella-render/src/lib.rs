@@ -31,7 +31,7 @@ use std::collections::HashMap;
 
 pub mod webvtt;
 mod control_text;
-pub use control_text::{TextareaGeometry, control_text_offset_at};
+pub use control_text::{ControlTextDrag, TextareaGeometry, control_text_drag_at, control_text_offset_at};
 mod gradient;
 mod shadow;
 pub mod image;

@@ -1543,7 +1543,7 @@ impl FrameContent {
         self.child_point([x, y])
     }
 
-    fn child_point(&self, [x, y]: [f64; 2]) -> Option<[f64; 2]> {
+    pub(crate) fn child_point(&self, [x, y]: [f64; 2]) -> Option<[f64; 2]> {
         let [left, top, width, height] = self.slot.bounds;
         if width <= 0.0 || height <= 0.0 {
             return None;

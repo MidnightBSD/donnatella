@@ -1447,6 +1447,7 @@ pub struct ControlAppearance {
     /// The label is the field's `placeholder`, not its value.
     pub placeholder: bool,
     pub caret_upstream: bool,
+    pub text_view_offset: Option<[u32; 2]>,
     /// Distance along a range track from the minimum to the maximum.
     pub range_fraction: f64,
     pub range_start: Option<PhysicalSide>,
@@ -3954,6 +3955,7 @@ fn apply_control_appearance(doc: &Document, node: NodeId, name: &str, b: &mut Bo
         disabled,
         placeholder,
         caret_upstream: b.focused && doc.text_caret_upstream(node),
+        text_view_offset: doc.text_control_view_offset(node).filter(|_| b.focused),
         range_fraction: doc.input_range_fraction(node).unwrap_or(0.0),
         range_start: None,
         image_insets: None,

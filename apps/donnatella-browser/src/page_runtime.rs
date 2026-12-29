@@ -485,11 +485,17 @@ impl LiveForms {
             let upstream = matches!(&action, Action::MoveTo { upstream: true, .. });
             let affinity_changed = matches!(&action, Action::MoveTo { .. } | Action::Place(_) | Action::Drag { .. })
                 && upstream != doc.text_caret_upstream(node);
-            if !edit.value_changed && !edit.selection_changed && !affinity_changed { return Some(false); }
+            let scroll = match &action { Action::Drag { scroll, .. } => *scroll, _ => None };
+            let scroll_changed = matches!(&action, Action::Drag { .. })
+                && scroll != doc.text_control_view_offset(node);
+            if !edit.value_changed && !edit.selection_changed && !affinity_changed && !scroll_changed {
+                return Some(false);
+            }
             let previous = doc.text_selection(node)?;
             let value = doc.text_control_edit_value(node)?;
             if !edit.apply(&mut doc, node) { return Some(false); }
             doc.set_text_caret_upstream(node, upstream);
+            doc.set_text_control_view_offset(node, scroll);
             let changed = doc.text_control_edit_value(node).as_deref() != Some(value.as_str());
             if changed {
                 self.values.entry(node_path(&doc, node)).or_insert(value);

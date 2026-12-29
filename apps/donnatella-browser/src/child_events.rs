@@ -132,7 +132,7 @@ pub(crate) enum Action {
         position: Option<f64>,
         released: bool,
     },
-    TextDrag { id: u64, offset: u32 },
+    TextDrag { id: u64, offset: u32, scroll: Option<[u32; 2]> },
     Clipboard(crate::clipboard::Request),
     Key {
         node: NodeId,
@@ -406,10 +406,10 @@ impl State {
             Action::RangeMove { id, position, released } => {
                 self.move_range(engine, id, position, released)
             }
-            Action::TextDrag { id, offset } => {
+            Action::TextDrag { id, offset, scroll } => {
                 if let Some((_, node, anchor)) = self.text_drag.filter(|(captured, _, _)| *captured == id) {
                     if engine.focused_node() == Some(node) {
-                        self.live.edit_text(engine, node, crate::text_edit::Action::Drag { anchor, focus: offset });
+                        self.live.edit_text(engine, node, crate::text_edit::Action::Drag { anchor, focus: offset, scroll });
                     }
                 }
                 Effect::None
@@ -1222,17 +1222,21 @@ mod tests {
             hit: node, focus: Some(node), input: PointerClick::default(), coordinates: (0, 0),
             range: None, nested_fragment: None, caret: Some((node, offset)),
         }));
-        let drag = |id, offset| Action::TextDrag { id, offset };
+        let drag = |id, offset| Action::TextDrag { id, offset, scroll: None };
 
         state.interact(&mut engine, press(1, 6));
-        let selected = state.interact(&mut engine, drag(1, 1));
+        let selected = state.interact(&mut engine, Action::TextDrag {
+            id: 1, offset: 1, scroll: Some([0, 12]),
+        });
         let selection = selected.document.text_selection(node).unwrap();
         assert_eq!((selection.start, selection.end), (1, 6));
         assert_eq!(selection.direction, donnatella_dom::SelectionDirection::Backward);
+        assert_eq!(selected.document.text_control_view_offset(node), Some([0, 12]));
         assert_eq!(selected.document.text_control_edit_value(node).as_deref(), Some("a😀\nbc"));
         state.interact(&mut engine, Action::PointerRelease(None));
         let released = state.interact(&mut engine, drag(1, 0));
         assert_eq!(released.document.text_selection(node), Some(selection));
+        assert_eq!(released.document.text_control_view_offset(node), Some([0, 12]));
 
         engine.eval("document.getElementById('t').onclick = e => e.preventDefault()").unwrap();
         state.interact(&mut engine, press(2, 0));
@@ -1251,7 +1255,7 @@ mod tests {
             range: None, nested_fragment: None, caret: Some((node, 3)),
         }));
         state.interact(&mut engine, press);
-        let selected = state.interact(&mut engine, Action::TextDrag { id: 1, offset: 1 });
+        let selected = state.interact(&mut engine, Action::TextDrag { id: 1, offset: 1, scroll: None });
         assert_eq!(selected.document.text_selection(node), Some(donnatella_dom::TextSelection {
             start: 1, end: 3, direction: donnatella_dom::SelectionDirection::Backward,
         }));

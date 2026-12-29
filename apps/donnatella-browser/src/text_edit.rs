@@ -20,7 +20,7 @@ pub(crate) enum Action {
     MoveTo { offset: u32, extend: bool, upstream: bool },
     SelectAll,
     Place(u32),
-    Drag { anchor: u32, focus: u32 },
+    Drag { anchor: u32, focus: u32, scroll: Option<[u32; 2]> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,7 +72,7 @@ pub(crate) fn plan(doc: &Document, node: NodeId, action: Action) -> Option<Edit>
             }
         }
         Action::Place(offset) => selection = caret_selection(offset.min(length)),
-        Action::Drag { anchor, focus } => selection = moved(anchor.min(length), focus.min(length), true),
+        Action::Drag { anchor, focus, .. } => selection = moved(anchor.min(length), focus.min(length), true),
         Action::MoveTo { offset, extend, .. } => {
             selection = moved(anchor_focus(old).0, offset.min(length), extend);
         }

@@ -1640,6 +1640,9 @@ fn build_ui(app: &Application) {
             let now = std::time::Instant::now();
             for tab in tabs.borrow().iter() {
                 tab.webview.update_blink(now);
+                if tab.webview.is_mapped() {
+                    tick_text_autoscroll(&tab.page, now);
+                }
             }
             glib::ControlFlow::Continue
         });
@@ -5168,9 +5171,24 @@ fn with_control_box_tree<T>(
 }
 
 fn text_caret_at(doc: &Document, node: NodeId, control: &donnatella_layout::BoxNode, point: [f64; 2]) -> Option<u32> {
-    let value = doc.text_control_edit_value(node)?;
     let metrics = donnatella_render::PangoMetrics::new();
     let offset = donnatella_render::control_text_offset_at(control, &metrics, point)?;
+    text_control_utf16_offset(doc, node, control, offset)
+}
+
+fn text_drag_at(
+    doc: &Document, node: NodeId, control: &donnatella_layout::BoxNode, point: [f64; 2], advance: bool,
+) -> Option<(TextDragUpdate, bool)> {
+    let metrics = donnatella_render::PangoMetrics::new();
+    let hit = donnatella_render::control_text_drag_at(control, &metrics, point, advance)?;
+    let offset = text_control_utf16_offset(doc, node, control, hit.offset)?;
+    Some((TextDragUpdate { offset, scroll: hit.scroll }, hit.continues))
+}
+
+fn text_control_utf16_offset(
+    doc: &Document, node: NodeId, control: &donnatella_layout::BoxNode, offset: usize,
+) -> Option<u32> {
+    let value = doc.text_control_edit_value(node)?;
     if offset == 0 { return Some(0); }
     if doc.is_input_type(node, "password") {
         let count = offset / '\u{2022}'.len_utf8();
@@ -5565,8 +5583,39 @@ pub(crate) struct RangePointer {
     text: Option<Box<TextPointer>>,
 }
 
+const TEXT_AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(48);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TextDragUpdate {
+    offset: u32,
+    scroll: Option<[u32; 2]>,
+}
+
 #[derive(Clone)]
-enum TextPointer {
+struct TextPointer {
+    target: TextPointerTarget,
+    last: Option<TextDragUpdate>,
+    next_scroll: Option<Instant>,
+}
+
+impl TextPointer {
+    fn new(target: TextPointerTarget) -> Box<Self> {
+        Box::new(Self { target, last: None, next_scroll: None })
+    }
+
+    fn update(&mut self, sample: Option<(TextDragUpdate, bool)>, now: Instant) {
+        if let Some((update, true)) = sample {
+            self.last = Some(update);
+            self.next_scroll.get_or_insert(now + TEXT_AUTOSCROLL_INTERVAL);
+        } else {
+            self.last = sample.map(|(update, _)| update);
+            self.next_scroll = None;
+        }
+    }
+}
+
+#[derive(Clone)]
+enum TextPointerTarget {
     Local { node: NodeId, anchor: u32 },
     Direct { target: child_events::Target, node: NodeId },
     Nested { target: child_events::NestedTarget, node: NodeId },
@@ -5689,7 +5738,7 @@ fn move_range_pointer(page: &Rc<RefCell<PageState>>, widget: &WebView, point: [f
         (drag, child, text, pointer.id, moved)
     };
     if let Some(text) = text.filter(|_| moved) {
-        move_text_pointer(page, *text, id, point);
+        move_text_pointer(page, *text, id, point, Instant::now(), false);
     }
     if let Some(child) = child {
         let point = moved.then_some(point);
@@ -5719,28 +5768,50 @@ fn move_range_pointer(page: &Rc<RefCell<PageState>>, widget: &WebView, point: [f
     true
 }
 
-fn move_text_pointer(page: &Rc<RefCell<PageState>>, capture: TextPointer, id: u64, point: [f64; 2]) {
-    match capture {
-        TextPointer::Local { node, anchor } => {
-            let focus = with_document(page, |doc| {
-                with_control_box(page, node, |control| text_caret_at(doc, node, control, point)).flatten()
+fn tick_text_autoscroll(page: &Rc<RefCell<PageState>>, now: Instant) {
+    let pending = {
+        let state = page.borrow();
+        state.range_pointer.as_ref().filter(|pointer| pointer.pressed).and_then(|pointer| {
+            let text = pointer.text.as_ref()?;
+            (now >= text.next_scroll?).then(|| (text.as_ref().clone(), pointer.id, pointer.point))
+        })
+    };
+    if let Some((capture, id, point)) = pending {
+        move_text_pointer(page, capture, id, point, now, true);
+    }
+}
+
+fn move_text_pointer(
+    page: &Rc<RefCell<PageState>>, capture: TextPointer, id: u64, point: [f64; 2],
+    now: Instant, advance: bool,
+) {
+    let mut sample = None;
+    match capture.target {
+        TextPointerTarget::Local { node, anchor } => {
+            sample = with_document(page, |doc| {
+                with_control_box(page, node, |control| text_drag_at(doc, node, control, point, advance)).flatten()
             }).flatten();
-            let Some(focus) = focus else { return };
-            let state = page.borrow();
-            if let Some(live) = state.live.as_ref().filter(|live| live.navigation == state.navigation_seq) {
-                let _ = live.sender.send(PageCmd::SelectText(None, node, text_edit::Action::Drag { anchor, focus }));
+            if let Some((update, _)) = sample.filter(|(update, _)| Some(*update) != capture.last) {
+                let state = page.borrow();
+                if let Some(live) = state.live.as_ref().filter(|live| live.navigation == state.navigation_seq) {
+                    let action = text_edit::Action::Drag { anchor, focus: update.offset, scroll: update.scroll };
+                    let _ = live.sender.send(PageCmd::SelectText(None, node, action));
+                }
             }
         }
-        TextPointer::Direct { target, node } => {
+        TextPointerTarget::Direct { target, node } => {
             offer_child_input(page, target.source, |state, frame| {
                 if !state.has_child_document(target.source.node(), &target.token) {
                     return None;
                 }
-                Some(child_events::Action::TextDrag { id, offset: frame.caret_at(node, point)? })
+                let control = control_box(&frame.tree.root, node)?;
+                sample = text_drag_at(&frame.document, node, control, frame.child_point(point)?, advance);
+                let (update, _) = sample.filter(|(update, _)| Some(*update) != capture.last)?;
+                Some(child_events::Action::TextDrag { id, offset: update.offset, scroll: update.scroll })
             });
         }
-        TextPointer::Nested { target, node } => {
-            let offset = (|| {
+        TextPointerTarget::Nested { target, node } => {
+            sample = (|| {
                 let state = page.borrow();
                 let source = target.outer.source;
                 let frames = state.child_frames(source).lock().unwrap();
@@ -5748,12 +5819,21 @@ fn move_text_pointer(page: &Rc<RefCell<PageState>>, capture: TextPointer, id: u6
                 let frame = frames.child(source.node())?;
                 let (leaf, point) = frame.live_leaf_at(&target.path, Some(point))?;
                 let control = control_box(&leaf.tree.root, node)?;
-                text_caret_at(&leaf.document, node, control, point?)
+                text_drag_at(&leaf.document, node, control, point?, advance)
             })();
-            if let Some(offset) = offset {
-                send_nested_input(page, target, child_events::Action::TextDrag { id, offset }, None);
+            if let Some((update, _)) = sample.filter(|(update, _)| Some(*update) != capture.last) {
+                send_nested_input(page, target,
+                    child_events::Action::TextDrag { id, offset: update.offset, scroll: update.scroll }, None);
             }
         }
+    }
+    if let Some(text) = page.borrow_mut().range_pointer.as_mut()
+        .filter(|pointer| pointer.id == id && pointer.pressed).and_then(|pointer| pointer.text.as_mut())
+    {
+        if advance {
+            text.next_scroll = None;
+        }
+        text.update(sample, now);
     }
 }
 
@@ -7215,7 +7295,7 @@ fn offer_nested_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f
     let offered = send_nested_input(page, target.clone(), child_events::Action::PointerPress(pointer, Box::new(action)), Some(pointer));
     if offered {
         if let Some(state) = page.borrow_mut().range_pointer.as_mut().filter(|state| state.id == pointer && state.pressed) {
-            state.text = text_node.map(|node| Box::new(TextPointer::Nested { target: target.clone(), node }));
+            state.text = text_node.map(|node| TextPointer::new(TextPointerTarget::Nested { target: target.clone(), node }));
             state.active_child = Some(ActiveChildPointer::Nested(target));
             state.child = capture;
         }
@@ -7272,7 +7352,7 @@ fn offer_child_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f6
     });
     if let Some(target) = offered {
         if let Some(current) = page.borrow_mut().range_pointer.as_mut().filter(|current| current.id == pointer) {
-            current.text = text_node.map(|node| Box::new(TextPointer::Direct { target: target.clone(), node }));
+            current.text = text_node.map(|node| TextPointer::new(TextPointerTarget::Direct { target: target.clone(), node }));
             current.active_child = Some(ActiveChildPointer::Direct(target));
             current.child = child_pointer.map(ChildRangeCapture::Direct);
         }
@@ -8161,6 +8241,9 @@ fn clear_active_pointer(
     let (press, changed, child, input) = {
         let mut state = page.borrow_mut();
         let (active, child, input) = state.range_pointer.as_mut().map_or((None, None, PointerClick::default()), |pointer| {
+            if release.is_none() {
+                pointer.text = None;
+            }
             (pointer.active_element.take(), pointer.active_child.take(), pointer.input)
         });
         (state.link_press.take(), active.is_some() && !state.loading_document, child, input)
@@ -8506,18 +8589,22 @@ fn click_default(
                 if let Some(live) = state.live.as_ref().filter(|live| live.navigation == state.navigation_seq) {
                     let sender = live.sender.clone();
                     let mut selection = text_edit::Action::Place(offset);
+                    let tree = state.tree.clone();
                     if let Some(capture) = state.range_pointer.as_mut().filter(|capture| capture.id == pointer) {
                         let point = capture.point;
-                        if capture.pressed {
-                            capture.text = Some(Box::new(TextPointer::Local { node: control, anchor: offset }));
-                        }
+                        let mut text = TextPointer::new(TextPointerTarget::Local { node: control, anchor: offset });
                         if point != [x, y] {
                             // A fast drag can move or finish before the worker accepts the press.
-                            if let Some(focus) = with_control_box_tree(&state.tree, control, |box_node| {
-                                text_caret_at(doc, control, box_node, point)
-                            }).flatten() {
-                                selection = text_edit::Action::Drag { anchor: offset, focus };
+                            let sample = with_control_box_tree(&tree, control, |box_node| {
+                                text_drag_at(doc, control, box_node, point, false)
+                            }).flatten();
+                            if let Some((update, _)) = sample {
+                                selection = text_edit::Action::Drag { anchor: offset, focus: update.offset, scroll: update.scroll };
                             }
+                            text.update(sample, Instant::now());
+                        }
+                        if capture.pressed {
+                            capture.text = Some(text);
                         }
                     }
                     let _ = sender.send(PageCmd::SelectText(Some(Box::new(state.forms.clone())), control, selection));

@@ -153,6 +153,7 @@ struct LabelLayout {
     origin: [f64; 2],
     clip: [f64; 4],
     selection: Option<[i32; 2]>,
+    scroll_limit: [u32; 2],
 }
 
 impl LabelLayout {
@@ -218,7 +219,15 @@ impl LabelLayout {
         let clip = [x + start, clip_y, width, clip_height];
         let mut origin = [x + start + indent, text_y];
         let selection = text_selection(control, label);
-        if let Some([_, focus]) = selection {
+        let scroll_limit = [
+            if wrap.is_none() { (f64::from(text_width) + 1.0 - width).max(0.0).ceil() as u32 } else { 0 },
+            if textarea { (f64::from(text_height) - clip_height).max(0.0).ceil() as u32 } else { 0 },
+        ];
+        if let Some(offset) = control.control_appearance.text_view_offset.filter(|_| selection.is_some()) {
+            for axis in 0..2 {
+                origin[axis] -= f64::from(offset[axis].min(scroll_limit[axis]));
+            }
+        } else if let Some([_, focus]) = selection {
             let cursor = caret_rect(&layout, focus, control.control_appearance.caret_upstream);
             if textarea {
                 // Keep the last selected line visible for long values.
@@ -235,7 +244,17 @@ impl LabelLayout {
             origin,
             clip,
             selection,
+            scroll_limit,
         }
+    }
+
+    fn offset_at(&self, label: &str, [x, y]: [f64; 2], single_line: bool) -> usize {
+        let [left, top] = self.origin;
+        let units = |px| (px * f64::from(SCALE)) as i32;
+        // A single-line drag above or below the field still selects by x.
+        let line_y = if single_line { 0 } else { units(y - top) };
+        let (_, index, trailing) = self.layout.xy_to_index(units(x - left), line_y);
+        trailing_offset(label, index, trailing)
     }
 }
 
@@ -342,39 +361,79 @@ pub(crate) fn paint_label(
 /// Map a pointer in page coordinates to a UTF-8 byte offset in a field's
 /// displayed label. Placeholder text maps to the empty value's offset zero.
 pub fn control_text_offset_at(
-    control: &BoxNode,
-    metrics: &PangoMetrics,
-    [x, y]: [f64; 2],
+    control: &BoxNode, metrics: &PangoMetrics, point: [f64; 2],
 ) -> Option<usize> {
+    control_text_hit(control, metrics, point, false, false).map(|hit| hit.offset)
+}
+
+#[derive(Clone, Copy)]
+pub struct ControlTextDrag {
+    pub offset: usize,
+    pub scroll: Option<[u32; 2]>,
+    pub continues: bool,
+}
+
+/// Hit test at the visible edge while a captured pointer remains outside a
+/// scrollable text viewport. Only a timed sample advances the viewport.
+pub fn control_text_drag_at(
+    control: &BoxNode, metrics: &PangoMetrics, point: [f64; 2], advance: bool,
+) -> Option<ControlTextDrag> {
+    control_text_hit(control, metrics, point, true, advance)
+}
+
+fn control_text_hit(
+    control: &BoxNode, metrics: &PangoMetrics, mut point: [f64; 2], drag: bool, advance: bool,
+) -> Option<ControlTextDrag> {
     let appearance = control.control_appearance;
-    if !matches!(
-        appearance.kind,
-        ControlKind::Field { .. } | ControlKind::Textarea { .. }
-    ) || appearance.disabled
-        || control.width <= 0.0
-        || control.height <= 0.0
+    let single_line = matches!(appearance.kind, ControlKind::Field { .. });
+    if !single_line && !matches!(appearance.kind, ControlKind::Textarea { .. })
+        || appearance.disabled || control.width <= 0.0 || control.height <= 0.0
     {
         return None;
     }
     let label = control.control_label.as_deref()?;
     if appearance.placeholder || label.is_empty() {
-        return Some(0);
+        return Some(ControlTextDrag { offset: 0, scroll: None, continues: false });
     }
-    let text = LabelLayout::new(
-        control,
-        label,
-        metrics.layout_for(label, &control.props.font),
-    );
-    let [left, top] = text.origin;
-    let units = |px| (px * f64::from(SCALE)) as i32;
-    // A single-line drag above or below the field still selects by x.
-    let line_y = if matches!(appearance.kind, ControlKind::Field { .. }) {
-        0
+    let mut text = LabelLayout::new(control, label, metrics.layout_for(label, &control.props.font));
+    let mut scroll = appearance.text_view_offset;
+    let mut continues = false;
+    if drag {
+        let mut applied = [0; 2];
+        let mut changed = false;
+        for axis in 0..2 {
+            let limit = text.scroll_limit[axis];
+            if limit == 0 { continue; }
+            let edge = text.clip[axis];
+            let far = edge + text.clip[axis + 2];
+            let distance = point[axis] - point[axis].clamp(edge, far);
+            point[axis] = point[axis].clamp(edge, (far - 0.25).max(edge));
+            let current = (edge - text.origin[axis]).round() as u32;
+            let next = drag_scroll_step(current, limit, distance, advance);
+            continues |= (distance < 0.0 && next > 0) || (distance > 0.0 && next < limit);
+            changed |= next != current;
+            applied[axis] = next;
+            if next != current {
+                text.origin[axis] = edge - f64::from(next);
+            }
+        }
+        if changed || scroll.is_some() {
+            scroll = Some(applied);
+        }
+    }
+    Some(ControlTextDrag { offset: text.offset_at(label, point, single_line), scroll, continues })
+}
+
+fn drag_scroll_step(offset: u32, limit: u32, distance: f64, advance: bool) -> u32 {
+    if !advance || distance == 0.0 {
+        return offset.min(limit);
+    }
+    let step = (distance.abs() / 2.0).ceil().clamp(6.0, 42.0) as u32;
+    if distance < 0.0 {
+        offset.saturating_sub(step)
     } else {
-        units(y - top)
-    };
-    let (_, index, trailing) = text.layout.xy_to_index(units(x - left), line_y);
-    Some(trailing_offset(label, index, trailing))
+        offset.saturating_add(step).min(limit)
+    }
 }
 
 fn trailing_offset(label: &str, index: i32, trailing: i32) -> usize {
@@ -556,6 +615,40 @@ mod tests {
         let x = text.origin[0] + pixels(text.layout.cursor_pos(3).0.x());
         for y in [-100.0, 20.0, 200.0] {
             assert_eq!(control_text_offset_at(&control, &metrics, [x, y]), Some(3));
+        }
+    }
+
+    #[test]
+    fn control_pointer_autoscroll_advances_the_visible_edge_and_reverses() {
+        let metrics = PangoMetrics::new();
+        let lines = "row 12345678\n".repeat(16);
+        let input = "abcdefghijklmnopqrstuvwxyz".repeat(8);
+        for (kind, label, axis, beyond, reverse) in [
+            (ControlKind::Textarea { rows: 3, cols: 12 }, lines.as_str(), 1, [90.0, 105.0], [90.0, -35.0]),
+            (ControlKind::Field { size: 12 }, input.as_str(), 0, [185.0, 28.0], [-35.0, 28.0]),
+        ] {
+            let mut field = control(kind, label, [0, 0]);
+            let first = control_text_drag_at(&field, &metrics, beyond, false).unwrap();
+            assert!(first.continues);
+            assert_eq!(first.scroll, None);
+
+            let mut last = first;
+            for _ in 0..4 {
+                let next = control_text_drag_at(&field, &metrics, beyond, true).unwrap();
+                assert!(next.offset > last.offset);
+                assert!(next.continues);
+                let scroll = next.scroll.unwrap();
+                assert!(scroll[axis] > last.scroll.unwrap_or_default()[axis]);
+                assert_eq!(scroll[1 - axis], 0);
+                field.control_text_selection = Some([0, next.offset]);
+                field.control_appearance.text_view_offset = next.scroll;
+                last = next;
+            }
+
+            let reversed = control_text_drag_at(&field, &metrics, reverse, true).unwrap();
+            assert!(reversed.offset < last.offset);
+            assert!(reversed.scroll.unwrap()[axis] < last.scroll.unwrap()[axis]);
+            assert!(reversed.continues);
         }
     }
 
