@@ -1670,7 +1670,7 @@ pub struct BoxNode {
     pub alt_text: Option<String>,
     /// label of a form control (input `value`, button/select/textarea text)
     pub control_label: Option<String>,
-    /// Focused text selection as UTF-8 byte offsets in the painted label.
+    /// Focused text selection anchor and focus as UTF-8 offsets in the label.
     pub control_text_selection: Option<[usize; 2]>,
     pub control_appearance: ControlAppearance,
     pub(crate) range_ticks: Option<Arc<Vec<f64>>>,
@@ -3903,7 +3903,12 @@ fn apply_control_appearance(doc: &Document, node: NodeId, name: &str, b: &mut Bo
             let masked = doc.is_input_type(node, "password");
             let value = if masked { doc.text_control_value(node).unwrap_or_default() } else { String::new() };
             let value = if masked { &value } else { &label };
-            b.control_text_selection = Some([selection.start, selection.end].map(|offset| {
+            let endpoints = if selection.direction == donnatella_dom::SelectionDirection::Backward {
+                [selection.end, selection.start]
+            } else {
+                [selection.start, selection.end]
+            };
+            b.control_text_selection = Some(endpoints.map(|offset| {
                 if placeholder { return 0; }
                 let mut units = 0;
                 let mut bytes = 0;

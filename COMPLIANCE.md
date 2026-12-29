@@ -164,7 +164,8 @@ Supported:
 Gaps:
 
 - Native pointer dragging selects textarea text in the top-level page and live embedded documents, preserving selection direction for subsequent editing. Dragging does not autoscroll the textarea or viewport.
-- Single-line inputs lack drag selection. Vertical caret movement and clipboard editing remain open. Static child previews lack selection. Editing an explicit selection that splits a surrogate pair yields U+FFFD.
+- Up and Down move the textarea caret by visual line, including wrapping, and retain its horizontal position through subsequent vertical moves. Shift extends the selection, including in read-only textareas. GTK smoke tests cover textareas in the top-level page, direct iframe, and nested iframe. At a shared soft-wrap boundary, the caret stays at an insertion position on the destination row.
+- Single-line inputs lack drag selection. Clipboard editing remains open. Static child previews lack selection. Editing an explicit selection that splits a surrogate pair yields U+FFFD.
 - `appearance: base-select` (also `base`) renders in-page listboxes for selects with a display size above one. Options, optgroups, legends and separators participate in layout with their own CSS boxes. Group and option labels, rich option descendants, scrollports, and the `::checkmark` pseudo-element are supported. Direct pointer activation changes live selection and dispatches `input` and `change`. Disabled choices are skipped, and appearance changes preserve option identity and selection.
 - In-page customizable listboxes focus the first enabled selected option or first enabled option when entered by Tab. Arrow, Home, End, Page Up, Page Down, and typeahead move option focus and scroll it into view. Enter or Space toggles the focused option and fires trusted selection events. Static embedded previews use native controls.
 - Single-select dropdowns with base appearance on both the select and `::picker(select)` show a CSS-styled anchored top-layer picker with live option content. The trigger can render an authored button and `selectedcontent`, and `::picker-icon` styles its indicator. Click, `showPicker()`, and Space, Enter or the arrow keys on the focused select open the picker. Options can be chosen with a click or Space/Enter, and Escape, Tab and clicks outside dismiss the picker. Showing a dialog or an unrelated automatic popover also dismisses it, and a manual popover can coexist with it. The GTK chooser is the fallback when the picker pseudo-element does not opt in. Advanced positioning, filtering, and customizable multiple dropdowns remain open.
@@ -650,6 +651,10 @@ The next seven-run comparison used the same host, core, and build profile.
 | Tables | 1.796 / 1.797 / 198.2 | 1.853 / 1.873 / 198.4 |
 | Mixed flow | 1.479 / 1.480 / 165.8 | 1.486 / 1.487 / 166.1 |
 | Positioned boxes | 1.307 / 1.328 / 138.4 | 1.308 / 1.326 / 138.5 |
+
+The HTML table default spacing change (`0ba2750` versus `e01f037`) measured 1.862 versus 1.804 CPU seconds for tables. The mixed-flow and positioned workloads stayed within 0.006 CPU seconds of baseline. Peak resident memory varied by at most 0.2 MiB across the seven-run medians.
+
+The subsequent vertical-table sizing change measured CPU and elapsed time within 2% of `0ba2750` on all three workloads, with peak resident memory within 0.1 MiB.
 
 After the HTML tag audit work is complete, repeat the performance comparison with release builds and check browser startup, live page load, and interaction. Review the audited tag paths for security issues, including parsing, form submission, navigation, and embedded document boundaries.
 

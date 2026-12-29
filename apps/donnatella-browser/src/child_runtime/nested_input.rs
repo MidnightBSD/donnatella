@@ -800,6 +800,7 @@ mod tests {
             shift: false,
             control: false,
             range_start: donnatella_css::logical::PhysicalSide::Left,
+            textarea: None,
         };
         let edited = children
             .interact_nested(&target, key(gtk4::gdk::Key::g), Instant::now(), &mut engine)
@@ -965,6 +966,7 @@ mod tests {
                 shift: false,
                 control: false,
                 range_start,
+                textarea: None,
             },
             Action::Key {
                 node: slider,
@@ -972,6 +974,7 @@ mod tests {
                 shift: false,
                 control: false,
                 range_start,
+                textarea: None,
             },
         ] {
             children

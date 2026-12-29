@@ -3273,7 +3273,12 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                             _ if listbox_handled => Some(false),
                             Activation::KeyDown { path, key, shift, control } if !canceled => {
                                 text_target.map(|(node, action)| {
-                                    let changed = live.edit_text(&mut engine, node, action).unwrap_or(false);
+                                    let geometry = if matches!(action, text_edit::Action::Vertical { .. }) {
+                                        tree_slot.lock().unwrap().as_ref()
+                                            .and_then(|tree| control_box(&tree.root, node))
+                                            .and_then(donnatella_render::TextareaGeometry::from_box)
+                                    } else { None };
+                                    let changed = live.edit_text_key(&mut engine, node, action, geometry).unwrap_or(false);
                                     if path_to_node(&engine.host.doc.borrow(), path) == Some(node) {
                                         let release = Activation::KeyUp { path: path.clone(), key: *key, shift: *shift, control: *control };
                                         page_runtime::activate_at(&mut engine, &release, input_time);
@@ -7037,7 +7042,7 @@ fn show_nested_datalist(
                 view.grab_focus();
             } else if require_focus {
                 send_nested_input(&page, key_target.clone(), Action::Key {
-                    node, key, shift: false, control: false, range_start: PhysicalSide::Left,
+                    node, key, shift: false, control: false, range_start: PhysicalSide::Left, textarea: None,
                 }, None);
             }
         },
@@ -7082,10 +7087,12 @@ fn offer_nested_key(page: &Rc<RefCell<PageState>>, key: gtk4::gdk::Key, shift: b
         {
             return false;
         }
-        let range_start = control_box(&leaf.tree.root, focus.node)
+        let field = control_box(&leaf.tree.root, focus.node);
+        let range_start = field
             .and_then(|control| control.control_appearance.range_start)
             .unwrap_or(PhysicalSide::Left);
-        (focus.target.clone(), child_events::Action::Key { node: focus.node, key, shift, control, range_start })
+        let textarea = textarea_key_geometry(key, field);
+        (focus.target.clone(), child_events::Action::Key { node: focus.node, key, shift, control, range_start, textarea })
     };
     send_nested_input(page, input.0, input.1, None)
 }
@@ -7244,8 +7251,21 @@ fn offer_child_key(page: &Rc<RefCell<PageState>>, source: frames::Focus, key: gt
         let node = state.focused_node(source.node())
             .filter(|&node| frame.document.dialog_allows_interaction(node))
             .or_else(|| FormState::default().focus_target(&frame.document))?;
-        Some(child_events::Action::Key { node, key, range_start: frame.range_start(node), shift, control })
+        let textarea = textarea_key_geometry(key, control_box(&frame.tree.root, node));
+        Some(child_events::Action::Key { node, key, range_start: frame.range_start(node), shift, control, textarea })
     })
+}
+
+fn textarea_key_geometry(
+    key: gtk4::gdk::Key,
+    field: Option<&donnatella_layout::BoxNode>,
+) -> Option<Box<donnatella_render::TextareaGeometry>> {
+    use gtk4::gdk::Key;
+    if matches!(key, Key::Up | Key::KP_Up | Key::Down | Key::KP_Down) {
+        field.and_then(donnatella_render::TextareaGeometry::from_box).map(Box::new)
+    } else {
+        None
+    }
 }
 
 fn move_nested_range_pointer(

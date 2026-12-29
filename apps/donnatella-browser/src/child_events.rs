@@ -139,6 +139,7 @@ pub(crate) enum Action {
         range_start: PhysicalSide,
         shift: bool,
         control: bool,
+        textarea: Option<Box<donnatella_render::TextareaGeometry>>,
     },
     Select {
         node: NodeId,
@@ -404,7 +405,7 @@ impl State {
             }
             Action::Key { node, key, shift, control, .. }
                 if self.listbox_keys.interact(engine, node, key, shift, control, input_time) => Effect::None,
-            Action::Key { node, key, range_start, shift, control } if interactive(&engine.host.doc.borrow(), node) => {
+            Action::Key { node, key, range_start, shift, control, textarea } if interactive(&engine.host.doc.borrow(), node) => {
                 if key != Key::Escape {
                     engine.notify_user_activation(input_time);
                 }
@@ -423,7 +424,7 @@ impl State {
                 } else {
                     let text_action = crate::page_runtime::text_key_action(&engine.host.doc.borrow(), node, key, shift, control);
                     if let Some(action) = text_action {
-                        suggest = self.live.edit_text(engine, node, action).unwrap_or(false);
+                        suggest = self.live.edit_text_key(engine, node, action, textarea.map(|geometry| *geometry)).unwrap_or(false);
                         Effect::None
                     } else if control {
                         Effect::None
@@ -754,8 +755,8 @@ pub(crate) fn key_value(key: Key) -> String {
         Key::Return | Key::KP_Enter => "Enter".into(),
         Key::Left => "ArrowLeft".into(),
         Key::Right => "ArrowRight".into(),
-        Key::Up => "ArrowUp".into(),
-        Key::Down => "ArrowDown".into(),
+        Key::Up | Key::KP_Up => "ArrowUp".into(),
+        Key::Down | Key::KP_Down => "ArrowDown".into(),
         Key::Page_Up => "PageUp".into(),
         Key::Page_Down => "PageDown".into(),
         Key::BackSpace => "Backspace".into(),
@@ -939,7 +940,7 @@ mod tests {
         assert!(matches!(state.interact(&mut engine, click()).effect, Effect::None));
         engine.eval("document.getElementById('i').setAttribute('usemap', '#m')").unwrap();
         let key = Action::Key { node: area, key: Key::Return, shift: false, control: false,
-            range_start: PhysicalSide::Left };
+            range_start: PhysicalSide::Left, textarea: None };
         assert!(matches!(state.interact(&mut engine, key).effect, Effect::None),
             "keyboard activation must revalidate a removed map association");
     }
@@ -1005,7 +1006,7 @@ mod tests {
                 node: field,
                 key: Key::x,
                 range_start: PhysicalSide::Left,
-                shift: false, control: false,
+                shift: false, control: false, textarea: None,
             },
         );
         state.interact(
@@ -1014,7 +1015,7 @@ mod tests {
                 node: field,
                 key: Key::a,
                 range_start: PhysicalSide::Left,
-                shift: false, control: false,
+                shift: false, control: false, textarea: None,
             },
         );
         assert!(matches!(
@@ -1025,7 +1026,7 @@ mod tests {
                         node: field,
                         key: Key::Return,
                         range_start: PhysicalSide::Left,
-                        shift: false, control: false,
+                        shift: false, control: false, textarea: None,
                     }
                 )
                 .effect,
@@ -1258,7 +1259,7 @@ mod tests {
         assert!(engine.eval("seen.join() === 'input8,input10'").unwrap().to_boolean());
         state.interact(&mut engine, Action::RangeMove { id: 2, position: None, released: true });
         for key in [Key::Down, Key::Right] {
-            state.interact(&mut engine, Action::Key { node, key, range_start: PhysicalSide::Right, shift: false, control: false });
+            state.interact(&mut engine, Action::Key { node, key, range_start: PhysicalSide::Right, shift: false, control: false, textarea: None });
         }
         assert!(engine.eval("r.value === '8' && r.defaultValue === '6' && seen.join() === 'input8,input10,change10,input8,change8'")
             .unwrap().to_boolean());

@@ -7,8 +7,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-use donnatella_dom::{Document, NodeId};
+use donnatella_dom::{Document, NodeId, TextSelection};
 use donnatella_js::{JsEngine, PointerClick, UiEvent};
+use donnatella_render::{PangoMetrics, TextareaGeometry};
 
 use crate::form_state::{
     disclosure_visible, hit_control, initial_value as value_of, input_type, keeps_live_value, labelable,
@@ -353,6 +354,10 @@ pub(crate) fn text_key_action(doc: &Document, node: NodeId, key: gtk4::gdk::Key,
         Key::Right | Key::KP_Right => Action::Right { extend: shift },
         Key::Home | Key::KP_Home => Action::Home { extend: shift },
         Key::End | Key::KP_End => Action::End { extend: shift },
+        Key::Up | Key::KP_Up if doc.is_html_element(node, "textarea") =>
+            Action::Vertical { down: false, extend: shift },
+        Key::Down | Key::KP_Down if doc.is_html_element(node, "textarea") =>
+            Action::Vertical { down: true, extend: shift },
         Key::BackSpace => Action::Backspace,
         Key::Delete | Key::KP_Delete => Action::Delete,
         Key::Return | Key::KP_Enter if doc.is_html_element(node, "textarea")
@@ -376,13 +381,64 @@ pub(crate) struct LiveForms {
     applied: FormState,
     values: HashMap<NodePath, String>,
     toggles: HashSet<u64>,
+    vertical: Option<VerticalCaret>,
+}
+
+struct VerticalCaret {
+    node: NodeId,
+    value: String,
+    selection: TextSelection,
+    geometry: TextareaGeometry,
+    x: i32,
 }
 
 impl LiveForms {
+    pub(crate) fn edit_text_key(
+        &mut self,
+        engine: &mut JsEngine,
+        node: NodeId,
+        action: crate::text_edit::Action,
+        geometry: Option<TextareaGeometry>,
+    ) -> Option<bool> {
+        use crate::text_edit::{Action, anchor_focus};
+        let Action::Vertical { down, extend } = action else {
+            return self.edit_text(engine, node, action);
+        };
+        let previous = self.vertical.take();
+        if engine.focused_node() != Some(node) {
+            return Some(false);
+        }
+        let geometry = geometry?;
+        let (value, selection) = {
+            let doc = engine.host.doc.borrow();
+            if !doc.is_html_element(node, "textarea") {
+                return Some(false);
+            }
+            (doc.text_control_edit_value(node)?, doc.text_selection(node)?)
+        };
+        let units = anchor_focus(selection).1 as usize;
+        let mut consumed = 0;
+        let offset = value.char_indices().find_map(|(byte, ch)| {
+            consumed += ch.len_utf16();
+            (consumed > units).then_some(byte)
+        }).unwrap_or(value.len());
+        let preferred_x = previous.filter(|previous| {
+            previous.node == node && previous.value == value
+                && previous.selection == selection && previous.geometry == geometry
+        }).map(|previous| previous.x);
+        let (offset, x) = geometry.vertical_caret(&PangoMetrics::new(), &value, offset, down, preferred_x);
+        let offset = value[..offset].encode_utf16().count() as u32;
+        let changed = self.edit_text(engine, node, Action::MoveTo { offset, extend })?;
+        let selection = engine.host.doc.borrow().text_selection(node)?;
+        self.vertical = Some(VerticalCaret { node, value, selection, geometry, x });
+        Some(changed)
+    }
+
     /// Apply a native key to the active document after keydown is accepted.
     /// Some indicates the key was handled, even if it did not change the value.
     pub(crate) fn edit_text(&mut self, engine: &mut JsEngine, node: NodeId, action: crate::text_edit::Action) -> Option<bool> {
         use crate::text_edit::{Action, plan};
+        self.vertical = None;
         let event = match &action {
             Action::Insert(text) if text == "\n" => Some(("insertLineBreak", None)),
             Action::Insert(text) => Some(("insertText", Some(text.as_str()))),
@@ -456,6 +512,9 @@ impl LiveForms {
             let mut doc = engine.host.doc.borrow_mut();
             let new_focus = forms.focus_target(&doc);
             native_focus = (self.applied.focus != forms.focus).then_some(new_focus);
+            if native_focus.is_some() {
+                self.vertical = None;
+            }
 
             // fields the user reset go back to what the page had
             for path in self.applied.values.keys().filter(|path| !forms.values.contains_key(*path)) {
@@ -1183,6 +1242,47 @@ mod tests {
         assert_eq!(text(&mut page, "t.validity.tooShort"), "true");
         page.eval("t.value = 'a'").unwrap();
         assert_eq!(text(&mut page, "t.validity.tooShort"), "false");
+    }
+
+    #[test]
+    fn native_textarea_vertical_keys_preserve_the_column_and_selection_anchor() {
+        use donnatella_dom::SelectionDirection;
+        use donnatella_layout::{BoxKind, BoxNode, ResolvedProps, box_tree::ControlKind};
+        use gtk4::gdk::Key;
+
+        let mut page = engine(
+            "<textarea id=t readonly>a😀bcd\nx\na😀bcd</textarea><input id=i>",
+            "var t = document.getElementById('t'), inputs = 0;
+             t.focus(); t.setSelectionRange(3, 3);
+             t.oninput = t.onbeforeinput = () => inputs++;",
+        );
+        let node = page.host.doc.borrow().get_element_by_id("t").unwrap();
+        let mut forms = LiveForms::default();
+        let mut field = BoxNode::new(BoxKind::Replaced, Some(node), ResolvedProps::default());
+        field.width = 300.0;
+        field.height = 75.0;
+        field.control_appearance.kind = ControlKind::Textarea { cols: 20, rows: 3 };
+        let mut edit = |page: &mut JsEngine, key, extend| {
+            let action = text_key_action(&page.host.doc.borrow(), node, key, extend, false).unwrap();
+            let geometry = TextareaGeometry::from_box(&field);
+            assert_eq!(forms.edit_text_key(page, node, action, geometry), Some(false));
+            page.host.doc.borrow().text_selection(node).unwrap()
+        };
+
+        assert_eq!(edit(&mut page, Key::Down, false).start, 8);
+        assert_eq!(edit(&mut page, Key::KP_Down, false).start, 12);
+        assert_eq!(edit(&mut page, Key::Up, true), TextSelection {
+            start: 8, end: 12, direction: SelectionDirection::Backward,
+        });
+        assert_eq!(edit(&mut page, Key::Up, true), TextSelection {
+            start: 3, end: 12, direction: SelectionDirection::Backward,
+        });
+        assert_eq!(edit(&mut page, Key::Down, true).start, 8);
+        assert_eq!(edit(&mut page, Key::Down, true).start, 12);
+        assert_eq!(text(&mut page, "inputs"), "0");
+        let doc = page.host.doc.borrow();
+        let input = doc.get_element_by_id("i").unwrap();
+        assert!(text_key_action(&doc, input, Key::Down, false, false).is_none());
     }
 
     #[test]

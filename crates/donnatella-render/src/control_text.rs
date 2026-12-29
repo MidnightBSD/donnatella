@@ -11,6 +11,75 @@ use crate::{PangoMetrics, border_px, padding_px, set_color};
 
 const SELECTION_RGB: [u16; 3] = [0x1b1b, 0x6363, 0xcece];
 
+/// The font and wrapping width of a laid-out textarea, independent of its
+/// painted value. A keydown listener can change the value before the edit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextareaGeometry {
+    font: donnatella_css::FontSpec,
+    wrap_width: Option<i32>,
+}
+
+impl TextareaGeometry {
+    pub fn from_box(control: &BoxNode) -> Option<Self> {
+        if !matches!(control.control_appearance.kind, ControlKind::Textarea { .. }) {
+            return None;
+        }
+        let border = border_px(&control.props);
+        let padding = padding_px(&control.props, control.width);
+        let width = control.width - (border[3] + padding[3]) - (border[1] + padding[1]);
+        Some(Self {
+            font: control.props.font.clone(),
+            wrap_width: wrap_width(control, width),
+        })
+    }
+
+    /// Return the byte offset on the adjacent visual line and the horizontal
+    /// position to reuse on subsequent vertical moves, in Pango units.
+    pub fn vertical_caret(
+        &self,
+        metrics: &PangoMetrics,
+        value: &str,
+        offset: usize,
+        down: bool,
+        preferred_x: Option<i32>,
+    ) -> (usize, i32) {
+        let layout = metrics.layout_for(value, &self.font);
+        wrap_layout(&layout, self.wrap_width);
+        let index = value.floor_char_boundary(offset.min(value.len())) as i32;
+        let (line, _) = layout.index_to_line_x(index, false);
+        let x = preferred_x.unwrap_or_else(|| layout.cursor_pos(index).0.x());
+        let next = line + if down { 1 } else { -1 };
+        if next < 0 {
+            return (0, x);
+        }
+        let Some(line) = layout.line_readonly(next) else {
+            return (value.len(), x);
+        };
+        // Hit test in layout coordinates so aligned paragraphs, including RTL
+        // paragraphs, share the same horizontal reference.
+        let edge = layout.index_to_pos(line.start_index());
+        let (_, start, trailing) = layout.xy_to_index(x, edge.y() + edge.height() / 2);
+        let offset = trailing_offset(value, start, trailing);
+        // A byte offset at a soft break normally paints on the next row.
+        // Keep the caret on the destination row at that shared boundary.
+        if layout.index_to_line_x(offset as i32, false).0 > next {
+            return (trailing_offset(value, start, 0), x);
+        }
+        (offset, x)
+    }
+}
+
+fn wrap_width(control: &BoxNode, width: f64) -> Option<i32> {
+    control.props.white_space.wraps().then_some((width.max(0.0) * f64::from(SCALE)) as i32)
+}
+
+fn wrap_layout(layout: &pango::Layout, width: Option<i32>) {
+    if let Some(width) = width {
+        layout.set_width(width);
+        layout.set_wrap(pango::WrapMode::WordChar);
+    }
+}
+
 struct LabelLayout {
     layout: pango::Layout,
     origin: [f64; 2],
@@ -58,11 +127,8 @@ impl LabelLayout {
             (border[1] + padding[1]).max(4.0)
         };
         let width = (w - start - end).max(0.0);
-        let wraps = textarea && control.props.white_space.wraps();
-        if wraps {
-            layout.set_width((width * f64::from(SCALE)) as i32);
-            layout.set_wrap(pango::WrapMode::WordChar);
-        }
+        let wrap = textarea.then(|| wrap_width(control, width)).flatten();
+        wrap_layout(&layout, wrap);
         let (text_width, text_height) = layout.pixel_size();
         let (clip_y, clip_height) = if textarea {
             (y + border[0] + padding[0], (h - border[0] - padding[0] - border[2] - padding[2]).max(0.0))
@@ -84,14 +150,14 @@ impl LabelLayout {
         let clip = [x + start, clip_y, width, clip_height];
         let mut origin = [x + start + indent, text_y];
         let selection = text_selection(control, label);
-        if let Some([_, end]) = selection {
-            let (cursor, _) = layout.cursor_pos(end);
+        if let Some([_, focus]) = selection {
+            let (cursor, _) = layout.cursor_pos(focus);
             if textarea {
                 // Keep the last selected line visible for long values.
                 let bottom = origin[1] + pixels(cursor.y() + cursor.height());
                 origin[1] -= (bottom - (clip_y + clip_height)).max(0.0);
             }
-            if !wraps {
+            if wrap.is_none() {
                 // Leave one pixel for an insertion caret at the control edge.
                 origin[0] -= (pixels(cursor.x()) - (width - 1.0).max(0.0)).max(0.0);
             }
@@ -117,11 +183,8 @@ fn text_selection(control: &BoxNode, label: &str) -> Option<[i32; 2]> {
     if control.control_appearance.placeholder {
         return Some([0, 0]);
     }
-    let [start, end] = selection.map(|offset| label.floor_char_boundary(offset.min(label.len())));
-    Some([
-        i32::try_from(start.min(end)).ok()?,
-        i32::try_from(end).ok()?,
-    ])
+    let [anchor, focus] = selection.map(|offset| label.floor_char_boundary(offset.min(label.len())));
+    Some([i32::try_from(anchor).ok()?, i32::try_from(focus).ok()?])
 }
 
 fn highlight_selection(cr: &Context, label: &str, text: &LabelLayout, start: i32, end: i32) {
@@ -183,8 +246,8 @@ pub(crate) fn paint_label(
     cr.save().unwrap();
     cr.rectangle(left, top, width, height);
     cr.clip();
-    if let Some([start, end]) = text.selection.filter(|[start, end]| start < end) {
-        highlight_selection(cr, label, &text, start, end);
+    if let Some([anchor, focus]) = text.selection.filter(|[anchor, focus]| anchor != focus) {
+        highlight_selection(cr, label, &text, anchor.min(focus), anchor.max(focus));
     }
     cr.move_to(x, y);
     if let Some(style) = &control.control_placeholder_style {
@@ -237,10 +300,14 @@ pub fn control_text_offset_at(
     let [left, top] = text.origin;
     let units = |px| (px * f64::from(SCALE)) as i32;
     let (_, index, trailing) = text.layout.xy_to_index(units(x - left), units(y - top));
+    Some(trailing_offset(label, index, trailing))
+}
+
+fn trailing_offset(label: &str, index: i32, trailing: i32) -> usize {
     let index = label.floor_char_boundary((index.max(0) as usize).min(label.len()));
     // Pango returns a byte index followed by a count of Unicode characters.
     let offset = label[index..].char_indices().nth(trailing.max(0) as usize);
-    Some(offset.map_or(label.len(), |(bytes, _)| index + bytes))
+    offset.map_or(label.len(), |(bytes, _)| index + bytes)
 }
 
 #[cfg(test)]
@@ -297,6 +364,32 @@ mod tests {
             Some(4)
         );
         assert!(paint_pixels(&control, &metrics).contains(&0xff1b63ce));
+    }
+
+    #[test]
+    fn vertical_caret_uses_the_same_soft_lines_as_painting() {
+        let metrics = PangoMetrics::new();
+        let label = "aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa";
+        let control = control(ControlKind::Textarea { cols: 10, rows: 2 }, label, [1, 1]);
+        let geometry = TextareaGeometry::from_box(&control).unwrap();
+        let text = LabelLayout::new(&control, label, metrics.layout_for(label, &control.props.font));
+        assert!(text.layout.line_count() > 2);
+        let (second, x) = geometry.vertical_caret(&metrics, label, 1, true, None);
+        let (third, _) = geometry.vertical_caret(&metrics, label, second, true, Some(x));
+        assert_eq!(text.layout.index_to_line_x(second as i32, false).0, 1);
+        assert_eq!(text.layout.index_to_line_x(third as i32, false).0, 2);
+        assert_eq!(geometry.vertical_caret(&metrics, label, second, false, Some(x)).0, 1);
+    }
+
+    #[test]
+    fn vertical_caret_accounts_for_a_right_aligned_rtl_line() {
+        let metrics = PangoMetrics::new();
+        let label = "aaaaaaa\nאבגדה\nbbbbbbb";
+        let control = control(ControlKind::Textarea { cols: 10, rows: 3 }, label, [1, 1]);
+        let geometry = TextareaGeometry::from_box(&control).unwrap();
+        let left = 20 * SCALE;
+        let second_end = label.rfind('\n').unwrap();
+        assert_eq!(geometry.vertical_caret(&metrics, label, 1, true, Some(left)).0, second_end);
     }
 
     #[test]
