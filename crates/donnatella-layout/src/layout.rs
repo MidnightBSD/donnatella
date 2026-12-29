@@ -2454,7 +2454,22 @@ fn layout_grid_f(
     floats: &mut Vec<FloatRect>,
     cb: Cb,
     subgrid: Option<SubgridContext>,
+    probe: Option<&mut GridProbe>,
+) -> f64 {
+    layout_grid_f_with_inline_size(b, x, y, containing_width, l, floats, cb, subgrid, probe, None)
+}
+
+fn layout_grid_f_with_inline_size(
+    b: &mut BoxNode,
+    x: f64,
+    y: f64,
+    containing_width: f64,
+    l: &Layout,
+    floats: &mut Vec<FloatRect>,
+    cb: Cb,
+    subgrid: Option<SubgridContext>,
     mut probe: Option<&mut GridProbe>,
+    used_inline_size: Option<f64>,
 ) -> f64 {
     use crate::box_tree::AlignItems;
     let props = b.props.clone();
@@ -2549,7 +2564,7 @@ fn layout_grid_f(
     // Columns follow the inline axis and rows the block axis. An
     // orthogonal grid's automatic physical width depends on its rows.
     let (inline_available, block_available) = if vertical {
-        (specified_content_height, specified_width.map(|_| content_width))
+        (specified_content_height.or(used_inline_size), specified_width.map(|_| content_width))
     } else {
         (Some(content_width), specified_content_height)
     };

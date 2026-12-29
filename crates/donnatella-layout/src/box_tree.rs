@@ -5188,7 +5188,7 @@ fn uses_fieldset_layout(props: &ResolvedProps) -> bool {
 fn fieldset_content_display(props: &ResolvedProps) -> Option<Display> {
     match props.display {
         Display::Flex | Display::InlineFlex => Some(Display::Flex),
-        Display::Grid | Display::InlineGrid if !props.writing_mode.is_vertical() => Some(Display::Grid),
+        Display::Grid | Display::InlineGrid => Some(Display::Grid),
         _ => None,
     }
 }

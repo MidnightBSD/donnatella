@@ -3419,6 +3419,39 @@ fn vertical_grid_places_items_on_logical_tracks_in_both_directions() {
 }
 
 #[test]
+fn vertical_grid_fieldset_reserves_the_legend_and_keeps_grid_inline_minimum() {
+    let doc = donnatella_html::parse(
+        "<!doctype html><fieldset id=field>
+         <legend id=legend></legend><i id=first></i><i id=second></i><i id=third></i></fieldset>",
+    );
+    let css = "
+        fieldset { display:inline-grid; writing-mode:vertical-rl; width:140px; height:30px;
+                   margin:0; border:4px solid; padding:6px 8px 10px 12px; gap:7px 9px;
+                   grid-template-columns:40px 50px; grid-template-rows:36px 44px;
+                   align-content:start; justify-content:start; align-items:start; justify-items:start }
+        legend { width:16px; height:40px; margin:0; padding:0 }
+        i { display:block; width:22px; height:30px }
+        i + i { width:25px; height:35px }
+        i + i + i { width:28px; height:40px }
+    ";
+    let tree = build_and_layout(&doc, css, 400.0, &MockMetrics);
+    let element = |id| {
+        let node = doc.get_element_by_id(id).unwrap();
+        find(&tree.root, &|b| b.element == Some(node)).unwrap()
+    };
+    let fieldset = element("field");
+    let offset = |id| {
+        let child = element(id);
+        (child.x - fieldset.x, child.y - fieldset.y)
+    };
+    assert_eq!((fieldset.width, fieldset.height), (168.0, 123.0));
+    assert_eq!(offset("legend"), (152.0, 10.0));
+    assert_eq!(offset("first"), (122.0, 10.0));
+    assert_eq!(offset("second"), (119.0, 59.0));
+    assert_eq!(offset("third"), (73.0, 10.0));
+}
+
+#[test]
 fn grid_span_and_auto_placement() {
     let doc = donnatella_html::parse(
         "<body><div id=g><div id=a>A</div><div id=b>B</div><div id=c>C</div><div id=d>D</div><div id=e>E</div></div></body>",

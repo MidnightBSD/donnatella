@@ -2,8 +2,9 @@
 
 use super::{
     BoxKind, BoxNode, BoxSizing, Cb, ClearSide, Display, FlexAxes, FlexWrap, FloatSide, Layout, Length,
-    MarginStrut, Position, ResolvedProps, TableAxes, has_only_inline_children, is_vertical_flex,
-    layout_block_f, layout_flex_f, legend_block_placement,
+    GridIntrinsicWidth, MarginStrut, Position, ResolvedProps, TableAxes, grid_intrinsic_width,
+    has_only_inline_children, is_vertical_flex, is_vertical_grid, layout_block_f, layout_flex_f,
+    layout_grid_f_with_inline_size, legend_block_placement,
     measure_inline_width_on_axis, measure_vertical_inline, place_vertical_inline_lines,
     relative_offset, supports_vertical_inline, translate, vertical_inline_children,
 };
@@ -15,7 +16,7 @@ pub(super) fn supported(b: &BoxNode, l: &Layout) -> bool {
     let legacy_legend = b.fieldset.as_ref().is_some_and(|fieldset| {
         fieldset.legend_at_bottom || fieldset.legend_side.is_some()
     });
-    let formatted_fieldset = b.fieldset.is_some() && is_vertical_flex(b);
+    let formatted_fieldset = b.fieldset.is_some() && (is_vertical_flex(b) || is_vertical_grid(b));
     if !p.writing_mode.is_vertical() || l.inside_table_cell || legacy_legend
         || !(p.mixed_vertical_text || p.writing_mode.is_sideways())
         || !matches!(b.kind, BoxKind::Block | BoxKind::InlineBlock | BoxKind::AnonymousBlock)
@@ -123,6 +124,9 @@ pub(super) fn definite_border_box(b: &BoxNode, available: f64, l: &Layout) -> Op
 }
 
 fn min_inline_content(b: &BoxNode, l: &Layout) -> f64 {
+    if b.fieldset.is_none() && is_vertical_grid(b) {
+        return grid_intrinsic_width(b, &l.with_containing_height(None), GridIntrinsicWidth::FieldsetMinContent);
+    }
     if has_only_inline_children(b) {
         return measure_inline_width_on_axis(&b.children, l, true, true);
     }
@@ -168,7 +172,7 @@ fn layout_vertical_block(
         .map(|align| (align, b.children.remove(0)));
     let minimum = if b.fieldset.as_ref().is_some_and(|fieldset| fieldset.min_content) {
         let legend_min = legend.as_ref().map_or(0.0, |(_, legend)| {
-            if is_vertical_flex(b) {
+            if is_vertical_flex(b) || is_vertical_grid(b) {
                 min_outer_inline_content(legend, l)
             } else {
                 min_inline_content(legend, l)
@@ -243,7 +247,7 @@ fn layout_vertical_block(
     let start_reserve = if block_start == 3 { reserve } else { 0.0 };
     let content_origin = [b.x + inset[3] + start_reserve, b.y + inset[0]];
     let axes = TableAxes::new(p.writing_mode, p.direction_rtl);
-    let block_extent = if b.fieldset.is_some() && is_vertical_flex(b) {
+    let block_extent = if b.fieldset.is_some() && (is_vertical_flex(b) || is_vertical_grid(b)) {
         let content = &mut b.children[0];
         content.props.width = width.map(Length::Px);
         let content_limit = |constraint| {
@@ -257,8 +261,13 @@ fn layout_vertical_block(
         // automatic. Only a definite size resolves children's percentages.
         let mut context = child_context.with_containing_height(height.map(|_| inline));
         context.inside_fieldset = true;
-        layout_flex_f(content, content_origin[0], content_origin[1],
-            width.unwrap_or(available_width), &context, &mut Vec::new(), cb, Some(inline));
+        if is_vertical_flex(content) {
+            layout_flex_f(content, content_origin[0], content_origin[1],
+                width.unwrap_or(available_width), &context, &mut Vec::new(), cb, Some(inline));
+        } else {
+            layout_grid_f_with_inline_size(content, content_origin[0], content_origin[1],
+                width.unwrap_or(available_width), &context, &mut Vec::new(), cb, None, None, Some(inline));
+        }
         content.width
     } else if inline_only {
         let extent = measure_vertical_inline(b, &p, inline, &child_context, cb).0;
