@@ -212,6 +212,23 @@ impl JsEngine {
         Some(result)
     }
 
+    /// Visit exposed initial frames in document order.
+    pub fn for_each_initial_frame(&mut self, mut run: impl FnMut(&mut Self)) {
+        if self.host.initial_frames.borrow().is_empty() {
+            return;
+        }
+        let frames: Vec<_> = {
+            let doc = self.host.doc.borrow();
+            doc.document_tree_navigable_containers()
+                .filter(|&node| doc.is_frame_element(node))
+                .map(|node| (node, doc.frame_connection_epoch(node)))
+                .collect()
+        };
+        for (node, connection) in frames {
+            self.with_initial_frame(node, connection, &mut run);
+        }
+    }
+
     /// Register the live document committed by an object resource.
     /// The caller must clear the association when the resource is replaced
     /// by a non-document representation.

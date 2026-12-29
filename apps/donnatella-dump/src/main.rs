@@ -318,16 +318,11 @@ impl Frames {
     fn pump_initial_frames(
         engine: &mut donnatella_js::JsEngine, images: &ImageTasks,
     ) -> Option<Duration> {
-        let frames: Vec<_> = {
-            let doc = engine.host.doc.borrow();
-            doc.document_tree_navigable_containers()
-                .filter(|&node| doc.is_frame_element(node))
-                .map(|node| (node, doc.frame_connection_epoch(node)))
-                .collect()
-        };
-        frames.into_iter().filter_map(|(node, epoch)| {
-            engine.with_initial_frame(node, epoch, |engine| Self::pump_frame_tasks(engine, images)).flatten()
-        }).min()
+        let mut next = None;
+        engine.for_each_initial_frame(|frame| {
+            next = next.into_iter().chain(Self::pump_frame_tasks(frame, images)).min();
+        });
+        next
     }
 
     fn pump_frame_tasks(engine: &mut donnatella_js::JsEngine, images: &ImageTasks) -> Option<Duration> {
@@ -564,6 +559,9 @@ fn main() -> ExitCode {
         if let Err(e) = script_result {
             eprintln!("[script error: {}]", e);
         }
+        // Give initial iframe timers a turn before draining chained root timers.
+        engine.for_each_initial_frame(|frame| { let _ = frame.pump_timers(); });
+
         let _ = engine.pump_timers_until_quiet(50);
         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "DOMContentLoaded");
         let _ = engine.pump_image_tasks(viewport, &load_image);

@@ -270,6 +270,43 @@ fn timer_errors_do_not_expose_values_from_opaque_classic_scripts() {
 }
 
 #[test]
+fn detached_iframe_timers_are_inert_only_for_the_last_same_origin() {
+    let mut doc = donnatella_html::parse("<iframe id=frame></iframe><iframe id=opaque sandbox=allow-scripts></iframe>");
+    doc.set_url(Some("https://example.test/page".into()));
+    let mut engine = JsEngine::new(doc).unwrap();
+    engine.eval(r#"
+        const frame = document.getElementById('frame');
+        const detached = frame.contentWindow;
+        const captured = detached.setTimeout;
+        const opaqueFrame = document.getElementById('opaque');
+        const opaque = opaqueFrame.contentWindow;
+        frame.remove();
+        opaqueFrame.remove();
+
+        let ran = false;
+        let conversions = 0;
+        const callback = () => { ran = true; };
+        const delay = { valueOf() { conversions++; return 0; } };
+        if (detached.setTimeout(callback, delay) !== 0 ||
+            detached.setInterval(callback, delay) !== 0 ||
+            captured(callback, delay) !== 0 ||
+            detached.setTimeout !== detached.setTimeout ||
+            !('setInterval' in detached) ||
+            typeof detached.clearTimeout !== 'function' ||
+            detached.clearInterval(1) !== undefined || conversions !== 3) {
+            throw Error('detached timer behavior');
+        }
+        for (const access of [() => opaque.setTimeout, () => 'setInterval' in opaque]) {
+            let denied = false;
+            try { access(); } catch (error) { denied = error.name === 'SecurityError'; }
+            if (!denied) throw Error('detached opaque timer access');
+        }
+    "#).unwrap();
+    engine.pump_timers_until_quiet(50).unwrap();
+    assert!(!engine.eval("ran").unwrap().to_boolean());
+}
+
+#[test]
 fn timer_callbacks_keep_their_arguments_and_receive_the_timer_window() {
     let mut doc = donnatella_html::parse("<iframe id=child></iframe>");
     doc.set_url(Some("https://example.test/app/index.html".into()));

@@ -4174,25 +4174,44 @@ fn set_interval(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) ->
     schedule_window_timer(args, &cap.host, true, ctx)
 }
 
+enum TimerHandler {
+    Function(JsObject),
+    Script(JsString),
+}
+
+fn convert_timer_arguments(args: &[JsValue], ctx: &mut Context) -> JsResult2<(TimerHandler, u64)> {
+    let handler = args.first().ok_or_else(|| JsNativeError::typ().with_message("Missing timer handler"))?;
+    let handler = match handler.as_callable() {
+        Some(callback) => TimerHandler::Function(callback),
+        None => TimerHandler::Script(handler.to_string(ctx)?),
+    };
+    let delay = args.get_or_undefined(1).to_i32(ctx)?.max(0) as u64;
+    Ok((handler, delay))
+}
+
+pub(crate) fn detached_set_timer(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    convert_timer_arguments(args, ctx)?;
+    Ok(JsValue::from(0))
+}
+
+pub(crate) fn detached_clear_timer(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
+    args.get_or_undefined(0).to_i32(ctx)?;
+    Ok(JsValue::undefined())
+}
+
 fn schedule_window_timer(
     args: &[JsValue], host: &Rc<DomHost>, repeating: bool, ctx: &mut Context,
 ) -> JsResult2<JsValue> {
-    enum Handler {
-        Function(JsObject),
-        Script(JsString),
+    let (handler, delay) = convert_timer_arguments(args, ctx)?;
+    if host.retired.get() || !host.has_browsing_context.get() {
+        return Ok(JsValue::from(0));
     }
-    let handler = args.first().ok_or_else(|| JsNativeError::typ().with_message("Missing timer handler"))?;
-    let handler = match handler.as_callable() {
-        Some(callback) => Handler::Function(callback),
-        None => Handler::Script(handler.to_string(ctx)?),
-    };
-    let delay = args.get_or_undefined(1).to_i32(ctx)?.max(0) as u64;
     let callback = match handler {
-        Handler::Function(callback) => {
+        TimerHandler::Function(callback) => {
             let arguments = args.get(2..).unwrap_or_default().to_vec();
             timer_function_callback(host, callback, arguments, ctx)
         }
-        Handler::Script(source) => {
+        TimerHandler::Script(source) => {
             let Some(callback) = timer_script_callback(host, source, ctx) else {
                 return Ok(JsValue::from(0));
             };

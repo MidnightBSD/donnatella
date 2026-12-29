@@ -2977,6 +2977,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         for m in engine.host.take_console() {
             devtools::console_inbox().lock().unwrap().push(m);
         }
+        // Give initial iframe timers a turn before draining chained root timers.
+        engine.for_each_initial_frame(|frame| { let _ = frame.pump_timers(); });
         // run chained zero-delay timers too (e.g. jQuery's ready callback)
         let _ = engine.pump_timers_until_quiet(50);
         eprintln!("[donnatella] render tab={} phase=scripts done waited={:.2?}", tab_id, script_wait.get());

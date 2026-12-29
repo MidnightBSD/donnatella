@@ -28,6 +28,7 @@ use crate::{
 const CROSS_ORIGIN_KEYS: &[&str] = &[
     "window", "self", "frames", "length", "closed", "location", "parent", "top", "postMessage",
 ];
+const DETACHED_TIMER_KEYS: [&str; 4] = ["setTimeout", "setInterval", "clearTimeout", "clearInterval"];
 
 #[derive(Default)]
 pub(crate) struct WindowHooks {
@@ -68,6 +69,7 @@ struct WindowTarget {
     #[unsafe_ignore_trace]
     container: Cell<Option<(NodeId, Container)>>,
     cross_origin_getters: GcRefCell<Option<CrossOriginGetters>>,
+    detached_timers: GcRefCell<Option<[JsObject; 4]>>,
 }
 
 struct WindowOwner {
@@ -231,6 +233,7 @@ impl WindowProxy {
                 owner,
                 container: Cell::new(None),
                 cross_origin_getters: GcRefCell::new(None),
+                detached_timers: GcRefCell::new(None),
             },
         )
         .downcast::<WindowTarget>()
@@ -657,6 +660,8 @@ fn get(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
         reflect(&target, window, |reflect| &reflect.get, &args[1..], ctx)
     } else if args[1] == js_string!("name").into() && detached_same_origin(&target, ctx) {
         Ok(js_string!().into())
+    } else if let Some(timer) = detached_timer(&target, &args[1], ctx) {
+        Ok(timer.into())
     } else {
         cross_origin_value(&target, &args[1], ctx).ok_or_else(|| security_error(ctx))
     }
@@ -669,6 +674,31 @@ fn detached_same_origin(target: &JsObject<WindowTarget>, ctx: &Context) -> bool 
         && caller_origin(ctx).is_some_and(|origin| {
             state.last_origin.borrow().as_ref().is_some_and(|last| origin.same_origin(last))
         })
+}
+
+fn detached_timer_index(target: &JsObject<WindowTarget>, key: &JsValue, ctx: &Context) -> Option<usize> {
+    let index = DETACHED_TIMER_KEYS.iter().position(|name| *key == js_string!(*name).into())?;
+    detached_same_origin(target, ctx).then_some(index)
+}
+
+fn detached_timer(target: &JsObject<WindowTarget>, key: &JsValue, ctx: &Context) -> Option<JsObject> {
+    let index = detached_timer_index(target, key, ctx)?;
+    let state = target.borrow();
+    let mut functions = state.data().detached_timers.borrow_mut();
+    let functions = functions.get_or_insert_with(|| {
+        std::array::from_fn(|index| {
+            let function = if index < 2 {
+                NativeFunction::from_fn_ptr(crate::bindings::detached_set_timer)
+            } else {
+                NativeFunction::from_fn_ptr(crate::bindings::detached_clear_timer)
+            };
+            FunctionObjectBuilder::new(ctx.realm(), function)
+                .name(js_string!(DETACHED_TIMER_KEYS[index]))
+                .length(usize::from(index < 2))
+                .build().into()
+        })
+    });
+    Some(functions[index].clone())
 }
 
 fn set(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -714,6 +744,8 @@ fn has(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     }
     if let Some(window) = same_origin_window(&target, ctx) {
         reflect(&target, window, |reflect| &reflect.has, &args[1..], ctx)
+    } else if detached_timer_index(&target, &args[1], ctx).is_some() {
+        Ok(true.into())
     } else {
         cross_origin_value(&target, &args[1], ctx)
             .map(|_| true.into())
@@ -788,6 +820,10 @@ fn descriptor(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVa
             }
         };
         descriptor.create_data_property_or_throw(js_string!("get"), getter, ctx)?;
+    } else if let Some(timer) = detached_timer(&target, &args[1], ctx) {
+        descriptor.create_data_property_or_throw(js_string!("value"), timer, ctx)?;
+        descriptor.create_data_property_or_throw(js_string!("writable"), true, ctx)?;
+        descriptor.create_data_property_or_throw(js_string!("enumerable"), true, ctx)?;
     } else {
         let value = cross_origin_value(&target, &args[1], ctx).ok_or_else(|| security_error(ctx))?;
         descriptor.create_data_property_or_throw(js_string!("value"), value, ctx)?;
@@ -850,6 +886,9 @@ fn own_keys(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
         }
     } else {
         keys.extend(CROSS_ORIGIN_KEYS.iter().map(|name| JsValue::from(js_string!(*name))));
+        if detached_same_origin(&target, ctx) {
+            keys.extend(DETACHED_TIMER_KEYS.iter().map(|name| JsValue::from(js_string!(*name))));
+        }
         keys.extend(fallback_keys());
     }
     Ok(JsArray::from_iter(keys, ctx).into())
