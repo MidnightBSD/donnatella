@@ -3714,6 +3714,20 @@ fn has_percentage_height(node: &BoxNode) -> bool {
         || node.children.iter().any(has_percentage_height)
 }
 
+fn measure_table_cell_child_heights(children: &mut [BoxNode]) {
+    for child in children {
+        if child.kind == BoxKind::AnonymousBlock {
+            measure_table_cell_child_heights(&mut child.children);
+        } else if child.kind != BoxKind::Replaced
+            && !matches!(child.props.position, Position::Absolute | Position::Fixed)
+            && matches!(child.props.overflow[1], Overflow::Auto | Overflow::Scroll)
+            && child.props.height.is_some_and(|height| height.has_percent())
+        {
+            child.props.height = Some(Length::Px(0.0));
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum HtmlTableAlignment { Text(TextAlign), Character }
 
@@ -4892,6 +4906,12 @@ fn layout_table_f(
     let mut row_baselines = Vec::with_capacity(nrows);
     let table_height_specified = props.height.is_some_and(|height| height != Length::Auto);
     let table_height_definite = resolve_table_height(props.height).is_some();
+    let resolves_cell_percentages = |cell: &BoxNode| {
+        // An unresolvable table percentage does not make an
+        // anonymous cell's block-size definite.
+        table_height_definite || (table_height_specified && cell.element.is_some())
+            || table_height_value(cell.props.height, &cell.props, None, l).is_some()
+    };
     let mut intrinsic_context = l.with_containing_height(None);
     intrinsic_context.inside_table_cell = true;
     for (row, placement) in rows.iter_mut().zip(&placements) {
@@ -4902,6 +4922,12 @@ fn layout_table_f(
                 cell.children = content.to_vec();
             } else if cell.children.iter().any(has_percentage_height) {
                 cell.table_cell_source_content = Some(cell.children.clone().into());
+            }
+            // A scroll container whose percentage depends on the cell must
+            // contribute its minimum rather than its overflowing content.
+            // The final pass uses the original heights against the used cell.
+            if cell.table_cell_source_content.is_some() && resolves_cell_percentages(cell) {
+                measure_table_cell_child_heights(&mut cell.children);
             }
             layout_cell_content(cell, cell_x_of(col), 0.0, cw, &intrinsic_context, cb);
             let baseline = if cell.props.align_content == AlignContent::Baseline
@@ -5098,11 +5124,7 @@ fn layout_table_f(
             cell.table_cell_fully_collapsed = removed_rows.iter().all(|removed| *removed)
                 || removed_columns.iter().all(|removed| *removed);
             cell.table_cell_clip = removed_rows.iter().chain(removed_columns).any(|removed| *removed);
-            // An unresolvable table percentage does not make an
-            // anonymous cell's block-size definite.
-            let table_sets_cell_height = table_height_definite || (table_height_specified && cell.element.is_some());
-            let cell_height_specified = table_height_value(cell.props.height, &cell.props, None, l).is_some();
-            if table_sets_cell_height || cell_height_specified {
+            if resolves_cell_percentages(cell) {
                 if let Some(children) = &cell.table_cell_source_content {
                     let height = (spanned - cell_vertical_edges(cell, l)).max(0.0);
                     let final_context = intrinsic_context.with_containing_height(Some(height));

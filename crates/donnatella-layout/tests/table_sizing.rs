@@ -422,6 +422,32 @@ fn auto_table_cell_hints_account_for_edges_and_column_precedence() {
 }
 
 #[test]
+fn table_cell_percentage_scroll_height_measures_its_minimum_before_resolving() {
+    let html = "<!doctype html><section><table id=table><tr id=row><td id=cell>
+        <div id=scrollport><div id=content></div></div></td></tr></table></section>";
+    for (table_height, cell_height, overflow, expected) in [
+        ("100%", "auto", "scroll", 100.0),
+        ("150px", "auto", "auto", 150.0),
+        ("auto", "50px", "auto", 100.0),
+        ("100%", "auto", "hidden", 200.0),
+        ("100%", "auto", "visible", 200.0),
+        ("auto", "100%", "auto", 200.0),
+    ] {
+        let css = format!("table {{ height:{table_height}; border-spacing:0 }}
+            td {{ height:{cell_height}; padding:0; vertical-align:top }}
+            #scrollport {{ width:100px; height:100%; min-height:100px; overflow:{overflow} }}
+            #content {{ height:200px }}");
+        let doc = donnatella_html::parse(html);
+        let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+        let height = |id| element_box(&tree.root, &doc, id).height;
+        for id in ["table", "row", "cell", "scrollport"] {
+            assert_eq!(height(id), expected, "{id}: {table_height}, {cell_height}, {overflow}");
+        }
+        assert_eq!(height("content"), 200.0);
+    }
+}
+
+#[test]
 fn vertical_table_tracks_inherit_the_exact_writing_mode() {
     use donnatella_layout::WritingMode;
     for (mode, expected) in [("vertical-rl", WritingMode::VerticalRl), ("vertical-lr", WritingMode::VerticalLr)] {
