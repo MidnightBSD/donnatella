@@ -469,6 +469,29 @@ mod tests {
     }
 
     #[test]
+    fn xhtml_frameset_isindex_submits_from_the_alternate_body() {
+        let mut doc = donnatella_xml::parse(r#"
+            <!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Frameset//EN" "x">
+            <html xmlns="http://www.w3.org/1999/xhtml">
+              <head><title>Search</title></head>
+              <frameset><frame src="results.xhtml"/><noframes><body>
+                <isindex id="search" prompt="Find:"/>
+              </body></noframes></frameset>
+            </html>"#.trim_start()).unwrap();
+        let frameset = crate::frames::frameset(&doc).unwrap();
+        let fallback = crate::frames::noframes(&doc, frameset).unwrap();
+        assert!(crate::frames::activate_noframes(&mut doc, frameset, fallback).is_none());
+        doc.url = Some("https://example.test/search.xhtml?old".into());
+        let node = doc.get_element_by_id("search").unwrap();
+        assert_eq!(doc.parent(node), doc.body());
+        assert_eq!(form_owner(&doc, node), Some(node));
+        doc.set_attribute(node, "value", "cats & dogs");
+        assert_eq!(build_submission(&doc, node, None), Some(Submission::Get {
+            url: "https://example.test/search.xhtml?cats+%26+dogs".into(),
+        }));
+    }
+
+    #[test]
     fn legacy_isindex_submits_bare_encoded_value_only_in_legacy_form() {
         let mut doc = donnatella_html::parse_with_mode(
             "<isindex action='/search' value='cats &amp; dogs'>",

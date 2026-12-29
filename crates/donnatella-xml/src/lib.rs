@@ -374,15 +374,10 @@ impl<'a> Parser<'a> {
         } else {
             self.expect(">")?;
         }
-        if name == "html" {
-            match public_id.as_deref() {
-                Some("-//W3C//DTD XHTML 1.0 Transitional//EN") => {
-                    self.doc.set_legacy_xhtml_transitional();
-                    self.doc.legacy_html_compatibility = true;
-                }
-                Some("-//W3C//DTD XHTML 1.0 Frameset//EN") => self.doc.legacy_html_compatibility = true,
-                _ => {}
-            }
+        if name == "html" && matches!(public_id.as_deref(), Some(
+            "-//W3C//DTD XHTML 1.0 Transitional//EN" | "-//W3C//DTD XHTML 1.0 Frameset//EN"
+        )) {
+            self.doc.legacy_html_compatibility = true;
         }
         let node = self.doc.create_doctype(&name, public_id, system_id, false);
         self.doc.append_child(DOCUMENT_NODE, node);
