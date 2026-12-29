@@ -323,21 +323,22 @@ fn expand_imports_depth<C: Copy>(
         }
         let mut buf = String::new();
         let mut rule = rule.clone();
-        resolve_style_image_urls(&mut rule, base_url, resolve);
+        resolve_style_resource_urls(&mut rule, base_url, resolve);
         serialize_rule(&rule, &mut buf);
         out.push_str(&buf);
     }
     out
 }
 
-fn resolve_style_image_urls(rule: &mut Rule, base_url: &str, resolve: &dyn Fn(&str, &str) -> String) {
+fn resolve_style_resource_urls(rule: &mut Rule, base_url: &str, resolve: &dyn Fn(&str, &str) -> String) {
+    let font_face = matches!(&*rule, Rule::At(rule) if rule.name.eq_ignore_ascii_case("font-face"));
     let declarations = match rule {
         Rule::Qualified(rule) => &mut rule.block,
         Rule::At(rule) => match &mut rule.block {
             AtRuleBlock::Declarations(declarations) => declarations,
             AtRuleBlock::Rules(rules) => {
                 for rule in rules {
-                    resolve_style_image_urls(rule, base_url, resolve);
+                    resolve_style_resource_urls(rule, base_url, resolve);
                 }
                 return;
             }
@@ -345,12 +346,14 @@ fn resolve_style_image_urls(rule: &mut Rule, base_url: &str, resolve: &dyn Fn(&s
         },
     };
     for decl in declarations {
-        if matches!(decl.name.as_str(), "list-style" | "list-style-image" | "cursor" | "background" | "background-image") {
+        if font_face && decl.name == "src"
+            || matches!(decl.name.as_str(), "list-style" | "list-style-image" | "cursor" | "background" | "background-image")
+        {
             let cursor = decl.name == "cursor";
             let mut quoted_cursor_url = false;
             for token in &mut decl.value {
                 match token {
-                    Token::Url(url) if !cursor || !url.is_empty() => {
+                    Token::Url(url) if !(cursor || font_face) || !url.is_empty() => {
                         *url = resolve(base_url, url);
                     }
                     Token::Str(url) if quoted_cursor_url => {

@@ -570,11 +570,13 @@ mod tests {
             let (path, text) = match request.strip_prefix(origin)? {
                 "/requested/entry.css" => (
                     "/actual/entry.css",
-                    r#"@import "child.css"; p {background-image: url(entry.svg)}"#,
+                    r#"@import "child.css"; p {background-image: url(entry.svg)}
+                       @font-face {font-family: Entry; src: local("Entry"), url(entry.ttf)}"#,
                 ),
                 "/actual/child.css" => (
                     "/imported/child.css",
-                    r#"@import "leaf.css"; q {background-image: url(child.svg)}"#,
+                    r#"@import "leaf.css"; q {background-image: url(child.svg)}
+                       @font-face {font-family: Child; src: url("child.woff2")}"#,
                 ),
                 "/imported/leaf.css" => (
                     "/imported/leaf.css",
@@ -592,9 +594,13 @@ mod tests {
                 body: text.as_bytes().to_vec(),
             })
         });
-        for path in ["/actual/entry.svg", "/imported/child.svg", "/imported/leaf.svg"] {
+        for path in [
+            "/actual/entry.svg", "/imported/child.svg", "/imported/leaf.svg",
+            "/actual/entry.ttf", "/imported/child.woff2",
+        ] {
             assert!(css.contains(&format!("{origin}{path}")), "{css}");
         }
+        assert!(css.contains(r#"local("Entry")"#), "{css}");
     }
 
     #[test]
