@@ -322,7 +322,7 @@ Supported:
 - Script: `play()`, `pause()`, `load()` (stops playback), `canPlayType()`, `currentTime` seeking, `paused`, `duration`, `ended`, `readyState`, `seeking`, `seekable`, media events.
 - `object`/`embed` with an explicit audio or video MIME type play on click.
 - `source` and `track` have inline computed display by default. Their metadata remains outside the picture and media fallback layout.
-- WebVTT: tracks and cue/region APIs, CORS loading, positioning, regions (with scroll-up), ruby, `::cue` and `::cue-region` from document and file styles, `:past`/`:future`.
+- WebVTT: tracks and cue/region APIs, CORS loading, positioning, regions (with scroll-up), ruby, `::cue` and `::cue-region` from document and file styles, `:past`/`:future`. HTML `track.src` reflection and WebVTT requests use the owning document’s query encoding.
 
 Gaps:
 

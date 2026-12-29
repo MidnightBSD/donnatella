@@ -4680,6 +4680,36 @@ fn programmatic_text_track_cues_are_live_sorted_and_reparentable() {
 }
 
 #[test]
+fn text_track_reflection_and_loading_use_the_document_query_encoding() {
+    for (encoding, query) in [
+        ("windows-1252", "%E5"),
+        ("windows-1251", "%26%23229%3B"),
+        ("UTF-8", "%C3%A5"),
+    ] {
+        let mut doc = donnatella_html::parse("<base href=/captions/>");
+        doc.set_url(Some("https://example.test/nested/document.html".into()));
+        doc.character_encoding = encoding;
+        let mut engine = JsEngine::new(doc).unwrap();
+        let url = engine.eval(r#"
+            const video = document.createElement('video');
+            const track = document.createElement('track');
+            video.appendChild(track);
+            track.id = 'caption';
+            track.src = 'å.vtt?q=å#å';
+            document.body.appendChild(video);
+            track.src;
+        "#).unwrap();
+        let expected = format!("https://example.test/captions/%C3%A5.vtt?q={query}#%C3%A5");
+        assert_eq!(url.to_string(&mut engine.ctx).unwrap().to_std_string_escaped(), expected);
+        let doc = engine.host.doc.borrow();
+        let node = doc.get_element_by_id("caption").unwrap();
+        assert_eq!(doc.get_attribute(node, "src"), Some("å.vtt?q=å#å"));
+        let source = donnatella_render::webvtt::resolve_source(&doc, node, false).unwrap();
+        assert_eq!(source.url.to_string(), expected);
+    }
+}
+
+#[test]
 fn text_track_loads_webvtt_into_its_existing_cue_list() {
     let mut engine = engine_with("<video><track id=t></video><track id=detached>");
     assert!(engine.eval(r#"

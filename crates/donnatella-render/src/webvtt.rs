@@ -146,7 +146,7 @@ pub fn resolve_source(doc: &Document, track: NodeId, opaque_origin: bool) -> Opt
     }
     let document_url = doc.url.as_deref().and_then(|url| Url::parse(url).ok());
     let base = crate::resolve_document_base(doc, document_url.as_ref());
-    let url = Url::parse_with_base(src, base.as_ref()).ok()?;
+    let url = Url::parse_with_base_and_encoding(src, base.as_ref(), doc.character_encoding).ok()?;
     let mode = match doc
         .text_track_parent(track)
         .and_then(|node| doc.get_attribute(node, "crossorigin"))
