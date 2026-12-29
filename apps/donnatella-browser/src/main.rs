@@ -3575,7 +3575,16 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 continue 'page;
             }
         }
-        children.retain(|node| child_documents.contains_key(&node) || object_documents.contains_key(&node));
+        let object_unloaded = children.retain_represented(
+            |node| child_documents.contains_key(&node) || object_documents.contains_key(&node), &mut engine,
+        );
+        if object_unloaded && engine.host.dirty.get() && may_retry(load_repaints, iframe_loads.window_loaded) {
+            if let Some(retry) = retry.as_ref() {
+                load_repaints += 1;
+                pending = Some(retry.clone());
+                continue 'page;
+            }
+        }
         for node in doc.get_elements_by_tag_name("embed") {
             if doc.is_html_element(node, "embed") && !object_documents.contains_key(&node) {
                 engine.set_embed_document(node, doc.embed_resource_revision(node), None);

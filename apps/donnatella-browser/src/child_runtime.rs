@@ -962,6 +962,34 @@ impl ChildDocuments {
         self.slots.retain(|&node, _| active(node));
     }
 
+    /// Finish a loaded object's document before publishing its replacement
+    /// image or fallback. A style flush does not run this render-worker step.
+    pub(crate) fn retain_represented(
+        &mut self, mut active: impl FnMut(NodeId) -> bool, agent: &mut JsEngine,
+    ) -> bool {
+        let mut notified = false;
+        self.slots.retain(|&node, child| {
+            if active(node) {
+                return true;
+            }
+            if let Some(previous_revision) = child.key.object_revision.filter(|_| !child.pending_window_load) {
+                let replacement = {
+                    let doc = agent.host.doc.borrow();
+                    (doc.is_live_node(node) && doc.is_connected(node) && doc.is_html_element(node, "object"))
+                        .then(|| doc.object_resource_revision(node)).filter(|&revision| revision != previous_revision)
+                };
+                if let Some(revision) = replacement {
+                    notified |= child.document.with_engine(Some(agent), |engine| {
+                        let _ = engine.dispatch_pagehide();
+                    }).is_some();
+                    agent.set_object_document(node, revision, None);
+                }
+            }
+            false
+        });
+        notified
+    }
+
     pub(crate) fn next_timer_delay(&mut self, mut agent: Option<&mut JsEngine>) -> Option<Duration> {
         self.slots.values_mut().filter_map(|child| {
             if child.pending_repaint || child.nested_navigation.post_completed()
@@ -1585,7 +1613,12 @@ impl ChildDocuments {
             child.viewport_offset = Some(snapshot.viewport_offset());
         }
         let completed_frames = child.nested_iframes.take_completed();
-        child.embedded_objects.retain(|node| snapshot.nested.contains_key(&node));
+        let active = |node| snapshot.nested.contains_key(&node);
+        if child.document.with_engine(agent.as_deref_mut(), |engine| {
+            child.embedded_objects.retain_represented(active, engine)
+        }).is_none() {
+            child.embedded_objects.retain(active);
+        }
         let pending_window_load = std::mem::take(&mut child.pending_window_load);
         let waiting_for_children = snapshot.load_pending;
         let dirty = child.document.with_engine(agent, |engine| {

@@ -1197,6 +1197,11 @@ impl JsEngine {
         Ok(canceled)
     }
 
+    /// Notify a document whose embedded representation is about to be discarded.
+    pub fn dispatch_pagehide(&mut self) -> JsResult<()> {
+        events::dispatch_pagehide(&mut self.ctx, &self.host)
+    }
+
     /// Dispatch a trusted click and forward it through an associated label.
     pub fn dispatch_native_click(&mut self, node: NodeId, input: PointerClick) -> JsResult<NativeClick> {
         let host = self.host.clone();

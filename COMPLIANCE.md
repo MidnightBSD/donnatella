@@ -257,6 +257,7 @@ Gaps:
 - `object` and `embed` apply legacy `align`, `hspace` and `vspace` as overridable presentation hints. `object` also applies `border`.
 - HTML 4 / XHTML `<object declare>` stays dormant until a fragment reference activates it. Same-document links in static iframe previews can activate declarations, including previews reached through a live nested object or embed.
 - HTML4 and XHTML `object` resolve relative `data` URLs against the legacy `codebase` attribute. A nonempty legacy `classid` selects fallback for the unsupported implementation, including when `data` is present. HTML5 ignores `classid`.
+- When a connected `object` changes its resource and switches from a loaded child document to an image or fallback, the former child receives `pagehide` before the new representation's load or error event. Synchronous style and layout queries leave selection to the render worker.
 - In the browser, HTML4 and XHTML `object standby` can replace fallback during initial top-level object fetches and HTTP(S) object loads in child documents, including script-disabled sandboxed frames and retained static iframe previews. Later HTTP(S) source changes also show standby in live documents. Asynchronous fetches leave the page interactive and defer dependent load events.
 
 Gaps:

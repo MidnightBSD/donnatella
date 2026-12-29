@@ -5520,3 +5520,24 @@ fn disabling_a_fieldset_repairs_focus_inside_a_customizable_listbox() {
         if (document.activeElement !== document.body) throw Error("disabled listbox retained focus");
     "#).unwrap();
 }
+
+#[test]
+fn browser_pagehide_uses_the_window_and_legacy_document_target() {
+    let mut engine = JsEngine::new(donnatella_html::parse("<p>Embedded document")).unwrap();
+    engine.eval(r#"
+        const Transition = PageTransitionEvent;
+        let notifications = 0;
+        let properties = false;
+        window.onpagehide = function(event) {
+            notifications++;
+            properties = event instanceof Transition && event.isTrusted && !event.persisted &&
+                event.target === document && event.currentTarget === window && this === window &&
+                event.bubbles && event.cancelable;
+            event.preventDefault();
+        };
+        window.PageTransitionEvent = function() { throw new Error("script replacement"); };
+    "#).unwrap();
+    engine.dispatch_pagehide().unwrap();
+    assert!(engine.eval("notifications === 1 && properties && new Transition('pageshow', { persisted: true }).persisted")
+        .unwrap().to_boolean());
+}

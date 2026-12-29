@@ -3319,7 +3319,7 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
     )?;
 
     // `onload` and `onerror` stay plain properties, read where they are raised
-    let window_events = ["hashchange", "popstate", "formdata", "click", "select", "selectionchange"].iter()
+    let window_events = ["hashchange", "popstate", "pagehide", "formdata", "click", "select", "selectionchange"].iter()
         .chain(crate::events::HANDLER_EVENTS.iter().filter(|&&event| !matches!(event, "load" | "error")));
     for &kind in window_events {
         let capture = (cap.clone(), kind);
@@ -3524,6 +3524,7 @@ struct EventPrototypes {
     event: JsObject,
     custom: JsObject,
     form_data: JsObject,
+    page_transition: JsObject,
 }
 
 /// Install the `Event` and `CustomEvent` constructors. boa's
@@ -3540,10 +3541,12 @@ fn install_event_interfaces(ctx: &mut Context, cap: &Cap) -> JsResult2<()> {
         boa_engine::builtins::object::OrdinaryObject,
     );
     let form_data_proto = JsObject::from_proto_and_data(event_proto.clone(), boa_engine::builtins::object::OrdinaryObject);
+    let page_transition_proto = JsObject::from_proto_and_data(event_proto.clone(), boa_engine::builtins::object::OrdinaryObject);
     for (name, proto, ctor, length) in [
         ("Event", &event_proto, event_ctor as fn(&JsValue, &[JsValue], &Cap, &mut Context) -> JsResult2<JsValue>, 1usize),
         ("CustomEvent", &custom_proto, custom_event_ctor, 1usize),
         ("FormDataEvent", &form_data_proto, formdata_event_ctor, 2usize),
+        ("PageTransitionEvent", &page_transition_proto, page_transition_event_ctor, 1usize),
     ] {
         let function = FunctionObjectBuilder::new(
             ctx.realm(),
@@ -3585,7 +3588,9 @@ fn install_event_interfaces(ctx: &mut Context, cap: &Cap) -> JsResult2<()> {
     ui_events::install(ctx, cap, &event_proto)?;
     command_event::install(ctx, cap, &event_proto)?;
     submit_event::install(ctx, cap, &event_proto)?;
-    ctx.realm().host_defined_mut().insert(EventPrototypes { event: event_proto, custom: custom_proto, form_data: form_data_proto });
+    ctx.realm().host_defined_mut().insert(EventPrototypes {
+        event: event_proto, custom: custom_proto, form_data: form_data_proto, page_transition: page_transition_proto,
+    });
     Ok(())
 }
 
@@ -3777,6 +3782,32 @@ fn event_ctor(new_target: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Conte
     let (bubbles, cancelable, composed) = event_options(args.get(1), ctx)?;
     let event = build_event_object(ctx, cap, false, &ty, bubbles, cancelable, composed, JsValue::undefined())?;
     Ok(with_prototype(event, prototype))
+}
+
+pub(crate) fn page_transition_event(
+    ctx: &mut Context, host: &DomHost, kind: &str, options: (bool, bool, bool),
+    persisted: bool, trusted: bool,
+) -> JsResult2<JsObject> {
+    let proto = ctx.realm().host_defined().get::<EventPrototypes>()
+        .expect("installed Event prototypes").page_transition.clone();
+    let object = JsObject::from_proto_and_data(proto, boa_engine::builtins::object::OrdinaryObject);
+    initialize_event(&object, ctx, host, kind, options, trusted)?;
+    object.define_property_or_throw(js_string!("persisted"),
+        PropertyDescriptor::builder().value(persisted).enumerable(true).build(), ctx)?;
+    Ok(object)
+}
+
+fn page_transition_event_ctor(
+    new_target: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context,
+) -> JsResult2<JsValue> {
+    let prototype = event_new_target(new_target, args, ctx)?;
+    let kind = arg_string(args, 0, ctx)?;
+    let options = event_options(args.get(1), ctx)?;
+    let persisted = args.get(1).and_then(JsValue::as_object)
+        .map(|init| init.get(js_string!("persisted"), ctx)).transpose()?
+        .is_some_and(|value| value.to_boolean());
+    let event = page_transition_event(ctx, &cap.host, &kind, options, persisted, false)?;
+    Ok(with_prototype(event.into(), prototype))
 }
 
 fn formdata_event_ctor(new_target: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {

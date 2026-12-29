@@ -327,7 +327,7 @@ struct EventPath {
 
 fn event_path(
     host: &Rc<DomHost>, original: NodeId, kind: &str, composed: bool, mut related_value: JsValue,
-    ctx: &mut Context,
+    legacy_window_target: bool, ctx: &mut Context,
 ) -> JsResult<EventPath> {
     let mut related_node = None;
     if let Some(location) = node_location(&related_value, ctx) {
@@ -343,9 +343,10 @@ fn event_path(
             return Ok(EventPath { steps: Vec::new(), members: Vec::new(), clear_targets: false });
         };
         let window = JsValue::from(window);
+        let target = if legacy_window_target { target_object(ctx, host, DOCUMENT_NODE)? } else { window.clone() };
         return Ok(EventPath {
             steps: vec![PathStep {
-                identity: None, target: window.clone(), related: related_value, at_target: true,
+                identity: None, target, related: related_value, at_target: true,
             }],
             members: vec![PathMember { receiver: window, in_shadow: false, closed_root: false, closed_slot: false }],
             clear_targets: false,
@@ -459,6 +460,19 @@ pub(crate) fn is_dispatching(ctx: &Context, event: &JsObject) -> bool {
 pub(crate) fn dispatch_object(
     ctx: &mut Context, host: &Rc<DomHost>, node: NodeId, event: &JsObject,
 ) -> JsResult<bool> {
+    dispatch_object_inner(ctx, host, node, event, false)
+}
+
+pub(crate) fn dispatch_pagehide(ctx: &mut Context, host: &Rc<DomHost>) -> JsResult<()> {
+    let event = crate::bindings::page_transition_event(ctx, host, "pagehide", (true, true, false), false, true)?;
+    dispatch_object_inner(ctx, host, WINDOW_TARGET, &event, true)?;
+    ctx.run_jobs()
+}
+
+fn dispatch_object_inner(
+    ctx: &mut Context, host: &Rc<DomHost>, node: NodeId, event: &JsObject,
+    legacy_window_target: bool,
+) -> JsResult<bool> {
     if ctx.get_data::<ActiveEvents>().is_none() {
         ctx.insert_data(ActiveEvents::default());
     }
@@ -471,7 +485,7 @@ pub(crate) fn dispatch_object(
     let composed = event.get(js_string!("composed"), ctx)?.to_boolean();
     let related = event.downcast_ref::<RelatedEvent>()
         .map_or_else(JsValue::null, |data| data.related.borrow().clone());
-    let EventPath { steps, members, clear_targets } = event_path(host, node, &kind, composed, related, ctx)?;
+    let EventPath { steps, members, clear_targets } = event_path(host, node, &kind, composed, related, legacy_window_target, ctx)?;
     // Freeze source retargeting before any listener can move the source.
     let command_source = event.downcast_ref::<CommandEventData>().map(|data| data.source.clone());
     let sources = if let Some(source) = &command_source {
