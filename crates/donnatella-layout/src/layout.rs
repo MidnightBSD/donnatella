@@ -5045,15 +5045,15 @@ fn layout_table_f(
         let mut baselines = Vec::with_capacity(placement.len());
         for (cell, &(col, cs, _)) in row.children.iter_mut().zip(placement) {
             let cw = cell_w_of(col, cs);
-            if let Some(content) = &cell.table_cell_source_content {
+            if let Some(content) = &cell.table_part_source_content {
                 cell.children = content.to_vec();
             } else if cell.children.iter().any(has_percentage_height) {
-                cell.table_cell_source_content = Some(cell.children.clone().into());
+                cell.table_part_source_content = Some(cell.children.clone().into());
             }
             // A scroll container whose percentage depends on the cell must
             // contribute its minimum rather than its overflowing content.
             // The final pass uses the original heights against the used cell.
-            if cell.table_cell_source_content.is_some() && resolves_cell_percentages(cell) {
+            if cell.table_part_source_content.is_some() && resolves_cell_percentages(cell) {
                 measure_table_cell_child_heights(&mut cell.children);
             }
             layout_cell_content(cell, cell_x_of(col), 0.0, cw, &intrinsic_context, cb);
@@ -5259,7 +5259,7 @@ fn layout_table_f(
                 || removed_columns.iter().all(|removed| *removed);
             cell.table_cell_clip = removed_rows.iter().chain(removed_columns).any(|removed| *removed);
             if resolves_cell_percentages(cell) {
-                if let Some(children) = &cell.table_cell_source_content {
+                if let Some(children) = &cell.table_part_source_content {
                     let height = (spanned - cell_vertical_edges(cell, l)).max(0.0);
                     let final_context = intrinsic_context.with_containing_height(Some(height));
                     cell.children = children.to_vec();
@@ -5477,17 +5477,19 @@ fn vertical_inline_children(nodes: &[BoxNode], mode: WritingMode, l: &Layout) ->
     })
 }
 
+fn supports_vertical_inline(p: &ResolvedProps) -> bool {
+    use crate::box_tree::{LineBreak, WhiteSpace, WordBreak};
+    (p.mixed_vertical_text || p.writing_mode.is_sideways()) && !p.bidi_plaintext
+        && p.word_break != WordBreak::BreakAll && p.line_break != LineBreak::Anywhere
+        && matches!(p.white_space, WhiteSpace::Normal | WhiteSpace::Nowrap)
+        && p.text_indent == Length::Px(0.0)
+}
+
 fn vertical_cell_inline_intrinsic(cell: &BoxNode, l: &Layout) -> Option<VerticalIntrinsic> {
-    use crate::box_tree::WhiteSpace;
-    if (!cell.props.mixed_vertical_text && !cell.props.writing_mode.is_sideways()) || cell.props.bidi_plaintext
-        || cell.props.word_break == crate::box_tree::WordBreak::BreakAll
-        || cell.props.line_break == crate::box_tree::LineBreak::Anywhere
-        || !matches!(cell.props.white_space, WhiteSpace::Normal | WhiteSpace::Nowrap)
-        || cell.props.text_indent != Length::Px(0.0)
-    {
+    if !supports_vertical_inline(&cell.props) {
         return None;
     }
-    let [wrapper] = cell.table_cell_source_content.as_deref().unwrap_or(&cell.children) else { return None };
+    let [wrapper] = cell.table_part_source_content.as_deref().unwrap_or(&cell.children) else { return None };
     if wrapper.kind != BoxKind::AnonymousBlock || !vertical_inline_children(&wrapper.children, cell.props.writing_mode, l)? {
         return None;
     }
@@ -5510,7 +5512,7 @@ fn vertical_cell_intrinsic(cell: &BoxNode, l: &Layout) -> Option<VerticalIntrins
         return Some(VerticalIntrinsic { size, content: VerticalCellContent::Block });
     }
     if cell.props.vertical_align != VAlign::Middle { return None; }
-    let children = cell.table_cell_source_content.as_deref().unwrap_or(&cell.children);
+    let children = cell.table_part_source_content.as_deref().unwrap_or(&cell.children);
     let [wrapper] = children else { return None };
     if wrapper.kind != BoxKind::AnonymousBlock { return None; }
     let [image] = wrapper.children.as_slice() else { return None };
@@ -5535,10 +5537,9 @@ fn vertical_cell_intrinsic(cell: &BoxNode, l: &Layout) -> Option<VerticalIntrins
     Some(VerticalIntrinsic { size: [width, height], content: VerticalCellContent::Image(image.element?) })
 }
 
-fn measure_vertical_table_inline(cell: &mut BoxNode, inline: f64, l: &Layout, cb: Cb) -> (f64, f64) {
-    let p = &cell.props;
-    let inline = (inline - cell_vertical_edges(cell, l)).max(0.0);
-    let wrapper = &mut cell.children[0];
+fn measure_vertical_inline(
+    wrapper: &mut BoxNode, p: &ResolvedProps, inline: f64, l: &Layout, cb: Cb,
+) -> (f64, f64) {
     let (lines, block_size, first_baseline) = layout_inline_run_f(
         std::mem::take(&mut wrapper.children),
         0.0, 0.0, inline, l, p.text_align, p.text_align_last, p.direction,
@@ -5546,6 +5547,11 @@ fn measure_vertical_table_inline(cell: &mut BoxNode, inline: f64, l: &Layout, cb
     );
     wrapper.children = lines;
     (block_size, first_baseline.unwrap_or_default())
+}
+
+fn measure_vertical_table_inline(cell: &mut BoxNode, inline: f64, l: &Layout, cb: Cb) -> (f64, f64) {
+    let inline = (inline - cell_vertical_edges(cell, l)).max(0.0);
+    measure_vertical_inline(&mut cell.children[0], &cell.props, inline, l, cb)
 }
 
 fn place_vertical_table_inline(
@@ -5560,20 +5566,25 @@ fn place_vertical_table_inline(
     let left = cell.x + edge(3) + block_offset;
     let top = cell.y + edge(0);
     let inline = (cell.height - edge(0) - edge(2)).max(0.0);
-    let reverse_block = p.writing_mode.block_reversed();
-    let wrapper = &mut cell.children[0];
+    place_vertical_inline_lines(&mut cell.children[0], p.writing_mode, [left, top], inline, block_extent);
+}
+
+fn place_vertical_inline_lines(
+    wrapper: &mut BoxNode, mode: WritingMode, [left, top]: [f64; 2], inline: f64, block_extent: f64,
+) {
+    let reverse_block = mode.block_reversed();
     for line in &mut wrapper.children {
         let x = left + if reverse_block { block_extent - line.y - line.height } else { line.y };
         for run in &mut line.children {
             let run_block = run.y - line.y;
-            let (physical_x, physical_y) = if p.writing_mode == WritingMode::SidewaysLr {
+            let (physical_x, physical_y) = if mode == WritingMode::SidewaysLr {
                 (x + run_block, top + inline - run.x - run.width)
             } else {
                 (x + line.height - run_block - run.height, top + run.x)
             };
             (run.x, run.y, run.width, run.height) = (physical_x, physical_y, run.height, run.width);
             if run.kind == BoxKind::TextRun {
-                run.props.writing_mode = p.writing_mode;
+                run.props.writing_mode = mode;
                 run.vertical_text = true;
             } else {
                 // Orthogonal inline-block contents were laid out locally in
@@ -5596,6 +5607,170 @@ fn vertical_find_image(node: &BoxNode, id: NodeId) -> Option<&BoxNode> {
 fn vertical_find_image_mut(node: &mut BoxNode, id: NodeId) -> Option<&mut BoxNode> {
     if node.element == Some(id) && node.kind == BoxKind::Replaced { return Some(node); }
     node.children.iter_mut().find_map(|child| vertical_find_image_mut(child, id))
+}
+
+struct VerticalCaption {
+    node: BoxNode,
+    margin: [f64; 4],
+    edges: [f64; 4],
+    min_inline: f64,
+    orthogonal_width: Option<f64>,
+}
+
+impl VerticalCaption {
+    fn measure(mut node: BoxNode, l: &Layout, cb: Cb) -> Option<Self> {
+        let p = &node.props;
+        if !matches!(p.caption_side, CaptionSide::Top | CaptionSide::Bottom)
+            || p.position != Position::Static
+            || p.margin.iter().chain(&p.padding).any(Length::has_percent)
+            || [p.width, p.min_width, p.max_width].into_iter().flatten()
+                .any(|length| !matches!(length, Length::Auto | Length::Px(_)))
+            || p.intrinsic_width.is_some()
+        {
+            return None;
+        }
+        let margin = p.margin.map(|margin| l.resolve_len(&margin, p, None));
+        let edges = std::array::from_fn(|side| l.resolve_len(&p.padding[side], p, None)
+            + l.resolve_len(&p.border_width[side], p, None));
+        if let Some(source) = &node.table_part_source_content {
+            node.children = source.to_vec();
+        } else {
+            node.table_part_source_content = Some(node.children.clone().into());
+        }
+        let p = &node.props;
+        let (min_content, orthogonal_width) = if p.writing_mode.is_vertical() {
+            let min_content = match node.children.as_slice() {
+                [] => 0.0,
+                [wrapper] if wrapper.kind == BoxKind::AnonymousBlock
+                    && supports_vertical_inline(p)
+                    && vertical_inline_children(&wrapper.children, p.writing_mode, l).is_some() =>
+                {
+                    measure_inline_width_on_axis(&wrapper.children, l, true, true)
+                }
+                _ => return None,
+            };
+            (min_content, None)
+        } else {
+            let width_edges = edges[1] + edges[3];
+            let mut measured = node.clone();
+            let specified = measured.props.width.take();
+            let preferred = (max_content_width(&measured, l) - width_edges).max(0.0);
+            measured.props.width = specified;
+            let width = Self::block_size(p, preferred, width_edges, l);
+            Self::layout_orthogonal(&mut measured, width, None, edges, l, cb);
+            ((measured.height - edges[0] - edges[2]).max(0.0), Some(width))
+        };
+        let mut caption = Self { node, margin, edges, min_inline: 0.0, orthogonal_width };
+        caption.min_inline = caption.inline_size(min_content, None, l) + margin[0] + margin[2];
+        Some(caption)
+    }
+
+    fn block_size(p: &ResolvedProps, content: f64, edges: f64, l: &Layout) -> f64 {
+        let inset = if p.box_sizing == BoxSizing::ContentBox { 0.0 } else { edges };
+        let specified = table_height_value(p.width, p, None, l).unwrap_or(content + inset);
+        (l.clamp_width(specified, p, 0.0) - inset).max(0.0) + edges
+    }
+
+    fn inline_size(&self, content: f64, basis: Option<f64>, l: &Layout) -> f64 {
+        let p = &self.node.props;
+        let edges = self.edges[0] + self.edges[2];
+        let inset = if p.box_sizing == BoxSizing::ContentBox { 0.0 } else { edges };
+        let specified = table_height_value(p.height, p, basis, l).unwrap_or(content + inset);
+        (l.clamp_height(specified, p, basis) - inset).max(0.0) + edges
+    }
+
+    fn layout_orthogonal(
+        node: &mut BoxNode, width: f64, height: Option<f64>, [top, right, bottom, left]: [f64; 4],
+        l: &Layout, cb: Cb,
+    ) {
+        let style = node.props.clone();
+        let p = &mut node.props;
+        let inset = |edges| if p.box_sizing == BoxSizing::ContentBox { edges } else { 0.0 };
+        let width_inset = inset(left + right);
+        let height_inset = inset(top + bottom);
+        p.width = Some(Length::Px((width - width_inset).max(0.0)));
+        p.margin = [Length::Px(0.0); 4];
+        if let Some(height) = height {
+            p.height = Some(Length::Px((height - height_inset).max(0.0)));
+            p.min_height = None;
+            p.max_height = None;
+        }
+        layout_block_f(node, 0.0, 0.0, width, l, &mut Vec::new(), cb);
+        node.props = style;
+    }
+
+    fn layout(&mut self, grid_inline: f64, l: &Layout, cb: Cb) {
+        let [top, right, bottom, left] = self.edges;
+        let content = (grid_inline - self.margin[0] - self.margin[2] - top - bottom).max(0.0);
+        let height = self.inline_size(content, Some(grid_inline), l);
+        if let Some(width) = self.orthogonal_width {
+            Self::layout_orthogonal(&mut self.node, width, Some(height), self.edges, l, cb);
+            return;
+        }
+        let node = &mut self.node;
+        node.x = 0.0;
+        node.y = 0.0;
+        node.height = height;
+        let inline = (height - top - bottom).max(0.0);
+        let width_edges = left + right;
+        let content = node.children.first_mut().map_or(0.0, |wrapper| {
+            measure_vertical_inline(wrapper, &node.props, inline, l, cb).0
+        });
+        node.width = Self::block_size(&node.props, content, width_edges, l);
+        if let Some(wrapper) = node.children.first_mut() {
+            place_vertical_inline_lines(
+                wrapper, node.props.writing_mode, [left, top], inline, (node.width - width_edges).max(0.0),
+            );
+        }
+    }
+
+    fn outer_block_size(&self) -> f64 {
+        self.node.width + self.margin[1] + self.margin[3]
+    }
+}
+
+/// Position the captions around the grid, then place the table wrapper in
+/// normal flow. The grid offset keeps painting and hit geometry independent
+/// of the space occupied by the captions.
+fn place_vertical_table_wrapper(
+    table: &mut BoxNode, [x, y]: [f64; 2], containing_width: f64, margin: [f64; 4],
+    [width, height]: [f64; 2], captions: &mut [VerticalCaption], l: &Layout, cb: Cb,
+) -> f64 {
+    let p = &table.props;
+    let has_captions = !captions.is_empty();
+    let mut start_width = 0.0;
+    let mut end_width = 0.0;
+    for caption in captions.iter_mut() {
+        caption.layout(height, l, cb);
+        let width = if caption.node.props.caption_side == CaptionSide::Top { &mut start_width } else { &mut end_width };
+        *width += caption.outer_block_size();
+    }
+    table.width = width + start_width + end_width;
+    table.height = height;
+    table.x = if p.margin[1] == Length::Auto && p.margin[3] == Length::Auto {
+        x + ((containing_width - table.width) / 2.0).max(0.0)
+    } else {
+        x + margin[3]
+    };
+    table.y = y + margin[0];
+    if !p.border_collapse { table.suppress_border_paint = false; }
+    let grid_offset = if p.writing_mode.block_reversed() { end_width } else { start_width };
+    table.table_grid_rect = has_captions.then_some([grid_offset, 0.0, width, height]);
+    let axes = TableAxes::new(p.writing_mode, p.direction_rtl);
+    let mut before = 0.0;
+    let mut after = start_width + width;
+    let reverse_inline = p.writing_mode.inline_reversed(p.direction_rtl);
+    for caption in captions {
+        let outer_width = caption.outer_block_size();
+        let block = if caption.node.props.caption_side == CaptionSide::Top { &mut before } else { &mut after };
+        let inline_start = caption.margin[if reverse_inline { 2 } else { 0 }];
+        let [caption_x, caption_y, _, _] = axes.rect(
+            [table.x, table.y], [height, table.width], [inline_start, *block, caption.node.height, outer_width],
+        );
+        translate(&mut caption.node, caption_x + caption.margin[3], caption_y);
+        *block += outer_width;
+    }
+    table.x + grid_offset
 }
 
 /// Lay out the supported definite and simple intrinsic cells on vertical axes.
@@ -5634,7 +5809,25 @@ fn layout_vertical_measured_grid(
         || p.border_spacing.iter().chain(&p.padding).any(|v| v.has_percent())
     { return None; }
     let TableRows { mut rows, groups, captions } = collect_table_rows(table.children.clone());
-    if !captions.is_empty() || rows.is_empty() { return None; }
+    let mut captions = captions.into_iter().map(|caption| VerticalCaption::measure(caption, l, cb))
+        .collect::<Option<Vec<_>>>()?;
+    let min_caption_inline = captions.iter().map(|caption| caption.min_inline).fold(0.0, f64::max);
+    let margin: [f64; 4] = std::array::from_fn(|side| l.resolve_len(&p.margin[side], &p, Some(containing_width)));
+    if rows.is_empty() {
+        if captions.is_empty() { return None; }
+        let edge = |side: usize| l.resolve_len(&p.border_width[side], &p, None)
+            + if p.border_collapse { 0.0 } else { l.resolve_len(&p.padding[side], &p, Some(containing_width)) };
+        let border_box = |specified: f64, edges: f64| {
+            if p.box_sizing == BoxSizing::ContentBox { specified + edges } else { specified.max(edges) }
+        };
+        let width = table_height_value(p.width, &p, Some(containing_width), l).unwrap_or(0.0);
+        let width = border_box(l.clamp_width(width, &p, containing_width), edge(1) + edge(3));
+        let height = l.clamp_height(table_inline_size.unwrap_or(0.0), &p, l.containing_height);
+        let height = border_box(height, edge(0) + edge(2)).max(min_caption_inline);
+        place_vertical_table_wrapper(table, [x, y], containing_width, margin, [width, height], &mut captions, l, cb);
+        table.children = captions.into_iter().map(|caption| caption.node).collect();
+        return Some(margin[0] + height + margin[2]);
+    }
     let simple_row_width = |width| auto(width) || (auto_block_size && matches!(width, Some(Length::Px(_))));
     if rows.iter().any(|row| {
         !plain_track(&row.props) || !simple_row_width(row.props.width)
@@ -5657,7 +5850,7 @@ fn layout_vertical_measured_grid(
                     || cell.props.table_char_alignment.is_some()
                     || cell.props.html_align_hint.is_some() || cell.props.html_align_char
                     || cell.children.iter().any(has_percentage_height)
-                    || cell.table_cell_source_content.as_ref().is_some_and(|source| source.iter().any(has_percentage_height))
+                    || cell.table_part_source_content.as_ref().is_some_and(|source| source.iter().any(has_percentage_height))
                     || cell.props.padding.iter().any(|v| v.has_percent())
             })
     }) { return None; }
@@ -5731,7 +5924,6 @@ fn layout_vertical_measured_grid(
     let padding: [f64; 4] = if p.border_collapse { [0.0; 4] } else {
         std::array::from_fn(|side| l.resolve_len(&p.padding[side], &p, Some(containing_width)))
     };
-    let margin: [f64; 4] = std::array::from_fn(|side| l.resolve_len(&p.margin[side], &p, Some(containing_width)));
     let mut intrinsic_content: Vec<Vec<_>> = rows.iter().map(|row| {
         row.children.iter().map(|cell| has_intrinsic.then(|| vertical_cell_intrinsic(cell, l)).flatten()).collect()
     }).collect();
@@ -5804,8 +5996,8 @@ fn layout_vertical_measured_grid(
         (widths, baselines)
     };
     let (mut row_widths, mut row_baselines) = size_rows(&rows, &intrinsic_content);
-    let inline_minimum = l.clamp_height(table_inline_size.unwrap_or(0.0), &p, l.containing_height)
-        + inline_inset - inline_edges;
+    let inline_minimum = (l.clamp_height(table_inline_size.unwrap_or(0.0), &p, l.containing_height)
+        + inline_inset).max(min_caption_inline) - inline_edges;
     let mut col_heights = if fixed {
         let col_space = (inline_minimum - vs * (ncols - 1) as f64).max(0.0);
         fixed_table_tracks(ncols, col_space, vs, &p, &[], rows[0].children.iter().zip(&placements[0]),
@@ -5824,10 +6016,10 @@ fn layout_vertical_measured_grid(
             cell.table_cell_fully_collapsed = false;
             cell.table_cell_clip = false;
             cell.suppress_empty_cell_paint = !p.border_collapse && cell.table_cell_empty;
-            if let Some(source) = &cell.table_cell_source_content {
+            if let Some(source) = &cell.table_part_source_content {
                 cell.children = source.to_vec();
             } else if intrinsic.is_some_and(|content| !matches!(content.content, VerticalCellContent::Block)) {
-                cell.table_cell_source_content = Some(cell.children.clone().into());
+                cell.table_part_source_content = Some(cell.children.clone().into());
             }
             let width = row_widths[r..r + rs].iter().sum::<f64>() + hs * (rs - 1) as f64;
             let fallback = if !has_inline {
@@ -5913,8 +6105,8 @@ fn layout_vertical_measured_grid(
         } else {
             preferred_box
         };
-        let available = l.clamp_height(table_inline_size.unwrap_or(automatic), &p, l.containing_height)
-            + inline_inset - inline_edges - track_gutters;
+        let available = (l.clamp_height(table_inline_size.unwrap_or(automatic), &p, l.containing_height)
+            + inline_inset).max(min_caption_inline) - inline_edges - track_gutters;
         if available <= minimum {
             col_heights = min_col_heights;
         } else if available < preferred {
@@ -5947,14 +6139,10 @@ fn layout_vertical_measured_grid(
     let inline_size = col_heights.iter().sum::<f64>() + vs * ncols.saturating_sub(1) as f64;
     let width = block_size + block_edges;
     let height = inline_size + inline_edges;
-    table.width = width;
-    table.height = height;
-    if !p.border_collapse { table.suppress_border_paint = false; }
-    table.x = if p.margin[1] == Length::Auto && p.margin[3] == Length::Auto {
-        x + ((containing_width - width) / 2.0).max(0.0)
-    } else { x + margin[3] };
-    table.y = y + margin[0];
-    let origin = [table.x + border[3] + padding[3] + hs, table.y + border[0] + padding[0] + vs];
+    let grid_x = place_vertical_table_wrapper(
+        table, [x, y], containing_width, margin, [width, height], &mut captions, l, cb,
+    );
+    let origin = [grid_x + border[3] + padding[3] + hs, table.y + border[0] + padding[0] + vs];
     let axes = TableAxes::new(p.writing_mode, p.direction_rtl);
     let mut block = 0.0;
     for (row_index, row) in rows.iter_mut().enumerate() {
@@ -6040,7 +6228,10 @@ fn layout_vertical_measured_grid(
         let right = (first.x + first.width).max(last.x + last.width);
         Some([left - table.x, first.y - table.y, right - left, first.height])
     });
+    // Captions are outside the table grid. Paint their visible overflow
+    // above the grid's row backgrounds and contents.
     table.children = rows;
+    table.children.extend(captions.into_iter().map(|caption| caption.node));
     Some(margin[0] + height + margin[2])
 }
 

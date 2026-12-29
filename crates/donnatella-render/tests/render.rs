@@ -1036,6 +1036,61 @@ fn table_grid_border_and_background_do_not_enclose_caption() {
 }
 
 #[test]
+fn vertical_table_paints_the_grid_independently_of_its_caption() {
+    let doc = donnatella_html::parse(
+        "<!doctype html><table><caption></caption><tr><td></td></tr></table>",
+    );
+    for (mode, side, caption_x) in [
+        ("vertical-rl", "top", 40),
+        ("vertical-lr", "top", 0),
+        ("sideways-rl", "bottom", 0),
+        ("sideways-lr", "bottom", 40),
+    ] {
+        let css = format!("body {{margin:0}} table {{writing-mode:{mode};width:40px;
+            height:40px;border:4px solid red;border-spacing:0;background:lime}}
+            caption {{caption-side:{side};width:16px;height:12px;background:blue}}
+            td {{padding:0}}");
+        let tree = donnatella_layout::build_and_layout(&doc, &css, 80.0, &donnatella_layout::MockMetrics);
+        let mut surface = donnatella_render::render_to_surface(80, 80, &tree).unwrap();
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        let rgb = |x: usize, y: usize| {
+            let index = y * stride + x * 4;
+            u32::from_ne_bytes(data[index..index + 4].try_into().unwrap()) & 0x00ff_ffff
+        };
+        let grid_x = if caption_x == 0 { 16 } else { 0 };
+        let caption_y = if mode == "sideways-lr" { 32 } else { 4 };
+        assert_eq!(rgb(caption_x + 8, caption_y), 0x0000ff, "{mode} {side}");
+        assert_eq!(rgb(caption_x + 8, 20), 0xffffff, "{mode} {side}");
+        assert_eq!(rgb(grid_x + 1, 20), 0xff0000, "{mode} {side}");
+        assert_eq!(rgb(grid_x + 10, 20), 0x00ff00, "{mode} {side}");
+    }
+}
+
+#[test]
+fn vertical_caption_visible_overflow_paints_above_the_grid() {
+    let doc = donnatella_html::parse(
+        "<!doctype html><table><caption><mark>A</mark><br><mark>B</mark></caption><tr><td></td></tr></table>",
+    );
+    let css = "body {margin:0}
+        table {writing-mode:vertical-lr;width:40px;height:40px;border-spacing:0;
+            font-size:20px;line-height:20px}
+        caption {width:4px}
+        mark {background-color:blue;color:blue}
+        td {padding:0;background-color:red}";
+    let tree = donnatella_layout::build_and_layout(&doc, css, 80.0, &donnatella_layout::MockMetrics);
+    let mut surface = donnatella_render::render_to_surface(80, 80, &tree).unwrap();
+    let stride = surface.stride() as usize;
+    let data = surface.data().unwrap();
+    let rgb = |x: usize, y: usize| {
+        let index = y * stride + x * 4;
+        u32::from_ne_bytes(data[index..index + 4].try_into().unwrap()) & 0x00ff_ffff
+    };
+    assert_eq!(rgb(25, 20), 0x0000ff);
+    assert_eq!(rgb(25, 35), 0xff0000);
+}
+
+#[test]
 fn transparent_caption_does_not_show_the_table_background() {
     let doc = donnatella_html::parse("<table><caption></caption><tr><td></td></tr></table>");
     let tree = donnatella_layout::build_and_layout(&doc,

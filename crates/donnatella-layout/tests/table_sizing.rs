@@ -747,6 +747,69 @@ fn vertical_cell_keeps_orthogonal_inline_block_contents_unrotated() {
 }
 
 #[test]
+fn vertical_table_captions_follow_block_order_and_grow_the_grid_inline_size() {
+    let doc = donnatella_html::parse("<!doctype html><div id=container>
+        <table id=table><caption id=top>ABCD EF</caption><caption id=bottom>G</caption>
+        <tr><td id=cell>H</td></tr></table><div id=next></div></div>");
+    for mode in ["vertical-rl", "vertical-lr", "sideways-rl", "sideways-lr"] {
+        for direction in ["ltr", "rtl"] {
+            let css = format!("table {{writing-mode:{mode};direction:{direction};font-size:20px;line-height:20px;
+                    table-layout:fixed;width:30px;height:28px;border-spacing:0}}
+                td {{padding:0}}
+                #bottom {{caption-side:bottom; width:12px;height:24px;margin:2px 3px 4px 5px}}
+                #next {{height:3px}}");
+            let mut tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+            let bounds = |tree: &donnatella_layout::BoxTree| {
+                ["table", "top", "bottom", "cell", "next"].map(|id| {
+                    let b = element_box(&tree.root, &doc, id);
+                    [b.x, b.y, b.width, b.height]
+                })
+            };
+            let before = bounds(&tree);
+            let [[x, y, width, height], top, bottom, cell, next] = before;
+            let reverse_block = matches!(mode, "vertical-rl" | "sideways-rl");
+            let reverse_inline = (direction == "rtl") != (mode == "sideways-lr");
+            assert_eq!([width, height], [90.0, 40.0], "{mode} {direction}");
+            assert_eq!(top, [x + if reverse_block { 50.0 } else { 0.0 }, y, 40.0, 40.0]);
+            assert_eq!(cell, [x + if reverse_block { 20.0 } else { 40.0 }, y, 30.0, 40.0]);
+            assert_eq!(bottom, [
+                x + if reverse_block { 5.0 } else { 75.0 },
+                y + if reverse_inline { 12.0 } else { 2.0 },
+                12.0, 24.0,
+            ]);
+            assert_eq!(next[1], y + height, "{mode} {direction}");
+            assert_eq!(
+                element_box(&tree.root, &doc, "table").table_grid_rect,
+                Some([cell[0] - x, 0.0, 30.0, 40.0]),
+            );
+            donnatella_layout::Layout::new(&MockMetrics).run_with_viewport(&mut tree, 600.0, Some(480.0));
+            let after = bounds(&tree);
+            assert_eq!(after[..4], before[..4], "{mode} {direction}: relayout");
+            assert_eq!(after[4][1], next[1], "{mode} {direction}: following flow");
+            let caption = doc.get_element_by_id("top");
+            let hit = donnatella_layout::hit_test(&tree.root, top[0] + 1.0, top[1] + 1.0);
+            assert!(hit == caption || hit.and_then(|id| doc.parent(id)) == caption, "{mode} {direction}");
+        }
+    }
+}
+
+#[test]
+fn vertical_caption_only_and_orthogonal_caption_sizes() {
+    let doc = donnatella_html::parse("<!doctype html>
+        <table id=empty><caption id=only>ABCD</caption></table>
+        <table id=filled><caption id=orthogonal>AB CD</caption><tr><td>E</td></tr></table>");
+    let css = "table {writing-mode:vertical-lr;border-spacing:0;font-size:20px;line-height:20px}
+        td {padding:0} #filled {height:35px}
+        #orthogonal {writing-mode:horizontal-tb}";
+    let tree = build_and_layout_vh(&doc, css, 640.0, Some(480.0), &MockMetrics);
+    let node = |id| element_box(&tree.root, &doc, id);
+    assert_eq!((node("empty").width, node("empty").height), (20.0, 40.0));
+    assert_eq!((node("only").width, node("only").height), (20.0, 40.0));
+    assert_eq!((node("orthogonal").width, node("orthogonal").height), (50.0, 35.0));
+    assert_eq!((node("filled").width, node("filled").height), (70.0, 35.0));
+}
+
+#[test]
 fn vertical_table_baseline_aligns_plain_text_line_centers() {
     for mode in ["vertical-lr", "vertical-rl"] {
         for (text, table_size, second_font, lines, expected) in [
