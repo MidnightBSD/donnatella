@@ -90,7 +90,7 @@ or test-run logs; git history and commit messages hold those.
 
 #### `dialog`
 - `show`/`showModal`/`close`/`requestClose`, `closedBy`, `beforetoggle`/`toggle`, modal top layer and backdrop, `method=dialog`, autofocus and focus restoration.
-- The pinned `dialog-form-submission.html` WPT passes 7/8 assertions. Its remaining case sets `returnValue` to `undefined`, then calls `form.submit()` without a submitter and expects `""`. The current [HTML form submission algorithm](https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-submission-algorithm) supplies a null result with no submitter, and [closing a dialog](https://html.spec.whatwg.org/multipage/interactive-elements.html#close-the-dialog) leaves `returnValue` unchanged for a null result. Because `returnValue` is a `DOMString` ([Web IDL conversion](https://webidl.spec.whatwg.org/#idl-DOMString)), the prior `undefined` assignment becomes `"undefined"`; Donnatella preserves it. Chromium and Firefox return `""` on the same no-submitter probe. This WPT/spec disagreement is tracked in [WHATWG issue 13462](https://github.com/whatwg/html/issues/13462).
+- The pinned `dialog-form-submission.html` WPT passes 7/8 assertions. Its remaining case sets `returnValue` to `undefined`, then calls `form.submit()` without a submitter and expects an empty string. The current form submission algorithm supplies a null result with no submitter, and closing the dialog preserves its existing value in that case. Web IDL converts the assigned value to the string `"undefined"`. Donnatella preserves that string, while Chromium and Firefox return an empty string in the same probe. [HTML form submission](https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-submission-algorithm) · [Dialog closing](https://html.spec.whatwg.org/multipage/interactive-elements.html#close-the-dialog) · [Web IDL](https://webidl.spec.whatwg.org/#idl-DOMString) · [WHATWG issue 13462](https://github.com/whatwg/html/issues/13462)
 - Open: scroll-aware fixed positioning and continuous animation across dump renders.
 
 ### Links and navigation
@@ -434,6 +434,7 @@ Supported: background color; one image layer (`url()`, linear and radial gradien
 - `box-shadow` supports layered outer and inset shadows, offsets, blur, spread, current color, and circular corner radii. Blur uses a bounded mask and a Gaussian approximation. Inline fragments do not yet paint shadows.
 - Logical border shorthands and longhands map to physical sides using the element's writing mode and direction. Logical and physical declarations share the cascade.
 - CSS `filter: invert()` applies to the composited subtree of a block or atomic inline box and preserves alpha. Numeric and percentage amounts and lists of inversions are supported. At pinned WPT revision `078ddfbdf`, four targeted filter references match pixel for pixel, including inversion with scaling. Other filter functions, SVG filter graphs, and applying filters to fragmented inline boxes are open.
+- With relative resources resolved against the fixture URL, the pinned scripts-off filter-effects sweep goes from 185/413 to 183/413. It gains two matches and loses four previously matching pairs. Three losses cover CSS animations or backdrop filters that the engine does not yet implement. The fourth, `dynamic-filter-changes-001.html`, matches pixel for pixel when served over loopback HTTP with scripts enabled.
 - No multiple background layers, conic gradients, or `text-shadow`.
 - Explicit radial centers and radii and gradient interpolation hints are incomplete.
 - Rectangular `inset`, `outset`, `ridge`, and `groove` borders use relief shading, including the outset table edge and inset cell edges from the HTML `border` attribute. At WPT revision `078ddfbdf`, `ridge-default.html` differs from its solid-border mismatch reference as expected. `dashed`, `dotted` and `double` are drawn.
@@ -699,6 +700,8 @@ Against `09d187e`, the positioned painting change increased median table workloa
 Against the positioned painting build, aligning adjacent inline blocks increased median CPU and elapsed time by at most 0.035 seconds across the three headless workloads in five runs. Peak resident memory medians differed by at most 0.1 MiB.
 
 In the repeat comparison against `2fd5c0e`, the containment build increased median CPU and elapsed time by less than 3% across the three headless workloads in five runs. Peak resident memory medians differed by at most 0.1 MiB.
+
+Against `54c5410`, the combined inversion, legend margins, and frame navigation build changed median CPU and elapsed time by less than 2.5% across the three headless workloads in five runs. Peak resident memory medians differed by at most 0.2 MiB.
 
 After the HTML tag audit work is complete, repeat the performance comparison with release builds and check browser startup, live page load, and interaction. Review the audited tag paths for security issues, including parsing, form submission, navigation, and embedded document boundaries.
 
