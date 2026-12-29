@@ -1260,60 +1260,9 @@ fn layout_flex_f(
     cb: Cb,
 ) -> f64 {
     let props = b.props.clone();
-    let margin = [
-        l.resolve_len(&props.margin[0], &props, Some(containing_width)),
-        l.resolve_len(&props.margin[1], &props, Some(containing_width)),
-        l.resolve_len(&props.margin[2], &props, Some(containing_width)),
-        l.resolve_len(&props.margin[3], &props, Some(containing_width)),
-    ];
-    let padding = [
-        l.resolve_len(&props.padding[0], &props, Some(containing_width)),
-        l.resolve_len(&props.padding[1], &props, Some(containing_width)),
-        l.resolve_len(&props.padding[2], &props, Some(containing_width)),
-        l.resolve_len(&props.padding[3], &props, Some(containing_width)),
-    ];
-    let border = [
-        l.resolve_len(&props.border_width[0], &props, None),
-        l.resolve_len(&props.border_width[1], &props, None),
-        l.resolve_len(&props.border_width[2], &props, None),
-        l.resolve_len(&props.border_width[3], &props, None),
-    ];
-    let specified_width = props
-        .width
-        .filter(|width| *width != Length::Auto)
-        .map(|w| l.clamp_width(l.resolve_len(&w, &props, Some(containing_width)), &props, containing_width))
-        .or_else(|| {
-            let insets = if props.box_sizing == BoxSizing::ContentBox {
-                padding[1] + padding[3] + border[1] + border[3]
-            } else {
-                0.0
-            };
-            let automatic = (containing_width - margin[1] - margin[3] - insets).max(0.0);
-            let clamped = l.clamp_width(automatic, &props, containing_width);
-            (clamped != automatic).then_some(clamped)
-        });
-    let (width, ml, _mr) = match specified_width {
-        Some(w) => {
-            let bw = if props.box_sizing == BoxSizing::BorderBox {
-                w
-            } else {
-                w + padding[1] + padding[3] + border[1] + border[3]
-            };
-            let total = containing_width - bw;
-            let (ml, mr) = if matches!(props.margin[3], Length::Auto) && matches!(props.margin[1], Length::Auto) {
-                ((total / 2.0).max(0.0), (total / 2.0).max(0.0))
-            } else if matches!(props.margin[3], Length::Auto) {
-                ((total - margin[1]).max(0.0), margin[1])
-            } else if matches!(props.margin[1], Length::Auto) {
-                (margin[3], total - margin[3])
-            } else {
-                (table_aligned_margin_left(b, total, margin), margin[1])
-            };
-            (bw, ml, mr)
-        }
-        None => (containing_width - margin[1] - margin[3], margin[3], margin[1]),
-    };
-    b.x = x + ml;
+    let BlockGeometry { margin, padding, border, width, margin_left } =
+        block_geometry(b, containing_width, l);
+    b.x = x + margin_left;
     b.y = y + margin[0];
     b.width = width;
     if props.clear != ClearSide::None {

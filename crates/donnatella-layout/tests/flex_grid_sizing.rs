@@ -42,6 +42,20 @@ fn column_items_stay_inside_the_container() {
 }
 
 #[test]
+fn block_flex_width_uses_intrinsic_size_keywords() {
+    let row = "display:flex;gap:8px;padding:0 4px;border:2px solid";
+    let items = "<div>aaa bbb</div><div>cccc</div><i style='position:absolute;width:500px'></i>";
+    let boxes = rects(&format!(
+        "<div id=a style='{row};width:min-content'>{items}</div>\
+         <div id=b style='{row};width:max-content;box-sizing:border-box'>{items}</div>\
+         <div style='width:100px'><div id=c style='{row};width:fit-content;margin:0 5px'>{items}</div></div>\
+         <div id=d style='{row};width:fit-content;max-width:90px;box-sizing:border-box;margin:auto'>{items}</div>"
+    ));
+    let horizontal: Vec<_> = boxes.iter().map(|rect| (rect[0], rect[2])).collect();
+    assert_eq!(horizontal, [(0.0, 76.0), (0.0, 108.0), (5.0, 90.0), (355.0, 90.0)]);
+}
+
+#[test]
 fn grid_items_follow_justify_and_align_self() {
     let boxes = rects(
         "<div style='display:grid;grid-template-columns:200px;grid-template-rows:100px'>\
