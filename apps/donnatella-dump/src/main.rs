@@ -88,14 +88,28 @@ fn html_document(input: &str, mode: ParserMode, scripting: bool, run_scripts: bo
     }
 }
 
+/// The type of a response that names none: HTML only if it starts like it and
+/// sniffing is allowed (MIME Sniffing Standard, "identify an unknown type").
+fn sniffed_type(response: &donnatella_net::FetchResponse) -> &'static str {
+    let nosniff = response.header("x-content-type-options")
+        .is_some_and(|value| value.split(',').next().is_some_and(|first| first.trim().eq_ignore_ascii_case("nosniff")));
+    let body = response.body.trim_ascii_start();
+    let starts = |tag: &str| {
+        body.len() > tag.len() && body[..tag.len()].eq_ignore_ascii_case(tag.as_bytes())
+            && matches!(body[tag.len()], b' ' | b'>')
+    };
+    let html = ["<!doctype html", "<html", "<head", "<script", "<iframe", "<h1", "<div", "<font", "<table", "<a",
+        "<style", "<title", "<b", "<body", "<br", "<p", "<!--"];
+    if !nosniff && html.iter().any(|tag| starts(tag)) { "text/html" } else { "" }
+}
+
 /// Parse a response that is a document: HTML or XML, by its declared type.
 /// Other types, and downloads, make no document, so nothing in them can run.
 fn frame_document(response: &donnatella_net::FetchResponse, scripting: bool) -> Option<(Document, Option<ScriptedParser>)> {
     if response.header("content-disposition").is_some_and(|value| value.trim_start().to_ascii_lowercase().starts_with("attachment")) {
         return None;
     }
-    // as in the browser, a response that names no type is read as HTML
-    let content_type = response.header("content-type").unwrap_or("text/html");
+    let content_type = response.header("content-type").unwrap_or_else(|| sniffed_type(response));
     let essence = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     let xml = matches!(essence.as_str(), "application/xhtml+xml" | "text/xml" | "application/xml" | "image/svg+xml");
     if !xml && essence != "text/html" {

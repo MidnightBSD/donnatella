@@ -55,12 +55,29 @@ fn parse(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> 
     let encode = encoding.as_ref().map(|encode| encode as &dyn Fn(&str) -> Cow<'_, [u8]>);
     let options = Url::options().base_url(base.as_ref()).encoding_override(encode);
     Ok(match options.parse(&input) {
-        Ok(url) => parts(&url, ctx),
+        Ok(mut url) => {
+            normalize_drive_letter(&mut url);
+            parts(&url, ctx)
+        }
         Err(url::ParseError::IdnaError) => mask_punycode(&input)
             .and_then(|masked| options.parse(&masked).ok())
             .map_or_else(JsValue::null, |url| unmasked_parts(&url, ctx)),
         Err(_) => JsValue::null(),
     })
+}
+
+/// The standard writes a `file:` URL's leading `C|` as `C:`; the `url` crate
+/// leaves the bar.
+fn normalize_drive_letter(url: &mut Url) {
+    if url.scheme() != "file" {
+        return;
+    }
+    let path = url.path();
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3 && bytes[1].is_ascii_alphabetic() && bytes[2] == b'|' && matches!(bytes.get(3), None | Some(b'/')) {
+        let path = format!("{}:{}", &path[..2], &path[3..]);
+        url.set_path(&path);
+    }
 }
 
 /// The standard only lowercases a host that is already ASCII, while the `url`
@@ -99,6 +116,7 @@ fn set(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
         "hash" => quirks::set_hash(&mut url, &value),
         _ => {}
     }
+    normalize_drive_letter(&mut url);
     Ok(parts(&url, ctx))
 }
 
