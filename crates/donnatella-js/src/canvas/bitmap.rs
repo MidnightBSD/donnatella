@@ -259,6 +259,19 @@ impl Options {
 
     fn format(self, source: Snapshot) -> Option<Snapshot> {
         let mut size = source.size();
+        let budget = source
+            .surface
+            .user_data(&super::SNAPSHOT_LEASE)
+            .map(|lease| lease.budget.clone());
+        let make_surface = |size| {
+            if !valid_size(size) {
+                return None;
+            }
+            match &budget {
+                Some(budget) => budget.resize_surface(size),
+                None => make_surface(size),
+            }
+        };
         let mut surface = source.surface;
         if let Some([x, y, w, h]) = self.crop {
             size = (w.unsigned_abs(), h.unsigned_abs());
@@ -522,14 +535,7 @@ impl BitmapTask {
             .expect("queued source")
             .format(self.options.take().expect("queued options"))
             .ok_or_else(|| invalid(ctx))
-            .and_then(|snapshot| {
-                ImageBitmap::from_data(
-                    ImageBitmap {
-                        snapshot: RefCell::new(Some(snapshot)),
-                    },
-                    ctx,
-                )
-            });
+            .and_then(|snapshot| into_object(snapshot, ctx));
         match result {
             Ok(bitmap) => {
                 self.resolver
@@ -544,4 +550,13 @@ impl BitmapTask {
         };
         Ok(())
     }
+}
+
+pub(super) fn into_object(snapshot: Snapshot, ctx: &mut Context) -> JsResult<boa_engine::JsObject> {
+    ImageBitmap::from_data(
+        ImageBitmap {
+            snapshot: RefCell::new(Some(snapshot)),
+        },
+        ctx,
+    )
 }

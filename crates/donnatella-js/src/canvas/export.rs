@@ -1,16 +1,18 @@
 //! Serialize a canvas snapshot using the same pixels as page painting.
 
+use boa_engine::builtins::promise::ResolvingFunctions;
 use boa_engine::class::Class;
 use boa_engine::gc::{Finalize, Trace};
-use boa_engine::{Context, JsNativeError, JsObject, JsResult, JsString, JsValue};
+use boa_engine::realm::Realm;
+use boa_engine::{js_string, Context, JsNativeError, JsObject, JsResult, JsString, JsValue};
 use donnatella_net::client::base64_encode;
 use image::codecs::jpeg::{JpegEncoder, PixelDensity};
 
-use super::{Canvas, CanvasBitmap, ElCap};
+use super::{BackingLease, Canvas, CanvasBitmap, ElCap};
 use crate::blob::Blob;
 
 #[derive(Clone, Copy)]
-enum Format {
+pub(super) enum Format {
     Png,
     Jpeg(u8),
 }
@@ -21,15 +23,43 @@ impl Format {
             return Ok(Self::Png);
         };
         let mime = mime.to_string(ctx)?.to_std_string_lossy();
-        if !mime.eq_ignore_ascii_case("image/jpeg") {
+        Ok(Self::from_mime(
+            &mime,
+            args.get(1).and_then(JsValue::as_number),
+        ))
+    }
+
+    pub(super) fn from_options(options: Option<&JsValue>, ctx: &mut Context) -> JsResult<Self> {
+        let Some(options) = options.filter(|value| !value.is_null_or_undefined()) else {
+            return Ok(Self::Png);
+        };
+        let dict = options.as_object().ok_or_else(|| {
+            JsNativeError::typ().with_message("Expected Canvas image encode options")
+        })?;
+        let quality = dict.get(js_string!("quality"), ctx)?;
+        let quality = if quality.is_undefined() {
+            None
+        } else {
+            Some(quality.to_number(ctx)?)
+        };
+        let mime = dict.get(js_string!("type"), ctx)?;
+        if mime.is_undefined() {
             return Ok(Self::Png);
         }
-        let quality = args
-            .get(1)
-            .and_then(JsValue::as_number)
+        Ok(Self::from_mime(
+            &mime.to_string(ctx)?.to_std_string_lossy(),
+            quality,
+        ))
+    }
+
+    fn from_mime(mime: &str, quality: Option<f64>) -> Self {
+        if !mime.eq_ignore_ascii_case("image/jpeg") {
+            return Self::Png;
+        }
+        let quality = quality
             .filter(|quality| (0.0..=1.0).contains(quality))
             .map_or(92, |quality| (quality * 100.0).round() as u8);
-        Ok(Self::Jpeg(quality))
+        Self::Jpeg(quality)
     }
 
     fn mime(self) -> &'static str {
@@ -135,33 +165,90 @@ pub(crate) fn to_blob(
     super::require_origin_clean(cap, ctx)?;
     let bitmap = snapshot(cap);
     cap.host.canvas_blob_tasks.borrow_mut().push(BlobTask {
-        callback,
+        completion: Completion::Callback(callback),
         format,
         bitmap,
+        lease: None,
     });
     Ok(JsValue::undefined())
 }
 
 #[derive(Trace, Finalize)]
+enum Completion {
+    Callback(JsObject),
+    Promise {
+        resolver: ResolvingFunctions,
+        realm: Realm,
+    },
+}
+
+#[derive(Trace, Finalize)]
 pub(crate) struct BlobTask {
-    callback: JsObject,
+    completion: Completion,
     #[unsafe_ignore_trace]
     format: Format,
     #[unsafe_ignore_trace]
     bitmap: Option<CanvasBitmap>,
+    #[unsafe_ignore_trace]
+    lease: Option<BackingLease>,
 }
 
 impl BlobTask {
+    pub(super) fn promise(
+        resolver: ResolvingFunctions,
+        realm: Realm,
+        format: Format,
+        bitmap: CanvasBitmap,
+        lease: BackingLease,
+    ) -> Self {
+        Self {
+            completion: Completion::Promise { resolver, realm },
+            format,
+            bitmap: Some(bitmap),
+            lease: Some(lease),
+        }
+    }
+
     pub(crate) fn run(&mut self, ctx: &mut Context) -> JsResult<()> {
-        let blob = match self
+        let bytes = self
             .bitmap
             .take()
-            .and_then(|bitmap| self.format.encode(&bitmap))
-        {
-            Some(bytes) => Blob::from_data(Blob::new(bytes, self.format.mime()), ctx)?.into(),
-            None => JsValue::null(),
-        };
-        self.callback.call(&JsValue::undefined(), &[blob], ctx)?;
+            .and_then(|bitmap| self.format.encode(&bitmap));
+        drop(self.lease.take());
+        match &self.completion {
+            Completion::Callback(callback) => {
+                let blob = match bytes {
+                    Some(bytes) => {
+                        Blob::from_data(Blob::new(bytes, self.format.mime()), ctx)?.into()
+                    }
+                    None => JsValue::null(),
+                };
+                callback.call(&JsValue::undefined(), &[blob], ctx)?;
+            }
+            Completion::Promise { resolver, realm } => {
+                let previous = ctx.enter_realm(realm.clone());
+                let result = match bytes {
+                    Some(bytes) => Blob::from_data(Blob::new(bytes, self.format.mime()), ctx)
+                        .and_then(|blob| {
+                            resolver
+                                .resolve
+                                .call(&JsValue::undefined(), &[blob.into()], ctx)
+                        }),
+                    None => {
+                        let error = crate::dom_exception::new_error(
+                            "EncodingError",
+                            "Canvas could not be encoded",
+                            ctx,
+                        );
+                        error.into_opaque(ctx).and_then(|value| {
+                            resolver.reject.call(&JsValue::undefined(), &[value], ctx)
+                        })
+                    }
+                };
+                ctx.enter_realm(previous);
+                result?;
+            }
+        }
         Ok(())
     }
 }

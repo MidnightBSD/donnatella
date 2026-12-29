@@ -296,6 +296,7 @@ pub(super) fn read_pixels(
 impl Canvas {
     pub(super) fn read_region(&self, x: i64, y: i64, (w, h): (u32, u32), rgba: &mut [u8]) {
         let stride = self.surface.stride() as usize;
+        let opaque = self.surface.format() == Format::Rgb24;
         let left = x.max(0);
         let right = (x + i64::from(w)).min(i64::from(self.size.0));
         let top = y.max(0);
@@ -312,7 +313,7 @@ impl Canvas {
                 let dst = rgba[to..to + width * 4].chunks_exact_mut(4);
                 for (src, dst) in src.zip(dst) {
                     let argb = u32::from_ne_bytes([src[0], src[1], src[2], src[3]]);
-                    let alpha = argb >> 24;
+                    let alpha = if opaque { 255 } else { argb >> 24 };
                     if alpha != 0 {
                         let straight =
                             |shift: u32| (((argb >> shift) & 255) * 255 + alpha / 2) / alpha;

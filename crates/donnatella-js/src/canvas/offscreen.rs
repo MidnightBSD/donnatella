@@ -5,14 +5,15 @@ use std::rc::{Rc, Weak};
 use boa_engine::class::{Class, ClassBuilder};
 use boa_engine::gc::{Finalize, Gc, GcRefCell, Trace};
 use boa_engine::native_function::NativeFunction;
-use boa_engine::object::{FunctionObjectBuilder, JsObject};
+use boa_engine::object::{builtins::JsPromise, FunctionObjectBuilder, JsObject};
 use boa_engine::property::Attribute;
 use boa_engine::symbol::JsSymbol;
 use boa_engine::{js_string, Context, JsData, JsNativeError, JsResult, JsValue};
 
 use super::{
-    bitmap::Snapshot, install_context_methods, raster::copy_image_surface, BackingBudget, Canvas,
-    CanvasTarget, ContextBinding,
+    bitmap::{self, Snapshot},
+    export::{BlobTask, Format},
+    install_context_methods, BackingBudget, Canvas, CanvasBitmap, CanvasTarget, ContextBinding,
 };
 use crate::dom_exception::new_error;
 use crate::host::DomHost;
@@ -29,6 +30,7 @@ pub(super) struct State {
     #[unsafe_ignore_trace]
     budget: BackingBudget,
     dimensions: (u64, u64),
+    alpha: bool,
     canvas: Option<Canvas>,
     context: Option<JsObject>,
 }
@@ -50,7 +52,7 @@ impl State {
         if self.canvas.is_none() {
             let (w, h) = self.dimensions;
             if let (Ok(w), Ok(h)) = (u32::try_from(w), u32::try_from(h)) {
-                self.canvas = Canvas::new((w, h), &self.budget);
+                self.canvas = Canvas::with_alpha((w, h), &self.budget, self.alpha);
             }
         }
         self.canvas.is_some()
@@ -109,6 +111,16 @@ impl Class for OffscreenCanvas {
             1,
             NativeFunction::from_fn_ptr(get_context),
         );
+        class.method(
+            js_string!("transferToImageBitmap"),
+            0,
+            NativeFunction::from_fn_ptr(transfer_to_image_bitmap),
+        );
+        class.method(
+            js_string!("convertToBlob"),
+            0,
+            NativeFunction::from_fn_ptr(convert_to_blob),
+        );
         class.property(
             JsSymbol::to_string_tag(),
             js_string!("OffscreenCanvas"),
@@ -136,6 +148,7 @@ impl Class for OffscreenCanvas {
             owner: Rc::downgrade(&owner),
             budget: owner.canvas_budget.clone(),
             dimensions,
+            alpha: true,
             canvas: None,
             context: None,
         }))))
@@ -264,8 +277,23 @@ fn get_context(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<
     if let Some(context) = backing.borrow().context.clone() {
         return Ok(context.into());
     }
-    if !backing.borrow_mut().ensure() {
-        return Ok(JsValue::null());
+    let alpha = if let Some(options) = args.get(1).and_then(JsValue::as_object) {
+        let alpha = options.get(js_string!("alpha"), ctx)?;
+        alpha.is_undefined() || alpha.to_boolean()
+    } else {
+        true
+    };
+    {
+        let mut state = backing.borrow_mut();
+        // An option getter can already have selected this context.
+        if let Some(context) = state.context.clone() {
+            return Ok(context.into());
+        }
+        state.alpha = alpha;
+        state.canvas = None;
+        if !state.ensure() {
+            return Ok(JsValue::null());
+        }
     }
     let context = Context2d::from_data(
         Context2d {
@@ -302,7 +330,7 @@ pub(super) fn image_source(
         .zip(target)
         .is_some_and(|(owner, target)| super::same_source_origin(&owner, target));
     let surface = if freeze {
-        copy_image_surface(&canvas.surface, canvas.size)
+        state.budget.copy_surface(&canvas.surface, canvas.size)
     } else {
         Some(canvas.surface.clone())
     };
@@ -310,4 +338,136 @@ pub(super) fn image_source(
         surface,
         origin_clean: canvas.origin_clean.get() && clean,
     }))
+}
+
+fn transfer_to_image_bitmap(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let backing = receiver(this)?;
+    let snapshot = {
+        let mut state = backing.borrow_mut();
+        if state.context.is_none() {
+            drop(state);
+            return Err(new_error(
+                "InvalidStateError",
+                "OffscreenCanvas has no rendering context",
+                ctx,
+            ));
+        }
+        if !state.ensure() || state.dimensions.0 == 0 || state.dimensions.1 == 0 {
+            drop(state);
+            return Err(new_error(
+                "UnknownError",
+                "OffscreenCanvas has no transferable bitmap",
+                ctx,
+            ));
+        }
+        let canvas = state.canvas().expect("backing ensured");
+        state
+            .budget
+            .copy_surface(&canvas.surface, canvas.size)
+            .map(|surface| Snapshot {
+                surface,
+                origin_clean: canvas.origin_clean.get(),
+            })
+    };
+    let snapshot = snapshot.ok_or_else(|| {
+        new_error(
+            "UnknownError",
+            "OffscreenCanvas bitmap allocation failed",
+            ctx,
+        )
+    })?;
+    let bitmap = bitmap::into_object(snapshot, ctx)?;
+    let cleared = {
+        let state = backing.borrow();
+        let canvas = state.canvas().expect("backing ensured");
+        let draw = &canvas.draw;
+        // Cairo binds its path, clip and saved states to the drawing context.
+        // Rotate the pixels through a leased copy and clear without resetting that context.
+        draw.save()
+            .and_then(|()| {
+                draw.identity_matrix();
+                draw.reset_clip();
+                draw.set_operator(cairo::Operator::Clear);
+                let painted = draw.paint();
+                let restored = draw.restore();
+                painted.and(restored)
+            })
+            .map(|()| canvas.origin_clean.set(true))
+    };
+    cleared.map_err(|_| {
+        new_error(
+            "UnknownError",
+            "OffscreenCanvas could not clear its bitmap",
+            ctx,
+        )
+    })?;
+    Ok(bitmap.into())
+}
+
+fn convert_to_blob(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let (promise, resolver) = JsPromise::new_pending(ctx);
+    let input = (|| {
+        let backing = receiver(this)?;
+        let format = Format::from_options(args.first(), ctx)?;
+        let state = backing.borrow();
+        let owner = state.owner();
+        let security_error = state
+            .canvas()
+            .is_some_and(|canvas| !canvas.origin_clean.get());
+        let (width, height) = state.dimensions;
+        let snapshot =
+            if !security_error && width != 0 && height != 0 {
+                let size = u32::try_from(width).ok().zip(u32::try_from(height).ok());
+                size.filter(|&size| Canvas::supports_size(size))
+                    .and_then(|size| Some((size, state.budget.reserve(size)?)))
+                    .map(|((width, height), lease)| {
+                        let bitmap = state.canvas().and_then(Canvas::bitmap).unwrap_or_else(|| {
+                            CanvasBitmap {
+                                width,
+                                height,
+                                rgba: vec![0; width as usize * height as usize * 4],
+                            }
+                        });
+                        (bitmap, lease)
+                    })
+            } else {
+                None
+            };
+        drop(state);
+        let owner = owner.ok_or_else(|| {
+            new_error(
+                "InvalidStateError",
+                "OffscreenCanvas has no owning document",
+                ctx,
+            )
+        })?;
+        if security_error {
+            return Err(new_error(
+                "SecurityError",
+                "Canvas contains cross-origin pixels",
+                ctx,
+            ));
+        }
+        if width == 0 || height == 0 {
+            return Err(new_error(
+                "IndexSizeError",
+                "OffscreenCanvas has no pixels",
+                ctx,
+            ));
+        }
+        let (bitmap, lease) = snapshot
+            .ok_or_else(|| new_error("EncodingError", "Canvas bitmap allocation failed", ctx))?;
+        Ok((owner, format, bitmap, lease))
+    })();
+    match input {
+        Ok((host, format, bitmap, lease)) => host.canvas_blob_tasks.borrow_mut().push(
+            BlobTask::promise(resolver, ctx.realm().clone(), format, bitmap, lease),
+        ),
+        Err(error) => {
+            resolver
+                .reject
+                .call(&JsValue::undefined(), &[error.into_opaque(ctx)?], ctx)?;
+        }
+    }
+    Ok(promise.into())
 }

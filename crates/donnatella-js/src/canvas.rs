@@ -97,6 +97,8 @@ impl Default for Style {
 #[derive(Clone, Default)]
 pub(crate) struct BackingBudget(Rc<Cell<u64>>);
 
+static SNAPSHOT_LEASE: cairo::UserDataKey<BackingLease> = cairo::UserDataKey::new();
+
 struct BackingLease {
     budget: BackingBudget,
     pixels: u64,
@@ -111,6 +113,20 @@ impl BackingBudget {
         }
         self.0.set(allocated);
         Some(BackingLease { budget: self.clone(), pixels })
+    }
+
+    fn copy_surface(&self, surface: &ImageSurface, size: (u32, u32)) -> Option<ImageSurface> {
+        let lease = self.reserve(size)?;
+        let copy = raster::copy_image_surface(surface, size)?;
+        copy.set_user_data(&SNAPSHOT_LEASE, Rc::new(lease)).ok()?;
+        Some(copy)
+    }
+
+    fn resize_surface(&self, size: (u32, u32)) -> Option<ImageSurface> {
+        let lease = self.reserve(size)?;
+        let surface = ImageSurface::create(Format::ARgb32, size.0 as i32, size.1 as i32).ok()?;
+        surface.set_user_data(&SNAPSHOT_LEASE, Rc::new(lease)).ok()?;
+        Some(surface)
     }
 }
 
@@ -205,12 +221,17 @@ impl Canvas {
     }
 
     fn new(size: (u32, u32), budget: &BackingBudget) -> Option<Self> {
+        Self::with_alpha(size, budget, true)
+    }
+
+    fn with_alpha(size: (u32, u32), budget: &BackingBudget, alpha: bool) -> Option<Self> {
         if !Self::supports_size(size) {
             return None;
         }
         let lease = budget.reserve(size)?;
         let (width, height) = size;
-        let surface = ImageSurface::create(Format::ARgb32, width as i32, height as i32).ok()?;
+        let format = if alpha { Format::ARgb32 } else { Format::Rgb24 };
+        let surface = ImageSurface::create(format, width as i32, height as i32).ok()?;
         let draw = Drawing::new(&surface).ok()?;
         Some(Self {
             lease,

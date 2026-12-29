@@ -233,6 +233,23 @@ fn unclean_image_pixels_block_all_readback_and_taint_canvas_copies() {
         engine.eval("bitmapGuarded").unwrap().as_boolean(),
         Some(true)
     );
+    engine.eval(r#"
+        let transferGuarded = false;
+        const offscreen = new OffscreenCanvas(2, 2);
+        const off = offscreen.getContext('2d');
+        off.drawImage(image, 0, 0);
+        const rejected = offscreen.convertToBlob().then(() => false, e => e.name === 'SecurityError');
+        const bitmap = offscreen.transferToImageBitmap();
+        const result = document.createElement('canvas');
+        result.getContext('2d').drawImage(bitmap, 0, 0);
+        rejected.then(async denied => {
+            transferGuarded = denied && expectedSecurityError(result) &&
+                String(off.getImageData(0, 0, 1, 1).data) === '0,0,0,0' &&
+                (await offscreen.convertToBlob()).type === 'image/png';
+        });
+    "#).unwrap();
+    engine.pump_timers_until_quiet(5).unwrap();
+    assert_eq!(engine.eval("transferGuarded").unwrap().as_boolean(), Some(true));
 }
 
 #[test]
@@ -494,4 +511,76 @@ fn offscreen_backings_share_document_budget_and_release_it_after_collection() {
             .unwrap().as_boolean(),
         Some(true)
     );
+}
+
+#[test]
+fn offscreen_exports_freeze_pixels_and_preserve_context_state() {
+    let mut engine = engine();
+    engine.eval(r#"
+        const surface = new OffscreenCanvas(4, 4);
+        const ctx = surface.getContext('2d', {alpha: false});
+        const dest = document.getElementById('dest').getContext('2d');
+        const pixel = (c, x, y) => String(c.getImageData(x, y, 1, 1).data);
+        ctx.fillStyle = '#f00';
+        ctx.fillRect(0, 0, 4, 4);
+        const encoding = surface.convertToBlob();
+        ctx.save();
+        ctx.rect(0, 0, 3, 4);
+        ctx.clip();
+        ctx.translate(2, 0);
+        ctx.lineWidth = 5;
+        const bitmap = surface.transferToImageBitmap();
+        const clear = pixel(ctx, 0, 0) === '0,0,0,255' && ctx.lineWidth === 5;
+        ctx.fillStyle = '#0f0';
+        ctx.fillRect(0, 0, 2, 1);
+        const transformAndClip = pixel(ctx, 2, 0) === '0,255,0,255' && pixel(ctx, 3, 0) === '0,0,0,255';
+        ctx.restore();
+        dest.drawImage(bitmap, 0, 0);
+        const original = pixel(dest, 3, 0) === '255,0,0,255';
+        bitmap.close();
+        var outcome = 'pending';
+        (async () => {
+            const blob = await encoding;
+            const image = await createImageBitmap(blob);
+            dest.drawImage(image, 0, 0);
+            const png = blob.type === 'image/png' && pixel(dest, 3, 0) === '255,0,0,255';
+            const jpeg = await surface.convertToBlob({type:'IMAGE/JPEG', quality: NaN});
+            const isJpeg = jpeg.type === 'image/jpeg' && jpeg.size > 0;
+            const blank = await new OffscreenCanvas(1, 1).convertToBlob({type:'text/plain'});
+            const isFallback = blank.type === 'image/png';
+            const zero = await new OffscreenCanvas(1, 0).convertToBlob().then(() => '', e => e.name);
+            outcome = [clear, transformAndClip, original, png, isJpeg, isFallback, zero].join('/');
+        })().catch(error => { outcome = String(error); });
+    "#).unwrap();
+    assert_eq!(engine.next_timer_delay(), Some(std::time::Duration::ZERO));
+    assert_eq!(engine.eval("outcome").unwrap().as_string().unwrap().to_std_string_lossy(), "pending");
+    engine.pump_timers_until_quiet(8).unwrap();
+    assert_eq!(
+        engine.eval("outcome").unwrap().as_string().unwrap().to_std_string_lossy(),
+        "true/true/true/true/true/true/IndexSizeError",
+    );
+}
+
+#[test]
+fn offscreen_transfer_reserves_snapshot_storage_until_bitmap_close() {
+    let mut engine = engine();
+    let test = engine.eval(r#"
+        const offscreen = new OffscreenCanvas(4096, 4096);
+        const ctx = offscreen.getContext('2d');
+        ctx.fillStyle = '#0f0';
+        ctx.fillRect(0, 0, 1, 1);
+        const visible = document.getElementById('dest');
+        visible.width = 4096;
+        visible.height = 4096;
+        visible.getContext('2d');
+        let failed = false;
+        try { offscreen.transferToImageBitmap(); } catch (error) { failed = error.name === 'UnknownError'; }
+        const preserved = String(ctx.getImageData(0, 0, 1, 1).data) === '0,255,0,255';
+        visible.width = 1;
+        const bitmap = offscreen.transferToImageBitmap();
+        const blocked = new OffscreenCanvas(1, 1).getContext('2d') === null;
+        bitmap.close();
+        failed && preserved && blocked && new OffscreenCanvas(1, 1).getContext('2d') !== null;
+    "#).unwrap();
+    assert_eq!(test.as_boolean(), Some(true));
 }

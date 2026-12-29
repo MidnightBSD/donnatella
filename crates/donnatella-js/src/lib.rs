@@ -506,6 +506,9 @@ impl JsEngine {
         let bitmap_tasks: Vec<_> = documents.iter()
             .flat_map(|host| std::mem::take(&mut *host.image_bitmap_tasks.borrow_mut()))
             .collect();
+        let blobs: Vec<_> = documents.iter()
+            .flat_map(|host| std::mem::take(&mut *host.canvas_blob_tasks.borrow_mut()))
+            .collect();
         let pending: Vec<_> = documents.iter().map(|host| host.doc.borrow().pending_toggle_count()).collect();
         let mut toggle_count = 0;
         for (host, count) in documents.into_iter().zip(pending) {
@@ -534,7 +537,6 @@ impl JsEngine {
             .map(|timer| (timer.1, timer.0))
             .collect();
         due.sort_by_key(|&(deadline, _)| deadline);
-        let blobs = std::mem::take(&mut *self.host.canvas_blob_tasks.borrow_mut());
         let mut n = blobs.len() + bitmap_tasks.len();
         for (deadline, id) in due {
             // an earlier callback may have cleared this timer
@@ -1189,7 +1191,11 @@ impl JsEngine {
             || bindings::text_tracks::list_events::pending(&self.ctx)
             || bindings::text_selection::pending(&self.ctx)
             || !self.host.dynamic_script_tasks.borrow().is_empty()
-            || self.host.task_documents().iter().any(|host| host.doc.borrow().pending_toggle_count() > 0)
+            || self.host.task_documents().iter().any(|host| {
+                host.doc.borrow().pending_toggle_count() > 0
+                    || !host.image_bitmap_tasks.borrow().is_empty()
+                    || !host.canvas_blob_tasks.borrow().is_empty()
+            })
         {
             return Some(std::time::Duration::ZERO);
         }
