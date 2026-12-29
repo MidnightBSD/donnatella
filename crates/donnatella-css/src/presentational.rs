@@ -186,6 +186,7 @@ fn table_rules(doc: &Document, table: NodeId) -> bool {
 
 fn table_border_hints(doc: &Document, table: NodeId) -> Vec<Declaration> {
     let border = table_border_width(doc, table);
+    let color = doc.content_attribute(table, "bordercolor").and_then(parse_legacy_color);
     let frame = doc.content_attribute(table, "frame").map(str::to_ascii_lowercase);
     let frame = match frame.as_deref() {
         Some("void") => Some([false; 4]),
@@ -202,6 +203,13 @@ fn table_border_hints(doc: &Document, table: NodeId) -> Vec<Declaration> {
         .or_else(|| table_rules(doc, table).then_some([false; 4]));
     let mut hints = Vec::new();
     for (index, side) in ["top", "right", "bottom", "left"].into_iter().enumerate() {
+        if let Some(color) = color {
+            hints.push(Declaration {
+                name: format!("border-{side}-color"),
+                value: vec![color_token(color)],
+                important: false,
+            });
+        }
         if let Some(width) = border.or_else(|| frame.map(|_| 1.0)) {
             hints.push(Declaration { name: format!("border-{side}-width"), value: vec![Token::Dimension(width, "px".into())], important: false });
         }

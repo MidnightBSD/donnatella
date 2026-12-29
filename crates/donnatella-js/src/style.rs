@@ -185,9 +185,13 @@ fn get_trap(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
 }
 
 fn computed_value(cap: &ElCap, name: &str) -> String {
-    if name == "padding" {
-        let sides = ["padding-top", "padding-right", "padding-bottom", "padding-left"]
-            .map(|side| computed_value(cap, side));
+    let sides = match name {
+        "padding" => Some(["padding-top", "padding-right", "padding-bottom", "padding-left"]),
+        "border-color" => Some(["border-top-color", "border-right-color", "border-bottom-color", "border-left-color"]),
+        _ => None,
+    };
+    if let Some(sides) = sides {
+        let sides = sides.map(|side| computed_value(cap, side));
         let [top, right, bottom, left] = &sides;
         let count = if left != right { 4 }
             else if bottom != top { 3 }
@@ -227,6 +231,14 @@ fn computed_value(cap: &ElCap, name: &str) -> String {
     if name == "color" {
         if let Some(value) = cap.host.computed_color(cap.node) {
             return value;
+        }
+    }
+    if matches!(name, "border-top-color" | "border-right-color" | "border-bottom-color" | "border-left-color") {
+        if let Some(value) = cap.host.computed_cascaded_value(cap.node, name, "currentcolor") {
+            if value.eq_ignore_ascii_case("currentcolor") {
+                return computed_value(cap, "color");
+            }
+            return resolved_color(&value).unwrap_or(value);
         }
     }
     if name == "display" && cap.host.doc.borrow().hides_noscript(cap.node) {

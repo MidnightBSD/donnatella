@@ -23,6 +23,26 @@ fn geometry(html: &str, css: &str, node: &str) -> (f64, f64) {
 }
 
 #[test]
+fn table_bordercolor_hint_yields_to_author_border_colors() {
+    let doc = donnatella_html::parse(
+        "<!doctype html><table id=table border=2 bordercolor=red><tr><td>cell</td></tr></table>",
+    );
+    for (css, expected) in [
+        ("", ["red"; 4]),
+        ("table { border-left-color:blue }", ["red", "red", "red", "blue"]),
+        ("table { border:2px solid blue }", ["blue"; 4]),
+        ("table { --stroke:blue; border-color:var(--stroke) }", ["blue"; 4]),
+    ] {
+        let tree = build_and_layout_vh(&doc, css, 640.0, Some(480.0), &MockMetrics);
+        let table = element_box(&tree.root, &doc, "table");
+        let expected = expected.map(|value| {
+            donnatella_css::parse_color(&donnatella_css::Tokenizer::tokenize(value)).unwrap()
+        });
+        assert_eq!(table.props.border_color, expected, "{css}");
+    }
+}
+
+#[test]
 fn auto_table_sizing_includes_the_content_of_spanning_cells() {
     let html = "<!doctype html><table id=table><tr>
         <td id=span colspan=2><div></div></td><td id=single><div></div></td>

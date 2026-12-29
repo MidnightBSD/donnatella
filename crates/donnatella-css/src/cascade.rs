@@ -1320,10 +1320,12 @@ fn apply_logical_box_properties(
     matched: &[MatchedDeclaration],
     parent: Option<&ComputedStyle>,
 ) {
-    let has_logical_border = matched.iter().any(|m| {
+    let has_border_expansion = matched.iter().any(|m| {
         borders::logical_longhand(&m.decl.name).is_some() || borders::is_logical_shorthand(&m.decl.name)
+            || borders::is_shorthand(&m.decl.name) && m.decl.value.iter()
+                .any(|token| matches!(token, Token::Function(name) if name.eq_ignore_ascii_case("var")))
     });
-    if !has_logical_border && !matched.iter().any(|m| {
+    if !has_border_expansion && !matched.iter().any(|m| {
         logical::is_box_property(&m.decl.name) || is_logical_edge_shorthand(&m.decl.name)
             || m.decl.name == "padding" && m.decl.value.iter()
                 .any(|token| matches!(token, Token::Function(name) if name.eq_ignore_ascii_case("var")))
@@ -1335,7 +1337,7 @@ fn apply_logical_box_properties(
     let mut expanded = None;
     for (index, m) in matched.iter().enumerate().filter(|(_, m)| m.decl.name == "padding"
         || is_logical_edge_shorthand(&m.decl.name)
-        || has_logical_border && (borders::is_shorthand(&m.decl.name)
+        || has_border_expansion && (borders::is_shorthand(&m.decl.name)
             || borders::initial(&m.decl.name).is_some()
             || borders::logical_longhand(&m.decl.name).is_some()))
     {
@@ -1369,7 +1371,7 @@ fn apply_logical_box_properties(
     let axes = style.axes(parent);
     let values: Vec<_> = winning_declarations(expanded.as_deref().unwrap_or(matched), Some(axes))
         .into_iter()
-        .filter(|(name, _)| has_logical_border || borders::initial(name).is_none())
+        .filter(|(name, _)| has_border_expansion || borders::initial(name).is_none())
         .map(|(name, winner)| {
             let initial = borders::initial(name).unwrap_or_else(|| logical::initial(name));
             let value = winner.map_or_else(|| initial.into(), |winner| {
