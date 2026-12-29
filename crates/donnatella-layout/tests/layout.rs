@@ -6786,3 +6786,54 @@ fn vertical_legend_wraps_to_its_available_inline_size() {
         assert_eq!([legend.x, legend.y, legend.width, legend.height], [64.0, offset, 48.0, height]);
     }
 }
+
+#[test]
+fn grid_columns_and_item_alignment_follow_inline_direction() {
+    let cases = [
+        ("rtl", "normal", "normal", "inherit", "20px", "1", 127.0),
+        ("rtl", "normal", "normal", "inherit", "20px", "2", 47.0),
+        ("rtl", "normal", "left", "inherit", "20px", "2", 27.0),
+        ("rtl", "normal", "right", "inherit", "20px", "2", 47.0),
+        ("rtl", "normal", "self-start", "ltr", "20px", "2", 27.0),
+        ("rtl", "normal", "self-end", "ltr", "20px", "2", 47.0),
+        ("rtl", "left", "start", "inherit", "20px", "2", 27.0),
+        ("rtl", "right", "start", "inherit", "20px", "2", 47.0),
+        ("rtl", "normal", "start", "inherit", "90px", "2", -23.0),
+        ("rtl", "normal", "end", "inherit", "90px", "2", 27.0),
+        ("rtl", "normal", "center", "inherit", "90px", "2", 2.0),
+        ("ltr", "normal", "end", "inherit", "90px", "2", 37.0),
+        ("rtl", "normal", "safe end", "inherit", "90px", "2", -23.0),
+        ("rtl", "normal", "safe center", "inherit", "90px", "2", -23.0),
+        ("rtl", "space-between", "center", "inherit", "20px", "2", 17.0),
+    ];
+    let doc = donnatella_html::parse("<!doctype html><div id=grid><div id=item></div></div>");
+    let grid_id = doc.get_element_by_id("grid");
+    let item_id = doc.get_element_by_id("item");
+    for (direction, justify_content, justify_self, item_direction, width, column, x) in cases {
+        let css = format!(
+            "body {{ margin:0 }}
+            #grid {{ display:grid; width:150px; grid-template-columns:75px 50px;
+                     grid-auto-rows:30px; gap:0 5px; direction:{direction}; justify-content:{justify_content} }}
+            #item {{ margin:0 3px 0 7px; height:10px; width:{width}; grid-column:{column};
+                     justify-self:{justify_self}; direction:{item_direction} }}",
+        );
+        let tree = build_and_layout(&doc, &css, 800.0, &MockMetrics);
+        let grid = find(&tree.root, &|b| b.element == grid_id).unwrap();
+        let item = find(grid, &|b| b.element == item_id).unwrap();
+        assert_eq!(item.x - grid.x, x, "{direction}/{justify_content}/{justify_self}/{item_direction}/{width}/{column}");
+    }
+}
+
+#[test]
+fn grid_fieldset_preserves_safe_rtl_alignment_in_its_anonymous_grid() {
+    let doc = donnatella_html::parse("<!doctype html><fieldset id=grid><legend></legend><div id=item></div></fieldset>");
+    let css = "body { margin:0 }
+        #grid { display:grid; width:150px; min-width:0; margin:0; padding:0; border:0;
+                grid-template-columns:75px 50px; gap:0 5px; direction:rtl; justify-items:safe end }
+        legend { margin:0; padding:0 }
+        #item { margin:0 3px 0 7px; height:10px; width:90px; grid-column:2 }";
+    let tree = build_and_layout(&doc, css, 800.0, &MockMetrics);
+    let grid = find(&tree.root, &|b| b.element == doc.get_element_by_id("grid")).unwrap();
+    let item = find(grid, &|b| b.element == doc.get_element_by_id("item")).unwrap();
+    assert_eq!(item.x - grid.x, -23.0);
+}

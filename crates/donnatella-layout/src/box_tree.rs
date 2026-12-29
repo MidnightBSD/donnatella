@@ -252,6 +252,10 @@ pub enum GridAutoFlow {
 pub enum JustifyItems {
     Start,
     End,
+    Left,
+    Right,
+    SelfStart,
+    SelfEnd,
     Center,
     Stretch,
 }
@@ -1179,6 +1183,8 @@ pub struct ResolvedProps {
     pub(crate) gap_normal: [bool; 2],
     /// `None` follows the container's `justify-items`.
     pub justify_self: Option<JustifyItems>,
+    pub(crate) justify_items_safe: bool,
+    pub(crate) justify_self_safe: bool,
     pub justify_items: JustifyItems,
     // ---- grid item placement ----
     pub grid_column_start: GridLine,
@@ -1307,6 +1313,8 @@ impl Default for ResolvedProps {
             gap: [Length::Px(0.0); 2],
             gap_normal: [true; 2],
             justify_self: None,
+            justify_items_safe: false,
+            justify_self_safe: false,
             justify_items: JustifyItems::Stretch,
             grid_column_start: GridLine::Auto,
             grid_column_end: GridLine::Auto,
@@ -3119,14 +3127,27 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
             p.gap_normal[side] = false;
         }
     }
-    let parse_justify = |value: &str| match value {
-        "start" | "left" | "flex-start" | "self-start" | "baseline" | "first baseline" | "last baseline" => JustifyItems::Start,
-        "end" | "right" | "flex-end" | "self-end" => JustifyItems::End,
-        "center" => JustifyItems::Center,
-        _ => JustifyItems::Stretch,
+    let parse_justify = |value: &str| {
+        let safe = value.strip_prefix("safe ");
+        let keyword = safe.or_else(|| value.strip_prefix("unsafe ")).unwrap_or(value).trim();
+        let position = match keyword {
+            "start" | "flex-start" | "baseline" | "first baseline" | "last baseline" => JustifyItems::Start,
+            "end" | "flex-end" => JustifyItems::End,
+            "left" => JustifyItems::Left,
+            "right" => JustifyItems::Right,
+            "self-start" => JustifyItems::SelfStart,
+            "self-end" => JustifyItems::SelfEnd,
+            "center" => JustifyItems::Center,
+            _ => JustifyItems::Stretch,
+        };
+        (position, safe.is_some())
     };
-    p.justify_items = parse_justify(get("justify-items").unwrap_or("stretch"));
-    p.justify_self = get("justify-self").filter(|value| !value.eq_ignore_ascii_case("auto")).map(parse_justify);
+    (p.justify_items, p.justify_items_safe) = parse_justify(get("justify-items").unwrap_or("stretch"));
+    if let Some(value) = get("justify-self").filter(|value| !value.eq_ignore_ascii_case("auto")) {
+        let (position, safe) = parse_justify(value);
+        p.justify_self = Some(position);
+        p.justify_self_safe = safe;
+    }
     // Item placement: shorthands first, then longhands override. This also
     // applies to var() shorthands, which are substituted without being
     // expanded into longhands during cascade processing.
@@ -5191,6 +5212,7 @@ fn fieldset_formatted_content(children: Vec<BoxNode>, fieldset: &ResolvedProps, 
     props.align_items = fieldset.align_items;
     props.static_align_items = fieldset.static_align_items;
     props.justify_items = fieldset.justify_items;
+    props.justify_items_safe = fieldset.justify_items_safe;
     props.grid_template_columns = fieldset.grid_template_columns.clone();
     props.grid_template_rows = fieldset.grid_template_rows.clone();
     props.grid_template_areas = fieldset.grid_template_areas.clone();

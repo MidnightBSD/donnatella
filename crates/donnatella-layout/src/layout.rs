@@ -2956,10 +2956,18 @@ fn layout_grid_f(
 
     // justify-content / align-content distribution
     let total_col: f64 = col_sizes.iter().sum::<f64>() + gap_c * col_sizes.len().saturating_sub(1) as f64;
+    let rtl_inline = !props.writing_mode.is_vertical() && props.direction_rtl;
+    let grid_justify = match props.static_justify_content.position {
+        FlexStaticAlign::Start => JustifyContent::FlexStart,
+        FlexStaticAlign::End => JustifyContent::FlexEnd,
+        FlexStaticAlign::Left => if rtl_inline { JustifyContent::FlexEnd } else { JustifyContent::FlexStart },
+        FlexStaticAlign::Right => if rtl_inline { JustifyContent::FlexStart } else { JustifyContent::FlexEnd },
+        _ => props.justify_content,
+    };
     let (jc_off, jc_gap) = if inherited_column.is_some() {
         (0.0, 0.0)
     } else {
-        grid_align(props.justify_content, props.align_content, false, content_width - total_col, col_sizes.len())
+        grid_align(grid_justify, props.align_content, false, content_width - total_col, col_sizes.len())
     };
     let total_row: f64 = row_sizes.iter().sum::<f64>() + gap_r * row_sizes.len().saturating_sub(1) as f64;
     let (ac_off, ac_gap) = if inherited_row.is_some() {
@@ -2979,12 +2987,13 @@ fn layout_grid_f(
     let used_col_offsets = spread(&col_offsets, jc_gap);
     let used_row_offsets = spread(&row_offsets, ac_gap);
     for it in items.iter_mut() {
-        let ax = content_x + jc_off + col_offsets[it.col] + jc_gap * it.col as f64;
+        let inline_offset = jc_off + col_offsets[it.col] + jc_gap * it.col as f64;
         let ay = content_y + ac_off + row_offsets[it.row] + ac_gap * it.row as f64;
         let area_w = area_size(&col_sizes, &col_offsets, it.col, it.col_span, gap_c + jc_gap);
         let area_h = area_size(&row_sizes, &row_offsets, it.row, it.row_span, gap_r + ac_gap);
         let area_w = if jc_gap > 0.0 { area_size(&col_sizes, &used_col_offsets, it.col, it.col_span, 0.0) } else { area_w };
         let area_h = if ac_gap > 0.0 { area_size(&row_sizes, &used_row_offsets, it.row, it.row_span, 0.0) } else { area_h };
+        let ax = content_x + if rtl_inline { content_width - inline_offset - area_w } else { inline_offset };
         // Only a direct item receives parent-axis state.
         let item_context = SubgridContext {
             column: is_subgrid_on(&it.b, &props, false)
@@ -3082,12 +3091,24 @@ fn layout_grid_f(
         } else if auto[1] || auto[3] {
             share(area_w - outer_w, auto[3], auto[1])
         } else {
-            match self_justify {
-                JustifyItems::Start => 0.0,
-                JustifyItems::End => (area_w - outer_w).max(0.0),
-                JustifyItems::Center => (area_w - outer_w).max(0.0) / 2.0,
-                JustifyItems::Stretch => 0.0,
-            }
+            let free = area_w - outer_w;
+            let safe = p.justify_self.map_or(props.justify_items_safe, |_| p.justify_self_safe);
+            let alignment = if safe && free < 0.0 { JustifyItems::Start } else { self_justify };
+            let item_starts_right = if p.writing_mode.is_vertical() {
+                p.writing_mode.block_reversed()
+            } else {
+                p.direction_rtl
+            };
+            let starts_at_right = match alignment {
+                JustifyItems::Start | JustifyItems::Stretch => rtl_inline,
+                JustifyItems::End => !rtl_inline,
+                JustifyItems::Left => false,
+                JustifyItems::Right => true,
+                JustifyItems::SelfStart => item_starts_right,
+                JustifyItems::SelfEnd => !item_starts_right,
+                JustifyItems::Center => false,
+            };
+            if alignment == JustifyItems::Center { free / 2.0 } else if starts_at_right { free } else { 0.0 }
         };
         let self_align = match p.align_self {
             crate::box_tree::AlignSelf::Auto => align_items,
@@ -3203,6 +3224,8 @@ fn copy_grid_placement(to: &mut ResolvedProps, from: &ResolvedProps) {
     to.grid_row_start = from.grid_row_start.clone();
     to.grid_row_end = from.grid_row_end.clone();
     to.align_self = from.align_self;
+    to.justify_self = from.justify_self;
+    to.justify_self_safe = from.justify_self_safe;
     to.order = from.order;
 }
 
