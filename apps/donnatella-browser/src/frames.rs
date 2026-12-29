@@ -454,20 +454,23 @@ pub(crate) fn refresh_frame_slot_names(doc: &Document, slots: &mut [FrameSlot], 
 }
 
 pub(crate) fn target(slots: &[FrameSlot], current: NodeId, name: Option<&str>) -> Target {
-    target_from(slots, name, Target::Frame(current))
+    target_from(name, Target::Frame(current), |name| named_slot(slots, name))
 }
 
 pub(crate) fn top_level_target(slots: &[FrameSlot], name: Option<&str>) -> Target {
-    target_from(slots, name, Target::Top)
+    target_from(name, Target::Top, |name| named_slot(slots, name))
 }
 
-fn target_from(slots: &[FrameSlot], name: Option<&str>, current: Target) -> Target {
+fn named_slot(slots: &[FrameSlot], name: &str) -> Option<NodeId> {
+    slots.iter().find(|slot| slot.name.as_deref() == Some(name)).map(|slot| slot.node)
+}
+
+fn target_from(name: Option<&str>, current: Target, named: impl FnOnce(&str) -> Option<NodeId>) -> Target {
     let Some(name) = name.filter(|name| !name.is_empty()) else { return current };
     if name.eq_ignore_ascii_case("_self") { return current; }
     if name.eq_ignore_ascii_case("_parent") || name.eq_ignore_ascii_case("_top") { return Target::Top; }
     if name.eq_ignore_ascii_case("_blank") { return Target::New(None); }
-    slots.iter().find(|slot| slot.name.as_deref() == Some(name))
-        .map_or_else(|| Target::New(Some(name.to_owned())), |slot| Target::Frame(slot.node))
+    named(name).map_or_else(|| Target::New(Some(name.to_owned())), Target::Frame)
 }
 
 pub(crate) fn link_target(doc: &Document, node: NodeId) -> Option<&str> {
@@ -800,9 +803,12 @@ pub(crate) struct InlinePosts {
 
 impl InlinePosts {
     pub(crate) fn update_targets(&mut self, doc: &Document, slots: &[FrameSlot]) {
-        self.targets = slots.iter().filter_map(|slot| {
+        // An iframe can be a navigation target before its first paint or with
+        // no layout box. A frame registered from the live DOM remains current.
+        self.targets.retain(|&node, target| target.kind == "iframe" && target.resolve(doc) == Some(node));
+        self.targets.extend(slots.iter().filter_map(|slot| {
             Some((slot.node, InlineTarget::from_document(doc, slot.node)?))
-        }).collect();
+        }));
         self.pending.retain(|node, (_, target)| self.targets.get(node) == Some(target));
         self.responses.retain(|target, _| target.resolve(doc).is_some());
     }
@@ -967,10 +973,46 @@ impl FrameState {
         true
     }
 
+    /// Resolve form destinations from connected browsing contexts. Iframes
+    /// can receive a submission before their first render supplies a slot.
+    pub(crate) fn form_target(&mut self, doc: &Document, name: Option<&str>) -> Target {
+        let target = target_from(name, Target::Top, |name| {
+            doc.get_elements_by_tag_name("*").into_iter().find(|&node| {
+                if doc.is_html_element(node, "iframe") {
+                    return doc.frame_target_name(node) == Some(name)
+                        && !doc.in_dormant_object_declaration(node)
+                        && !std::iter::successors(doc.parent(node), |&node| doc.parent(node))
+                            .any(|ancestor| doc.is_html_element(ancestor, "object") && self.child(ancestor).is_some());
+                }
+                doc.get_attribute(node, "name") == Some(name)
+                    && self.inline_posts.target(node).is_some_and(|target| target.resolve(doc) == Some(node))
+            })
+        });
+        if let Target::Frame(node) = target {
+            if doc.is_html_element(node, "iframe") {
+                if let Some(source) = InlineSource::read(doc, node) {
+                    if self.inline_sources.get(&node) != Some(&source) {
+                        self.urls.remove(&node);
+                        self.inline_sources.insert(node, source);
+                    }
+                }
+                if let Some(identity) = InlineTarget::from_document(doc, node) {
+                    self.inline_posts.targets.insert(node, identity);
+                }
+            }
+        }
+        target
+    }
+
     pub(crate) fn update_inline_sources(&mut self, doc: &Document, slots: &[FrameSlot]) {
-        let next = slots.iter().filter_map(|slot| {
+        let mut next = slots.iter().filter_map(|slot| {
             Some((slot.node, InlineSource::read(doc, slot.node)?))
         }).collect::<HashMap<_, _>>();
+        for (&node, source) in &self.inline_sources {
+            if matches!(source, InlineSource::IframeUrl(_, _) | InlineSource::IframeSrcdoc(_, _)) && source.matches(doc, node) {
+                next.entry(node).or_insert_with(|| source.clone());
+            }
+        }
         self.urls.retain(|node, _| next.get(node).is_some_and(|source| self.inline_sources.get(node) == Some(source)));
         if let Some(focus) = &self.focused_element {
             if self.inline_sources.get(&focus.frame) != next.get(&focus.frame) {
@@ -2255,6 +2297,43 @@ mod inline_post_tests {
         assert!(!state.inline_sources[&object].matches(&doc, object));
         state.update_inline_sources(&doc, &slots);
         assert!(state.urls.is_empty());
+    }
+
+    #[test]
+    fn connected_named_iframe_can_receive_get_and_post_before_layout() {
+        let mut doc = donnatella_html::parse("<!doctype html><body></body>");
+        let body = doc.get_elements_by_tag_name("body")[0];
+        let iframe = doc.create_element("iframe", donnatella_dom::Namespace::Html);
+        doc.set_attribute(iframe, "name", "receipt");
+        doc.set_attribute(iframe, "srcdoc", "Initial");
+        let mut state = FrameState::default();
+        assert_eq!(state.form_target(&doc, Some("receipt")), Target::New(Some("receipt".into())));
+        doc.append_child(body, iframe);
+
+        assert_eq!(state.form_target(&doc, Some("_SELF")), Target::Top);
+        assert_eq!(state.form_target(&doc, Some("receipt")), Target::Frame(iframe));
+        assert!(state.slots.is_empty());
+        let url = "https://example.test/receipt";
+        state.navigate_get(iframe, url.into(), crate::child_history::Update::Push, None);
+        state.update_inline_sources(&doc, &[]);
+        assert_eq!(state.urls.get(&iframe).map(String::as_str), Some(url));
+        assert!(state.inline_sources[&iframe].matches(&doc, iframe));
+
+        let (ticket, is_object) = state.start_post(iframe).unwrap();
+        assert!(!is_object);
+        state.inline_posts.update_targets(&doc, &[]);
+        assert!(state.inline_posts.finish(iframe, ticket, None));
+
+        let (ticket, _) = state.start_post(iframe).unwrap();
+        doc.detach(iframe);
+        doc.append_child(body, iframe);
+        state.inline_posts.update_targets(&doc, &[]);
+        state.update_inline_sources(&doc, &[]);
+        assert!(!state.inline_posts.finish(iframe, ticket, None));
+        assert!(!state.urls.contains_key(&iframe));
+        assert_eq!(state.start_post(iframe), None);
+        assert_eq!(state.form_target(&doc, Some("receipt")), Target::Frame(iframe));
+        assert!(state.start_post(iframe).is_some());
     }
 
     #[test]

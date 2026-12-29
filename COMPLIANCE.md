@@ -170,7 +170,7 @@ Gaps:
 
 Supported:
 
-- GET and POST (URL-encoded, multipart, plain text), externally associated controls, `formtarget`/`target`/`base target`, new and named tabs, named iframes and objects.
+- GET and POST (URL-encoded, multipart, plain text), externally associated controls, `formtarget`/`target`/`base target`, new and named tabs, named iframes and objects. Top-level forms can submit to a connected named iframe before its first paint.
 - URL-encoded submissions use the first encoding in `accept-charset`, else the document's (UTF-16 pages send UTF-8), with numeric character references for unmappable characters; multipart and plain text are UTF-8. In the CLI dump tool only `GET` submissions into a named frame navigate.
 - `submit` event with `submitter`, `requestSubmit()`, `submit()`, `method=dialog`, `FormData` and the `formdata` event. Changing a submitter’s form owner in either event keeps the original form and the submitter’s active overrides. The entry list reflects ownership when it is constructed.
 - Submissions use the selected `accept-charset` or document encoding, including the encoding name in hidden `_charset_` controls. HTML4 and XHTML accept comma-separated encoding lists. `new FormData(form)` uses UTF-8 for `_charset_`.
@@ -181,7 +181,7 @@ Gaps:
 
 - `FormData` cannot preserve unpaired UTF-16 surrogates.
 - Synthetic mouse coordinates on image submitters are not handled.
-- POST is sent over HTTP/1.x only. A GET into an embedded target may be re-fetched on relayout. Submitting immediately after script inserts a named frame can open a tab if the frame has yet to enter the active target list.
+- POST is sent over HTTP/1.x only. A GET into an embedded target may be re-fetched on relayout.
 
 ### Shadow DOM, commands and related DOM APIs
 

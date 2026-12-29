@@ -2347,6 +2347,10 @@ fn report_scripted_action(engine: &JsEngine, script_actions: &ScriptActions, tab
     let action = script_actions.take()
         .or_else(|| script_picker_action(&engine.host.doc.borrow(), picker?));
     if let Some(action) = action {
+        if matches!(&action, ControlAction::Navigate { target: Some(_), .. }) {
+            // The form may have just created its named destination in script.
+            dom_slot.lock().unwrap().1 = Some(engine.host.doc.borrow().clone());
+        }
         inbox().lock().unwrap().push(InboxMsg::ScriptAction { tab_id, navigation, action });
     }
     picker
@@ -5588,8 +5592,12 @@ fn follow_target(
     entry: &Entry,
     status: &Label,
 ) {
-    let state = page.borrow().iframe_frames.clone();
-    let destination = frames::top_level_target(&state.lock().unwrap().slots, target.as_deref());
+    let destination = {
+        let state = page.borrow().iframe_frames.clone();
+        let mut state = state.lock().unwrap();
+        with_document(page, |doc| state.form_target(doc, target.as_deref()))
+            .unwrap_or_else(|| frames::top_level_target(&state.slots, target.as_deref()))
+    };
     match destination {
         frames::Target::Top => {
             let id = page.borrow().tab_id;
