@@ -5259,7 +5259,8 @@ fn focus_next_control(tab: &Tab, backward: bool) -> bool {
                     || doc.is_html_element(node, "details") && doc.details_summary(node).is_none()
                 {
                     controls.push((node, None));
-                } else if image_map::has_map(doc, node) && image_map::allows_focus(doc, node) {
+                }
+                if image_map::has_map(doc, node) && image_map::allows_focus(doc, node) {
                     if let Some(image_box) = tree.as_ref().and_then(|tree| image_map::image_box(doc, &tree.root, node)) {
                         controls.extend(image_map::links(doc, node)
                             .filter(|&area| {

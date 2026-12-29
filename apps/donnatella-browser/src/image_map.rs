@@ -344,6 +344,48 @@ mod tests {
     }
 
     #[test]
+    fn legacy_image_button_maps_use_loaded_image_content_edges() {
+        use donnatella_layout::{Layout, MockMetrics, box_tree::ImageSizes, style_page};
+        use std::collections::{HashMap, HashSet};
+
+        let markup = "<form><input id='button' type='image' src='nav.png' usemap='#nav'/>
+            <input id='missing' type='image' src='missing.png' usemap='#nav'/>
+            <fieldset disabled='disabled'><input id='disabled' type='image' src='nav.png' usemap='#nav'/></fieldset>
+            </form><p><map id='nav'><area id='link' shape='rect' coords='0,0,20,20' href='next'/></map></p>";
+        let html4 = donnatella_html::parse_with_mode(&markup.replace("id='nav'", "name='nav'"),
+            donnatella_html::ParserMode::Html4);
+        let xhtml = donnatella_xml::parse(&format!(
+            "<html xmlns='http://www.w3.org/1999/xhtml'><head><title>Map</title></head><body>{markup}</body></html>"
+        )).unwrap();
+        let html5 = donnatella_html::parse(&markup.replace("id='nav'", "name='nav'"));
+        for (doc, maps_enabled) in [(html4, true), (xhtml, true), (html5, false)] {
+            let button = doc.get_element_by_id("button").unwrap();
+            let missing = doc.get_element_by_id("missing").unwrap();
+            let disabled = doc.get_element_by_id("disabled").unwrap();
+            let link = doc.get_element_by_id("link").unwrap();
+            let width = 400.;
+            let page = style_page(&doc, "#button { padding: 4px; border: 3px solid }", Some(width), None);
+            let mut tree = page.build_box_tree(&doc, ImageSizes {
+                replaced: &HashMap::from([(button, (40, 40)), (disabled, (40, 40))]),
+                unavailable: &HashSet::from([missing]),
+                markers: &HashMap::new(),
+                objects: &HashSet::new(),
+                object_images: &HashSet::new(),
+            });
+            Layout::new(&MockMetrics).run(&mut tree, width);
+            let box_node = image_box(&doc, &tree.root, button).unwrap();
+            let rect = crate::image_rect(box_node);
+            assert_eq!(rect, (box_node.x + 7., box_node.y + 7., 40., 40.));
+            assert_eq!(hit(&doc, button, (rect.0 - 2., rect.1), rect), None);
+            assert_eq!(hit(&doc, button, (rect.0 + 5., rect.1 + 5.), rect),
+                maps_enabled.then_some(MapHit::Link { area: link, href: "next" }));
+            assert_eq!(hit(&doc, button, (rect.0 + 25., rect.1 + 5.), rect), None);
+            assert!(image_box(&doc, &tree.root, missing).is_none());
+            assert!(!has_map(&doc, disabled));
+        }
+    }
+
+    #[test]
     fn only_decoded_object_images_have_map_geometry() {
         use donnatella_layout::{Layout, MockMetrics, box_tree::ImageSizes, style_page};
         use std::collections::{HashMap, HashSet};

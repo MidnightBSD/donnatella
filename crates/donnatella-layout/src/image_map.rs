@@ -6,7 +6,7 @@ type Rect = (f64, f64, f64, f64);
 
 /// Displayed image geometry in layout coordinates.
 pub fn image_rect(node: &BoxNode) -> Rect {
-    node.image_content_rect().map_or(
+    node.image_content_rect().or_else(|| node.image_button_content_rect()).map_or(
         (node.x, node.y, node.width, node.height),
         |[x, y, width, height]| (x, y, width, height),
     )
@@ -19,7 +19,7 @@ pub fn area_at(
     point: (f64, f64),
     rect: (f64, f64, f64, f64),
 ) -> Option<NodeId> {
-    let map = image_map(doc, image)?;
+    let map = map_for_image(doc, image)?;
     let (x, y) = (point.0 - rect.0, point.1 - rect.1);
     if rect.2 <= 0.0 || rect.3 <= 0.0 || x < 0.0 || y < 0.0 || x >= rect.2 || y >= rect.3 {
         return None;
@@ -29,16 +29,18 @@ pub fn area_at(
 }
 
 fn legacy_map(doc: &Document) -> bool {
-    doc.legacy_html_compatibility || doc.content_type == Some("application/xhtml+xml")
+    doc.legacy_html_compatibility || doc.is_xml
 }
 
 pub fn has_map(doc: &Document, image: NodeId) -> bool {
     doc.has_attribute(image, "usemap")
         && (doc.is_html_element(image, "img")
-            || legacy_map(doc) && doc.is_html_element(image, "object"))
+            || legacy_map(doc) && (doc.is_html_element(image, "object")
+                || doc.is_input_type(image, "image") && !doc.form_control_disabled(image)))
 }
 
-fn image_map(doc: &Document, image: NodeId) -> Option<NodeId> {
+/// Find the map for an image in its tree. XHTML maps can use an XML ID.
+pub fn map_for_image(doc: &Document, image: NodeId) -> Option<NodeId> {
     if !has_map(doc, image) {
         return None;
     }
@@ -46,14 +48,15 @@ fn image_map(doc: &Document, image: NodeId) -> Option<NodeId> {
     if name.is_empty() {
         return None;
     }
-    doc.get_elements_by_tag_name("map")
+    doc.get_elements_by_tag_name_in_tree(doc.tree_root(image), "map")
         .into_iter()
         .find(|&map| {
-            doc.is_html_element(map, "map") && doc.get_attribute(map, "name") == Some(name)
+            doc.is_html_element(map, "map") && (doc.get_attribute(map, "name") == Some(name)
+                || doc.is_xml && doc.get_attribute(map, "id") == Some(name))
         })
 }
 
-fn containing_map(doc: &Document, area: NodeId) -> Option<NodeId> {
+pub fn containing_map(doc: &Document, area: NodeId) -> Option<NodeId> {
     std::iter::successors(doc.parent(area), |&node| doc.parent(node))
         .find(|&node| doc.is_html_element(node, "map"))
 }
@@ -75,7 +78,7 @@ fn region_tag(doc: &Document, map: NodeId) -> &'static str {
 
 fn map_regions(doc: &Document, map: NodeId) -> impl Iterator<Item = NodeId> + '_ {
     let tag = region_tag(doc, map);
-    doc.get_elements_by_tag_name(tag)
+    doc.get_elements_by_tag_name_in_tree(map, tag)
         .into_iter()
         .filter(move |&area| {
             doc.is_html_element(area, tag) && containing_map(doc, area) == Some(map)
@@ -90,14 +93,14 @@ pub fn region_href(doc: &Document, area: NodeId) -> Option<&str> {
 }
 
 pub fn links(doc: &Document, image: NodeId) -> impl Iterator<Item = NodeId> + '_ {
-    image_map(doc, image)
+    map_for_image(doc, image)
         .into_iter()
         .flat_map(move |map| map_regions(doc, map))
         .filter(|&area| region_href(doc, area).is_some())
 }
 
 pub fn area_href(doc: &Document, image: NodeId, area: NodeId) -> Option<&str> {
-    let map = image_map(doc, image)?;
+    let map = map_for_image(doc, image)?;
     if doc.is_html_element(area, region_tag(doc, map)) && containing_map(doc, area) == Some(map) {
         region_href(doc, area)
     } else {
@@ -107,7 +110,8 @@ pub fn area_href(doc: &Document, image: NodeId, area: NodeId) -> Option<&str> {
 
 pub fn image_box<'a>(doc: &Document, root: &'a BoxNode, image: NodeId) -> Option<&'a BoxNode> {
     let image_box = replaced_box(root, image)?;
-    (doc.is_html_element(image, "img") || image_box.image_content_rect().is_some())
+    (doc.is_html_element(image, "img") || image_box.image_content_rect().is_some()
+        || doc.is_input_type(image, "image") && image_box.natural_size.is_some())
         .then_some(image_box)
 }
 
