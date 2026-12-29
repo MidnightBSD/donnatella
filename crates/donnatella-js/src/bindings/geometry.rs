@@ -36,7 +36,7 @@ pub(super) fn check_visibility(this: &JsValue, args: &[JsValue], ctx: &mut Conte
 }
 
 fn measured(cap: &ElCap) -> Option<ElementBox> {
-    cap.host.element_box(cap.node)
+    cap.host.element_box_for_query(cap.node)
 }
 
 fn is_named(cap: &ElCap, name: &str) -> bool {
@@ -149,7 +149,7 @@ pub(super) fn offset_parent(
     cap: &ElCap,
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
-    match containing_element(cap, &cap.host.element_boxes()) {
+    match containing_element(cap, &cap.host.element_boxes_for_query(cap.node)) {
         Some(node) => node_to_js(&cap.host, node, ctx),
         None => Ok(JsValue::null()),
     }
@@ -161,7 +161,7 @@ fn offset(cap: &ElCap) -> (f64, f64) {
     let Some(own) = measured(cap) else {
         return (0.0, 0.0);
     };
-    let boxes = cap.host.element_boxes();
+    let boxes = cap.host.element_boxes_for_query(cap.node);
     let parent = containing_element(cap, &boxes)
         .and_then(|node| boxes.get(&node).filter(|parent| {
             parent.is_positioned() || !cap.host.doc.borrow().is_html_element(node, "body")

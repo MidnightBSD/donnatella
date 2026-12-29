@@ -440,3 +440,41 @@ fn scrolling_by_the_user_replaces_a_script_scroll_not_yet_shown() {
     assert!(engine.requested_viewport_scroll().is_none());
     assert_eq!(offset(&mut engine), 1000.0);
 }
+
+#[test]
+fn closed_disclosures_report_descendant_geometry_without_revealing_content() {
+    let mut engine = JsEngine::new(donnatella_html::parse(r#"
+        <!doctype html><style>
+        body { margin: 0 }
+        .frame { position: relative; top: 5px; left: 9px; width: 160px }
+        summary { line-height: 20px }
+        details::details-content { padding-inline: 6px }
+        #item { height: 25px }
+        </style><div class=frame>
+        <details id=outer><summary>Outer</summary>
+        <details id=inner><summary>Inner</summary><div id=item></div></details>
+        </details><div id=after></div></div>
+    "#)).unwrap();
+    let result = engine.eval(r#"
+        const [outer, inner, item, after] = ['outer', 'inner', 'item', 'after']
+            .map(id => document.getElementById(id));
+        const following = after.getBoundingClientRect().top;
+        const closed = item.getBoundingClientRect();
+        const measured = closed.x === 21 && closed.y === 45 && closed.width === 136 &&
+            closed.height === 25 && item.offsetWidth === 136 && item.offsetHeight === 25 &&
+            item.offsetParent.className === 'frame' && item.offsetTop === 40;
+        const unchanged = !outer.open && !inner.open && !item.checkVisibility() &&
+            after.getBoundingClientRect().top === following;
+        outer.open = true;
+        inner.open = true;
+        const open = item.getBoundingClientRect();
+        inner.open = false;
+        outer.open = false;
+        item.style.height = '31px';
+        const reclosed = item.getBoundingClientRect();
+        measured && unchanged && open.x === closed.x && open.y === closed.y &&
+            item.getClientRects().length === 1 && reclosed.height === 31 &&
+            after.getBoundingClientRect().top === following;
+    "#).unwrap();
+    assert_eq!(result.as_boolean(), Some(true));
+}

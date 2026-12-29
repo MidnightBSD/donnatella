@@ -115,6 +115,8 @@ pub(crate) struct Geometry {
     /// Original stylesheet responses, reused when viewport or sheet state changes.
     sheets: RefCell<HashMap<String, Option<StylesheetResource>>>,
     cache: Option<Boxes>,
+    /// A separate layout for script queries into one path of skipped disclosures.
+    details_measurement: Option<(Vec<NodeId>, Boxes)>,
     embed_sizes: HashMap<NodeId, (u64, (u32, u32))>,
     pub(crate) styles: BTreeMap<NodeId, donnatella_css::ComputedStyle>,
     legacy_basefonts: LegacyBaseFonts,
@@ -158,6 +160,7 @@ impl Default for Geometry {
             stylesheet_loader: None,
             sheets: RefCell::default(),
             cache: None,
+            details_measurement: None,
             embed_sizes: HashMap::new(),
             styles: BTreeMap::new(),
             legacy_basefonts: LegacyBaseFonts::default(),
@@ -200,6 +203,7 @@ impl Geometry {
     /// Scrolling changes visual coordinates without invalidating style or
     /// the unscrolled layout used by offset geometry.
     pub(crate) fn move_cached_descendants(&mut self, doc: &Document, node: NodeId, delta: [f64; 2]) {
+        self.details_measurement = None;
         let Some(cache) = &mut self.cache else { return };
         let boxes = Rc::make_mut(cache);
         let fieldset = boxes.get(&node).is_some_and(|b| b.fieldset_content_viewport.is_some());
@@ -500,6 +504,115 @@ impl DomHost {
         self.element_boxes().get(&node).copied()
     }
 
+    pub(crate) fn element_box_for_query(&self, node: NodeId) -> Option<ElementBox> {
+        self.element_box(node).or_else(|| self.skipped_details_boxes(node)?.get(&node).copied())
+    }
+
+    pub(crate) fn element_boxes_for_query(&self, node: NodeId) -> Boxes {
+        let boxes = self.element_boxes();
+        if boxes.contains_key(&node) {
+            boxes
+        } else {
+            self.skipped_details_boxes(node).unwrap_or(boxes)
+        }
+    }
+
+    fn skipped_details_boxes(&self, node: NodeId) -> Option<Boxes> {
+        let doc = self.doc.borrow();
+        let mut geometry = self.geometry.borrow_mut();
+        if self.layout_stale.get() || !doc.is_connected(node) {
+            return None;
+        }
+        let mut path = Vec::new();
+        let mut child = node;
+        while let Some(ancestor) = doc.flat_parent(child).or_else(|| doc.parent(child)) {
+            if doc.is_html_element(ancestor, "details") && doc.details_summary(ancestor) != Some(child) {
+                let style = geometry.pseudo_styles.get(&(ancestor, PseudoElement::DetailsContent));
+                if style.and_then(|style| style.get("display")) == Some("none") {
+                    return None;
+                }
+                if style.and_then(|style| style.get("content-visibility"))
+                    .map_or(!doc.has_attribute(ancestor, "open"), |value| value.eq_ignore_ascii_case("hidden"))
+                {
+                    path.push(ancestor);
+                }
+            }
+            child = ancestor;
+        }
+        let outer = *path.last()?;
+        if let Some((previous_path, cached)) = &geometry.details_measurement {
+            if *previous_path == path {
+                return Some(cached.clone());
+            }
+        }
+        if geometry.paused() {
+            return None;
+        }
+        let original = *geometry.pseudo_boxes.get(&(outer, PseudoElement::DetailsContent))?;
+        let started = Instant::now();
+        let (width, height) = (geometry.width, geometry.height);
+        let viewport = ImageViewport { width, height: Some(height), device_pixel_ratio: 1.0 };
+        let css = self.stylesheets(&doc, &geometry, viewport);
+        let (sizes, unavailable) = self.image_sizes(&doc, &geometry, viewport);
+        let Geometry { metrics, styler, .. } = &mut *geometry;
+        let metrics = metrics.get_or_insert_with(donnatella_render::PangoMetrics::new);
+        let mut page = styler.style(&doc, &css, width, Some(height), metrics);
+        for &details in &path {
+            let style = page.pseudo.entry((details, PseudoElement::DetailsContent)).or_insert_with(|| {
+                let mut style = donnatella_css::ComputedStyle::default();
+                style.props.insert("display".into(), "block".into());
+                style
+            });
+            style.props.insert("content-visibility".into(), "visible".into());
+            let contain = style.get("contain").filter(|value| *value != "none").unwrap_or("");
+            style.props.insert("contain".into(), format!("{contain} layout paint style"));
+        }
+        let (mut tree, _) = donnatella_render::layout_styled_page(
+            &doc, &page, width, Some(height), metrics, &sizes, &unavailable,
+            &HashSet::new(), &HashSet::new(), &|_| None,
+        );
+        let mut pseudo = PseudoBoxes::new();
+        let mut boxes = element_boxes(&doc, &tree, &page.elements, &mut pseudo);
+        if !geometry.element_scroll.is_empty() {
+            donnatella_layout::apply_scroll_offsets(&mut tree, &geometry.element_scroll);
+            let mut visual = element_boxes(&doc, &tree, &page.elements, &mut PseudoBoxes::new());
+            for (&id, rect) in &mut visual {
+                if let Some(original) = boxes.get(&id) {
+                    rect.unscrolled = original.unscrolled;
+                }
+            }
+            boxes = visual;
+        }
+        if let Some(measured) = pseudo.get(&(outer, PseudoElement::DetailsContent)) {
+            let [dx, dy] = [original.x - measured.x, original.y - measured.y];
+            let summary = doc.details_summary(outer);
+            let mut pending = doc.flat_children(outer).into_owned();
+            pending.retain(|&child| Some(child) != summary);
+            let mut content = HashSet::new();
+            while let Some(child) = pending.pop() {
+                if content.insert(child) {
+                    pending.extend_from_slice(&doc.flat_children(child));
+                }
+            }
+            for (&id, rect) in &mut boxes {
+                if content.contains(&id) {
+                    rect.x += dx;
+                    rect.y += dy;
+                    rect.unscrolled[0] += dx;
+                    rect.unscrolled[1] += dy;
+                } else if let Some(visible) = geometry.cache.as_ref().and_then(|cache| cache.get(&id)) {
+                    *rect = *visible;
+                }
+            }
+        }
+        let took = started.elapsed();
+        geometry.spent += took;
+        geometry.next_layout = Some(Instant::now() + took * LAYOUT_PAUSE);
+        let boxes = Rc::new(boxes);
+        geometry.details_measurement = Some((path, boxes.clone()));
+        Some(boxes)
+    }
+
     pub(crate) fn check_element_visibility(&self, node: NodeId, check_opacity: bool, check_visibility: bool) -> bool {
         if !self.has_browsing_context.get() {
             return false;
@@ -797,6 +910,7 @@ impl DomHost {
     }
 
     fn measure(&self, geometry: &mut Geometry) -> HashMap<NodeId, ElementBox> {
+        geometry.details_measurement = None;
         let doc = self.doc.borrow();
         let viewport = ImageViewport {
             width: geometry.width,
