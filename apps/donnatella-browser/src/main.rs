@@ -3138,6 +3138,15 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         // that painting does not hold up the scripts that are still loading.
         const REPAINT_INTERVAL: Duration = Duration::from_millis(250);
         let mut repaint_interval = REPAINT_INTERVAL;
+        let repaint_delay = |engine: &JsEngine, loads: &frame_loading::FrameLoads, interval| {
+            // Starting a frame's navigation can let scripts make progress.
+            // A slow earlier pass should not hold it behind expensive painting.
+            if interval > REPAINT_INTERVAL && loads.has_unstarted_eager_iframe(&engine.host.doc.borrow()) {
+                REPAINT_INTERVAL
+            } else {
+                interval
+            }
+        };
         // Async scripts, often large ones for analytics, and load handlers run
         // once the page can be seen, between the user's actions.
         let mut finishing = false;
@@ -3181,7 +3190,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     wait = Some(wait.map_or(due, |wait| wait.min(due)));
                 }
                 if repaint {
-                    let due = repaint_interval.saturating_sub(asked.elapsed());
+                    let interval = repaint_delay(&engine, &iframe_loads, repaint_interval);
+                    let due = interval.saturating_sub(asked.elapsed());
                     wait = Some(wait.map_or(due, |wait| wait.min(due)));
                 }
                 let command = match (backlog.pop_front(), wait) {
@@ -3560,7 +3570,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         repaint |= children.pump_timers(Some(&mut engine)) | engine.take_dirty();
                         report_child_navigations(tab_id, navigation, &mut engine,
                             &iframe_state, &mut children, frames::Focus::Inline);
-                        if repaint && asked.elapsed() >= repaint_interval {
+                        if repaint && asked.elapsed() >= repaint_delay(&engine, &iframe_loads, repaint_interval) {
                             repaint = false;
                             asked = Instant::now();
                             inbox().lock().unwrap().push(InboxMsg::Rerender { tab_id, navigation });

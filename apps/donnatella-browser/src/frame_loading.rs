@@ -140,9 +140,7 @@ impl FrameLoads {
             && override_url.is_none()
             && (slot.url.as_deref().is_some_and(|url| !crate::embedded::is_about_blank(url))
                 || matches!(slot.source, InlineSource::IframeSrcdoc(..)))
-            && parent
-                .get_attribute(node, "loading")
-                .is_some_and(|loading| loading.eq_ignore_ascii_case("lazy"));
+            && loads_lazily(parent, node);
         if !slot.started
             && lazy
             && (!self.window_loaded || self.visible.get(&node) != Some(&slot.id))
@@ -212,9 +210,26 @@ impl FrameLoads {
         &mut self.deferred
     }
 
+    /// Does the live document have an eager iframe navigation that the last
+    /// render did not start? This includes source changes and reconnections.
+    pub(crate) fn has_unstarted_eager_iframe(&self, doc: &Document) -> bool {
+        doc.document_tree_navigable_containers().any(|node| {
+            doc.is_html_element(node, "iframe")
+                && !doc.in_dormant_object_declaration(node)
+                && (!doc.scripting_enabled || !loads_lazily(doc, node))
+                && self.requests.get(&node).is_none_or(|slot| {
+                    !slot.started || !slot.source.matches(doc, node)
+                })
+        })
+    }
+
     pub(crate) fn is_deferred(&self, node: NodeId) -> bool {
         self.deferred.contains_key(&node)
     }
+}
+
+fn loads_lazily(doc: &Document, node: NodeId) -> bool {
+    doc.get_attribute(node, "loading").is_some_and(|value| value.eq_ignore_ascii_case("lazy"))
 }
 
 impl Navigation {
@@ -260,6 +275,38 @@ impl Navigation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_unstarted_eager_iframe_requests_get_repaint_priority() {
+        let mut doc = donnatella_html::parse(
+            "<iframe id=first src=first.html></iframe><iframe loading=lazy src=lazy.html></iframe>",
+        );
+        doc.scripting_enabled = true;
+        let first = doc.get_element_by_id("first").unwrap();
+        let base = "https://example.test/";
+        let mut loads = FrameLoads::default();
+        let start = |loads: &mut FrameLoads, doc: &Document| {
+            let Load::Start { navigation, .. } = loads.select(doc, first, base, base, None, false, 0, false) else {
+                panic!("eager iframe should start");
+            };
+            loads.note_result(first, navigation, Outcome::Loaded);
+        };
+
+        assert!(loads.has_unstarted_eager_iframe(&doc));
+        start(&mut loads, &doc);
+        assert!(!loads.has_unstarted_eager_iframe(&doc));
+
+        doc.set_attribute(first, "src", "replacement.html");
+        assert!(loads.has_unstarted_eager_iframe(&doc));
+        start(&mut loads, &doc);
+        assert!(!loads.has_unstarted_eager_iframe(&doc));
+
+        let body = doc.parent(first).unwrap();
+        assert_eq!(doc.remove_child(body, first), Some(first));
+        assert!(!loads.has_unstarted_eager_iframe(&doc));
+        doc.append_child(body, first);
+        assert!(loads.has_unstarted_eager_iframe(&doc));
+    }
 
     #[test]
     fn canceled_navigation_releases_parent_without_a_frame_load_event() {

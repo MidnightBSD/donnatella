@@ -236,7 +236,7 @@ Gaps:
 - Child interaction: links, targets, form controls and submission, file, select, datalist and picker popups, focus, keyboard and wheel scrolling, overlay scrollbars (`scrolling`), `:target` and fragments.
 - `frameborder=0` (or an invalid value) removes the border; author CSS overrides.
 - Legacy `align` sets float or inline vertical alignment.
-- `loading=lazy` defers loading until near the viewport (nested included); eager frames load before the parent's `load`.
+- `loading=lazy` defers loading until near the viewport (nested included); eager frames load before the parent's `load`. Successive eager iframe insertions and source changes can start even when a slow previous frame has extended the adaptive repaint delay.
 
 - Rendered nested iframes in live child documents have live browsing contexts, including `srcdoc`, sandboxed scripts and origin settings, controls, and child history. Native and scripted forms submit to the same context, live named siblings, or the immediate parent, subject to sandbox restrictions. History traversal restores POST responses without resubmission.
 - Lazy nested iframe navigations resume near the viewport without delaying the containing document’s load. Script-disabled parents load their nested frames eagerly and pass their script restrictions to descendants. Same-origin ancestors can read the committed descendant documents.
