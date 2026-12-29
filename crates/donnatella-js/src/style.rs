@@ -4,7 +4,8 @@
 use crate::bindings::{ElCap, ElementData};
 use boa_engine::object::builtins::JsProxyBuilder;
 use boa_engine::object::{FunctionObjectBuilder, JsObject};
-use boa_engine::{Context, JsArgs, JsResult, JsString, JsValue};
+use boa_engine::property::PropertyDescriptor;
+use boa_engine::{Context, JsArgs, JsResult, JsString, JsSymbol, JsValue, js_string};
 use donnatella_layout::box_tree::Display;
 
 mod computed;
@@ -13,11 +14,16 @@ pub(crate) use computed::computed;
 /// Build the style object for one element.
 pub fn object(cap: ElCap, ctx: &mut Context) -> JsResult<JsValue> {
     let target = JsObject::from_proto_and_data(
-        None,
+        Some(ctx.intrinsics().constructors().object().prototype()),
         ElementData {
             identity: cap.identity.clone(),
         },
     );
+    target.define_property_or_throw(
+        JsSymbol::to_string_tag(),
+        PropertyDescriptor::builder().value(js_string!("CSSStyleProperties")).configurable(true).build(),
+        ctx,
+    )?;
     for (name, method) in [
         ("setProperty", set_property as Method),
         ("getPropertyValue", get_property),
@@ -172,7 +178,7 @@ fn get_trap(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
     };
     let key = args.get_or_undefined(1);
     let property = key.to_property_key(ctx)?;
-    if key.is_symbol() || target.has_own_property(property.clone(), ctx)? {
+    if key.is_symbol() || target.has_property(property.clone(), ctx)? {
         return target.get(property, ctx);
     }
     let key = text(key, ctx)?;
