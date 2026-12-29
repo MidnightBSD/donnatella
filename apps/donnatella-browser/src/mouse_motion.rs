@@ -26,13 +26,20 @@ pub(crate) struct State {
 
 impl State {
     pub(crate) fn dispatch(&mut self, engine: &mut JsEngine, motion: Option<&Motion>) -> bool {
-        let target = motion.and_then(|motion| {
+        let (hit, area) = motion.map_or((None, None), |motion| {
             self.input = motion.input;
             let doc = engine.host.doc.borrow();
-            let node = motion.map.filter(|map| map.is_current(&doc)).map_or(motion.hit, |map| map.area);
-            (doc.is_connected(node) && doc.dialog_allows_interaction(node)
-                && form_state::disclosure_visible(&doc, node)).then_some(node)
+            let hit = motion.hit;
+            if !doc.is_connected(hit) || !doc.dialog_allows_interaction(hit)
+                || !form_state::disclosure_visible(&doc, hit)
+            {
+                return (None, None);
+            }
+            let area = motion.map.filter(|map| map.is_current(&doc)).map(|map| map.area);
+            (Some(hit), area)
         });
+        engine.set_pointer_hover(motion.map(|motion| motion.input.client), hit, area);
+        let target = area.or(hit);
         let previous = std::mem::replace(&mut self.target, target);
         if target.is_none() && previous.is_none() {
             return false;
@@ -89,8 +96,9 @@ mod tests {
     #[test]
     fn changed_map_region_stops_receiving_motion_and_loses_its_cursor() {
         let doc = donnatella_html::parse_document(
-            "<!doctype html><img id=image usemap='#m'>
-             <map name=m><area id=region coords='0,0,30,30' style='cursor:crosshair'></map>",
+            "<!doctype html><style>area:hover { cursor: crosshair }</style>
+             <img id=image usemap='#m'>
+             <map name=m><area id=region coords='0,0,30,30'></map>",
         );
         let image = doc.get_element_by_id("image").unwrap();
         let area = doc.get_element_by_id("region").unwrap();
@@ -110,10 +118,18 @@ mod tests {
         };
         let mut mouse = State::default();
         assert!(mouse.dispatch(&mut engine, Some(&motion)));
+        assert_eq!(engine.image_map_cursor(image, area).as_deref(), Some("crosshair"));
+        assert_eq!(engine.eval("region.matches(':hover') && image.matches(':hover')")
+            .unwrap().as_boolean(), Some(true));
         assert!(mouse.cursor(&engine, Some(&motion), |_| None).is_some());
         engine.eval("region.coords = '40,40,50,50'").unwrap();
         assert!(mouse.dispatch(&mut engine, Some(&motion)));
         assert!(mouse.cursor(&engine, Some(&motion), |_| None).is_none());
+        assert_eq!(engine.eval("!region.matches(':hover') && image.matches(':hover')")
+            .unwrap().as_boolean(), Some(true));
+        assert!(mouse.dispatch(&mut engine, None));
+        assert_eq!(engine.eval("document.querySelector(':hover') === null")
+            .unwrap().as_boolean(), Some(true));
         let trace = engine.eval("trace.join(',')").unwrap();
         assert_eq!(trace.as_string().unwrap().to_std_string_escaped(), "enter,image");
     }

@@ -205,6 +205,7 @@ pub struct DomHost {
     pub(crate) device_pixel_ratio: Cell<f64>,
     /// Counts the changes that made the layout stale.
     pub(crate) layout_changes: Cell<u64>,
+    pub(crate) pointer_position: Cell<Option<([i32; 2], u64)>>,
     #[unsafe_ignore_trace]
     pub(crate) geometry: RefCell<crate::geometry::Geometry>,
     #[unsafe_ignore_trace]
@@ -476,6 +477,7 @@ impl DomHost {
             layout_stale: Cell::new(false),
             device_pixel_ratio: Cell::new(1.0),
             layout_changes: Cell::new(0),
+            pointer_position: Cell::new(None),
             geometry: RefCell::default(),
             loader,
             ready_state: Cell::default(),

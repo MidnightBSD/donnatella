@@ -276,7 +276,7 @@ Gaps:
 - Image, frame, and iframe `longDesc` reflect the description URL. GTK opens these descriptions in a fresh tab from the right-click menu, the browser’s Page descriptions menu, or the page’s Menu key / Shift+F10 shortcut. Descriptions resolve in the declaring document, including in presented child frames.
 - Client-side `usemap` on images (rect, circle, poly, default), hover preview, click, Tab/Enter; clicks dispatch to the matched `area` (also without `href`) and cancellation is honored; server-side `ismap` (in child documents too). HTML 4 / XHTML also support `usemap` on image objects, with shaped links in block content. HTML5 ignores `usemap` on `object`.
 - `document.elementFromPoint()` resolves matching image-map regions using the displayed image and the current map attributes. Areas continue to have empty CSSOM rectangles. Pinned WPT (`078ddfbdf`) now passes all 66 assertions in the coordinate, shape, processing and offset fixtures, up from 24.
-- Native mouse motion sends trusted boundary and move events to the hit region in the top-level document and live child documents, including regions without a link. Image-map cursors honor the region’s keyword or ordered image URLs with optional hotspots. The region inherits its default cursor from the displayed image. The pinned image-cursor WPT passes. Cursor `image-set()` and embedded hotspot metadata remain unsupported.
+- Native mouse motion sends trusted boundary and move events to the hit region in the top-level document and live child documents, including regions without a link. Image-map cursors honor the region’s keyword or ordered image URLs with optional hotspots, including `area:hover` rules. The region inherits its default cursor from the displayed image. The pinned image-cursor WPT passes. Cursor `image-set()` and embedded hotspot metadata remain unsupported.
 - Maps work in iframes, frames, objects and retained nested object/embed documents. Live nested hover previews use the leaf document's viewport, base URL and navigation restrictions. Tab and Shift+Tab reach nested map regions, with Enter dispatched to the focused region. Keyboard focus outlines follow the region's shape and are clipped to its displayed image and embedded viewports.
 
 ## Audio and video
@@ -322,7 +322,7 @@ Supported: classic scripts (including HTML4 `language` and `for`/`event` rules, 
 
 The browser keeps each page's script engine and live document until navigation. Clicks, form submits, `input`/`change`, focus events and `load` reach listeners and handler attributes; events propagate through capture and bubble phases and can be canceled. Timers keep running in the order they are due (script changes repaint at most four times a second, less often on pages that are slow to paint).
 
-- Native pointer input dispatches `click`; top-level and live child content also receive `mousemove`, `mouseover`, `mouseout`, `mouseenter` and `mouseleave`. Native `mousedown`, `mouseup`, `dblclick` and `contextmenu` remain open.
+- Native pointer input dispatches `click`; top-level and live child content also receive `mousemove`, `mouseover`, `mouseout`, `mouseenter` and `mouseleave`. Native `mousedown`, `mouseup`, `dblclick` and `contextmenu` remain open. CSS hover matches the indicated elements and their flat-tree ancestors through the nearest top-layer element. The pinned `hover-002.html` and `hover-toplayer-001.html` fixtures pass all five assertions.
 - `keydown`/`keyup` reach scripts only from a focused control, for keys that edit text or have a default action. There is no `keypress` or `code`, and `altKey`/`metaKey` are always false.
 - Enter in a `<textarea>` with `enterkeyhint="search"` or `type="search"` submits its form (deviation from HTML); Shift+Enter adds a line.
 - `alert()` writes to the console, `confirm()` always returns `true`, and `prompt()` returns an empty string; no dialog is shown.
@@ -368,7 +368,7 @@ Layout measurements (`offset*`, `client*`, `getBoundingClientRect`, `getClientRe
 
 | Area | Supported | Gaps and deviations |
 |---|---|---|
-| Selectors | `:not()`, `:is()`, `:where()`, `:has()` with descendant, child, and sibling relations, `::before`/`::after`, `::marker`, `:dir()`, `:lang()`, `:link`, `:active`, `\|name` for no namespace; each element ranks a selector list by its most specific match | `:hover` and `:focus` parse but never match in documents. The visited state only affects foreground text paint in the browser, while selector and computed-style APIs report the unvisited state. `::first-line` and `::first-letter` parse but have no effect. |
+| Selectors | `:not()`, `:is()`, `:where()`, `:has()` with descendant, child, and sibling relations, `::before`/`::after`, `::marker`, `:dir()`, `:lang()`, `:link`, `:active`, `:hover` in live GTK documents, `\|name` for no namespace; each element ranks a selector list by its most specific match | `:focus` parses but never matches in documents. The visited state only affects foreground text paint in the browser, while selector and computed-style APIs report the unvisited state. `::first-line` and `::first-letter` parse but have no effect. |
 | At-rules | `@import` (each sheet resolves against its own URL), `@media` (`not`/`only`/`and`, range syntax, `all`/`screen`, width, height, orientation, `device-*`), `@supports`, `@container` size queries, `@font-face` | No `@keyframes`/CSS animations or transitions, no `@page`. `@layer` blocks apply without layer ordering. Container query units are unsupported. |
 | Custom properties | Case-sensitive names, inheritance, nested fallbacks, cycle detection; an unresolvable `var()` is invalid at computed-value time | No `@property`, no `var()` in `@media`/`@supports` preludes, no animation of custom properties. |
 | Lengths | `px`, `em`, `rem`, `ex`, `pt`, `pc`, `in`, `cm`, `mm`, `%`, `vw`/`vh`/`vmin`/`vmax`, `calc()`/`min()`/`max()`/`clamp()` | No `ch` or `lh`. Unitless lengths parse as px in every mode, not only quirks. |
@@ -563,7 +563,7 @@ Still open compared with Firefox:
 
 | Site | Differences |
 |---|---|
-| General | Font metrics differ slightly; `:hover` styles never apply |
+| General | Font metrics differ slightly |
 | midnightbsd.org, justjournal.com | Only the general differences are known |
 | cnn.com | No container query units; baselines of lines mixing text and inline blocks; the opening dialog appears about half a minute after opening; lead stories that are videos show an empty box without the `media` feature |
 | yahoo.com | Its scripts stay busy for most of a minute, so its `scrollTo(0, 0)` at startup can come after the reader has scrolled |
@@ -575,7 +575,7 @@ Related general limits: the `font` shorthand ignores line height; `rem` outside 
 
 ### Acid, CSS1 and unit tests
 
-- [Acid tests](https://acidtests.org/): Acid 1, 2 and 3 render without crashing. Full pixel conformance for Acid 2 and 3 is not established; `:hover` does not apply.
+- [Acid tests](https://acidtests.org/): Acid 1, 2 and 3 render without crashing. Full pixel conformance for Acid 2 and 3 is not established.
 - [CSS1 section 5.5](https://www.w3.org/Style/CSS/Test/CSS1/current/sec55.htm) (borders, float, clear): all 53 pages render without errors; pixels were only spot-checked.
 - Unit tests: `crates/donnatella-layout/tests/` (`layout`, `floats`, `stacking`, `flex_grid_sizing`, `subgrid`, `table_*`, `inline_tables`, `transforms`), `crates/donnatella-css/tests/`, `crates/donnatella-render/tests/`.
 - WPT reftests: `tools/wpt/run_reftests.sh`.

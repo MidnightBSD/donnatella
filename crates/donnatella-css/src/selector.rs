@@ -1252,7 +1252,7 @@ fn match_pseudo(doc: &Document, el: NodeId, pc: &PseudoClass, state: &PseudoStat
         PseudoClass::Has(sels) => sels.iter().any(|relative| {
             match_relative_from(doc, el, &relative.selector, 0, &relative.leading, state, scope)
         }),
-        PseudoClass::Hover => state.hover,
+        PseudoClass::Hover => state.hover || doc.is_pointer_hovered(el),
         PseudoClass::Active => state.active || doc.is_pointer_active(el),
         PseudoClass::Focus => state.focus,
         PseudoClass::Target => doc.fragment_target() == Some(el),

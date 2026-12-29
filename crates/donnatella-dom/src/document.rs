@@ -136,6 +136,7 @@ pub struct Document {
     pub url: Option<String>,
     pub(crate) fragment_target: Option<NodeId>,
     pointer_active: Option<NodeId>,
+    pointer_hover: [Option<NodeId>; 2],
     /// Inherited fallback base for an inline child document such as iframe srcdoc.
     pub inherited_base_url: Option<String>,
     // Preserve the active base's resolution context when the document URL changes.
@@ -266,6 +267,7 @@ impl Document {
             url: None,
             fragment_target: None,
             pointer_active: None,
+            pointer_hover: [None; 2],
             inherited_base_url: None,
             frozen_base: None,
             referrer: None,
@@ -1611,6 +1613,29 @@ impl Document {
                 && self.get_attribute(ancestor, "for").is_none_or(|target| id == Some(target))
                 && self.labeled_control(ancestor) == Some(node))
         })
+    }
+
+    /// Update the indicated box and any image-map area associated with it.
+    pub fn set_pointer_hover(&mut self, hit: Option<NodeId>, area: Option<NodeId>) -> bool {
+        let targets = [hit, area].map(|node| node.filter(|&node| self.is_connected(node)));
+        std::mem::replace(&mut self.pointer_hover, targets) != targets
+    }
+
+    /// Match the designated elements, their flat-tree ancestors, and labels' controls.
+    pub fn is_pointer_hovered(&self, node: NodeId) -> bool {
+        let labelable = self.is_labelable(node);
+        self.pointer_hover.into_iter().flatten().filter(|&target| self.is_connected(target))
+            .any(|target| {
+                std::iter::successors(Some(target), |&current| {
+                    if self.top_layer().contains(&current) {
+                        return None;
+                    }
+                    self.flat_parent(current)
+                }).any(|ancestor| {
+                    ancestor == node || (labelable && self.is_html_element(ancestor, "label")
+                        && self.labeled_control(ancestor) == Some(node))
+                })
+            })
     }
 
     pub fn is_element(&self, id: NodeId) -> bool {

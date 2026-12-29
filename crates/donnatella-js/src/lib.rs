@@ -349,6 +349,29 @@ impl JsEngine {
         changed
     }
 
+    /// Update CSS hover state without changing DOM mutation or validation state.
+    pub fn set_pointer_hover(&self, position: Option<[i32; 2]>, hit: Option<NodeId>, area: Option<NodeId>) {
+        if self.host.doc.borrow_mut().set_pointer_hover(hit, area) {
+            self.host.invalidate_layout();
+            self.host.dirty.set(true);
+        }
+        self.host.pointer_position.set(position.map(|point| (point, self.host.layout_changes.get())));
+    }
+
+    fn refresh_pointer_hover(&self) {
+        let Some((point, generation)) = self.host.pointer_position.get() else {
+            return;
+        };
+        if generation == self.host.layout_changes.get() {
+            return;
+        }
+        let [x, y] = point.map(f64::from);
+        let hit = self.host.element_at(x, y, false)
+            .filter(|&node| self.host.doc.borrow().dialog_allows_interaction(node));
+        let area = hit.and_then(|image| self.host.element_at(x, y, true).filter(|&node| node != image));
+        self.set_pointer_hover(Some(point), hit, area);
+    }
+
     /// Set the viewport that scripts measure the page against (800x600 by default).
     pub fn set_viewport(&self, width: f64, height: Option<f64>) {
         self.host.set_viewport(width, height);
@@ -824,6 +847,7 @@ impl JsEngine {
     /// Run one snapshot's animation callbacks. Calls registered by these
     /// callbacks stay queued for the next frame.
     pub fn pump_animation_frame(&mut self) -> JsResult<()> {
+        self.refresh_pointer_hover();
         focus::fixup_focus(&self.host, &mut self.ctx)?;
         self.pump_media_queries()?;
         self.pump_intersection_observers()?;
