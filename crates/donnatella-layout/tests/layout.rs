@@ -5216,6 +5216,36 @@ fn vertical_flex_directions_and_wrapping_use_logical_axes() {
 }
 
 #[test]
+fn orthogonal_flex_auto_width_follows_items_and_wrapped_lines() {
+    let doc = donnatella_html::parse(
+        "<div id=row><i></i><i></i><i></i></div>
+         <div id=column><i></i><i></i><i></i></div>
+         <div id=wrap><i></i><i></i><i></i></div>
+         <div id=percentage><i></i></div>",
+    );
+    let css = "
+        body { margin: 0 }
+        body > div { display: flex; writing-mode: vertical-rl;
+                     align-items: flex-start; gap: 7px 9px }
+        i { display: block; flex: none; width: 20px; height: 30px }
+        i + i { width: 24px }
+        i + i + i { width: 28px }
+        #column { display: inline-flex; flex-direction: column }
+        #wrap { height: 65px; flex-wrap: wrap }
+        #percentage { width: 50% }
+    ";
+    let tree = build_and_layout(&doc, css, 320.0, &MockMetrics);
+    let item = |id| {
+        let element = doc.get_element_by_id(id).unwrap();
+        find(&tree.root, &|b| b.element == Some(element)).unwrap()
+    };
+    assert_eq!((item("row").width, item("row").height), (28.0, 108.0));
+    assert_eq!((item("column").width, item("column").height), (86.0, 30.0));
+    assert_eq!((item("wrap").width, item("wrap").height), (86.0, 65.0));
+    assert_eq!(item("percentage").width, 160.0);
+}
+
+#[test]
 fn oversized_flex_gap_overflows_without_negative_item_widths() {
     let tree = layout(
         "<div class=f><div></div><div></div></div>",

@@ -1322,6 +1322,11 @@ fn flex_border_base_main(
     }
 }
 
+fn is_vertical_flex(b: &BoxNode) -> bool {
+    b.props.writing_mode.is_vertical()
+        && matches!(b.props.display, Display::Flex | Display::InlineFlex)
+}
+
 /// Flex container layout (CSS Flexbox §9, phase 8 scope): row/column
 /// (+reverse), nowrap/wrap (+wrap-reverse), flex grow/shrink, justify-content,
 /// align-items/align-self/align-content, `order`. Anonymous block boxes (from
@@ -1359,7 +1364,16 @@ fn layout_flex_f(
     }
     let content_x = b.x + border[3] + padding[3];
     let content_y = b.y + border[0] + padding[0];
-    let content_width = (width - padding[1] - padding[3] - border[1] - border[3]).max(0.0);
+    let width_edges = padding[1] + padding[3] + border[1] + border[3];
+    let content_width = (width - width_edges).max(0.0);
+    let shrink_width = is_vertical_flex(b)
+        && props.width.is_none_or(|width| width == Length::Auto)
+        && props.intrinsic_width.is_none();
+    let specified_content_width = (!shrink_width).then_some(content_width);
+    let clamp_content_width = |width| {
+        let edges = if props.box_sizing == BoxSizing::BorderBox { width_edges } else { 0.0 };
+        (l.clamp_width(width + edges, &props, containing_width) - edges).max(0.0)
+    };
     let specified_content_height = props
         .height
         .and_then(|h| l.resolve_height(&h, &props, containing_width))
@@ -1426,17 +1440,15 @@ fn layout_flex_f(
     // percentage heights of replaced items resolve against a definite height
     let item_layout = l.with_containing_height(specified_content_height);
 
-    // Content width is available immediately. Physical height can be
-    // indefinite when the container is sized by its items.
-    let avail_main: Option<f64> = if main_is_x {
-        Some(content_width)
+    let avail_main = if main_is_x {
+        specified_content_width
     } else {
         specified_content_height
     };
     // Row gaps use the logical block size and column gaps the inline size.
     // Percentages in an indefinite axis resolve to zero for flex layout.
     let (inline_size, block_size) = if vertical {
-        (specified_content_height, Some(content_width))
+        (specified_content_height, specified_content_width)
     } else {
         (Some(content_width), specified_content_height)
     };
@@ -1700,7 +1712,7 @@ fn layout_flex_f(
     }
     // The line of a single-line container fills a definite cross size.
     if props.flex_wrap == FlexWrap::Nowrap {
-        if let Some(size) = if main_is_x { specified_content_height } else { Some(content_width) } {
+        if let Some(size) = if main_is_x { specified_content_height } else { specified_content_width } {
             line_cross[0] = size;
         }
     }
@@ -1711,7 +1723,7 @@ fn layout_flex_f(
     let container_cross = if main_is_x {
         specified_content_height.unwrap_or(sum_lines)
     } else {
-        content_width
+        specified_content_width.unwrap_or_else(|| clamp_content_width(sum_lines))
     };
     // align-content: distribute leftover cross space between lines
     let extra = (container_cross - sum_lines).max(0.0);
@@ -1758,11 +1770,16 @@ fn layout_flex_f(
         .map(|line| line.iter().map(|&i| info[i].target_main + info[i].m_margin).sum::<f64>()
             + main_gaps(line.len()))
         .collect();
+    let natural_main = || line_main_extent.iter().copied().fold(0.0, f64::max);
     let content_main_total = if main_is_x {
-        content_width
+        specified_content_width.unwrap_or_else(|| clamp_content_width(natural_main()))
     } else {
-        specified_content_height.unwrap_or_else(|| line_main_extent.iter().copied().fold(0.0, f64::max))
+        specified_content_height.unwrap_or_else(natural_main)
     };
+    let content_width = if main_is_x { content_main_total } else { container_cross };
+    if shrink_width {
+        b.width = content_width + width_edges;
+    }
 
     // position and lay out each item
     for (li, line) in lines.iter().enumerate() {
@@ -1785,7 +1802,11 @@ fn layout_flex_f(
                 (g, g)
             }
         };
-        let line_main_total = avail_main.unwrap_or(sum_outer);
+        let line_main_total = if shrink_width && main_is_x {
+            content_main_total
+        } else {
+            avail_main.unwrap_or(sum_outer)
+        };
         let mut main_pos = start0;
         let line_c = eff_line_cross[li];
         let line_cp = line_cross_pos[li];
@@ -8367,7 +8388,7 @@ fn flatten_inline(
                 let (w, lh) = if b.props.display == Display::InlineTable {
                     let (width, height) = inline_table_size(&mut b, avail, l, cb);
                     (width, height.max(line_height))
-                } else if !vertical && vertical_block::supported(&b, l) {
+                } else if !vertical && (vertical_block::supported(&b, l) || is_vertical_flex(&b)) {
                     let available = avail.max(0.0);
                     let [width, height] = vertical_block::definite_border_box(&b, available, l).unwrap_or_else(|| {
                         let measured = l.measure_trial(&b, available, cb, None);
@@ -9208,7 +9229,7 @@ impl<'f> LineBuilder<'f> {
                     continue;
                 }
                 let [top, right, bottom, left] = inline_block_margins(&ib, Some(self.width), l);
-                if vertical_block::supported(&ib, l) {
+                if vertical_block::supported(&ib, l) || is_vertical_flex(&ib) {
                     ib.props.margin = [Length::Px(0.0); 4];
                     layout_block_f(&mut ib, cx + left, self.line_y + top, self.width, l, &mut Vec::new(), cb);
                     let margin = [top, right, bottom, left];
