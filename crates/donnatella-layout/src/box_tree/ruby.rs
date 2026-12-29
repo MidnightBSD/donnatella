@@ -168,11 +168,30 @@ struct Segment {
     bases: Vec<Column>,
     annotations: Vec<Annotation>,
     levels: Vec<Level>,
+    last_under: Option<bool>,
     pending_base: Vec<BoxNode>,
     pending_align: Option<TextAlign>,
 }
 
 impl Segment {
+    fn position(&mut self, value: Option<&str>) -> bool {
+        let under = match value {
+            Some("over" | "inter-character") => false,
+            Some("under") => true,
+            alternate => self.last_under.map_or(alternate == Some("alternate under"), |under| !under),
+        };
+        if value != Some("inter-character") {
+            self.last_under = Some(under);
+        }
+        under
+    }
+
+    fn finish_implicit_level(&mut self) {
+        if !self.annotations.is_empty() {
+            self.levels.push(Level::Units(std::mem::take(&mut self.annotations)));
+        }
+    }
+
     fn split_base(&mut self, keep_separator: bool) {
         let content = std::mem::take(&mut self.pending_base);
         let align = self.pending_align.take();
@@ -329,10 +348,9 @@ impl Segment {
         align: TextAlign,
     ) {
         self.split_base(false);
-        let mut levels: Vec<_> =
-            std::iter::once(Level::Units(std::mem::take(&mut self.annotations)))
-                .chain(self.levels.drain(..))
-                .collect();
+        self.finish_implicit_level();
+        let mut levels = std::mem::take(&mut self.levels);
+        self.last_under = None;
         let count = levels
             .iter()
             .filter_map(|level| match level {
@@ -518,7 +536,7 @@ fn segments(
     styles: &BTreeMap<NodeId, ComputedStyle>,
 ) -> Vec<BoxNode> {
     let style = styles.get(&ruby);
-    let under = style.and_then(|style| style.get("ruby-position")) == Some("under");
+    let position = style.and_then(|style| style.get("ruby-position"));
     let align = alignment(style, false);
     if !boxes
         .iter()
@@ -543,15 +561,18 @@ fn segments(
         match role(styles, &child) {
             Role::Text => {
                 let align = alignment(box_style(&child, styles), true);
+                let under = match segment.annotations.first() {
+                    Some(annotation) => annotation.under,
+                    None => segment.position(position),
+                };
                 segment
                     .annotations
                     .push(annotation(doc, child, under, align));
             }
             Role::TextContainer => {
+                segment.finish_implicit_level();
                 let style = box_style(&child, styles);
-                let under = style
-                    .and_then(|style| style.get("ruby-position"))
-                    .map_or(under, |position| position == "under");
+                let under = segment.position(style.and_then(|style| style.get("ruby-position")).or(position));
                 let align = alignment(style, true);
                 let props = child.props.clone();
                 let mut children = Vec::new();

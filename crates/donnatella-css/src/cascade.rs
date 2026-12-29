@@ -23,6 +23,7 @@ use std::sync::Arc;
 use std::ops::Bound;
 
 const RUBY_ALIGN_KEYWORDS: &[&str] = &["start", "center", "space-between", "space-around"];
+const RUBY_POSITION_KEYWORDS: &[&str] = &["alternate", "over", "under", "inter-character"];
 
 /// Validate and canonicalize a ruby-align declaration for the inline CSSOM.
 pub fn parse_ruby_align(value: &str) -> Option<String> {
@@ -36,6 +37,37 @@ pub fn parse_ruby_align(value: &str) -> Option<String> {
         }
         tokens if tokens.iter().any(|token| matches!(token, Token::Function(name) if name.eq_ignore_ascii_case("var"))) => {
             Some(value.trim().into())
+        }
+        _ => None,
+    }
+}
+
+/// Validate and serialize ruby-position for declarations and the inline CSSOM.
+pub fn parse_ruby_position(value: &str) -> Option<String> {
+    let tokens = Tokenizer::tokenize(value);
+    if tokens.iter().any(|token| matches!(token, Token::Function(name) if name.eq_ignore_ascii_case("var"))) {
+        return Some(value.trim().into());
+    }
+    parse_ruby_position_tokens(&tokens)
+}
+
+fn parse_ruby_position_tokens(tokens: &[Token]) -> Option<String> {
+    let mut tokens = tokens.iter().filter(|token| !matches!(token, Token::WhiteSpace | Token::Eof));
+    match (tokens.next(), tokens.next(), tokens.next()) {
+        (Some(Token::Ident(keyword)), None, None) => {
+            let keyword = keyword.to_ascii_lowercase();
+            (RUBY_POSITION_KEYWORDS.contains(&keyword.as_str()) || crate::values::css_wide(&keyword))
+                .then_some(keyword)
+        }
+        (Some(Token::Ident(first)), Some(Token::Ident(second)), None) => {
+            let side = if first.eq_ignore_ascii_case("alternate") {
+                second.to_ascii_lowercase()
+            } else if second.eq_ignore_ascii_case("alternate") {
+                first.to_ascii_lowercase()
+            } else {
+                return None;
+            };
+            matches!(side.as_str(), "over" | "under").then(|| format!("alternate {side}"))
         }
         _ => None,
     }
@@ -1693,6 +1725,10 @@ fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
         };
         return valid.then_some(declaration).into_iter().collect();
     }
+    if declaration.name == "ruby-position" {
+        return parse_ruby_position_tokens(&declaration.value).is_some()
+            .then_some(declaration).into_iter().collect();
+    }
     let keywords: &[_] = match declaration.name.as_str() {
         "empty-cells" => &["hide", "show"],
         "overflow-x" | "overflow-y" => &["visible", "hidden", "clip", "scroll", "auto", "overlay"],
@@ -2139,7 +2175,7 @@ fn resolve_text_align(style: &mut ComputedStyle, parent: Option<&ComputedStyle>)
 fn resolve_inherited_keywords(style: &mut ComputedStyle, parent: Option<&ComputedStyle>) {
     for (name, initial) in LONGHANDS.into_iter().chain([
         ("quotes", "auto"), ("direction", "ltr"), ("writing-mode", "horizontal-tb"),
-        ("ruby-align", "space-around"), ("text-align", "start"), ("text-justify", "auto"),
+        ("ruby-align", "space-around"), ("ruby-position", "alternate"), ("text-align", "start"), ("text-justify", "auto"),
         ("line-height", "normal"),
         ("empty-cells", "show"), ("visibility", "visible"), ("cursor", "auto"), ("border-spacing", "0px"),
         ("flex-direction", "row"), ("flex-wrap", "nowrap"), ("row-gap", "normal"), ("column-gap", "normal"),
@@ -2212,6 +2248,12 @@ fn resolve_inherited_keywords(style: &mut ComputedStyle, parent: Option<&Compute
             .filter(|value| RUBY_ALIGN_KEYWORDS.contains(&value.as_str()))
             .unwrap_or_else(|| parent.and_then(|parent| parent.get("ruby-align")).unwrap_or("space-around").into());
         style.props.insert("ruby-align".into(), resolved);
+    }
+    if let Some(value) = style.get("ruby-position") {
+        let resolved = parse_ruby_position(value)
+            .filter(|value| !crate::values::css_wide(value) && !value.contains('('))
+            .unwrap_or_else(|| parent.and_then(|parent| parent.get("ruby-position")).unwrap_or("alternate").into());
+        style.props.insert("ruby-position".into(), resolved);
     }
     for (name, value) in &mut style.props {
         let Some(initial) = borders::initial(name).or_else(|| borders::outline_initial(name)) else { continue };

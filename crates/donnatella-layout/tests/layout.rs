@@ -4210,7 +4210,7 @@ fn ruby_supports_legacy_annotation_levels_and_under_position() {
 fn ruby_anonymous_annotation_spans_all_columns_with_separate_levels() {
     let tree = layout(
         "<p><ruby><rb>A</rb><rb>BC</rb><rtc><rt>x</rt><rt>y</rt></rtc>         <rtc>longspan</rtc><rtc class=under>below</rtc></ruby> tail</p>",
-        "p { margin: 0 } .under { ruby-position: under }",
+        "p { margin: 0 } ruby { ruby-position: over } .under { ruby-position: under }",
         52.0,
     );
     let text = |word| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == word).unwrap();

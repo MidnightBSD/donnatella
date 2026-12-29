@@ -121,9 +121,10 @@ fn value_of(cap: &ElCap, name: &str) -> String {
         .rev()
         .filter_map(split)
         .filter(|(k, _)| k.eq_ignore_ascii_case(name))
-        .find_map(|(_, value)| {
-            if name == "ruby-align" { donnatella_css::parse_ruby_align(value) }
-            else { Some(value.to_owned()) }
+        .find_map(|(_, value)| match name {
+            "ruby-align" => donnatella_css::parse_ruby_align(value),
+            "ruby-position" => donnatella_css::parse_ruby_position(value),
+            _ => Some(value.to_owned()),
         })
         .unwrap_or_default()
 }
@@ -145,8 +146,13 @@ fn write(cap: &ElCap, name: &str, value: &str, important: bool) {
         return;
     }
     let validated;
-    let value = if name == "ruby-align" && !value.is_empty() {
-        let Some(parsed) = donnatella_css::parse_ruby_align(value) else { return };
+    let ruby_parser: Option<fn(&str) -> Option<String>> = match name {
+        "ruby-align" => Some(donnatella_css::parse_ruby_align),
+        "ruby-position" => Some(donnatella_css::parse_ruby_position),
+        _ => None,
+    };
+    let value = if let Some(parse) = ruby_parser.filter(|_| !value.is_empty()) {
+        let Some(parsed) = parse(value) else { return };
         validated = parsed;
         validated.as_str()
     } else {
@@ -376,6 +382,7 @@ fn computed_value(cap: &ElCap, name: &str) -> String {
         "background-clip" => Some("border-box"),
         "border-spacing" => Some("0px"),
         "ruby-align" => Some("space-around"),
+        "ruby-position" => Some("alternate"),
         "float" => Some("none"),
         "counter-increment" | "counter-reset" | "counter-set" => Some("none"),
         "list-style-position" => Some("outside"),

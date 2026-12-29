@@ -3790,6 +3790,12 @@ impl BoxNode {
         self.ruby_base_row.is_some()
     }
 
+    /// Base rectangle for a ruby column, excluding its annotation rows.
+    pub fn ruby_base_bounds(&self) -> Option<[f64; 4]> {
+        let base = self.children.get(self.ruby_base_row?)?;
+        Some([base.x, base.y, base.width, base.height])
+    }
+
     /// Whether this select renders its options as in-page boxes.
     pub fn is_base_select_listbox(&self) -> bool {
         matches!(self.base_select_sizing, Some(BaseSelectSizing::Listbox { .. }))

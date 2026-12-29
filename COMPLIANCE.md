@@ -469,9 +469,10 @@ Supported: `text-indent` (first line), `letter-spacing`, `word-spacing`, `text-t
 
 #### Ruby
 
-- Supported: `ruby`/`rb`/`rt`/`rp`/`rtc` (omitted end tags included), multiple annotation levels, spanning annotations, `ruby-position: under`, `display: block ruby`, `ruby-align`, `text-justify`, autohiding, `visibility: collapse`.
+- Supported: `ruby`/`rb`/`rt`/`rp`/`rtc` (omitted end tags included), multiple annotation levels, spanning annotations, horizontal `ruby-position`, `display: block ruby`, `ruby-align`, `text-justify`, autohiding, `visibility: collapse`.
+- Horizontal annotation levels use `ruby-position: alternate` by default. `alternate under` starts below the base, and subsequent alternating levels switch sides after either an automatic or an explicit interlinear level. CSSOM reports the base bounds for inline ruby. The four pinned placement and parsing fixtures improve from 9/21 to 21/21 assertions. Of 113 comparable static Ruby reftests, all 40 pixel-exact matches remain exact, three existing box-generation mismatches shrink, and two grow.
 - In complex XHTML ruby, `rbc` groups the bases and `rbspan` on an `rt` inside `rtc` sets how many bases it annotates. Overlapping spans on multiple levels share the same tracks and stay together on a line. Longer annotations expand their covered base tracks. A comparison of 113 pinned static CSS Ruby references retains each differing-pixel count and all 40 pixel-exact matches.
-- Missing or incomplete: annotation overhang, vertical writing, the full decoration model, block-induced breaks, preserved base newlines. `ruby-align: space-around` and default expansion at Latin word separators differ from references.
+- Missing or incomplete: annotation overhang, vertical writing, the full decoration model, block-induced breaks, preserved base newlines. The `inter-character` keyword parses but its layout still falls back to `over`. `ruby-align: space-around` and default expansion at Latin word separators differ from references.
 
 #### Legacy `blink`
 

@@ -974,9 +974,18 @@ fn collect(
             BoxKind::TextRun => add(runs, element, rect),
             BoxKind::Line | BoxKind::AnonymousBlock | BoxKind::Marker => {}
             _ => {
-                // Anonymous ruby columns share their container's ID. A
-                // rendered legend has its own measured border box already.
-                if !node.is_ruby_column() || !own.get(&element).is_some_and(|outer| outer.rendered_legend) {
+                if let Some([x, y, width, height]) = node.ruby_base_bounds() {
+                    // Ruby columns share their container's ID. Inline ruby
+                    // geometry includes all base fragments but no annotations.
+                    // A real outer block (including a rendered legend) keeps
+                    // its own box when its children form anonymous columns.
+                    let base = ElementBox { x, y, width, height, ..measured() };
+                    own.entry(element).and_modify(|outer| {
+                        if !outer.rendered_legend && outer.display == Some(donnatella_layout::Display::InlineBlock) {
+                            outer.union(&base);
+                        }
+                    }).or_insert(base);
+                } else {
                     own.insert(element, measured());
                 }
             }
@@ -1026,6 +1035,35 @@ fn include_inline(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ruby_levels_alternate_around_the_measured_base() {
+        let doc = donnatella_html::parse_document(
+            "<div><ruby id=r>base<rtc id=first><rt>a</rt></rtc>
+             <rtc><rt>b</rt></rtc><rtc><rt>c</rt></rtc></ruby></div>",
+        );
+        let mut engine = crate::JsEngine::new(doc).unwrap();
+        let result = engine.eval(r#"
+            const ruby = document.querySelector('#r');
+            const first = document.querySelector('#first');
+            const annotations = Array.from(ruby.querySelectorAll('rt'));
+            function sides() {
+                const base = ruby.getBoundingClientRect();
+                return annotations.map(rt => {
+                    const rect = rt.getBoundingClientRect();
+                    return rect.top < base.top ? 'over' : rect.bottom > base.bottom ? 'under' : '?';
+                }).join(',');
+            }
+            const initial = [getComputedStyle(ruby).rubyPosition, sides()];
+            ruby.style.rubyPosition = 'under alternate';
+            const fromUnder = [ruby.style.rubyPosition, sides()];
+            ruby.style.rubyPosition = '';
+            first.style.rubyPosition = 'under';
+            [...initial, ...fromUnder, sides()].join(';')
+        "#).unwrap();
+        assert_eq!(result.as_string().unwrap().to_std_string().unwrap(),
+            "alternate;over,under,over;alternate under;under,over,under;under,over,under");
+    }
 
     #[test]
     fn inserted_table_cells_get_one_exact_refresh_during_a_layout_pause() {
