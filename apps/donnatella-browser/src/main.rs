@@ -259,6 +259,7 @@ enum InboxMsg {
     ChildInteraction { tab_id: usize, navigation: u64, target: child_events::Target, result: child_events::Result, output: child_runtime::HistoryOutput },
     NestedFocus { tab_id: usize, navigation: u64, pointer: u64, target: child_events::NestedTarget, focus: Option<NodeId> },
     NestedPicker { tab_id: usize, navigation: u64, pointer: Option<u64>, target: child_events::NestedTarget, picker: child_events::NestedPicker },
+    NestedLink { tab_id: usize, navigation: u64, target: child_events::NestedTarget, link: child_events::NestedLink },
     ChildNavigate { tab_id: usize, navigation: u64, target: child_events::Target, output: child_runtime::HistoryOutput },
     ScriptAction { tab_id: usize, navigation: u64, action: ControlAction },
     OpenTarget { tab_id: usize, navigation: u64, request: Submission, name: Option<String> },
@@ -1327,6 +1328,16 @@ fn build_ui(app: &Application) {
                         if let Some(tab) = tabs.borrow().iter().find(|tab| tab.id == tab_id && tab.page.borrow().navigation_seq == navigation) {
                             if pointer.is_none_or(|pointer| tab.page.borrow().pointer_sequence == pointer) {
                                 show_nested_picker(tab, navigation, target, picker, &status);
+                            }
+                        }
+                    }
+                    InboxMsg::NestedLink { tab_id, navigation, target, link } => {
+                        let tab = tabs.borrow().iter().find(|tab| tab.id == tab_id
+                            && tab.page.borrow().navigation_seq == navigation).cloned();
+                        if let Some(tab) = tab {
+                            if with_nested_document(&tab.page, navigation, &target, |_, _| ()).is_some() {
+                                navigate_child_link(&tab.page, target.outer.source, link.destination,
+                                    link.url, &url_entry, &status);
                             }
                         }
                     }
@@ -4038,6 +4049,9 @@ fn dispatch_nested_interaction(
     }
     if let (Some(pointer), Some(focus)) = (pointer, result.focus) {
         inbox().lock().unwrap().push(InboxMsg::NestedFocus { tab_id, navigation, pointer, target: target.clone(), focus });
+    }
+    if let Some(link) = result.link {
+        inbox().lock().unwrap().push(InboxMsg::NestedLink { tab_id, navigation, target: target.clone(), link });
     }
     if let Some(picker) = result.picker {
         inbox().lock().unwrap().push(InboxMsg::NestedPicker { tab_id, navigation, pointer, target, picker });
@@ -6873,6 +6887,15 @@ fn with_nested_picker<R>(
     page: &Rc<RefCell<PageState>>, navigation: u64, target: &child_events::NestedTarget,
     control: child_events::PickerControl, action: impl FnOnce(&frames::FrameContent, &Document) -> R,
 ) -> Option<R> {
+    with_nested_document(page, navigation, target, |frame, doc| {
+        control.is_current(doc).then(|| action(frame, doc))
+    }).flatten()
+}
+
+fn with_nested_document<R>(
+    page: &Rc<RefCell<PageState>>, navigation: u64, target: &child_events::NestedTarget,
+    action: impl FnOnce(&frames::FrameContent, &Document) -> R,
+) -> Option<R> {
     let source = target.outer.source;
     let owner = source.node();
     let valid = with_document(page, |doc| {
@@ -6888,8 +6911,7 @@ fn with_nested_picker<R>(
         return None;
     }
     let (leaf, _) = frame.live_leaf_at(&target.path, None)?;
-    let doc = &leaf.document;
-    control.is_current(doc).then(|| action(frame, doc))
+    Some(action(frame, &leaf.document))
 }
 
 fn show_nested_picker(

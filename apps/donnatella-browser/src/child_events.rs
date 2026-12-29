@@ -221,6 +221,11 @@ pub(crate) enum Effect {
     Scroll(crate::frame_scroll::Motion),
 }
 
+pub(crate) struct NestedLink {
+    pub(crate) url: String,
+    pub(crate) destination: frames::Target,
+}
+
 pub(crate) struct Snapshot {
     pub forms: FormState,
     pub revision: u64,

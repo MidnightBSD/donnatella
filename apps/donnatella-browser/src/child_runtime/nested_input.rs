@@ -6,7 +6,7 @@ use std::time::Instant;
 use donnatella_dom::NodeId;
 use donnatella_js::{DomHost, JsEngine, NavigationInitiator, NavigationRequest};
 
-use crate::child_events::{Action, Effect, NestedPicker, NestedTarget};
+use crate::child_events::{Action, Effect, NestedLink, NestedPicker, NestedTarget};
 use crate::embedded::{self, LiveHop};
 use crate::{ControlAction, Submission};
 
@@ -17,6 +17,7 @@ pub(crate) struct InputResult {
     pub(crate) dirty: bool,
     pub(crate) picker: Option<NestedPicker>,
     pub(crate) cursor: Option<(u64, Option<crate::cursor::ResolvedCursor>)>,
+    pub(crate) link: Option<NestedLink>,
 }
 
 impl ChildDocuments {
@@ -97,6 +98,8 @@ fn interact_in_child(
                 )?;
                 if route_current() && Arc::ptr_eq(&leaf.token, &hop.token) {
                     result.dirty |= apply_reveal(leaf, offsets.and_then(|offsets| offsets.first()).copied(), engine);
+                } else {
+                    result.link = None;
                 }
                 return Some(result);
             }
@@ -114,7 +117,7 @@ fn interact_in_child(
                 }
                 _ => None,
             };
-            let (mut result, request, targeted_get, focused, leaf_stamp) =
+            let (mut result, request, targeted_get, native_link, focused, leaf_stamp) =
                 leaf.document.with_engine(Some(engine), |leaf_engine| {
                     let result = leaf.events.interact_at(leaf_engine, action, input_time);
                     let request = default_request(
@@ -125,17 +128,25 @@ fn interact_in_child(
                         leaf.scripts.forms_allowed,
                         context_name.as_deref(),
                     );
+                    let mut native_link = None;
                     let targeted_get = request.is_none().then(|| {
                         let (url, target) = navigation_destination(
                             &result.effect, &leaf_engine.host, leaf.scripts.forms_allowed,
                         )?;
+                        if matches!(&result.effect, Effect::Link(_) | Effect::ServerMap { .. }) {
+                            native_link = external_link(
+                                &url, target.as_deref(), hop.node,
+                                if leaf_engine.allows_local_files() { &leaf.security_url } else { "about:blank" },
+                                leaf.scripts.link_policy, leaf_engine.host.has_transient_activation(),
+                            );
+                        }
                         let target = target.filter(|name| {
                             name.eq_ignore_ascii_case("_parent")
                                 || super::nested_targets::is_other_context_name(name, context_name.as_deref())
                         })?;
                         Some(ControlAction::Navigate { request: Submission::Get { url }, target: Some(target) })
                     }).flatten();
-                    (result, request, targeted_get, leaf_engine.focused_node(), leaf_engine.host.validation_stamp())
+                    (result, request, targeted_get, native_link, leaf_engine.focused_node(), leaf_engine.host.validation_stamp())
                 })?;
             let mut output = leaf.take_history_output(Some(engine));
             if !route_current() {
@@ -144,6 +155,7 @@ fn interact_in_child(
                     dirty: true,
                     picker: None,
                     cursor: None,
+                    link: None,
                 });
             }
 
@@ -151,6 +163,7 @@ fn interact_in_child(
             // An explicit Location write or scripted action takes precedence.
             let mut picker = None;
             let mut fragment_changed = false;
+            let mut link = None;
             if output.request.is_none() {
                 let scripted = output.action.is_some();
                 let mut effect = output.action.take().map_or_else(
@@ -158,6 +171,15 @@ fn interact_in_child(
                     Effect::Control,
                 );
                 match effect {
+                    Effect::Control(ControlAction::FollowLink(ref scripted_link))
+                        if external_destination(scripted_link.target.as_deref()).is_some() =>
+                    {
+                        link = external_link(
+                            &scripted_link.url, scripted_link.target.as_deref(), hop.node, &leaf.security_url,
+                            leaf.scripts.link_policy.intersect(scripted_link.policy),
+                            scripted_link.user_activation,
+                        );
+                    }
                     Effect::Control(
                         action @ ControlAction::Navigate {
                             request: Submission::Post { .. },
@@ -221,6 +243,7 @@ fn interact_in_child(
                                 .flatten()
                         } else {
                             output.action = targeted_get;
+                            link = native_link;
                             request
                         };
                     }
@@ -249,17 +272,39 @@ fn interact_in_child(
                 }],
                 Some(engine),
             );
+            let current = route_current() && children.slots.get(&hop.node)
+                .is_some_and(|child| Arc::ptr_eq(&child.token, &hop.token));
             Some(InputResult {
                 focus: result.focus,
                 dirty: result.dirty || changed || revealed || fragment_changed,
                 picker: picker.filter(|picker| picker.control().is_current(&result.document)),
-                cursor: result.cursor.filter(|_| {
-                    route_current() && children.slots.get(&hop.node)
-                        .is_some_and(|current| Arc::ptr_eq(&current.token, &hop.token))
-                }),
+                cursor: result.cursor.filter(|_| current),
+                link: link.filter(|_| current),
             })
         })
         .flatten()
+}
+
+fn external_destination(target: Option<&str>) -> Option<crate::frames::Target> {
+    use crate::frames::Target;
+    let target = target?;
+    if target.eq_ignore_ascii_case("_top") {
+        Some(Target::Top)
+    } else if target.eq_ignore_ascii_case("_blank") {
+        Some(Target::New(None))
+    } else {
+        None
+    }
+}
+
+fn external_link(
+    url: &str, target: Option<&str>, source: NodeId, security_url: &str,
+    policy: crate::page_runtime::LinkPolicy, user_activation: bool,
+) -> Option<NestedLink> {
+    let destination = external_destination(target)?;
+    (policy.permits(source, &destination, user_activation)
+        && embedded::allowed_from(security_url, url))
+        .then(|| NestedLink { url: url.to_owned(), destination })
 }
 
 fn apply_reveal(child: &mut Child, offset: Option<[f64; 2]>, agent: &mut JsEngine) -> bool {
@@ -435,6 +480,29 @@ mod tests {
         assert!(matches!(request(), Some(NavigationRequest::Load { url, .. }) if url == "https://example.test/new?42,18"));
         engine.host.doc.borrow_mut().set_attribute(anchor, "target", "_top");
         assert!(request().is_none());
+    }
+
+    #[test]
+    fn external_nested_links_use_the_effective_sandbox_and_activation() {
+        use crate::frames::Target;
+        use crate::page_runtime::LinkPolicy;
+
+        let url = "https://example.test/next";
+        let activation = LinkPolicy::from_sandbox(Some("allow-scripts allow-top-navigation-by-user-activation"));
+        let unrestricted = LinkPolicy::Unrestricted;
+        let denied = LinkPolicy::from_sandbox(Some("allow-scripts"));
+        let popup = LinkPolicy::from_sandbox(Some("allow-scripts allow-popups allow-popups-to-escape-sandbox"));
+        let resolve = |target, policy, active| {
+            external_link(url, Some(target), donnatella_dom::DOCUMENT_NODE, url, policy, active)
+                .map(|link| link.destination)
+        };
+        assert_eq!(resolve("_ToP", activation, true), Some(Target::Top));
+        assert_eq!(resolve("_top", activation, false), None);
+        assert_eq!(resolve("_top", denied.intersect(activation), true), None);
+        assert_eq!(resolve("_blank", popup, true), Some(Target::New(None)));
+        assert_eq!(resolve("_blank", denied.intersect(popup), true), None);
+        assert_eq!(resolve("_parent", unrestricted, true), None);
+        assert_eq!(resolve("named", unrestricted, true), None);
     }
 
     #[test]

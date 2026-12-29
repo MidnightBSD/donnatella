@@ -545,7 +545,8 @@ impl DomHost {
         })
     }
 
-    pub(crate) fn has_transient_activation(&self) -> bool {
+    /// Whether a recent trusted input still grants transient activation.
+    pub fn has_transient_activation(&self) -> bool {
         self.activation_time.get().is_some_and(|time| time.elapsed() < std::time::Duration::from_secs(5))
     }
 
