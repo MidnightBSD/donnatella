@@ -1323,3 +1323,12 @@ fn deeply_nested_color_mixes_are_refused() {
     let text = format!("{}red{}", "color-mix(in srgb, ".repeat(100_000), ", blue)".repeat(100_000));
     assert!(donnatella_css::parse_color(&donnatella_css::Tokenizer::tokenize(&text)).is_none());
 }
+
+#[test]
+fn border_widths_accept_math_functions() {
+    let doc = donnatella_html::parse("<div>x</div>");
+    let styles = donnatella_css::compute_styles(&doc,
+        "div { border-right-style: solid; border-right-width: calc(1px * calc(1 - 0)) }");
+    let node = doc.style_order().into_iter().find(|&node| doc.element_name(node) == Some("div")).unwrap();
+    assert!(styles[&node].get("border-right-width").is_some_and(|width| width.contains("calc")));
+}

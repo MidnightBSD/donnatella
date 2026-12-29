@@ -83,6 +83,11 @@ fn width(value: &[Token]) -> Option<Vec<Token>> {
             Some(vec![Token::Dimension(pixels, "px".into())])
         }
         [Token::Number(0.0)] => Some(value.to_vec()),
+        [Token::Function(name), ..]
+            if crate::math::is_math_function(name) && parse_length_raw(value).is_some() =>
+        {
+            Some(value.to_vec())
+        }
         [Token::Dimension(length, _)]
             if length.is_finite() && *length >= 0.0 && parse_length_raw(value).is_some() =>
         {
