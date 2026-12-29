@@ -158,6 +158,43 @@ fn cssom_offsets_use_static_table_cells_and_preserve_positioned_ancestors() {
 }
 
 #[test]
+fn cssom_offset_parent_uses_layout_containment_for_fixed_and_absolute_boxes() {
+    let mut engine = engine_with(r#"
+        <!doctype html><style>
+          #field { contain: paint; margin: 15px; width: 120px; height: 100px; border: 4px solid; padding: 6px; }
+          legend { padding: 0; width: 25px; height: 30px; }
+          .abs, .fixed { display: block; position: absolute; top: 0; left: 0; width: 50%; height: 50%; }
+          .fixed { position: fixed; }
+          #layout { contain: layout; }
+          #relative { position: relative; }
+        </style>
+        <fieldset id=field><legend><span id=legend-fixed class=fixed></span></legend>
+          <span id=content-fixed class=fixed></span>
+          <span id=content-absolute class=abs></span>
+          <div id=relative><span id=relative-absolute class=abs></span><span id=relative-fixed class=fixed></span></div>
+        </fieldset>
+        <div id=layout><span id=layout-fixed class=fixed></span><span id=layout-absolute class=abs></span></div>
+        <span id=viewport-fixed class=fixed></span>
+    "#);
+    engine.eval(r#"
+        const byId = id => document.getElementById(id);
+        const check = (ok, description) => { if (!ok) throw Error(description); };
+        for (const id of ["legend-fixed", "content-fixed", "content-absolute"]) {
+            check(byId(id).offsetParent === byId("field"), id + " uses the paint-contained fieldset");
+        }
+        check(byId("relative-absolute").offsetParent === byId("relative"),
+              "positioned ancestors still contain absolute descendants");
+        check(byId("relative-fixed").offsetParent === byId("field"),
+              "a positioned ancestor does not replace the fixed containing block");
+        check(byId("layout-fixed").offsetParent === byId("layout") &&
+              byId("layout-absolute").offsetParent === byId("layout"),
+              "layout containment contains fixed and absolute descendants");
+        check(byId("viewport-fixed").offsetParent === null,
+              "viewport-fixed elements keep a null offsetParent");
+    "#).unwrap();
+}
+
+#[test]
 fn email_idn_value_validation_and_form_data_agree() {
     let mut engine = engine_with(r#"
         <form id=example><input id=email name=email type=email value="test@exämle.com"></form>

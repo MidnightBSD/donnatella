@@ -119,18 +119,23 @@ pub(super) fn client_top(
 fn containing_element(cap: &ElCap, boxes: &Boxes) -> Option<NodeId> {
     let own = boxes.get(&cap.node)?;
     let doc = cap.host.doc.borrow();
-    if own.position == Some(Position::Fixed) || doc.document_element() == Some(cap.node)
-        || doc.is_html_element(cap.node, "body")
-    {
+    let is_fixed = own.position == Some(Position::Fixed);
+    if doc.document_element() == Some(cap.node) || doc.is_html_element(cap.node, "body") {
         return None;
     }
     let mut parent = doc.parent(cap.node);
     while let Some(node) = parent {
-        if doc.is_html_element(node, "body") || boxes.get(&node).is_some_and(|ancestor| {
-            ancestor.is_positioned()
-                || !own.is_positioned() && ancestor.display.is_some()
-                    && ["td", "th", "table"].iter().any(|tag| doc.is_html_element(node, tag))
-        }) {
+        let eligible = boxes.get(&node).is_some_and(|ancestor| {
+            if is_fixed {
+                ancestor.layout_containment
+            } else {
+                ancestor.is_positioned()
+                    || ancestor.layout_containment
+                    || !own.is_positioned() && ancestor.display.is_some()
+                        && ["td", "th", "table"].iter().any(|tag| doc.is_html_element(node, tag))
+            }
+        });
+        if eligible || !is_fixed && doc.is_html_element(node, "body") {
             return Some(node);
         }
         parent = doc.parent(node);

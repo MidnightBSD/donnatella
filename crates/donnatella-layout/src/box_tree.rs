@@ -1731,6 +1731,11 @@ impl BoxNode {
         self.rendered_legend || self.legend_paint_parent_width.is_some()
     }
 
+    /// Whether this box establishes a containing block for fixed descendants.
+    pub fn establishes_fixed_containing_block(&self) -> bool {
+        self.props.layout_containment
+    }
+
     /// Padding rectangle of a fieldset's anonymous content box. The
     /// rendered legend, when present, is outside this viewport.
     pub fn fieldset_content_viewport(&self) -> Option<[f64; 4]> {

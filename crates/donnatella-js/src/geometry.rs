@@ -56,6 +56,8 @@ pub(crate) struct ElementBox {
     pub(crate) fieldset_content_viewport: Option<[f64; 4]>,
     pub(crate) base_select_listbox: bool,
     pub(crate) custom_select_picker: bool,
+    /// Layout containment also establishes fixed-position containing blocks.
+    pub(crate) layout_containment: bool,
     image_button_offset: Option<[f64; 2]>,
     pub position: Option<Position>,
     pub border_box: bool,
@@ -960,6 +962,7 @@ fn collect(
         }),
         base_select_listbox: node.is_base_select_listbox(),
         custom_select_picker: node.custom_select_picker,
+        layout_containment: node.establishes_fixed_containing_block(),
         image_button_offset: node.image_button_content_rect().map(|rect| [rect[0] - node.x, rect[1] - node.y]),
         position: Some(props.position),
         border_box: props.box_sizing == BoxSizing::BorderBox,
