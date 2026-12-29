@@ -1529,6 +1529,7 @@ pub struct BoxNode {
     pub(crate) measure_id: usize,
     pub(crate) dialog_box: Option<DialogBox>,
     pub fieldset: Option<FieldsetLayout>,
+    pub rendered_legend: bool,
     /// The base row of an inline ruby column, used for baseline alignment.
     pub(crate) ruby_base_row: Option<usize>,
     /// A ruby segment row with one cell per shared column or separator track.
@@ -1711,6 +1712,7 @@ impl BoxNode {
             kind,
             dialog_box: None,
             fieldset: None,
+            rendered_legend: false,
             ruby_base_row: None,
             ruby_track_row: false,
             element,
@@ -4042,6 +4044,8 @@ fn build_children_with(
     let picker_open = parent_dropdown && doc.open_select_picker() == Some(node)
         && pseudo.get(&(node, PseudoElement::SelectPicker)).is_some_and(base_select_appearance);
     let trigger = parent_dropdown.then(|| doc.select_button(node)).flatten();
+    let fieldset_parent = doc.is_html_element(node, "fieldset") && uses_fieldset_layout(parent.display);
+    let mut found_legend = false;
     for child in children {
         if parent_dropdown && !picker_open && trigger != Some(child) {
             continue;
@@ -4092,6 +4096,16 @@ fn build_children_with(
                 let style = styles.get(&child).cloned().unwrap_or_default();
                 let style = legacy_basefont_style(style, legacy_basefonts.get(&child));
                 let mut props = resolve_props_inherited(&style, parent);
+                let display_contents = style.get("display").is_some_and(|value| value.eq_ignore_ascii_case("contents"));
+                let rendered_legend = fieldset_parent && !found_legend
+                    && is_fieldset_legend(doc, node, child, &props)
+                    && props.display != Display::None && !display_contents;
+                if rendered_legend {
+                    // Use the blockified display before building table or ruby
+                    // boxes. A rendered table-column legend still generates a box.
+                    found_legend = true;
+                    props.display = blockified_legend_display(props.display);
+                }
                 let base_rows = base_select_listbox_rows(doc, child, &style);
                 let dropdown = base_select_dropdown(doc, child, &style);
                 let picker_style = dropdown.then(|| pseudo.get(&(child, PseudoElement::SelectPicker)))
@@ -4225,7 +4239,6 @@ fn build_children_with(
                     continue;
                 }
                 let embed = doc.is_html_element(child, "embed");
-                let display_contents = style.get("display").is_some_and(|value| value.eq_ignore_ascii_case("contents"));
                 if embed && (display_contents || doc.embed_represents_nothing(child)) {
                     continue;
                 }
@@ -4286,6 +4299,7 @@ fn build_children_with(
                 let is_table = matches!(props.display, Display::Table | Display::InlineTable);
                 let is_row = kind == BoxKind::TableRow;
                 let mut b = BoxNode::new(kind, Some(child), props.clone());
+                b.rendered_legend = rendered_legend;
                 b.base_select_sizing = if let Some(rows) = base_rows {
                     b.focused = doc.has_attribute(child, "focused") && !doc.form_control_disabled(child);
                     Some(BaseSelectSizing::Listbox { rows, horizontal })
@@ -4574,14 +4588,20 @@ fn build_children_with(
                 if let Some(marker) = inside_marker {
                     b.children.insert(0, marker);
                 }
+                let fieldset = fieldset && uses_fieldset_layout(b.props.display);
+                let mut legend = None;
                 if skips_until_found_content(doc, child, Some(&style), &b.props) {
                     b.children.clear();
                     b.outside_marker = None;
                 } else if has_children {
-                    b.children = ruby::fixup(doc, child, b.children, &b.props, styles);
+                    if fieldset {
+                        legend = take_rendered_legend(&mut b.children);
+                    }
+                    if !rendered_legend || !matches!(style.get("display"), Some("ruby-base" | "ruby-text" | "ruby-base-container" | "ruby-text-container")) {
+                        b.children = ruby::fixup(doc, child, b.children, &b.props, styles);
+                    }
                 }
-                if fieldset && matches!(b.props.display, Display::Block | Display::InlineBlock | Display::ListItem) {
-                    let legend = take_rendered_legend(doc, child, &mut b.children);
+                if fieldset {
                     b.fieldset = Some(FieldsetLayout {
                         border_offset: 0.0,
                         border_bottom_offset: 0.0,
@@ -4821,20 +4841,29 @@ fn has_author_font_size_ancestor(doc: &Document, node: NodeId, styles: &BTreeMap
     false
 }
 
-fn take_rendered_legend(doc: &Document, fieldset: NodeId, children: &mut Vec<BoxNode>) -> Option<(NodeId, BoxNode)> {
-    let index = children.iter().position(|child| {
-        child.element.is_some_and(|node| doc.parent(node) == Some(fieldset) && doc.is_html_element(node, "legend"))
-            && child.props.float == FloatSide::None
-            && !matches!(child.props.position, Position::Absolute | Position::Fixed)
-    })?;
-    let mut legend = children.remove(index);
-    legend.props.display = match legend.props.display {
+fn uses_fieldset_layout(display: Display) -> bool {
+    matches!(display, Display::Block | Display::InlineBlock | Display::ListItem)
+}
+
+fn is_fieldset_legend(doc: &Document, fieldset: NodeId, node: NodeId, props: &ResolvedProps) -> bool {
+    doc.parent(node) == Some(fieldset) && doc.is_html_element(node, "legend")
+        && props.float == FloatSide::None
+        && !matches!(props.position, Position::Absolute | Position::Fixed)
+}
+
+fn blockified_legend_display(display: Display) -> Display {
+    match display {
         Display::Flex | Display::InlineFlex => Display::Flex,
         Display::Grid | Display::InlineGrid => Display::Grid,
         Display::Table | Display::InlineTable => Display::Table,
         Display::ListItem => Display::ListItem,
         _ => Display::Block,
-    };
+    }
+}
+
+fn take_rendered_legend(children: &mut Vec<BoxNode>) -> Option<(NodeId, BoxNode)> {
+    let index = children.iter().position(|child| child.rendered_legend)?;
+    let mut legend = children.remove(index);
     legend.kind = BoxKind::Block;
     Some((legend.element?, legend))
 }

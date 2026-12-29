@@ -232,6 +232,10 @@ fn computed_value(cap: &ElCap, name: &str) -> String {
             {
                 return value;
             }
+            let legend = cap.host.doc.borrow().is_html_element(cap.node, "legend");
+            if legend && cap.host.element_box(cap.node).is_some_and(|rect| rect.rendered_legend) {
+                return if value == "flow" { "block".to_owned() } else { value };
+            }
         }
     }
     if name == "transform" {

@@ -3886,6 +3886,33 @@ fn fieldset_moves_only_the_first_eligible_direct_legend_to_the_border() {
 }
 
 #[test]
+fn rendered_legend_blockifies_table_parts_before_building_children() {
+    let doc = donnatella_html::parse(
+        "<!doctype html><fieldset id=field><legend hidden>Hidden</legend>
+         <legend id=contents>Contents</legend><legend id=column>Column</legend>
+         <legend id=body>Body</legend></fieldset>",
+    );
+    let tree = build_and_layout(
+        &doc,
+        "fieldset { width: 200px; border: 4px solid; padding: 0; }
+         #contents { display: contents; }
+         #column { display: table-column; width: 48px; padding: 0 12px; }
+         #body { display: block; }",
+        400.0,
+        &MockMetrics,
+    );
+    let field = find(&tree.root, &|b| b.element == doc.get_element_by_id("field")).unwrap();
+    let legend = &field.children[0];
+    assert_eq!(legend.element, doc.get_element_by_id("column"));
+    assert_eq!(legend.width, 72.0);
+    let label = find(legend, &|b| b.kind == BoxKind::TextRun && b.text.contains("Column")).unwrap();
+    assert_eq!(label.x - legend.x, 12.0);
+    assert_eq!(field.fieldset.as_ref().unwrap().legend_gap.unwrap()[2], 72.0);
+    let body = find(field, &|b| b.element == doc.get_element_by_id("body")).unwrap();
+    assert!(body.y >= legend.y + legend.height);
+}
+
+#[test]
 fn legacy_bottom_legend_reserves_space_at_the_bottom_border() {
     let markup = "<fieldset id='field'><legend id='cap' align='bottom'></legend><div id='inside'></div></fieldset>";
     let xhtml = format!("<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Transitional//EN' 'http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd'><html xmlns='http://www.w3.org/1999/xhtml'><body>{markup}</body></html>");

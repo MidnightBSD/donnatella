@@ -50,6 +50,7 @@ pub(crate) struct ElementBox {
     pub border: [f64; 4],
     /// `None` for inline elements, which have no box of their own.
     pub display: Option<Display>,
+    pub(crate) rendered_legend: bool,
     pub(crate) base_select_listbox: bool,
     pub(crate) custom_select_picker: bool,
     image_button_offset: Option<[f64; 2]>,
@@ -841,6 +842,7 @@ fn collect(
         padding: std::array::from_fn(|i| px(&props.padding[i])),
         border: std::array::from_fn(|i| px(&props.border_width[i])),
         display: Some(props.display),
+        rendered_legend: node.rendered_legend,
         base_select_listbox: node.is_base_select_listbox(),
         custom_select_picker: node.custom_select_picker,
         image_button_offset: node.image_button_content_rect().map(|rect| [rect[0] - node.x, rect[1] - node.y]),
