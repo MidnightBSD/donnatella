@@ -608,7 +608,7 @@ Related general limits: the `font` shorthand ignores line height; `rem` outside 
 
 ### Headless render performance
 
-`tools/bench_render.py` renders the same local table-heavy, mixed-flow, and positioned-box pages at 900×768 with each build. It warms up every build, rotates run order, and reports median CPU time, elapsed time, and per-process peak resident memory. Use the same build profile, machine, and CPU affinity for both builds. The JSON output retains individual samples so large changes can be distinguished from run-to-run variation.
+`tools/bench_render.py` renders the same local table-heavy, mixed-flow, and positioned-box pages at 900×768 with each build. It warms the executable file pages and renders each workload before measurement, rotates run order, and reports median CPU time, elapsed time, and per-process peak resident memory. Use the same build profile, machine, and CPU affinity for both builds. The JSON output retains individual samples so large changes can be distinguished from run-to-run variation.
 
 ```sh
 python3 tools/bench_render.py --output /tmp/render-perf.json \
@@ -622,6 +622,16 @@ First baseline, 2026-12-28. MidnightBSD 4.2, Intel Core i7-1260P, one logical CP
 | Tables | 2.010 / 2.011 / 197.6 | 2.022 / 2.039 / 196.8 | 1.913 / 1.939 / 196.8 |
 | Mixed flow | 1.464 / 1.465 / 164.4 | 1.474 / 1.476 / 164.4 | 1.465 / 1.467 / 164.4 |
 | Positioned boxes | 1.280 / 1.286 / 137.4 | 1.272 / 1.276 / 137.4 | 1.278 / 1.280 / 137.4 |
+
+Follow-up on 2026-12-29, with executable pages warmed for both builds on the same host and CPU. The seven-run medians use the same units and workload definitions.
+
+| Workload | `a2a5c3d` | `84a0cc7` |
+|---|---:|---:|
+| Tables | 2.714 / 2.832 / 196.7 | 2.481 / 2.516 / 196.9 |
+| Mixed flow | 1.697 / 1.700 / 164.2 | 1.761 / 1.765 / 164.2 |
+| Positioned boxes | 1.443 / 1.454 / 137.4 | 1.518 / 1.627 / 137.5 |
+
+An independent seven-run repeat of positioned boxes measured 2.049 and 2.056 CPU seconds, with elapsed times of 2.313 and 2.503 seconds. The CPU difference fell below 1%. The elapsed time was higher for the candidate in both runs.
 
 After the HTML tag audit work is complete, repeat the performance comparison with release builds and check browser startup, live page load, and interaction. Review the audited tag paths for security issues, including parsing, form submission, navigation, and embedded document boundaries.
 
@@ -639,7 +649,7 @@ Most recent recorded score per directory. Rows were measured at different times 
 | `css/css-box` | 6/7 |
 | `css/css-conditional` | 54/114 |
 | `css/css-display` | 47/84 |
-| `css/css-flexbox` | 483/959 |
+| `css/css-flexbox` | 529/959 |
 | `css/css-fonts` | 138/301 |
 | `css/css-grid` (includes `subgrid` and unsupported `grid-lanes`) | 303/1465 |
 | `css/css-grid/subgrid` | 39/70 |
@@ -650,7 +660,7 @@ Most recent recorded score per directory. Rows were measured at different times 
 | `css/css-position` | 52/259 |
 | `css/css-ruby` | 53/141 |
 | `css/css-shadow` (scripts on) | 22/69 |
-| `css/css-tables` | 133/188 |
+| `css/css-tables` | 136/188 |
 | `css/css-text` | 382/1292 |
 | `css/css-ui` | 867/908 |
 | `css/css-values` | 35/106 |
@@ -664,6 +674,8 @@ With the XML parser selected for local XHTML reftests at WPT revision `078ddfbdf
 At the same WPT revision, the table row height and percentage width fixes bring the CSS table sweep from 118/188 to 120/188. `percentage-sizing-of-table-cell-children-002.html` and `table-cell-width-0-excess-width-distribution.html` match pixel for pixel, and all previous passes remain.
 
 `absolute-tables-008` through `absolute-tables-011` match their references pixel for pixel. The pinned script test `percentage-sizing-of-table-cell-children.html` passes all ten assertions.
+
+Cell widths, flex cross sizes, automatic absolute table widths, and vertical cell baselines with background clipping bring the same CSS Tables sweep from 129/188 to 136/188. The HTML table sweep remains at 35/37. The cell-width and flex fixes improve the Flexbox sweep from 523/959 to 529/959. Each comparison retains all previous passes.
 
 At WPT revision `078ddfbdf`, the disclosure and vertical table updates kept the same passing references in all three suites. In `display-contents-details.html`, the number of differing pixels fell from 16,519 to 190. The remaining differences are in the text raster, above the 150-pixel match threshold for that fixture.
 

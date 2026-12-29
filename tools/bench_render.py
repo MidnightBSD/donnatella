@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import mmap
 import os
 from pathlib import Path
 import statistics
@@ -66,6 +67,16 @@ def measure(binary, directory, workload):
     return {'wall_s': elapsed, 'cpu_s': usage.ru_utime + usage.ru_stime, 'peak_rss_kib': usage.ru_maxrss}
 
 
+def warm_executable(binary):
+    # On BSD, a binary's cached file pages may be mapped into a new process
+    # at exec. Warm the same pages for old and newly linked executables so the
+    # kernel's executable residency does not dominate the RSS comparison.
+    page_size = os.sysconf('SC_PAGE_SIZE')
+    with binary.open('rb') as executable, mmap.mmap(executable.fileno(), 0, access=mmap.ACCESS_READ) as mapping:
+        for offset in range(0, len(mapping), page_size):
+            _ = mapping[offset]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('builds', nargs='+', metavar='LABEL=PATH', help='headless binaries, baseline first')
@@ -90,6 +101,7 @@ def main():
         for workload in write_fixtures(directory):
             samples = {label: [] for label in builds}
             for binary in builds.values():
+                warm_executable(binary)
                 measure(binary, directory, workload)
             # Rotate the order so warming and machine load affect builds evenly.
             ordered = list(builds.items())
