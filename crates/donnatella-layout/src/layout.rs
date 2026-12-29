@@ -13,7 +13,7 @@ use crate::box_tree::{
     is_collapsible_space,
     AlignContent, AlignItems, AlignSelf, BoxKind, BoxNode, BoxSizing, BoxTree, CaptionSide,
     ClearSide, ControlAppearance, ControlKind, ControlPlaceholderStyle, Display, FlexBasis, FlexDirection, FlexWrap, FloatSide, JustifyContent, LineHeight, Overflow, Position,
-    ResolvedProps, RubySpacing, TableCellBackground, TableLayout, TableRowGroupKind,
+    ResolvedProps, RubySpacing, StaticEdge, TableCellBackground, TableLayout, TableRowGroupKind,
     TableBackgroundImage, TableBackgroundLayer, TableBackgroundSource, TableTrackStyle, TextAlign, VAlign, Visibility,
 };
 use crate::table_border::{CollapsedGrid, Origin as BorderOrigin};
@@ -899,18 +899,8 @@ fn layout_block_with_child_height_context(
     child_context.containing_width = Some(content_width);
     child_context.inside_fieldset |= b.fieldset.is_some();
 
-    // absolutely/fixed positioned children are taken out of flow
-    let mut abs = Vec::new();
-    let mut i = 0;
-    while i < b.children.len() {
-        if matches!(b.children[i].props.position, Position::Absolute | Position::Fixed) {
-            abs.push((i, b.children.remove(i)));
-        } else {
-            i += 1;
-        }
-    }
-
     // lay out children
+    let mut abs = Vec::new();
     let mut cursor_y = content_y;
     // The cursor includes the preceding block's bottom margin, which may
     // itself include the margin of one or more descendants.
@@ -920,6 +910,21 @@ fn layout_block_with_child_height_context(
     let mut at_collapsible_start = true;
     let mut i = 0;
     while i < b.children.len() {
+        if matches!(b.children[i].props.position, Position::Absolute | Position::Fixed) {
+            let mut child = b.children.remove(i);
+            let block_child = matches!(child.props.display,
+                Display::Block | Display::ListItem | Display::Table | Display::Flex | Display::Grid);
+            if !props.writing_mode.is_vertical() && (block_child || b.kind == BoxKind::TableCell) {
+                (child.x, child.static_edge) = if props.direction_rtl {
+                    (content_x + content_width, Some(StaticEdge::Right))
+                } else {
+                    (content_x, Some(StaticEdge::Left))
+                };
+                child.y = cursor_y;
+            }
+            abs.push(child);
+            continue;
+        }
         if b.children[i].props.float != FloatSide::None
             && b.children[i].kind != BoxKind::Block
             && b.children[i].kind != BoxKind::AnonymousBlock
@@ -988,11 +993,18 @@ fn layout_block_with_child_height_context(
             at_collapsible_start = false;
             // gather inline run
             let start = i;
-            while i < b.children.len()
-                && !matches!(b.children[i].kind, BoxKind::Block | BoxKind::AnonymousBlock)
-                && b.children[i].props.float == FloatSide::None
-            {
-                i += 1;
+            while i < b.children.len() {
+                let child = &b.children[i];
+                if matches!(child.kind, BoxKind::Block | BoxKind::AnonymousBlock) {
+                    break;
+                }
+                if matches!(child.props.position, Position::Absolute | Position::Fixed) {
+                    abs.push(b.children.remove(i));
+                } else if child.props.float == FloatSide::None {
+                    i += 1;
+                } else {
+                    break;
+                }
             }
             let run: Vec<BoxNode> = b.children[start..i].to_vec();
             b.children.splice(start..i, Vec::new());
@@ -1063,6 +1075,11 @@ fn layout_block_with_child_height_context(
         for child in &mut b.children {
             translate(child, 0.0, offset);
         }
+        for child in &mut abs {
+            if child.static_edge.is_some() {
+                child.y += offset;
+            }
+        }
     }
 
     if let Some(marker) = &mut b.outside_marker {
@@ -1074,19 +1091,7 @@ fn layout_block_with_child_height_context(
     }
 
     // Keep out-of-flow boxes unlaid until all ancestor geometry is final.
-    // Table cells also remember the flow position for auto insets; later cell
-    // placement translates these coordinates together with the cell.
-    let in_flow_children = b.children.len();
-    for (index, mut child) in abs {
-        if b.kind == BoxKind::TableCell {
-            child.x = content_x;
-            child.y = b.children[..index.min(in_flow_children)].iter().rev()
-                .find(|sibling| sibling.props.float == FloatSide::None)
-                .map_or(content_y, |sibling| sibling.y + sibling.height
-                    + l.resolve_len(&sibling.props.margin[2], &sibling.props, Some(content_width)));
-        }
-        b.children.push(child);
-    }
+    b.children.extend(abs);
     if let Some(mut legend) = legend {
         if legend_at_bottom {
             let relative_y = if legend.props.position == Position::Relative {
@@ -6601,8 +6606,7 @@ fn finalize_positioned_descendants(b: &mut BoxNode, inherited: Cb, l: &Layout) {
                 Some(DialogBox::Modal | DialogBox::Popover | DialogBox::SelectPicker | DialogBox::Backdrop)
             )
         {
-            let static_position = (b.kind == BoxKind::TableCell).then_some((child.x, child.y));
-            layout_abs_with_static(child, cb, &child_context, &mut Vec::new(), static_position);
+            layout_absolute(child, cb, &child_context, &mut Vec::new());
         }
         finalize_positioned_descendants(child, cb, &child_context);
     }
@@ -6630,12 +6634,11 @@ fn auto_margin_position(
     Some(origin + start + share)
 }
 
-fn layout_abs_with_static(
+fn layout_absolute(
     b: &mut BoxNode,
     cb: Cb,
     l: &Layout,
     floats: &mut Vec<FloatRect>,
-    static_position: Option<(f64, f64)>,
 ) {
     let (cbx, cby, cbw, cbh) = if b.props.position == Position::Fixed {
         (
@@ -6647,7 +6650,8 @@ fn layout_abs_with_static(
     } else {
         cb
     };
-    let (static_x, static_y) = static_position.unwrap_or((cbx, cby));
+    let static_edge = b.static_edge.take();
+    let (static_x, static_y) = static_edge.map_or((cbx, cby), |_| (b.x, b.y));
     let props = b.props.clone();
     let ml = l.resolve_len(&props.margin[3], &props, Some(cbw));
     let mr = l.resolve_len(&props.margin[1], &props, Some(cbw));
@@ -6659,6 +6663,17 @@ fn layout_abs_with_static(
     let h_base = if cbh.is_infinite() { None } else { Some(cbh) };
     let top = off(0, h_base);
     let bottom = off(2, h_base);
+    let position_x = |width| {
+        if let Some(lo) = left {
+            cbx + ml + lo
+        } else if let Some(ro) = right {
+            cbx + cbw - mr - ro - width
+        } else if matches!(static_edge, Some(StaticEdge::Right)) {
+            static_x - mr - width
+        } else {
+            static_x + ml
+        }
+    };
 
     if b.kind == BoxKind::Replaced {
         let (w, h) = if matches!(b.control_appearance.kind, ControlKind::ImageButton | ControlKind::Textarea { .. })
@@ -6675,13 +6690,7 @@ fn layout_abs_with_static(
                 props.height.map(|h| l.resolve_len(&h, &props, h_base)).unwrap_or(rh),
             )
         };
-        let x = if let Some(lo) = left {
-            cbx + ml + lo
-        } else if let Some(ro) = right {
-            cbx + cbw - mr - ro - w
-        } else {
-            static_x + ml
-        };
+        let x = position_x(w);
         let y = if let Some(to) = top {
             cby + mt + to
         } else if let Some(bo) = bottom {
@@ -6702,12 +6711,16 @@ fn layout_abs_with_static(
         return;
     }
 
-    let avail = (cbw - left.unwrap_or(0.0) - right.unwrap_or(0.0) - ml - mr).max(0.0);
-    let x0 = if let Some(lo) = left {
-        cbx + ml + lo
+    let inset_width = if left.is_none() && right.is_none() {
+        match static_edge {
+            Some(StaticEdge::Left) => static_x - cbx,
+            Some(StaticEdge::Right) => cbx + cbw - static_x,
+            None => 0.0,
+        }
     } else {
-        static_x + ml
+        left.unwrap_or(0.0) + right.unwrap_or(0.0)
     };
+    let avail = (cbw - inset_width - ml - mr).max(0.0);
     let width = match props.width {
         Some(w) => l.clamp_width(l.resolve_len(&w, &props, Some(cbw)), &props, cbw),
         // with both offsets set, an auto width fills the space between them
@@ -6720,13 +6733,7 @@ fn layout_abs_with_static(
             l.clamp_width(preferred.min(avail).max(0.0), &props, cbw)
         }
     };
-    let x = if let Some(lo) = left {
-        cbx + ml + lo
-    } else if let Some(ro) = right {
-        cbx + cbw - mr - ro - width
-    } else {
-        x0
-    };
+    let x = position_x(width);
     let specified_h = props
         .height
         .map(|h| l.clamp_height(l.resolve_len(&h, &props, h_base), &props, h_base.or(l.viewport_height.get())));
@@ -6782,13 +6789,7 @@ fn layout_abs_with_static(
     // Position the used border box, including padding and borders. Its
     // height can be content-dependent, so right/bottom anchoring must use
     // the final laid-out size rather than the content width or zero height.
-    let final_x = if let Some(lo) = left {
-        cbx + ml + lo
-    } else if let Some(ro) = right {
-        cbx + cbw - mr - ro - b.width
-    } else {
-        static_x + ml
-    };
+    let final_x = position_x(b.width);
     let final_y = if let Some(to) = top {
         cby + mt + to
     } else if let Some(bo) = bottom.filter(|_| cbh.is_finite()) {

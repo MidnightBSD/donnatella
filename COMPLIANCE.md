@@ -402,7 +402,8 @@ Supported: block and inline flow, `inline-block` (shrink-to-fit), `list-item`, `
 - `relative`, `absolute` and `fixed` with offsets. Absolute boxes use the padding box of the nearest positioned block, including flex, grid, table and cell ancestors; `auto` margins center between offsets; opposite offsets stretch an `auto` size.
 - `position: sticky` is unsupported.
 - Positioned inline elements do not form containing blocks.
-- An absolute box without offsets is generally placed at the containing block's origin, not its static position (table cells are handled).
+- Block-level absolute and fixed boxes in horizontal block flow use their normal-flow cursor and the parent's inline-start edge for auto insets. Explicit insets still resolve against the positioned containing block or viewport. Inline, flex, grid, and vertical static positioning remain limited.
+- At WPT revision `078ddfbdf`, this makes eight CSS table references pixel exact and gains eleven matches across CSS Position and the CSS2 `abspos` and `positioning` directories. The scripted list-marker reference matches before and after with scripts enabled. It loses its accidental match in the scripts-off sweep.
 - `bottom` against an indefinite containing-block height falls back to that position.
 - `position: fixed` is positioned against the viewport at the document origin.
 - `z-index` (including `calc()`) is a paint-order sort in which a box without one rises with its highest descendant. There are no real stacking contexts.

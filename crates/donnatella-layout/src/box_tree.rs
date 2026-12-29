@@ -1567,6 +1567,9 @@ pub struct BoxNode {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+    /// For an unlaid positioned box, whether x is its right or left static edge.
+    /// Its y is the static top edge. Subtree translation moves both coordinates.
+    pub(crate) static_edge: Option<StaticEdge>,
     pub props: ResolvedProps,
     /// Margins applied by the inline formatter before it lays out the box
     /// contents with zero margins.
@@ -1647,6 +1650,12 @@ pub struct BoxNode {
     /// Contents use uncollapsed sizing but clip to the compacted cell box.
     pub table_cell_clip: bool,
     pub(crate) table_border_style: Option<Box<TableBorderStyle>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum StaticEdge {
+    Left,
+    Right,
 }
 
 impl BoxNode {
@@ -1765,6 +1774,7 @@ impl BoxNode {
             y: 0.0,
             width: 0.0,
             height: 0.0,
+            static_edge: None,
             props,
             used_inline_margin: None,
             horizontal_marquee: false,

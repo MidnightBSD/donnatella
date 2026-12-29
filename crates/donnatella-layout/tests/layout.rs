@@ -4577,6 +4577,36 @@ fn positioned_descendant_uses_nearest_ancestor_and_fixed_uses_viewport() {
 }
 
 #[test]
+fn block_static_positions_follow_flow_with_auto_insets() {
+    let doc = donnatella_html::parse(concat!(
+        "<!doctype html><div class=outer><div class=flow><div class=before></div>",
+        "<div class=target id=normal></div><div class=target id=offset style='left:7%;top:2px'></div>",
+        "<div class=after></div></div></div>",
+        "<div class=outer dir=rtl><div class=flow><div class=before></div>",
+        "<div class=target id=rtl style='direction:ltr'></div><div class=after></div></div></div>",
+        "<div class=outer><div class=flow><div class=before></div>",
+        "<div class=target id=fixed style='position:fixed'></div><div class=after></div></div></div>",
+        "<div class=outer><div class=flow><div class=target id=first></div></div></div>",
+    ));
+    let css = "body { margin:0 }
+        .outer { position:relative; width:220px; margin:12px 0 0 10px; border:3px solid; padding:7px; display:flow-root }
+        .flow { margin:5px 18px 6px 11px; padding:9px; border:2px solid }
+        .before { height:16px; margin:0 0 13px; position:relative; top:17px; left:12px }
+        .after { height:8px; margin:25px 0 0 }
+        .target { position:absolute; width:35px; height:9px; margin:4px 6px 0 5px }";
+    let tree = build_and_layout(&doc, css, 400.0, &MockMetrics);
+    for (id, x, y) in [
+        ("normal", 47.0, 71.0), ("offset", 34.38, 21.0), ("rtl", 170.0, 185.0),
+        ("fixed", 47.0, 299.0), ("first", 47.0, 384.0),
+    ] {
+        let node = doc.get_element_by_id(id).unwrap();
+        let child = find(&tree.root, &|b| b.element == Some(node)).unwrap();
+        assert!((child.x - x).abs() < 0.01 && (child.y - y).abs() < 0.01,
+            "{id}: expected ({x}, {y}), got ({}, {})", child.x, child.y);
+    }
+}
+
+#[test]
 fn absolute_bottom_and_percentages_use_auto_height_positioned_ancestor() {
     let doc = donnatella_html::parse("<div id=outer><div id=flow><div id=target></div></div></div>");
     let css = "body {margin:0} #outer {position:relative;width:200px;border:5px solid;padding:10px} #flow {height:80px} #target {position:absolute;left:10%;bottom:10%;width:20%;height:25%}";
