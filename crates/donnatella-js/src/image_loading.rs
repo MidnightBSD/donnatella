@@ -601,7 +601,7 @@ pub(crate) fn decode(
             }) else { return Ok(boa_engine::JsValue::undefined()) };
             let doc = host.doc.borrow();
             let active = Rc::ptr_eq(&cap.host, &host) && cap.node == node
-                && host.has_browsing_context.get() && doc.is_live_node(node);
+                && crate::bindings::document_global(&host).is_some() && doc.is_live_node(node);
             let task = &mut decodes[index];
             if active {
                 let base = decode_base(&doc);
@@ -662,14 +662,16 @@ pub(crate) fn settle_decodes(host: &crate::DomHost, ctx: &mut boa_engine::Contex
         let requests = host.image_requests.borrow();
         let mut decodes = host.image_decodes.borrow_mut();
         let base = (!decodes.is_empty()).then(|| decode_base(&doc));
+        let active = !decodes.is_empty() && crate::bindings::document_global(host).is_some();
         decodes.retain(|task| {
             if task.checkpoint.is_some() {
                 return true;
             }
             let result = match &task.selection {
+                _ if !active => Some(false),
                 DecodeSelection::Pending => return true,
-                DecodeSelection::Selected(url) if host.has_browsing_context.get()
-                    && base.as_deref().is_some_and(|base| task.matches_request(&doc, base)) =>
+                DecodeSelection::Selected(url)
+                    if base.as_deref().is_some_and(|base| task.matches_request(&doc, base)) =>
                 {
                     requests.get(&task.node).and_then(|request| {
                         (request.url == *url).then_some(request.bitmap.is_some())
@@ -779,4 +781,41 @@ mod decode_tests {
             assert!(matches!(second.state(), PromiseState::Fulfilled(_)), "{attribute}");
         }
     }
+
+    #[test]
+    fn decode_observes_frame_removal_before_the_browser_retires_its_realm() {
+        let mut doc = donnatella_html::parse_document("<iframe id=child></iframe>");
+        doc.url = Some("https://example.test/parent".into());
+        let node = doc.get_element_by_id("child").unwrap();
+        let mut engine = JsEngine::new(doc).unwrap();
+        // Keep the committed realm alive to emulate a browser snapshot that
+        // still owns it between a DOM mutation and the next render.
+        let mut child = engine.take_initial_frame(node, 0).unwrap().unwrap().document;
+        engine.set_iframe_document(node, Some(&child));
+
+        let promise = |engine: &mut JsEngine, script| {
+            let value = engine.eval(script).unwrap();
+            JsPromise::from_object(value.as_object().unwrap()).unwrap()
+        };
+        let waiting = promise(&mut engine, r#"
+            const frame = document.getElementById('child');
+            const img = frame.contentDocument.createElement('img');
+            img.src = 'data:image/png,broken';
+            img.decode();
+        "#);
+        engine.pump_jobs().unwrap();
+        assert!(matches!(waiting.state(), PromiseState::Pending));
+        let removed_before_checkpoint = promise(&mut engine, "const pending = img.decode(); frame.remove(); pending");
+        let removed_before_call = promise(&mut engine, "img.decode()");
+        engine.pump_jobs().unwrap();
+        assert!(matches!(removed_before_checkpoint.state(), PromiseState::Rejected(_)));
+        assert!(matches!(removed_before_call.state(), PromiseState::Rejected(_)));
+        assert!(matches!(waiting.state(), PromiseState::Pending));
+
+        engine.with_document(&mut child, |engine| {
+            settle_decodes(&engine.host, &mut engine.ctx).unwrap();
+        });
+        assert!(matches!(waiting.state(), PromiseState::Rejected(_)));
+    }
+
 }
