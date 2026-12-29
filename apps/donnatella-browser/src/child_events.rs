@@ -102,6 +102,7 @@ pub(crate) enum Action {
     MouseMotion(Option<crate::mouse_motion::Motion>, Option<u64>),
     Focus(Option<NodeId>),
     AccessKey(char),
+    CssWheel { hit: NodeId, point: [f64; 2], delta: [f64; 2], viewport: bool },
     PointerPress(u64, Box<Action>, Option<NativeFocus>),
     PointerRelease(Option<PointerHit>),
     PointerReleaseOutside { id: u64, input: PointerClick },
@@ -213,6 +214,11 @@ pub(crate) struct RangePress {
     pub thumb_radius: f64,
 }
 
+pub(crate) struct WheelRemainder {
+    pub(crate) point: [f64; 2],
+    pub(crate) delta: [f64; 2],
+}
+
 pub(crate) enum Effect {
     None,
     Control(ControlAction),
@@ -220,6 +226,7 @@ pub(crate) enum Effect {
     ServerMap { image: NodeId, suffix: String },
     NestedFragment(frames::NestedFragment),
     Scroll(crate::frame_scroll::Motion),
+    CssWheel(Option<WheelRemainder>),
 }
 
 pub(crate) struct RoutedExternalNavigation {
@@ -375,6 +382,11 @@ impl State {
         };
         let effect = match action {
             Action::FocusReveal { .. } | Action::PointerRelease(_) | Action::PointerReleaseOutside { .. } | Action::PointerPress(..) => Effect::None,
+            Action::CssWheel { hit, point, delta, viewport } => {
+                let remainder = engine.scroll_child_wheel(hit, delta, viewport)
+                    .map(|delta| WheelRemainder { point, delta });
+                Effect::CssWheel(remainder)
+            }
             Action::MouseMotion(motion, sequence) => {
                 self.mouse.dispatch(engine, motion.as_ref());
                 let page = engine.host.doc.borrow().url.clone().unwrap_or_default();
@@ -1523,6 +1535,45 @@ mod tests {
         state.interact(&mut engine, Action::PointerRelease(None));
         state.interact(&mut engine, outside(5));
         assert!(engine.eval("trace.join() === 'mousedown:text:1/5'").unwrap().to_boolean());
+    }
+
+    #[test]
+    fn child_css_wheel_visits_scrollports_before_the_viewport() {
+        let doc = donnatella_html::parse(r#"
+            <!doctype html><style>
+            body {margin:0;height:650px}
+            #outer {width:140px;height:140px;overflow:auto}
+            #inner {width:80px;height:70px;overflow-x:hidden;overflow-y:auto}
+            #hit {width:160px;height:100px}
+            </style>
+            <div id=outer><div id=inner><div id=hit></div></div><div style="height:220px"></div></div>
+        "#);
+        let hit = doc.get_element_by_id("hit").unwrap();
+        let mut engine = JsEngine::new(doc).unwrap();
+        engine.set_viewport(320.0, Some(240.0));
+        let mut state = State::default();
+        let wheel = |delta, viewport| Action::CssWheel { hit, point: [20.0, 30.0], delta, viewport };
+        let result = state.interact(&mut engine, wheel([16.0, 50.0], true));
+        assert!(matches!(result.effect, Effect::CssWheel(Some(remainder))
+            if remainder.delta == [16.0, 0.0] && remainder.point == [20.0, 30.0]));
+        assert!(engine.eval(r#"
+            let inner = document.getElementById('inner'), outer = document.getElementById('outer');
+            inner.scrollTop === 30 && outer.scrollTop === 20 && inner.scrollLeft === 0 && scrollY === 0
+        "#).unwrap().to_boolean());
+
+        state.interact(&mut engine, wheel([0.0, 120.0], false));
+        let result = state.interact(&mut engine, wheel([0.0, 40.0], false));
+        assert!(matches!(result.effect, Effect::CssWheel(Some(remainder)) if remainder.delta == [0.0, 30.0]));
+        assert!(engine.eval("outer.scrollTop === 150 && scrollY === 0").unwrap().to_boolean());
+
+        let result = state.interact(&mut engine, wheel([0.0, 30.0], true));
+        assert!(matches!(result.effect, Effect::CssWheel(None)));
+        assert!(engine.eval("outer.scrollTop === 150 && scrollY === 30").unwrap().to_boolean());
+
+        engine.eval("document.getElementById('hit').remove()").unwrap();
+        let result = state.interact(&mut engine, wheel([0.0, 10.0], true));
+        assert!(matches!(result.effect, Effect::CssWheel(None)));
+        assert!(engine.eval("scrollY === 30").unwrap().to_boolean());
     }
 
     #[test]

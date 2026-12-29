@@ -285,6 +285,44 @@ impl JsEngine {
         }
     }
 
+    /// Apply native CSS scrollport input in this realm, using current geometry
+    /// so successive wheel input advances even before the next paint.
+    pub fn scroll_child_wheel(
+        &self, hit: NodeId, mut delta: [f64; 2], viewport: bool,
+    ) -> Option<[f64; 2]> {
+        let doc = self.host.doc.borrow();
+        if !doc.is_connected(hit) || !doc.dialog_allows_interaction(hit) {
+            return None;
+        }
+        let chain: Vec<_> = std::iter::successors(Some(hit), |&node| doc.flat_parent(node)).collect();
+        drop(doc);
+        self.host.element_boxes();
+        for node in chain {
+            let port = self.host.geometry.borrow().scrollports.get(&node).copied();
+            if let Some(port) = port {
+                let offset = self.host.scroll_position(node);
+                let target = port.wheel_target(offset, &mut delta);
+                if target != offset {
+                    self.host.scroll_to(node, target);
+                }
+                if delta == [0.0; 2] {
+                    return None;
+                }
+            }
+        }
+        if viewport {
+            delta = self.scroll_viewport_wheel(delta);
+        }
+        (delta != [0.0; 2]).then_some(delta)
+    }
+
+    /// Consume the part of a native wheel delta supported by this viewport.
+    pub fn scroll_viewport_wheel(&self, delta: [f64; 2]) -> [f64; 2] {
+        let offset = self.host.scroll_position(DOCUMENT_NODE);
+        let target = self.host.scroll_to(DOCUMENT_NODE, std::array::from_fn(|axis| offset[axis] + delta[axis]));
+        std::array::from_fn(|axis| delta[axis] - (target[axis] - offset[axis]))
+    }
+
     pub fn requested_viewport_scroll(&self) -> Option<ViewportScroll> {
         self.host.geometry.borrow().requested_viewport
     }

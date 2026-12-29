@@ -13,6 +13,20 @@ pub struct Scrollport {
     pub user_axes: [bool; 2],
 }
 
+impl Scrollport {
+    /// Consume the supported part of a wheel delta, leaving the remainder for ancestors.
+    pub fn wheel_target(self, offset: [f64; 2], delta: &mut [f64; 2]) -> [f64; 2] {
+        std::array::from_fn(|axis| {
+            if !self.user_axes[axis] {
+                return offset[axis];
+            }
+            let target = (offset[axis] + delta[axis]).clamp(0.0, self.maximum[axis]);
+            delta[axis] -= target - offset[axis];
+            target
+        })
+    }
+}
+
 fn translate_scroll_contents(b: &mut BoxNode, offset: [f64; 2]) {
     let fieldset = b.fieldset_content_viewport().is_some();
     for child in &mut b.children {

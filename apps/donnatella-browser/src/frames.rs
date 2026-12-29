@@ -1471,7 +1471,7 @@ pub(crate) struct FormPaint {
     pub(crate) blink_image: Option<donnatella_render::Image>,
     offset: [f64; 2],
     extent: [f64; 2],
-    element_scroll: HashMap<NodeId, [f64; 2]>,
+    scrollports: HashMap<NodeId, donnatella_layout::Scrollport>,
 }
 
 impl FrameContent {
@@ -1772,7 +1772,7 @@ impl FrameContent {
 
     fn history_regions(&self) -> Arc<crate::history_regions::ScrollRegions> {
         Arc::new(crate::history_regions::ScrollRegions::capture_child(
-            &self.document_token, &self.document, self.paint.element_scroll.iter().map(|(&node, &offset)| (node, offset)),
+            &self.document_token, &self.document, self.paint.scrollports.iter().map(|(&node, port)| (node, port.offset)),
         ))
     }
 
@@ -1819,7 +1819,7 @@ impl FrameContent {
         }
         self.forms.apply_output_resets(&mut doc);
         let restored = restored_regions.map(|regions| regions.resolve_child(&self.document_token, &doc));
-        let (tree, element_scroll) = self.paint.layout(&doc, restored, metrics);
+        let (tree, scrollports) = self.paint.layout(&doc, restored, metrics);
         let extent = crate::embedded::ChildPaint::extent(&tree);
         let offset = restored_offset.unwrap_or_else(|| {
             let mut offset = self.offset;
@@ -1833,7 +1833,7 @@ impl FrameContent {
         let image = self.paint.render(&tree, offset, metrics)?;
         let blink_image = self.paint.render_blink_phase(&doc, &tree, &self.nested, offset, metrics);
         let targets = child_focus_targets(&doc, &tree);
-        Some(FormPaint { tree, marquee_base, targets, image, blink_image, offset, extent, element_scroll })
+        Some(FormPaint { tree, marquee_base, targets, image, blink_image, offset, extent, scrollports })
     }
 
     pub(crate) fn install_form_paint(&mut self, paint: FormPaint) {
@@ -1843,7 +1843,7 @@ impl FrameContent {
         self.image = paint.image;
         self.offset = paint.offset;
         self.paint.set_extent(paint.extent);
-        self.paint.element_scroll = paint.element_scroll;
+        self.paint.scrollports = paint.scrollports;
     }
 
     pub(crate) fn restore_child_state(&mut self, snapshots: &ChildSnapshots, metrics: &donnatella_render::PangoMetrics) {

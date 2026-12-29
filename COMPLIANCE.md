@@ -126,8 +126,8 @@ or test-run logs; git history and commit messages hold those.
 
 ### Scrolling
 
-- `scrollTop`/`Left`, `scrollTo`/`By`, `scrollIntoView` (instant), wheel scrolling of CSS scrollports in the top-level document. Scroll ranges use the padding edge inside the scrollport border.
-- Open: smooth scrolling, scroll snap, scroll margins/padding, cross-document propagation, CSS scrollbar controls, negative offsets for reversed scroll origins, wheel scrolling of CSS scrollports in child documents. Offset geometry stays layout-relative.
+- `scrollTop`/`Left`, `scrollTo`/`By`, `scrollIntoView` (instant), GTK wheel scrolling of CSS scrollports in the top-level document and in presented live iframes, including nested iframes. The wheel moves eligible CSS ancestors in each axis before the iframe viewport. An iframe with `scrolling=no` can still scroll internal CSS boxes and passes unused movement to the enclosing view. Scroll ranges use the padding edge inside the scrollport border.
+- Open: smooth scrolling, scroll snap, scroll margins/padding, full cross-document scroll chaining, CSS scrollbar controls, negative offsets for reversed scroll origins, wheel events from native input, and CSS wheel scrolling in static child previews. Offset geometry stays layout-relative.
 
 ### Forms-related display elements
 

@@ -6,7 +6,7 @@ use std::time::Instant;
 use donnatella_dom::NodeId;
 use donnatella_js::{DomHost, JsEngine, NavigationInitiator, NavigationRequest};
 
-use crate::child_events::{Action, Effect, ExternalNavigation, NestedPicker, NestedTarget};
+use crate::child_events::{Action, Effect, ExternalNavigation, NestedPicker, NestedTarget, WheelRemainder};
 use crate::embedded::{self, LiveHop};
 use crate::{ControlAction, Submission};
 
@@ -18,6 +18,7 @@ pub(crate) struct InputResult {
     pub(crate) picker: Option<NestedPicker>,
     pub(crate) cursor: Option<(u64, Option<crate::cursor::ResolvedCursor>)>,
     pub(crate) external: Option<ExternalNavigation>,
+    pub(crate) wheel: Option<WheelRemainder>,
 }
 
 impl ChildDocuments {
@@ -51,6 +52,8 @@ impl ChildDocuments {
             Action::FocusReveal { .. } => return None,
             other => (other, None),
         };
+        let viewport = matches!(&action, Action::CssWheel { .. })
+            && crate::scrolling_enabled(&host.doc.borrow(), target.outer.source.node());
         interact_in_child(
             outer,
             &target.path,
@@ -58,6 +61,7 @@ impl ChildDocuments {
             offsets.as_deref(),
             input_time,
             agent,
+            viewport,
             &root_current,
         )
     }
@@ -66,10 +70,11 @@ impl ChildDocuments {
 fn interact_in_child(
     containing: &mut Child,
     path: &[LiveHop],
-    action: Action,
+    mut action: Action,
     offsets: Option<&[[f64; 2]]>,
     input_time: Instant,
     agent: &mut JsEngine,
+    containing_viewport: bool,
     ancestors_current: &dyn Fn() -> bool,
 ) -> Option<InputResult> {
     let (hop, remaining) = path.split_first()?;
@@ -91,19 +96,26 @@ fn interact_in_child(
             if !Arc::ptr_eq(&leaf.token, &hop.token) {
                 return None;
             }
+            let child_viewport = matches!(&action, Action::CssWheel { .. })
+                && crate::scrolling_enabled(&host.doc.borrow(), hop.node);
             if !remaining.is_empty() {
                 let mut result = interact_in_child(
                     leaf, remaining, action, offsets.map(|offsets| &offsets[1..]),
-                    input_time, engine, &route_current,
+                    input_time, engine, child_viewport, &route_current,
                 )?;
                 if route_current() && Arc::ptr_eq(&leaf.token, &hop.token) {
                     result.dirty |= apply_reveal(leaf, offsets.and_then(|offsets| offsets.first()).copied(), engine);
+                    result.dirty |= scroll_enclosing_viewport(engine, containing_viewport, &mut result.wheel);
                 } else {
                     result.external = None;
+                    result.wheel = None;
                 }
                 return Some(result);
             }
 
+            if let Action::CssWheel { viewport, .. } = &mut action {
+                *viewport &= child_viewport;
+            }
             let viewport_changed = match &action {
                 Action::TextDrag { id, viewport: Some(offset), .. } => {
                     if !route_current() || !crate::scrolling_enabled(&host.doc.borrow(), hop.node) {
@@ -166,6 +178,7 @@ fn interact_in_child(
                     picker: None,
                     cursor: None,
                     external: None,
+                    wheel: None,
                 });
             }
 
@@ -174,6 +187,7 @@ fn interact_in_child(
             let mut picker = None;
             let mut fragment_changed = false;
             let mut external = None;
+            let mut wheel = None;
             if output.request.is_none() {
                 let scripted = output.action.is_some();
                 let mut effect = output.action.take().map_or_else(
@@ -181,6 +195,7 @@ fn interact_in_child(
                     Effect::Control,
                 );
                 match effect {
+                    Effect::CssWheel(remainder) => wheel = remainder,
                     Effect::Control(ControlAction::FollowLink(ref scripted_link))
                         if external_destination(scripted_link.target.as_deref()).is_some() =>
                     {
@@ -277,15 +292,28 @@ fn interact_in_child(
             );
             let current = route_current() && children.slots.get(&hop.node)
                 .is_some_and(|child| Arc::ptr_eq(&child.token, &hop.token));
+            let enclosing_moved = current && scroll_enclosing_viewport(engine, containing_viewport, &mut wheel);
             Some(InputResult {
                 focus: result.focus,
-                dirty: result.dirty || changed || revealed || fragment_changed || viewport_changed,
+                dirty: result.dirty || changed || revealed || fragment_changed || viewport_changed || enclosing_moved,
                 picker: picker.filter(|picker| picker.control().is_current(&result.document)),
                 cursor: result.cursor.filter(|_| current),
                 external: external.filter(|_| current),
+                wheel: wheel.filter(|_| current),
             })
         })
         .flatten()
+}
+
+fn scroll_enclosing_viewport(engine: &JsEngine, enabled: bool, wheel: &mut Option<WheelRemainder>) -> bool {
+    let Some(remainder) = wheel.as_mut().filter(|_| enabled) else { return false };
+    let before = remainder.delta;
+    remainder.delta = engine.scroll_viewport_wheel(before);
+    if remainder.delta == [0.0; 2] {
+        *wheel = None;
+        return true;
+    }
+    remainder.delta != before
 }
 
 pub(super) fn external_destination(target: Option<&str>) -> Option<crate::frames::Target> {
@@ -1085,6 +1113,11 @@ mod tests {
             "a timer mutation rejects an equal-revision validation snapshot");
         let mut stale_path = target.path.clone();
         stale_path.last_mut().unwrap().token = Arc::new(());
+        let mut stale_wheel_target = target.clone();
+        stale_wheel_target.path = stale_path.clone();
+        let wheel = || Action::CssWheel { hit: entry, point, delta: [0.0, 48.0], viewport: true };
+        assert!(children.interact_nested(&stale_wheel_target, wheel(), Instant::now(), &mut engine).is_none(),
+            "a replaced leaf token must reject queued wheel input");
         assert!(!displayed.install_live_leaf_snapshot(&stale_path, revision + 2, leaf_document, None),
             "a replaced leaf token must reject feedback");
         let projected_anchor = displayed.live_control_anchor(&target.path, select).unwrap();
@@ -1368,6 +1401,8 @@ mod tests {
                 .borrow_mut()
                 .set_attribute(embed, "src", "/leaf");
         });
+        assert!(children.interact_nested(&target, wheel(), Instant::now(), &mut engine).is_none(),
+            "a pending navigation must reject queued wheel input");
         assert!(children
             .interact_nested(&target, key(gtk4::gdk::Key::g), Instant::now(), &mut engine)
             .is_none());

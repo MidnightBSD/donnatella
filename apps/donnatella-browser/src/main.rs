@@ -260,6 +260,7 @@ enum InboxMsg {
     FormFocus { tab_id: usize, navigation: u64, previous: Option<NodeId>, node: Option<NodeId> },
     ChildInteraction { tab_id: usize, navigation: u64, target: child_events::Target, result: child_events::Result, output: child_runtime::HistoryOutput },
     NestedFocus { tab_id: usize, navigation: u64, pointer: u64, target: child_events::NestedTarget, focus: Option<NodeId> },
+    NestedWheel { tab_id: usize, navigation: u64, target: child_events::NestedTarget, remainder: child_events::WheelRemainder },
     NestedPicker { tab_id: usize, navigation: u64, pointer: Option<u64>, target: child_events::NestedTarget, picker: child_events::NestedPicker },
     NestedExternalNavigations {
         tab_id: usize,
@@ -432,7 +433,10 @@ fn build_ui(app: &Application) {
             };
             let scale = if controller.unit() == gtk4::gdk::ScrollUnit::Wheel { 48.0 } else { 1.0 };
             let delta = [dx * scale, dy * scale];
-            if scroll_child(&tab.webview, x, y, delta) || scroll_element(&tab.webview, x, y, delta) {
+            if offer_child_css_wheel(&tab.page, x, y, delta)
+                || scroll_child(&tab.webview, x, y, delta)
+                || scroll_element(&tab.webview, x, y, delta)
+            {
                 glib::Propagation::Stop
             } else {
                 glib::Propagation::Proceed
@@ -1380,6 +1384,12 @@ fn build_ui(app: &Application) {
                         if let Some(tab) = tab {
                             finish_child_interaction(&tab, target, result, output, &url_entry, &status,
                                 &|request, name| open_tab_target(tab.context_group, request, name));
+                        }
+                    }
+                    InboxMsg::NestedWheel { tab_id, navigation, target, remainder } => {
+                        let tab = current_tab(&tabs, &notebook).filter(|tab| tab.id == tab_id);
+                        if let Some(tab) = tab.filter(|tab| with_nested_document(&tab.page, navigation, &target, |_, _| ()).is_some()) {
+                            finish_css_wheel(&tab.webview, remainder);
                         }
                     }
                     InboxMsg::NestedFocus { tab_id, navigation, pointer, target, focus } => {
@@ -4126,7 +4136,7 @@ fn dispatch_child_interaction(
     state: &Mutex<frames::FrameState>,
     children: &mut child_runtime::ChildDocuments,
     target: child_events::Target,
-    action: child_events::Action,
+    mut action: child_events::Action,
     input_time: Instant,
 ) {
     let node = target.source.node();
@@ -4137,6 +4147,9 @@ fn dispatch_child_interaction(
     };
     if !accepts_interaction || !state.lock().unwrap().has_child_document(node, &target.token) {
         return;
+    }
+    if let child_events::Action::CssWheel { viewport, .. } = &mut action {
+        *viewport &= scrolling_enabled(&engine.host.doc.borrow(), node);
     }
     if let Some((mut result, mut output)) = children.interact(node, &target.token, action, input_time, Some(engine)) {
         // A handler can replace or detach its own frame through the parent DOM.
@@ -4176,6 +4189,9 @@ fn dispatch_nested_interaction(
         inbox().lock().unwrap().push(InboxMsg::NestedExternalNavigations {
             tab_id, navigation, requests: vec![(target.clone(), external)],
         });
+    }
+    if let Some(remainder) = result.wheel {
+        inbox().lock().unwrap().push(InboxMsg::NestedWheel { tab_id, navigation, target: target.clone(), remainder });
     }
     if let Some(picker) = result.picker {
         inbox().lock().unwrap().push(InboxMsg::NestedPicker { tab_id, navigation, pointer, target, picker });
@@ -6704,20 +6720,11 @@ fn scroll_element(widget: &WebView, x: f64, y: f64, mut delta: [f64; 2]) -> bool
         while let Some(id) = node {
             if let Some(port) = state.scrollports.get(&id).copied() {
                 let offset = state.element_scroll.get(&id).copied().unwrap_or(port.offset);
-                let target = std::array::from_fn(|axis| {
-                    if port.user_axes[axis] {
-                        (offset[axis] + delta[axis]).clamp(0.0, port.maximum[axis])
-                    } else {
-                        offset[axis]
-                    }
-                });
+                let target = port.wheel_target(offset, &mut delta);
                 if target != offset {
                     state.element_scroll.insert(id, target);
                     state.element_scroll_updates.insert(id, target);
                     changed = true;
-                    for axis in 0..2 {
-                        delta[axis] -= target[axis] - offset[axis];
-                    }
                     if delta == [0.0; 2] {
                         break;
                     }
@@ -6734,6 +6741,47 @@ fn scroll_element(widget: &WebView, x: f64, y: f64, mut delta: [f64; 2]) -> bool
         }
     }
     changed
+}
+
+fn offer_child_css_wheel(page: &Rc<RefCell<PageState>>, x: f64, y: f64, delta: [f64; 2]) -> bool {
+    let Some(node) = page_hit(page, x, y) else { return false };
+    let Some((host, outer_resource)) = with_document(page, |doc| {
+        if !doc.is_html_element(node, "iframe") || !doc.dialog_allows_interaction(node) {
+            return None;
+        }
+        Some((frames::InlineTarget::from_document(doc, node)?,
+            embedded::EmbeddedKind::of(doc, node).map(|kind| kind.revision(doc, node))))
+    }).flatten() else { return false };
+    let state = page.borrow();
+    if state.loading_document { return false; }
+    let Some(live) = state.live.as_ref().filter(|live| live.navigation == state.navigation_seq) else { return false };
+    let frames = state.iframe_frames.lock().unwrap();
+    let Some(frame) = frames.child(node).filter(|frame| frames.child_was_presented(frame)) else { return false };
+    let target = child_events::Target {
+        source: frames::Focus::Inline(node), token: frame.document_token.clone(), host,
+    };
+    let point = [x, y];
+    let time = Instant::now();
+    let command = if let Some(leaf) = frame.live_hit_at(x, y) {
+        if !leaf.document.paint.accepts_wheel(&leaf.document.document, leaf.node, delta) { return false; }
+        let target = child_events::NestedTarget { outer: target, outer_resource, path: leaf.path };
+        let action = child_events::Action::CssWheel { hit: leaf.node, point, delta, viewport: true };
+        PageCmd::NestedInteraction(target, action, time, None)
+    } else {
+        let Some(hit) = frame.hit_at(x, y).filter(|&hit| frame.scripted && frame.paint.accepts_wheel(&frame.document, hit, delta))
+        else { return false };
+        let action = child_events::Action::CssWheel { hit, point, delta, viewport: frame.scrolling };
+        PageCmd::ChildInteraction(target, action, time)
+    };
+    live.sender.send(command).is_ok()
+}
+
+fn finish_css_wheel(widget: &WebView, remainder: child_events::WheelRemainder) {
+    let [x, y] = remainder.point;
+    let delta = remainder.delta;
+    if !scroll_element(widget, x, y, delta) {
+        scroll_outer(widget, frame_scroll::Motion::By(delta));
+    }
 }
 
 fn scroll_child(widget: &WebView, x: f64, y: f64, delta: [f64; 2]) -> bool {
@@ -7927,6 +7975,12 @@ fn finish_child_interaction(
                 && !with_document(&tab.page, |doc| doc.active_modal_dialog().is_some()).unwrap_or(false)
             {
                 scroll_outer(&tab.webview, motion);
+            }
+            false
+        }
+        Effect::CssWheel(remainder) => {
+            if let Some(remainder) = remainder {
+                finish_css_wheel(&tab.webview, remainder);
             }
             false
         }

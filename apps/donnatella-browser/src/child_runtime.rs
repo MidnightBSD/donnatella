@@ -1816,7 +1816,7 @@ impl ChildDocuments {
             };
             if let Some(restored) = restored_regions {
                 engine.sync_element_scroll(restored.keys().filter_map(|node| {
-                    snapshot.paint.element_scroll.get(node).map(|&offset| (*node, offset))
+                    snapshot.paint.scrollports.get(node).map(|port| (*node, port.offset))
                 }).collect());
             }
             if viewport_scroll.is_some() || restored_offset.is_some() || child.key.nested_context {
@@ -3091,8 +3091,8 @@ mod tests {
         children.set_history(history.render_snapshot(), &parent);
         let child = render(&mut children, 1);
         assert!(!Arc::ptr_eq(&child.document_token, &token));
-        assert_eq!(child.paint.element_scroll[&restored], [230., 350.]);
-        assert_eq!(child.paint.element_scroll[&scripted], [0., 33.]);
+        assert_eq!(child.paint.scrollports[&restored].offset, [230., 350.]);
+        assert_eq!(child.paint.scrollports[&scripted].offset, [0., 33.]);
         let engine = children.slots.get_mut(&node).unwrap().document.engine_mut().unwrap();
         assert!(engine.eval(
             "document.getElementById('restored').scrollTop === 350 && document.getElementById('scripted').scrollTop === 33",

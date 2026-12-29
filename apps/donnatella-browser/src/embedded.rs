@@ -398,7 +398,7 @@ impl EmbeddedDocument {
             let extent = ChildPaint::extent(&tree);
             self.offset = self.paint.constrain_to(self.offset, extent);
             self.paint.set_extent(extent);
-            self.paint.element_scroll = positions;
+            self.paint.scrollports = positions;
             let (tree, marquee_base) = self.paint.marquee_layout(tree);
             *self.tree = tree;
             self.paint.set_marquee_base(marquee_base);
@@ -1227,7 +1227,7 @@ fn paint_embedded_document_bounded(
     if let Some(standby) = &standby_document {
         standby.retarget_boxes(&mut tree);
     }
-    let element_scroll = layout_child_scrollports(&mut tree, &scroll.elements);
+    let scrollports = donnatella_layout::apply_scroll_offsets(&mut tree, &scroll.elements);
     let mut paint = ChildPaint {
         viewport: [width, height],
         extent: ChildPaint::extent(&tree),
@@ -1240,7 +1240,7 @@ fn paint_embedded_document_bounded(
         unavailable,
         loaded_objects,
         object_images,
-        element_scroll,
+        scrollports,
         viewport_scroll_requested: scroll.viewport.is_some(),
         lazy_images: crate::lazy_images::LazyImages {
             deferred: crate::lazy_images::laid_out_loads(&tree.root, &mut deferred),
@@ -1527,13 +1527,6 @@ fn nested_iframe_box(root: &donnatella_layout::BoxNode, node: NodeId) -> Option<
     root.children.iter().find_map(|child| nested_iframe_box(child, node))
 }
 
-fn layout_child_scrollports(
-    tree: &mut BoxTree, offsets: &HashMap<NodeId, [f64; 2]>,
-) -> HashMap<NodeId, [f64; 2]> {
-    donnatella_layout::apply_scroll_offsets(tree, offsets)
-        .into_iter().map(|(node, port)| (node, port.offset)).collect()
-}
-
 /// Retained layout resources for repainting a child without loading it again.
 pub(crate) struct ChildPaint {
     viewport: [u32; 2],
@@ -1550,7 +1543,7 @@ pub(crate) struct ChildPaint {
     pub(crate) lazy_images: crate::lazy_images::LazyImages,
     pub(crate) lazy_iframes: crate::lazy_images::LazyLoads<u64>,
     pub(crate) lazy_live_iframes: crate::lazy_images::LazyLoads<u64>,
-    pub(crate) element_scroll: HashMap<NodeId, [f64; 2]>,
+    pub(crate) scrollports: HashMap<NodeId, donnatella_layout::Scrollport>,
     pub(crate) viewport_scroll_requested: bool,
 }
 
@@ -1632,6 +1625,15 @@ impl ChildPaint {
         self.images.insert(node, image);
     }
 
+    pub(crate) fn accepts_wheel(&self, doc: &Document, hit: NodeId, delta: [f64; 2]) -> bool {
+        doc.dialog_allows_interaction(hit)
+            && std::iter::successors(Some(hit), |&node| doc.flat_parent(node)).any(|node| {
+                self.scrollports.get(&node).is_some_and(|port| {
+                    (0..2).any(|axis| port.user_axes[axis] && delta[axis] != 0.0)
+                })
+            })
+    }
+
     pub(crate) fn content_extent(&self) -> [f64; 2] {
         self.extent
     }
@@ -1641,7 +1643,7 @@ impl ChildPaint {
         doc: &Document,
         restored: Option<HashMap<NodeId, [f64; 2]>>,
         metrics: &PangoMetrics,
-    ) -> (BoxTree, HashMap<NodeId, [f64; 2]>) {
+    ) -> (BoxTree, HashMap<NodeId, donnatella_layout::Scrollport>) {
         let [width, height] = self.viewport.map(f64::from);
         let styles = donnatella_layout::style_page_for_layout(doc, &self.css, width, Some(height), metrics);
         let markers = self.markers.iter().map(|(&id, image)| (id, image.intrinsic_size())).collect();
@@ -1653,12 +1655,11 @@ impl ChildPaint {
             object_images: &self.object_images,
         });
         donnatella_layout::Layout::new(metrics).run_with_viewport(&mut tree, width, Some(height));
-        let offsets = restored.map(|restored| {
-            let mut offsets = self.element_scroll.clone();
-            offsets.extend(restored);
-            offsets
-        });
-        let positions = layout_child_scrollports(&mut tree, offsets.as_ref().unwrap_or(&self.element_scroll));
+        let mut offsets: HashMap<_, _> = self.scrollports.iter()
+            .filter_map(|(&node, port)| (port.offset != [0.0; 2]).then_some((node, port.offset)))
+            .collect();
+        offsets.extend(restored.into_iter().flatten());
+        let positions = donnatella_layout::apply_scroll_offsets(&mut tree, &offsets);
         (tree, positions)
     }
 
