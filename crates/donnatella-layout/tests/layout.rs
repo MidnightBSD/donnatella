@@ -5643,6 +5643,35 @@ fn definite_column_min_max_constrain_intrinsic_grid_tracks() {
 }
 
 #[test]
+fn definite_column_limits_constrain_explicit_automatic_tables() {
+    for (columns, content, table_width, widths) in [
+        ("<col style='min-width:90px'><col><col>", "", 240.0, [240.0, 0.0, 0.0]),
+        ("<col style='width:140px;max-width:40px'><col><col>", "", 240.0, [40.0, 100.0, 100.0]),
+        ("<col style='width:140px;max-width:0'><col><col>", "", 240.0, [0.0, 120.0, 120.0]),
+        ("<col style='width:40px;min-width:90px'><col><col>", "", 240.0, [90.0, 75.0, 75.0]),
+        ("<col style='width:80px;min-width:90px;max-width:40px'><col><col>", "", 240.0, [90.0, 75.0, 75.0]),
+        ("<colgroup span=2 style='min-width:120px'></colgroup><col>", "", 240.0, [120.0, 120.0, 0.0]),
+        ("<col style='width:75%;max-width:25%'><col><col>", "", 240.0, [60.0, 90.0, 90.0]),
+        ("<col style='width:140px;max-width:40px'><col><col>", "<div style='width:90px'></div>", 240.0, [90.0, 75.0, 75.0]),
+        ("<col span=2 style='min-width:140px'><col>", "", 280.0, [140.0, 140.0, 0.0]),
+        ("<col><col><col><col style='min-width:70px'>", "", 240.0, [0.0, 0.0, 0.0]),
+    ] {
+        let html = format!(
+            "<!doctype html><table id=t>{columns}<tr><td id=a>{content}</td><td id=b></td><td id=c></td></tr></table>"
+        );
+        let doc = donnatella_html::parse(&html);
+        let css = "table {width:240px; border-spacing:0} td {padding:0}";
+        let tree = build_and_layout(&doc, css, 800.0, &MockMetrics);
+        let width = |id| {
+            let node = doc.get_element_by_id(id).unwrap();
+            find(&tree.root, &|b| b.element == Some(node)).unwrap().width
+        };
+        assert_eq!(width("t"), table_width, "{columns}");
+        assert_eq!(["a", "b", "c"].map(width), widths, "{columns}");
+    }
+}
+
+#[test]
 fn cyclic_mixed_column_widths_do_not_force_an_auto_table() {
     for collapse in ["separate", "collapse"] {
         for width in ["calc(100px + 1%)", "calc(100px - 1%)"] {

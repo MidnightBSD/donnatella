@@ -4351,44 +4351,60 @@ fn layout_table_f(
         }
     }
 
-    // Resolve definite column constraints for an intrinsically sized table.
-    // Percentage constraints have no definite basis during this pass.
-    let column_widths: Vec<_> = b.col_widths.iter().enumerate().map(|(index, &width)| {
+    // Resolve definite track limits before finding the grid extent. Keep
+    // minimums separate from preferred widths in definite auto layout so
+    // they can grow the table without making every track with a minimum fixed.
+    let (column_widths, column_minimums): (Vec<_>, Vec<_>) = b.col_widths.iter().enumerate().map(|(index, &width)| {
         let Some(style) = b.table_columns.get(index).and_then(|column| {
             column.column.as_ref().or(column.group.as_ref())
-        }).map(|style| &style.props) else { return width };
+        }).map(|style| &style.props) else { return (width, 0.0) };
+        let definite = |length: Option<Length>| length.filter(|value| *value != Length::Auto && !value.has_percent())
+            .map(|value| l.resolve_len(&value, style, None).max(0.0));
+        if specified.is_some() {
+            if fixed {
+                return (width, 0.0);
+            }
+            let minimum = definite(style.min_width).unwrap_or(0.0);
+            let preferred = match (width, style.max_width) {
+                (Length::Percent(width), Some(Length::Percent(maximum))) => Length::Percent(width.min(maximum)),
+                (value, limit) => match (definite(Some(value)), definite(limit)) {
+                    (Some(preferred), Some(maximum)) => Length::Px(preferred.min(maximum)),
+                    _ => value,
+                },
+            };
+            return (preferred, minimum);
+        }
         // A mixed length/percentage column width is cyclic when the table
         // itself has no definite width. It cannot establish a track hint.
-        let width = if specified.is_none() && matches!(width, Length::Linear(_)) && width.has_percent()
+        let width = if matches!(width, Length::Linear(_)) && width.has_percent()
             && l.resolve_len(&width, style, Some(0.0)) != 0.0
         {
             Length::Auto
         } else {
             width
         };
-        if specified.is_some() || width.has_percent() || (style.min_width.is_none() && style.max_width.is_none()) {
-            return width;
+        if width.has_percent() || (style.min_width.is_none() && style.max_width.is_none()) {
+            return (width, 0.0);
         }
-        let definite = |length: Option<Length>| length.filter(|value| *value != Length::Auto && !value.has_percent())
-            .map(|value| l.resolve_len(&value, style, None).max(0.0));
         let minimum = definite(style.min_width).unwrap_or(0.0);
         let maximum = definite(style.max_width).unwrap_or(f64::INFINITY);
         let preferred = if width == Length::Auto { 0.0 } else { l.resolve_len(&width, style, None).max(0.0) };
         let constrained = preferred.min(maximum).max(minimum);
-        if constrained > 0.0 { Length::Px(constrained) } else { Length::Auto }
-    }).collect();
+        (if constrained > 0.0 { Length::Px(constrained) } else { Length::Auto }, 0.0)
+    }).unzip();
 
     // A definite positive explicit column can extend the grid beyond the
     // cells present in the rows. Percentage and zero-sized trailing tracks
     // do not establish an intrinsic grid extent.
-    for (index, width) in column_widths.iter().enumerate() {
+    for (index, (width, minimum)) in column_widths.iter().zip(&column_minimums).enumerate() {
+        if *minimum > 0.0 {
+            ncols = ncols.max(index + 1);
+        }
         if *width == Length::Auto || width.has_percent() { continue; }
         let style = b.table_columns.get(index).and_then(|column| {
             column.column.as_ref().or(column.group.as_ref())
         }).map_or(&props, |style| &style.props);
-        // Explicitly sized tables need a separate constraint pass before
-        // their extra tracks can honor min/max widths.
-        if specified.is_some() && (style.min_width.is_some() || style.max_width.is_some()) { continue; }
+        if specified.is_some() && fixed && (style.min_width.is_some() || style.max_width.is_some()) { continue; }
         if l.resolve_len(width, style, None) > 0.0 { ncols = ncols.max(index + 1); }
     }
 
@@ -4544,8 +4560,11 @@ fn layout_table_f(
         }).collect()
     } else {
         // Automatic layout uses column hints and the cells' intrinsic widths.
-        let mut pref = vec![0.0f64; ncols];
         let mut minw = vec![0.0f64; ncols];
+        for (minimum, &column_minimum) in minw.iter_mut().zip(&column_minimums) {
+            *minimum = column_minimum;
+        }
+        let mut pref = minw.clone();
         let intrinsic_sizing = specified.is_none()
             && (intrinsic_width.is_some() || props.table_layout == TableLayout::Fixed);
         let mut constrained = vec![false; ncols];
