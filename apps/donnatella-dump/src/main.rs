@@ -235,17 +235,17 @@ impl Frames {
             if let Some((document, parser)) = document {
                 let base = document.url.clone().filter(|url| url != "about:srcdoc")
                     .unwrap_or_else(|| page_url.to_string());
-                let loader: donnatella_js::Loader = Rc::new(move |url: &str| {
-                    let url = donnatella_net::Url::parse(&base).and_then(|base| base.join(url)).ok()?.to_string();
-                    fetch_for_page(&base, &url).filter(|response| (200..300).contains(&response.status))
-                        .map(|response| response.body)
-                });
                 let window = engine.take_initial_frame(node, epoch).ok().flatten()
                     .and_then(|initial| initial.document.window_proxy().cloned());
                 let origin = engine.origin().clone();
-                if let Ok(mut realm) = engine.create_window_document_realm(document, Some(loader), opaque, Some(&origin), window) {
+                if let Ok(mut realm) = engine.create_window_document_realm(document, None, opaque, Some(&origin), window) {
                     engine.set_frame_document(node, Some(&realm));
                     engine.with_document(&mut realm, |engine| {
+                        engine.set_script_resource_loader(Rc::new(move |url: &str| {
+                            let url = donnatella_net::Url::parse(&base).and_then(|base| base.join(url)).ok()?.to_string();
+                            fetch_for_page(&base, &url).filter(|response| (200..300).contains(&response.status))
+                                .map(Into::into)
+                        }));
                         if !opaque {
                             engine.set_requester(donnatella_js::network_requester(donnatella_net::Client {
                                 cookies: Some(store()),
@@ -498,11 +498,11 @@ fn main() -> ExitCode {
                 .and_then(|b| b.join(u))
                 .map(|x| x.to_string())
                 .unwrap_or_else(|_| u.to_string());
-            fetch_for_page(&page_url, &abs).filter(|response| (200..300).contains(&response.status)).map(|response| response.body)
+            fetch_for_page(&page_url, &abs).filter(|response| (200..300).contains(&response.status)).map(Into::into)
         };
         let mut engine = match donnatella_js::JsEngine::with_storage(
             doc,
-            Some(Rc::new(loader)),
+            None,
             Some(store()),
         ) {
             Ok(e) => e,
@@ -511,6 +511,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
         };
+        engine.set_script_resource_loader(Rc::new(loader));
         engine.set_viewport(width, viewport_height.map(f64::from));
         frames.submit_into_frames(&engine);
         // XMLHttpRequest and fetch, restricted to the page's own origin

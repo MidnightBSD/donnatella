@@ -2864,39 +2864,30 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let script_prefetch = prefetch.clone();
         let script_wait = Rc::new(Cell::new(Duration::ZERO));
         let script_waited = script_wait.clone();
-        let mut engine = match donnatella_js::JsEngine::with_storage(
-            doc,
-            Some(Rc::new(move |u: &str| {
-                if let Some((_, code)) = js_cache
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .find(|(k, _)| k == u)
-                {
-                    return Some(code.clone().into_bytes());
-                }
-                let asked = Instant::now();
-                let response = script_prefetch.response(u).unwrap_or_else(|| fetch_url(u));
-                script_waited.set(script_waited.get() + asked.elapsed());
-                match response {
-                    Some(r) if (200..300).contains(&r.status) => {
-                        js_cache.lock().unwrap().push((
-                            u.to_string(),
-                            String::from_utf8_lossy(&r.body).into_owned(),
-                        ));
-                        Some(r.body)
-                    }
-                    _ => None,
-                }
-            })),
-            Some(store()),
-        ) {
+        let mut engine = match donnatella_js::JsEngine::with_storage(doc, None, Some(store())) {
             Ok(e) => e,
             Err(e) => {
                 eprintln!("[donnatella] js init error: {}", e);
                 return;
             }
         };
+        engine.set_script_resource_loader(Rc::new(move |u: &str| {
+            if let Some((_, resource)) = js_cache
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(k, _)| k == u)
+            {
+                return Some(resource.clone());
+            }
+            let asked = Instant::now();
+            let response = script_prefetch.response(u).unwrap_or_else(|| fetch_url(u));
+            script_waited.set(script_waited.get() + asked.elapsed());
+            let response = response.filter(|response| (200..300).contains(&response.status))?;
+            let resource = donnatella_js::ScriptResource::from(response);
+            js_cache.lock().unwrap().push((u.to_string(), resource.clone()));
+            Some(resource)
+        }));
         engine.publish_focus_to(focus);
         let _ = engine.set_child_history_position(&history_position, false);
         engine.set_tab_history_scroll_restoration(restoration);

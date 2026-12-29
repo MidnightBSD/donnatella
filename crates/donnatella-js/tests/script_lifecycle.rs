@@ -2,7 +2,27 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use donnatella_dom::DOCUMENT_NODE;
-use donnatella_js::{JsEngine, Loader};
+use donnatella_js::{JsEngine, Loader, ScriptResource};
+
+#[test]
+fn classic_script_bom_overrides_the_response_and_element_encodings() {
+    let mut doc = donnatella_html::parse(
+        "<!doctype html><script src=bom.js charset=windows-1252></script>",
+    );
+    doc.character_encoding = "windows-1251";
+    let mut engine = JsEngine::new(doc).unwrap();
+    engine.set_script_resource_loader(Rc::new(|url| {
+        assert_eq!(url, "bom.js");
+        let mut body = vec![0xff, 0xfe];
+        body.extend("globalThis.result = '雪';".encode_utf16().flat_map(u16::to_le_bytes));
+        Some(ScriptResource {
+            body,
+            content_type: Some("text/javascript; charset=utf-8".into()),
+        })
+    }));
+    engine.run_document_scripts().unwrap();
+    assert!(engine.eval("result === '\\u96ea'").unwrap().to_boolean());
+}
 
 #[test]
 fn parser_scripts_respect_type_timing_and_current_script() {

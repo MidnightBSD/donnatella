@@ -101,10 +101,10 @@ impl ModuleLoader for NetModuleLoader {
                 .with_message(format!("failed to fetch module {url}"))
                 .into());
         };
-        let code = String::from_utf8_lossy(&code).into_owned();
+        let code = encoding_rs::UTF_8.decode_with_bom_removal(&code).0;
         let mut ctx = context.borrow_mut();
         let module = Module::parse(
-            Source::from_bytes(&code).with_path(Path::new(&url)),
+            Source::from_bytes(code.as_bytes()).with_path(Path::new(&url)),
             Some(realm.clone()),
             &mut ctx,
         )?;

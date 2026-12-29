@@ -75,7 +75,7 @@ use donnatella_dom::{Document, NodeId, DOCUMENT_NODE};
 pub use events::UiEvent;
 pub use bindings::{MousePosition, PointerClick};
 pub use bindings::media_playback::{MediaCommand, MediaPosition, MediaSeek};
-pub use host::{DomHost, FocusStamp, ImageRequest, Loader, NativeFocus, ValidationStamp};
+pub use host::{DomHost, FocusStamp, ImageRequest, Loader, NativeFocus, ScriptResource, ScriptResourceLoader, ValidationStamp};
 pub use history_state::{HistoryEdit, HistoryPosition, HistoryScrollRestoration, HistoryState};
 pub use xhr::{network_requester, Credentials, Requester, ScriptRequest, ScriptResponse};
 
@@ -143,6 +143,16 @@ fn confine_to_origin_kind(allow_local_files: bool, loader: host::Loader) -> host
 
 fn is_file_url(url: &str) -> bool {
     donnatella_net::Url::parse(url).is_ok_and(|url| url.scheme() == "file")
+}
+
+fn set_script_resource_loader(host: &DomHost, loader: ScriptResourceLoader) {
+    let allow_local_files = host.allow_local_files.get();
+    host.script_loader.replace(Some(Rc::new(move |url| {
+        if !allow_local_files && is_file_url(url) {
+            return None;
+        }
+        loader(url)
+    })));
 }
 
 /// Navigation requested by a document's location or history interface.
@@ -233,6 +243,11 @@ impl JsEngine {
     /// Engine for `doc` with a loader used for `<script src=...>`.
     pub fn with_loader(doc: Document, loader: Option<Loader>) -> JsResult<JsEngine> {
         Self::with_storage(doc, loader, None)
+    }
+
+    /// Use a script loader that preserves the response Content-Type.
+    pub fn set_script_resource_loader(&self, loader: ScriptResourceLoader) {
+        set_script_resource_loader(&self.host, loader);
     }
 
     /// Engine for `doc` with a loader and a cookie/storage store backing

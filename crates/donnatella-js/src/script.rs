@@ -9,6 +9,7 @@ use boa_engine::{Context, JsError, JsResult, Module, Source};
 use donnatella_dom::{DOCUMENT_NODE, Document, Namespace, NodeId, QuirksMode};
 use donnatella_html::{ParseProgress, ScriptedParser};
 use donnatella_net::Url;
+use encoding_rs::{Encoding, UTF_8};
 
 use crate::events::{self, EventDetail, UiEvent};
 use crate::host::DomHost;
@@ -66,7 +67,7 @@ pub(crate) struct PreparedScript {
 
 enum ScriptSource {
     Inline { text: String, url: String },
-    External(Option<String>),
+    External { url: Option<String>, encoding: &'static Encoding },
 }
 
 pub(crate) struct LiveParser {
@@ -191,7 +192,11 @@ fn prepare(host: &Rc<DomHost>, node: NodeId, parser_inserted: bool) -> Option<Pr
             return None;
         }
         let source = if let Some(src) = src {
-            ScriptSource::External(resolve_script_url(&doc, src))
+            let encoding = doc.get_attribute(node, "charset")
+                .and_then(|charset| Encoding::for_label(charset.as_bytes()))
+                .or_else(|| Encoding::for_label(doc.character_encoding.as_bytes()))
+                .unwrap_or(UTF_8);
+            ScriptSource::External { url: resolve_script_url(&doc, src), encoding }
         } else {
             let url = if kind == Kind::Module {
                 let fallback = doc.url.as_deref().and_then(|url| Url::parse(url).ok());
@@ -317,17 +322,28 @@ fn execute(host: &Rc<DomHost>, script: PreparedScript, ctx: &mut Context) -> JsR
     if !host.doc.borrow().is_live_node(node) {
         return Ok(());
     }
-    let external = matches!(script.source, ScriptSource::External(_));
+    let external = matches!(script.source, ScriptSource::External { .. });
     let (code, url) = match script.source {
         ScriptSource::Inline { text, url } => (text, url),
-        ScriptSource::External(url) => {
-            let Some((url, bytes)) =
-                url.and_then(|url| host.loader.as_ref()?.as_ref()(&url).map(|bytes| (url, bytes)))
+        ScriptSource::External { url, encoding } => {
+            let loader = host.script_loader.borrow().clone();
+            let Some((url, resource)) =
+                url.and_then(|url| loader?(&url).map(|resource| (url, resource)))
             else {
                 return notify(host, node, "error", ctx);
             };
             crate::module_loader::note_fetched(&url, &host.mute_errors);
-            (String::from_utf8_lossy(&bytes).into_owned(), url)
+            let code = match script.kind {
+                Kind::Classic => {
+                    let encoding = resource.content_type.as_deref()
+                        .and_then(|content_type| donnatella_html::content_type_charset_parameter(content_type.as_bytes()))
+                        .and_then(|charset| Encoding::for_label(&charset))
+                        .unwrap_or(encoding);
+                    encoding.decode(&resource.body).0
+                }
+                Kind::Module => UTF_8.decode_with_bom_removal(&resource.body).0,
+            };
+            (code.into_owned(), url)
         }
     };
     let expose_current = {
@@ -616,7 +632,7 @@ fn drive_parser(
         let Some(script) = next else { continue };
         match script.timing {
             Timing::Immediate => {
-                if matches!(script.source, ScriptSource::External(_))
+                if matches!(script.source, ScriptSource::External { .. })
                     && mode != ParseDrive::Response
                 {
                     let mut state = host.script_parser.borrow_mut();

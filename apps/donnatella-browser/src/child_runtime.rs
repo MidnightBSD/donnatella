@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use donnatella_dom::{DOCUMENT_NODE, Document, NodeId};
-use donnatella_js::{DeclarativeRefresh, DocumentRealm, HistoryPosition, HistoryScrollRestoration, InitialFrame, JsEngine, Loader, NavigationInitiator, NavigationRequest, UiEvent, WindowProxy};
+use donnatella_js::{DeclarativeRefresh, DocumentRealm, HistoryPosition, HistoryScrollRestoration, InitialFrame, JsEngine, NavigationInitiator, NavigationRequest, UiEvent, WindowProxy};
 use donnatella_render::{DecodedImageResource, ImageViewport};
 
 use crate::embedded::{self, EmbeddedDocument, EmbeddedKind, EmbeddedResponse, ObjectSource};
@@ -457,32 +457,22 @@ impl Child {
             if scripts.enabled {
                 parser = crate::live_html::start(&markup, &mut runtime_document, |_, _| {});
             }
-            let loader_origin = security_url.clone();
-            let loader: Loader = Rc::new(move |url| {
-                if !embedded::allowed_from(&loader_origin, url) {
-                    return None;
-                }
-                let response = crate::fetch_url(url)?;
-                ((200..300).contains(&response.status)
-                    && embedded::allowed_from(&loader_origin, &response.final_url.to_string()))
-                    .then_some(response.body)
-            });
             if let Some(engine) = agent.as_deref_mut() {
                 let window = window.or_else(|| initial_window.as_ref()
                     .and_then(|initial| initial.document.window_proxy().cloned()));
                 let realm = if let Some(initiator) = &key.blank_initiator {
                     engine.create_window_document_realm_with_initiator(
-                        runtime_document, Some(loader), scripts.opaque_origin, initiator, window,
+                        runtime_document, None, scripts.opaque_origin, initiator, window,
                     )
                 } else {
                     let parent_origin = inherited_origin.then(|| engine.origin().clone());
                     engine.create_window_document_realm(
-                        runtime_document, Some(loader), scripts.opaque_origin, parent_origin.as_ref(), window,
+                        runtime_document, None, scripts.opaque_origin, parent_origin.as_ref(), window,
                     )
                 };
                 realm.ok().map(ScriptRuntime::Shared)
             } else {
-                JsEngine::for_embedded_document(runtime_document, Some(loader), scripts.opaque_origin)
+                JsEngine::for_embedded_document(runtime_document, None, scripts.opaque_origin)
                     .ok().map(|engine| {
                         engine.set_requester(donnatella_js::network_requester(crate::page_client()));
                         ScriptRuntime::Independent(Box::new(engine))
@@ -532,6 +522,16 @@ impl Child {
                     engine.set_navigation_sandbox(top, top_with_activation);
                 }
                 events.script_actions.attach(engine, scripts.forms_allowed, scripts.link_policy);
+                let loader_origin = security_url.clone();
+                engine.set_script_resource_loader(Rc::new(move |url| {
+                    if !embedded::allowed_from(&loader_origin, url) {
+                        return None;
+                    }
+                    let response = crate::fetch_url(url)?;
+                    ((200..300).contains(&response.status)
+                        && embedded::allowed_from(&loader_origin, &response.final_url.to_string()))
+                        .then(|| response.into())
+                }));
                 let stylesheet_page = security_url.clone();
                 engine.set_stylesheet_resource_loader(Rc::new(move |url| {
                     crate::fetch_for_page(&stylesheet_page, url).and_then(|response| donnatella_render::stylesheet_resource(&stylesheet_page, response))

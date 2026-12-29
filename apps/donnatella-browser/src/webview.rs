@@ -46,8 +46,8 @@ pub struct PageState {
     /// resize re-renders don't re-fetch. Arc<Mutex> so worker threads can
     /// share it (Rc is not Send).
     pub css_cache: std::sync::Arc<std::sync::Mutex<String>>,
-    /// Fetched external scripts (resolved URL -> source), cached likewise.
-    pub js_cache: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    /// Raw external script responses keyed by their resolved URL.
+    pub js_cache: std::sync::Arc<std::sync::Mutex<Vec<(String, donnatella_js::ScriptResource)>>>,
     /// Decoded images (resolved URL -> image, None = failed), cached.
     pub img_cache: std::sync::Arc<
         std::sync::Mutex<std::collections::HashMap<String, Option<donnatella_render::DecodedImageResource>>>>,

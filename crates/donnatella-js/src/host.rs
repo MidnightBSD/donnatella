@@ -43,6 +43,24 @@ impl NativeFocus {
 /// fetch function.
 pub type Loader = Rc<dyn Fn(&str) -> Option<Vec<u8>>>;
 
+/// Response data needed to decode an external script.
+#[derive(Clone)]
+pub struct ScriptResource {
+    pub body: Vec<u8>,
+    pub content_type: Option<String>,
+}
+
+impl From<donnatella_net::FetchResponse> for ScriptResource {
+    fn from(response: donnatella_net::FetchResponse) -> Self {
+        Self {
+            content_type: response.header("content-type").map(str::to_owned),
+            body: response.body,
+        }
+    }
+}
+
+pub type ScriptResourceLoader = Rc<dyn Fn(&str) -> Option<ScriptResource>>;
+
 /// The front end captures a form's destination from the DOM and serializes
 /// the entry-list snapshot produced by the JS submission algorithm.
 pub type FormSubmitHandler = Rc<dyn Fn(
@@ -217,6 +235,8 @@ pub struct DomHost {
     pub(crate) geometry: RefCell<crate::geometry::Geometry>,
     #[unsafe_ignore_trace]
     pub loader: Option<Loader>,
+    #[unsafe_ignore_trace]
+    pub(crate) script_loader: Rc<RefCell<Option<ScriptResourceLoader>>>,
     #[unsafe_ignore_trace]
     pub(crate) ready_state: Cell<crate::script::ReadyState>,
     #[unsafe_ignore_trace]
@@ -471,6 +491,11 @@ impl DomHost {
 
     pub fn with_storage(mut doc: Document, loader: Option<Loader>, store: Option<Arc<donnatella_storage::Store>>) -> Rc<DomHost> {
         doc.enable_text_track_events();
+        let script_loader = loader.clone().map(|load| -> ScriptResourceLoader {
+            Rc::new(move |url| {
+                load(url).map(|body| ScriptResource { body, content_type: None })
+            })
+        });
         Rc::new(DomHost {
             doc: Rc::new(RefCell::new(doc)),
             node_identities: RefCell::new(HashMap::new()),
@@ -500,6 +525,7 @@ impl DomHost {
             pointer_position: Cell::new(None),
             geometry: RefCell::default(),
             loader,
+            script_loader: Rc::new(RefCell::new(script_loader)),
             ready_state: Cell::default(),
             parser_scripts: RefCell::default(),
             script_parser: RefCell::default(),

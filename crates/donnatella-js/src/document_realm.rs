@@ -525,6 +525,9 @@ pub(crate) fn ensure_initial_frame(
         window,
         ctx,
     )?;
+    if let Some(loader) = owner.script_loader.borrow().clone() {
+        crate::set_script_resource_loader(&document.host, loader);
+    }
     document.host.device_pixel_ratio.set(owner.device_pixel_ratio.get());
     document
         .host
