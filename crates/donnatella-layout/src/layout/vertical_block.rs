@@ -227,7 +227,7 @@ fn place_block_children(
     for (child, logical) in children.iter_mut().zip(positions) {
         let [left, top, ..] = axes.rect(origin, extents, logical);
         let (dx, dy) = if child.props.position == Position::Relative {
-            relative_offset(&child.props, l, extents[1])
+            relative_offset(&child.props, l, [l.containing_width, Some(extents[0])])
         } else { (0.0, 0.0) };
         translate(child, left + dx - child.x, top + dy - child.y);
     }
@@ -407,7 +407,7 @@ fn layout_vertical_block(
             fieldset.legend_gap = Some([gap_left, top, size, legend.height]);
             fieldset.legend_reserve[block_start] = reserve;
             let (dx, dy) = if legend.props.position == Position::Relative {
-                relative_offset(&legend.props, &child_context, b.width - horizontal_edges - reserve)
+                relative_offset(&legend.props, &child_context, [Some(b.width - horizontal_edges - reserve), None])
             } else { (0.0, 0.0) };
             let x = b.x + left + dx;
             let y = b.y + top + dy;

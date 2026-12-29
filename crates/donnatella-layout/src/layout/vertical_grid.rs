@@ -214,7 +214,7 @@ pub(super) fn place_item(
         [inline_offset, block_offset, item.height, item.width],
     );
     let (dx, dy) = if p.position == Position::Relative {
-        relative_offset(&p, &l, width)
+        relative_offset(&p, &l, [Some(width), Some(height)])
     } else {
         (0.0, 0.0)
     };

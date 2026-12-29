@@ -1307,6 +1307,60 @@ fn position_relative_shifts_whole_box_without_affecting_flow() {
 }
 
 #[test]
+fn relative_percentage_insets_use_the_definite_containing_dimensions() {
+    let block = "<div id=parent><div></div><div id=target></div></div>";
+    let cell = "<table id=table><tr id=row><td id=parent><div></div><div id=target></div></td></tr></table>";
+    let flex_child = "<div id=outer><div id=parent><div></div><div id=target></div></div></div>";
+    for (markup, rule, expected) in [
+        (block, "", (110.0, 0.0)),
+        (block, "#parent {min-height:120px}", (110.0, 0.0)),
+        (block, "#parent {height:120px;box-sizing:border-box;padding:6px;border:2px solid}", (102.0, 62.0)),
+        (block, "#parent {aspect-ratio:2}", (110.0, 60.0)),
+        (block, "#parent {position:absolute;top:0;left:0}", (110.0, 0.0)),
+        (block, "#parent {display:flex;height:120px}", (110.0, 70.0)),
+        (block, "#parent {display:flex}", (110.0, 0.0)),
+        (flex_child, "#outer {width:200px;height:auto;display:flex;flex-direction:column}
+            #parent {flex-grow:1}", (110.0, 0.0)),
+        (flex_child, "#outer {width:200px;height:auto;display:flex;flex-direction:column}
+            #parent {flex:0 0 120px}", (110.0, 70.0)),
+        (flex_child, "#outer {width:200px;height:120px;display:flex;flex-direction:column}
+            #parent {flex-grow:1}", (110.0, 70.0)),
+        (block, "#parent {display:grid;grid-template:50px 70px / 80px}", (50.0, 45.0)),
+        (block, "#parent {display:grid}", (110.0, 20.0)),
+        (block, "#parent {writing-mode:vertical-lr;width:auto;height:100px}", (0.0, 60.0)),
+        (block, "#parent {writing-mode:vertical-rl;width:120px;height:100px}", (70.0, 60.0)),
+        (cell, "", (110.0, 0.0)),
+        (cell, "#row {height:120px}", (110.0, 0.0)),
+        (cell, "#parent {height:120px;padding:0 6px;border:2px solid}", (102.0, 70.0)),
+        (cell, "#table {height:120px}", (110.0, 70.0)),
+    ] {
+        let doc = donnatella_html::parse(&format!("<!doctype html>{markup}"));
+        let styles = format!("body {{margin:0}}
+            div {{width:20px;height:20px}}
+            #parent, #table {{width:200px;height:auto}}
+            table {{border-spacing:0}}
+            td {{padding:0;vertical-align:top}}
+            {rule}");
+        let baseline = donnatella_layout::build_and_layout_vh(&doc, &styles, 800.0, Some(600.0), &MockMetrics);
+        let target = doc.get_element_by_id("target").unwrap();
+        let position = |tree: &donnatella_layout::BoxTree| {
+            let p = find(&tree.root, &|b| b.element == Some(target)).unwrap();
+            (p.x, p.y)
+        };
+        let (x, y) = position(&baseline);
+        for (declarations, expected) in [
+            ("left:calc(50% + 10px);top:calc(50% + 10px)", expected),
+            ("left:12px;bottom:12px", (12.0, -12.0)),
+        ] {
+            let move_css = format!("{styles} #target {{position:relative;{declarations}}}");
+            let moved = donnatella_layout::build_and_layout_vh(&doc, &move_css, 800.0, Some(600.0), &MockMetrics);
+            let (moved_x, moved_y) = position(&moved);
+            assert_eq!((moved_x - x, moved_y - y), expected, "{rule} {declarations}");
+        }
+    }
+}
+
+#[test]
 fn clear_both_pushes_block_below_floats() {
     let doc = donnatella_html::parse(
         "<body><div style=\"float: left; width: 50px; height: 100px; background-color: red\"></div><p style=\"clear: both\">below</p></body>",

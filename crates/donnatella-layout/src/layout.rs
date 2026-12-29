@@ -869,7 +869,7 @@ fn layout_block_with_child_height_context(
                 };
                 let static_y = b.y + border[0] + padding[0] + margins[0];
                 let (relative_x, relative_y) = if child.props.position == Position::Relative {
-                    relative_offset(&child.props, l, content_width - reserve)
+                    relative_offset(&child.props, l, [Some(content_width - reserve), None])
                 } else { (0.0, 0.0) };
                 let dx = static_x + relative_x - child.x;
                 let dy = static_y + relative_y - child.y;
@@ -1001,7 +1001,7 @@ fn layout_block_with_child_height_context(
                 adjoining_bottom = previous_block_margin.map_or(0.0, MarginStrut::value);
             }
             if b.children[i].props.position == Position::Relative {
-                let (dx, dy) = relative_offset(&b.children[i].props, l, content_width);
+                let (dx, dy) = relative_offset(&b.children[i].props, l, [Some(content_width), child_context.containing_height]);
                 translate(&mut b.children[i], dx, dy);
             }
             first_content = false;
@@ -1115,7 +1115,7 @@ fn layout_block_with_child_height_context(
     if let Some(mut legend) = legend {
         if legend_at_bottom {
             let relative_y = if legend.props.position == Position::Relative {
-                relative_offset(&legend.props, l, content_width).1
+                relative_offset(&legend.props, l, [Some(content_width), None]).1
             } else { 0.0 };
             let static_top = legend.y - b.y - relative_y;
             let distance = b.height - 2.0 * static_top - legend.height;
@@ -1192,7 +1192,7 @@ fn layout_fieldset_legend(
     let placement = legend_block_placement(border_top, legend.height, margin[0], margin[2]);
     let gap = [legend.x - fieldset_x + dx, placement.gap[0], legend.width, placement.gap[1]];
     let (relative_x, relative_y) = if legend.props.position == Position::Relative {
-        relative_offset(&legend.props, l, content_width)
+        relative_offset(&legend.props, l, [Some(content_width), None])
     } else {
         (0.0, 0.0)
     };
@@ -1888,6 +1888,13 @@ fn layout_flex_f(
             };
 
             let it = &mut items[i];
+            let definite_basis = matches!(it.props.flex_basis,
+                crate::box_tree::FlexBasis::Length(basis) if !basis.has_percent() && basis != Length::Auto);
+            // A pixel height assigned to position an automatic column item
+            // does not make its block size definite for its contents.
+            let indefinite_child_height = !main_is_x && specified_content_height.is_none()
+                && it.props.height.is_none_or(|height| height == Length::Auto)
+                && !definite_basis && it.props.aspect_ratio.is_none();
             if matches!(it.control_appearance.kind, ControlKind::Textarea { .. }) {
                 resolve_replaced_edges(it, Some(content_width), &item_layout);
             }
@@ -1914,11 +1921,12 @@ fn layout_flex_f(
             if main_is_x {
                 layout_block_f(it, bx, by, content_main, &item_layout, &mut Vec::new(), cb);
             } else {
-                layout_block_f(it, bx, by, content_width, &item_layout, &mut Vec::new(), cb);
+                layout_block_with_child_height(it, bx, by, content_width, &item_layout,
+                    &mut Vec::new(), cb, indefinite_child_height.then_some(None), None);
             }
             if it.props.position == Position::Relative {
-                let cw = if main_is_x { content_main } else { content_width };
-                let (dx, dy) = relative_offset(&it.props, l, cw);
+                let (dx, dy) = relative_offset(&it.props, l,
+                    [specified_content_width, specified_content_height]);
                 translate(it, dx, dy);
             }
         }
@@ -3208,7 +3216,7 @@ fn layout_grid_f_with_inline_size(
             it.b.height = l.clamp_content_height((h - edges).max(0.0), &p, Some(area_h), edges) + edges;
         }
         if it.b.props.position == Position::Relative {
-            let (rdx, rdy) = relative_offset(&it.b.props, l, area_w);
+            let (rdx, rdy) = relative_offset(&it.b.props, l, [Some(area_w), Some(area_h)]);
             translate(&mut it.b, rdx, rdy);
         }
     }
@@ -4010,6 +4018,14 @@ fn has_percentage_height(node: &BoxNode) -> bool {
         || node.children.iter().any(has_percentage_height)
 }
 
+fn has_relative_percentage_block_inset(node: &BoxNode) -> bool {
+    (node.props.position == Position::Relative
+        && [node.props.offset[0], node.props.offset[2]].into_iter()
+            .flatten().any(|inset| inset.has_percent()))
+        || (node.kind == BoxKind::AnonymousBlock
+            && node.children.iter().any(has_relative_percentage_block_inset))
+}
+
 fn measure_table_cell_child_heights(children: &mut [BoxNode]) {
     for child in children {
         if child.kind == BoxKind::AnonymousBlock {
@@ -4710,7 +4726,7 @@ fn layout_side_captions(
         box_node.props.margin = original_margin;
         box_node.props.padding = original_padding;
         if box_node.props.position == Position::Relative {
-            let (dx, dy) = relative_offset(&box_node.props, l, wrapper_width);
+            let (dx, dy) = relative_offset(&box_node.props, l, [Some(wrapper_width), None]);
             translate(&mut box_node, dx, dy);
         }
         end = end.max(y + h);
@@ -5392,7 +5408,10 @@ fn layout_table_f(
             let cw = cell_w_of(col, cs);
             if let Some(content) = &cell.table_part_source_content {
                 cell.children = content.to_vec();
-            } else if cell.children.iter().any(has_percentage_height) {
+            } else if cell.children.iter().any(has_percentage_height)
+                || (resolves_cell_percentages(cell)
+                    && cell.children.iter().any(has_relative_percentage_block_inset))
+            {
                 cell.table_part_source_content = Some(cell.children.clone().into());
             }
             // A scroll container whose percentage depends on the cell must
@@ -7502,12 +7521,16 @@ pub(crate) fn translate(b: &mut BoxNode, dx: f64, dy: f64) {
     }
 }
 
-/// Offset for `position: relative`: left wins over right, top over bottom.
-/// Relative offsets shift the box visually without affecting the flow.
-fn relative_offset(props: &ResolvedProps, l: &Layout, pct_base: f64) -> (f64, f64) {
-    let resolve = |v: Option<Length>, base: Option<f64>| v.map(|v| l.resolve_len(&v, props, base)).unwrap_or(0.0);
-    let dx = resolve(props.offset[3], Some(pct_base)) - resolve(props.offset[1], Some(pct_base));
-    let dy = resolve(props.offset[0], None) - resolve(props.offset[2], None);
+/// Relative insets shift the box without affecting normal flow.
+fn relative_offset(props: &ResolvedProps, l: &Layout, [width, height]: [Option<f64>; 2]) -> (f64, f64) {
+    let resolve = |side: usize, base: Option<f64>| {
+        props.offset[side].filter(|length| base.is_some() || !length.has_percent())
+            .map_or(0.0, |length| l.resolve_len(&length, props, base))
+    };
+    // A percentage-dependent inset is auto with no definite basis, even
+    // when the expression also has an absolute length.
+    let dx = resolve(3, width) - resolve(1, width);
+    let dy = resolve(0, height) - resolve(2, height);
     (dx, dy)
 }
 
@@ -9501,7 +9524,7 @@ impl<'f> LineBuilder<'f> {
                 }
                 if ib.props.display == Display::InlineTable {
                     let (dx, dy) = if ib.props.position == Position::Relative {
-                        relative_offset(&ib.props, l, self.width)
+                        relative_offset(&ib.props, l, [Some(self.width), l.containing_height])
                     } else {
                         (0.0, 0.0)
                     };
