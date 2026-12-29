@@ -4983,7 +4983,7 @@ fn marquee_viewport_stretches_and_preserves_cascaded_widths() {
     );
     let tree = build_and_layout(
         &doc,
-        "body { margin:0 } div { width:200px }
+        "body { margin:0 } div { width:200px } span { display:inline-block }
          marquee { border: 1px solid; padding: 0 2%; margin: 0 7px }
          #explicit-auto { width: auto } #author { width: 30% }
          #zero { width: 0 } #limited { max-width:60% }",
