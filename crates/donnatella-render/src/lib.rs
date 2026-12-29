@@ -46,7 +46,7 @@ pub use responsive_image::{hydrate_lazy_pictures, ImageSourceSize, ImageViewport
 pub mod webfont;
 pub mod fontdecode;
 
-pub use image::{DecodedImageResource, fetch_decoded_image, collect_background_images, collect_styled_background_images, collect_images, image_intrinsic_sizes, load_selected_images, decode_favicon, decode_image, fetch_paint_resource, image_dimensions, paint_background, paint_image, Image, MarkerImages};
+pub use image::{DecodedImageResource, fetch_decoded_image, collect_background_images, collect_styled_background_images, collect_images, computed_background_image, image_intrinsic_sizes, load_selected_images, decode_favicon, decode_image, fetch_paint_resource, image_dimensions, paint_background, paint_image, Image, MarkerImages};
 
 // ---------------------------------------------------------------- metrics
 

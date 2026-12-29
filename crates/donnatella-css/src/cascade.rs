@@ -111,6 +111,8 @@ pub struct ComputedStyle {
     pub cursor_declared: bool,
     /// The original pixel dimensions for the image, before author CSS.
     pub image_attr_size: Option<(f64, f64)>,
+    /// The winning background image URL uses the document's HTML encoding.
+    pub html_background_image: bool,
 }
 
 impl ComputedStyle {
@@ -833,6 +835,7 @@ impl StyleEngine {
                 props: resolve_winners(&matched),
                 custom: Arc::default(),
                 image_attr_size,
+                html_background_image: false,
                 vertical_align_declared: false,
                 text_align_declared: false,
                 cursor_declared: false,
@@ -881,6 +884,7 @@ impl StyleEngine {
             // custom properties inherit by default; the parent's values are
             // already resolved (elements are processed in tree order)
             resolve_variables(&mut cs, parent_style, &mut custom_properties);
+            apply_background_image(&mut cs, &matched, parent_style);
             cs.cursor_declared = cs.get("cursor").is_some_and(|value| {
                 value.eq_ignore_ascii_case("initial") || crate::cursor::CursorValue::parse(value).is_some()
             });
@@ -974,6 +978,7 @@ impl StyleEngine {
                 if pe == PseudoElement::Backdrop {
                     // The backdrop has no originating-element inheritance.
                     resolve_variables(&mut pcs, None, &mut custom_properties);
+                    apply_background_image(&mut pcs, &ms, None);
                     resolve_inherited_keywords(&mut pcs, None);
                     resolve_text_align(&mut pcs, None);
                     apply_logical_box_properties(&mut pcs, &ms, None);
@@ -991,6 +996,7 @@ impl StyleEngine {
                     _ => out.get(&el),
                 };
                 resolve_variables(&mut pcs, element_style, &mut custom_properties);
+                apply_background_image(&mut pcs, &ms, element_style);
                 resolve_inherited_keywords(&mut pcs, element_style);
                 resolve_text_align(&mut pcs, element_style);
                 let parent_display = element_style.and_then(|style| style.get("display"));
@@ -1279,6 +1285,75 @@ fn resolve_winners(matched: &[MatchedDeclaration]) -> BTreeMap<String, String> {
                 .map(|value| (name.into(), value.into())),
         }
     }).collect()
+}
+
+/// Rank the image longhand against the shorthand without changing the
+/// shorthand values still used for background positioning and sizing.
+fn apply_background_image(
+    style: &mut ComputedStyle, matched: &[MatchedDeclaration], parent: Option<&ComputedStyle>,
+) {
+    let candidates = matched.iter().filter(|entry| {
+        matches!(entry.decl.name.as_str(), "background" | "background-image")
+    });
+    let Some(winner) = candidates.clone().max_by_key(|entry| entry.rank_for(true)) else { return };
+    let winner = if is_revert(winner) {
+        candidates.filter(|entry| entry.user_agent && !is_revert(entry))
+            .max_by_key(|entry| entry.rank_for(true))
+    } else {
+        Some(winner)
+    };
+    let value = winner.and_then(|entry| {
+        let value = tokens_to_string(&entry.decl.value);
+        substitute_vars(&value, &mut |name| style.custom.get(name).cloned())
+    }).unwrap_or_else(|| "none".into());
+    let value = if value.eq_ignore_ascii_case("inherit") {
+        style.html_background_image = parent.is_some_and(|parent| parent.html_background_image);
+        parent.and_then(|parent| parent.get("background-image")).unwrap_or("none").into()
+    } else if matches!(value.to_ascii_lowercase().as_str(), "initial" | "unset") {
+        "none".into()
+    } else if winner.is_some_and(|entry| entry.decl.name == "background") {
+        background_image_from_shorthand(&value)
+    } else {
+        style.html_background_image = winner.is_some_and(|entry| entry.order == 0
+            && matches!(entry.decl.value.as_slice(), [Token::Url(_)]));
+        value
+    };
+    style.props.insert("background-image".into(), value);
+}
+
+fn background_image_from_shorthand(value: &str) -> String {
+    let mut images = Vec::new();
+    let mut depth = 0;
+    let mut image = Vec::new();
+    let mut copying_function = false;
+    for token in Tokenizer::tokenize(value).into_iter().chain([Token::Eof]) {
+        if depth == 0 {
+            match &token {
+                Token::Delim(',') | Token::Eof => {
+                    if image.is_empty() { image.push(Token::Ident("none".into())); }
+                    images.push(tokens_to_string(&image));
+                    image.clear();
+                }
+                Token::Url(_) if image.is_empty() => image.push(token.clone()),
+                Token::Function(name) if image.is_empty() && (name.ends_with("gradient")
+                    || matches!(name.as_str(), "image" | "image-set" | "cross-fade" | "element")) =>
+                {
+                    copying_function = true;
+                }
+                _ => {}
+            }
+        }
+        match token {
+            Token::Function(_) | Token::Delim('(') => depth += 1,
+            Token::Delim(')') if depth > 0 => depth -= 1,
+            _ => {}
+        }
+        if copying_function {
+            image.push(token);
+            copying_function = depth > 0;
+        }
+    }
+    images.join(", ")
 }
 
 fn winning_declarations<'a>(

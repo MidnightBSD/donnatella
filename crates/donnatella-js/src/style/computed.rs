@@ -159,6 +159,7 @@ fn has_trap(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
 
 const INITIAL: &[(&str, &str)] = &[
     ("background-color", "transparent"),
+    ("background-image", "none"),
     ("border-spacing", "0px"),
     ("border-top-color", "currentcolor"),
     ("border-right-color", "currentcolor"),
@@ -268,6 +269,9 @@ fn pseudo_value(element: &ElCap, pseudo: &PseudoElement, name: &str) -> String {
     let geometry = element.host.geometry.borrow();
     let key = (element.node, pseudo.clone());
     let style = geometry.pseudo_styles.get(&key);
+    if name == "background-image" {
+        return donnatella_render::computed_background_image(&element.host.doc.borrow(), style);
+    }
     let origin = geometry.styles.get(&element.node);
     let parent = match pseudo {
         PseudoElement::Backdrop => None,

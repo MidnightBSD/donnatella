@@ -140,6 +140,15 @@ pub(crate) fn top_level_components(tokens: &[Token]) -> Option<Vec<Range<usize>>
 
 /// Render a token run back to CSS text (lossy but stable).
 pub fn tokens_to_string(tokens: &[Token]) -> String {
+    serialize_tokens(tokens, false)
+}
+
+/// Serialize URL tokens in their quoted CSSOM form.
+pub fn tokens_to_string_with_quoted_urls(tokens: &[Token]) -> String {
+    serialize_tokens(tokens, true)
+}
+
+fn serialize_tokens(tokens: &[Token], quote_urls: bool) -> String {
     let mut out = String::new();
     let mut prev_needs_space = false;
     for t in tokens {
@@ -151,7 +160,7 @@ pub fn tokens_to_string(tokens: &[Token]) -> String {
             Token::Hash(s) => (format!("#{}", s), false),
             Token::Str(s) => (serialize_string(s), true),
             Token::Url(s) => {
-                let escaped = if s.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '"' | '\'' | '(' | ')')) {
+                let escaped = if quote_urls || s.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '"' | '\'' | '(' | ')')) {
                     serialize_string(s)
                 } else {
                     s.clone()
@@ -306,7 +315,7 @@ fn resolve_style_image_urls(rule: &mut Rule, base_url: &str, resolve: &dyn Fn(&s
         },
     };
     for decl in declarations {
-        if matches!(decl.name.as_str(), "list-style" | "list-style-image" | "cursor") {
+        if matches!(decl.name.as_str(), "list-style" | "list-style-image" | "cursor" | "background" | "background-image") {
             let cursor = decl.name == "cursor";
             let mut quoted_cursor_url = false;
             for token in &mut decl.value {

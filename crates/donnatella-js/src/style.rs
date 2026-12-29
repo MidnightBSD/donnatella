@@ -223,6 +223,11 @@ fn computed_value(cap: &ElCap, name: &str) -> String {
         return cap.host.geometry.borrow().styles.get(&cap.node)
             .and_then(|style| style.custom.get(name)).cloned().unwrap_or_default();
     }
+    if name == "background-image" {
+        cap.host.element_boxes();
+        let geometry = cap.host.geometry.borrow();
+        return donnatella_render::computed_background_image(&cap.host.doc.borrow(), geometry.styles.get(&cap.node));
+    }
     if name == "background-color" {
         if let Some(value) = cap.host.computed_cascaded_value(cap.node, name, "transparent") {
             return resolved_color(&value).unwrap_or(value);

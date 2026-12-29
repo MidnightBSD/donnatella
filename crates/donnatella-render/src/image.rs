@@ -566,11 +566,46 @@ fn paint_background_pattern(
 
 fn css_document_base(doc: &Document) -> Option<donnatella_net::Url> {
     let fallback = doc.url.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok());
-    let can_use_file_base = doc.url.is_none()
-        || fallback.as_ref().is_some_and(|url| url.scheme() == "file");
     crate::resolve_document_base(doc, fallback.as_ref())
-        .filter(|url| url.scheme() != "file" || can_use_file_base)
+        .filter(|url| url.scheme() != "file" || allows_file_backgrounds(doc))
         .or(fallback)
+}
+
+fn allows_file_backgrounds(doc: &Document) -> bool {
+    doc.url.as_deref().is_none_or(|url| url.starts_with("file:"))
+}
+
+fn resolve_background_image_url(
+    source: &str, base: Option<&donnatella_net::Url>, doc: &Document, html_hint: bool,
+) -> Option<String> {
+    let url = if html_hint {
+        donnatella_net::Url::parse_with_base_and_encoding(source, base, doc.character_encoding)
+    } else {
+        donnatella_net::Url::parse_with_base(source, base)
+    };
+    url.ok().map(|url| url.to_string())
+}
+
+/// Serialize the winning background image for the computed CSSOM view.
+pub fn computed_background_image(doc: &Document, style: Option<&donnatella_css::ComputedStyle>) -> String {
+    use donnatella_css::{Token, Tokenizer, values::tokens_to_string_with_quoted_urls};
+    let Some(style) = style else { return "none".into() };
+    let Some(value) = style.get("background-image") else {
+        return "none".into();
+    };
+    let fallback = doc.url.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok());
+    let base = crate::resolve_document_base(doc, fallback.as_ref());
+    let mut serialized = Vec::new();
+    for token in Tokenizer::tokenize(value) {
+        if let Token::Url(url) = token {
+            let url = resolve_background_image_url(&url, base.as_ref(), doc, style.html_background_image);
+            let Some(url) = url else { return "none".into() };
+            serialized.push(Token::Url(url));
+        } else {
+            serialized.push(token);
+        }
+    }
+    tokens_to_string_with_quoted_urls(&serialized)
 }
 
 /// Collect CSS `background-image: url(...)` images for every element:
@@ -595,10 +630,15 @@ pub fn collect_styled_background_images(
     // Elements often share a sprite or tile; decode each resource once.
     let mut decoded = HashMap::<String, Option<Image>>::new();
     let base = css_document_base(doc);
+    let html_base = if styles.values().any(|style| style.html_background_image) {
+        let fallback = doc.url.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok());
+        crate::resolve_document_base(doc, fallback.as_ref())
+    } else {
+        None
+    };
     for (&el, cs) in styles {
         if doc.in_dormant_object_declaration(el) { continue; }
-        let src = ["background-image", "background"].iter().find_map(|p| {
-            let v = cs.get(p)?;
+        let src = cs.get("background-image").or_else(|| cs.get("background")).and_then(|v| {
             let toks = donnatella_css::Tokenizer::tokenize(v);
             toks.iter().find_map(|t| match t {
                 donnatella_css::Token::Url(u) => Some(u.clone()),
@@ -606,12 +646,13 @@ pub fn collect_styled_background_images(
             })
         });
         let Some(src) = src else { continue };
-        let abs = match base.as_ref() {
-            Some(base) => base.join(&src)
-                .map(|u| u.to_string())
-                .unwrap_or(src.clone()),
-            None => src.clone(),
-        };
+        let url_base = if cs.html_background_image { html_base.as_ref() } else { base.as_ref() };
+        let abs = resolve_background_image_url(&src, url_base, doc, cs.html_background_image)
+            .or_else(|| (url_base.is_none() || !cs.html_background_image).then_some(src));
+        let Some(abs) = abs else { continue };
+        if cs.html_background_image && abs.starts_with("file:") && !allows_file_backgrounds(doc) {
+            continue;
+        }
         let image = decoded.entry(abs)
             .or_insert_with_key(|url| loader(url).and_then(|bytes| decode_image(&bytes)));
         if let Some(image) = image {

@@ -37,6 +37,7 @@ pub(crate) fn for_element(
             let mut hints = table_border_hints(doc, node);
             hints.extend(table_background_color_hint(doc, node));
             hints.extend(table_dimension_hints(doc, node, true, false));
+            hints.extend(background_image_hint(doc, node));
             if let Some(spacing) = doc.content_attribute(node, "cellspacing").and_then(nonnegative_integer) {
                 hints.push(Declaration {
                     name: "border-spacing".into(),
@@ -97,6 +98,7 @@ pub(crate) fn for_element(
                     hints.push(Declaration { name: "height".into(), value: vec![height], important: false });
                 }
             }
+            hints.extend(background_image_hint(doc, node));
             return hints;
         }
         Some("br") => {
@@ -484,12 +486,17 @@ fn body_hints(doc: &Document, node: NodeId) -> Vec<Declaration> {
             });
         }
     }
-    if let Some(url) = doc.get_attribute(node, "background").map(str::trim).filter(|url| !url.is_empty()) {
-        hints.push(Declaration {
-            name: "background-image".into(), value: vec![Token::Url(url.to_owned())], important: false,
-        });
-    }
+    hints.extend(background_image_hint(doc, node));
     hints
+}
+
+fn background_image_hint(doc: &Document, node: NodeId) -> Option<Declaration> {
+    let url = doc.content_attribute(node, "background").filter(|url| !url.is_empty())?;
+    Some(Declaration {
+        name: "background-image".into(),
+        value: vec![Token::Url(url.to_owned())],
+        important: false,
+    })
 }
 
 fn horizontal_rule(doc: &Document, node: NodeId) -> Vec<Declaration> {

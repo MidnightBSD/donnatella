@@ -313,6 +313,51 @@ fn table_bitmap_backgrounds_keep_track_position_across_separated_cells() {
 }
 
 #[test]
+fn html_table_background_hints_load_and_paint_the_winning_image() {
+    let mut png = std::io::Cursor::new(Vec::new());
+    ::image::write_buffer_with_format(
+        &mut png, &[255, 0, 0, 255], 1, 1, ::image::ColorType::Rgba8, ::image::ImageFormat::Png,
+    ).unwrap();
+    let base_css = "body { margin: 0 } table { width: 80px; border-spacing: 4px } td, th { height: 18px }";
+    let hint_url = "https://example.test/assets/tile.png?flavor=caf%E9";
+    for (part, first_cell) in [
+        ("table", "th"), ("thead", "th"), ("tbody", "td"), ("tfoot", "foot"),
+        ("tr", "td"), ("td", "td"), ("th", "th"),
+    ] {
+        let mut doc = donnatella_html::parse(
+            "<!doctype html><base href='/assets/'><table id=table>
+             <thead id=thead><tr><th id=th></th></tr></thead>
+             <tbody id=tbody><tr id=tr><td id=td></td></tr></tbody>
+             <tfoot id=tfoot><tr><td id=foot></td></tr></tfoot></table>",
+        );
+        doc.set_url(Some("https://example.test/page/index.html".into()));
+        doc.character_encoding = "windows-1252";
+        let node = doc.get_element_by_id(part).unwrap();
+        doc.set_attribute(node, "background", "tile.png?flavor=café");
+        for (extra, expected_url, expected_pixel) in [
+            ("", Some(hint_url), [255, 0, 0]),
+            (" { background-image: none }", None, [255, 255, 255]),
+            (" { background: white }", None, [255, 255, 255]),
+            (" { background: var(--bg); --bg: url(author.png) }",
+             Some("https://example.test/assets/author.png"), [255, 0, 0]),
+        ] {
+            let css = if extra.is_empty() { base_css.into() } else { format!("{base_css} #{part}{extra}") };
+            let styles = donnatella_layout::style_document(&doc, &css);
+            let computed = donnatella_render::computed_background_image(&doc, styles.get(&node));
+            assert_eq!(computed, expected_url.map_or_else(|| "none".into(), |url| format!("url(\"{url}\")")), "{part}{extra}");
+            let images = donnatella_render::collect_styled_background_images(&doc, &styles, &|url| {
+                assert_eq!(Some(url), expected_url, "{part}{extra}");
+                Some(png.get_ref().clone())
+            });
+            assert_eq!(images.len(), usize::from(expected_url.is_some()), "{part}{extra}");
+            let tree = donnatella_layout::build_and_layout(&doc, &css, 240.0, &MockMetrics);
+            let mut surface = donnatella_render::render_to_surface_with(240, 100, &tree, &images).unwrap();
+            assert_eq!(center(&mut surface, cell(&doc, &tree, first_cell)), expected_pixel, "{part}{extra}");
+        }
+    }
+}
+
+#[test]
 fn table_gradients_repeat_from_the_track_origin_and_clip_to_cells() {
     let doc = donnatella_html::parse(
         "<table><tr><td id=first></td><td id=second></td></tr></table>",
