@@ -696,6 +696,79 @@ mod tests {
     }
 
     #[test]
+    fn window_messages_clone_and_transfer_image_bitmaps_in_the_receiver_realm() {
+        let mut engine = JsEngine::new(page(
+            "<iframe id='receiver'></iframe><img id='foreign'>",
+            "https://example.test/",
+        )).unwrap();
+        let foreign = engine.host.doc.borrow().get_element_by_id("foreign").unwrap();
+        engine.update_image_requests([(
+            foreign,
+            crate::ImageRequest {
+                url: "https://other.test/image.png".into(),
+                natural_size: Some((1, 1)),
+                bitmap: Some(donnatella_render::Image::from_rgba(1, 1, vec![255, 0, 0, 255])),
+                origin_clean: false,
+            },
+        )]).unwrap();
+        let node = engine.host.doc.borrow().get_element_by_id("receiver").unwrap();
+        let initial = engine.take_initial_frame(node, 0).unwrap().unwrap();
+        let mut receiver = engine.create_window_document_realm(
+            page("<p>child</p>", "https://other.test/"), None, false, None,
+            initial.document.window_proxy().cloned(),
+        ).unwrap();
+        engine.set_frame_document(node, Some(&receiver));
+        drop(initial);
+        engine.with_document(&mut receiver, |child| {
+            child.eval(r#"
+                var received = [];
+                onmessage = ({data, origin}) => {
+                    const target = new OffscreenCanvas(2, 3).getContext('2d');
+                    const bitmap = data.image;
+                    target.drawImage(bitmap, 0, 0);
+                    const dataOk = bitmap instanceof ImageBitmap && bitmap === data.alias &&
+                        bitmap.width === 2 && bitmap.height === 3 &&
+                        String(target.getImageData(0, 0, 1, 1).data) === '0,255,0,255';
+                    received.push(dataOk && origin === 'https://example.test');
+                };
+            "#).unwrap();
+        });
+        engine.eval(r#"
+            let passed = false;
+            const source = new OffscreenCanvas(2, 3);
+            const ctx = source.getContext('2d');
+            ctx.fillStyle = 'lime';
+            ctx.fillRect(0, 0, 2, 3);
+            function failure(f) {
+                try { f(); return false; }
+                catch (error) { return error instanceof DOMException && error.name === 'DataCloneError'; }
+            }
+            const target = frames[0];
+            (async () => {
+                const clean = await createImageBitmap(source);
+                const unclean = await createImageBitmap(foreign);
+                const data = {image: clean, alias: clean};
+                const before = new ArrayBuffer(2);
+                const failed = failure(() => target.postMessage({image: unclean}, '*', [before])) &&
+                    failure(() => target.postMessage(data, '*', [clean, clean])) &&
+                    failure(() => target.postMessage({bad() {}}, '*', [clean]));
+                const retained = before.byteLength === 2 && clean.width === 2;
+                const late = failure(() => target.postMessage(null, '*', [before, unclean]));
+                target.postMessage(data, '*');
+                target.postMessage(data, '*', [clean]);
+                passed = failed && retained && late && unclean.width === 1 &&
+                    before.byteLength === 0 && clean.width === 0 && clean.height === 0;
+            })();
+        "#).unwrap();
+        engine.pump_timers_until_quiet(5).unwrap();
+        assert_eq!(engine.eval("passed").unwrap().as_boolean(), Some(true));
+        engine.with_document(&mut receiver, |child| {
+            child.pump_timers().unwrap();
+            assert_eq!(child.eval("received.length === 2 && received.every(Boolean)").unwrap().as_boolean(), Some(true));
+        });
+    }
+
+    #[test]
     fn window_messages_drop_delivery_to_replaced_documents() {
         let mut engine = JsEngine::new(page(
             "<iframe id='receiver'></iframe>",

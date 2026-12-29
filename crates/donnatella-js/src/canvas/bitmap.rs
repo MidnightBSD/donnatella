@@ -26,7 +26,7 @@ use super::raster::{surface_from_rgba, ImageData};
 use super::{ensure_canvas, Canvas};
 
 #[derive(Clone)]
-pub(super) struct Snapshot {
+pub(crate) struct Snapshot {
     pub(super) surface: ImageSurface,
     pub(super) origin_clean: bool,
 }
@@ -161,20 +161,27 @@ fn clone_error(ctx: &mut Context) -> boa_engine::JsError {
     )
 }
 
-pub(crate) fn clone_bitmap(value: &JsValue, ctx: &mut Context) -> JsResult<JsValue> {
-    let object = receiver(value)?;
-    let data = object
-        .downcast_ref::<ImageBitmap>()
-        .expect("checked receiver");
-    let snapshot = data
-        .snapshot
-        .borrow()
+pub(crate) fn serializable_snapshot(value: &JsValue, transfer: bool) -> Option<Snapshot> {
+    let object = value.as_object()?;
+    let bitmap = object.downcast_ref::<ImageBitmap>()?;
+    let mut snapshot = bitmap.snapshot.borrow_mut();
+    if !snapshot
         .as_ref()
-        .filter(|snapshot| snapshot.origin_clean)
-        .cloned()
-        .ok_or_else(|| clone_error(ctx))?;
+        .is_some_and(|snapshot| snapshot.origin_clean)
+    {
+        return None;
+    }
     // Snapshots have no pixel mutation API. Sharing the surface keeps the
-    // allocation reservation alive while each ImageBitmap can close independently.
+    // allocation reservation alive while both owners can close independently.
+    if transfer {
+        snapshot.take()
+    } else {
+        snapshot.clone()
+    }
+}
+
+pub(crate) fn clone_bitmap(value: &JsValue, ctx: &mut Context) -> JsResult<JsValue> {
+    let snapshot = serializable_snapshot(value, false).ok_or_else(|| clone_error(ctx))?;
     Ok(into_object(snapshot, ctx)?.into())
 }
 
@@ -194,25 +201,15 @@ pub(crate) fn transfer(
     receiver_value: &JsValue,
     ctx: &mut Context,
 ) -> JsResult<()> {
-    let source = receiver(sender)?;
     let target = receiver(receiver_value)?;
-    let source = source
-        .downcast_ref::<ImageBitmap>()
-        .expect("checked source");
     let destination = target
         .downcast_ref::<ImageBitmap>()
         .expect("checked destination");
     if !destination.transfer_target.get() {
         return Err(clone_error(ctx));
     }
-    let mut current = source.snapshot.borrow_mut();
-    if !current
-        .as_ref()
-        .is_some_and(|snapshot| snapshot.origin_clean)
-    {
-        return Err(clone_error(ctx));
-    }
-    *destination.snapshot.borrow_mut() = current.take();
+    let snapshot = serializable_snapshot(sender, true).ok_or_else(|| clone_error(ctx))?;
+    *destination.snapshot.borrow_mut() = Some(snapshot);
     destination.transfer_target.set(false);
     Ok(())
 }
@@ -618,7 +615,7 @@ impl BitmapTask {
     }
 }
 
-pub(super) fn into_object(snapshot: Snapshot, ctx: &mut Context) -> JsResult<boa_engine::JsObject> {
+pub(crate) fn into_object(snapshot: Snapshot, ctx: &mut Context) -> JsResult<boa_engine::JsObject> {
     ImageBitmap::from_data(
         ImageBitmap {
             snapshot: RefCell::new(Some(snapshot)),

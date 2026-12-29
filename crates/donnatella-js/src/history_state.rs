@@ -1,4 +1,4 @@
-//! The sendable state graph retained in a child session history entry.
+//! Structured data for session history and queued window messages.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -7,14 +7,16 @@ use boa_engine::builtins::object::OrdinaryObject;
 use boa_engine::builtins::{array_buffer::ArrayBuffer, date::Date};
 use boa_engine::gc::{Finalize, Trace};
 use boa_engine::object::{
-    JsObject,
     builtins::{AlignedVec, JsArray, JsArrayBuffer, JsDate},
+    JsObject,
 };
 use boa_engine::property::PropertyKey;
 use boa_engine::realm::Realm;
 use boa_engine::{
-    Context, JsBigInt, JsData, JsError, JsNativeError, JsResult, JsString, JsValue, js_string,
+    js_string, Context, JsBigInt, JsData, JsError, JsNativeError, JsResult, JsString, JsValue,
 };
+
+use crate::canvas::bitmap::{self, Snapshot};
 
 #[derive(Clone, Debug, PartialEq)]
 enum Value {
@@ -34,6 +36,7 @@ enum ObjectData {
         properties: Vec<(Vec<u16>, Value)>,
     },
     Date(u64),
+    Bitmap(usize),
     Buffer {
         bytes: Vec<u8>,
         maximum_length: Option<u64>,
@@ -78,6 +81,36 @@ struct Graph {
 /// A state snapshot can be retained after the realm which created it unloads.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HistoryState(Arc<Graph>);
+
+/// Frame messages are delivered by a Boa task in the same realm agent.
+/// Their immutable bitmap references stay outside the sendable history graph.
+pub(crate) struct SerializedMessage {
+    graph: HistoryState,
+    bitmaps: Vec<Snapshot>,
+}
+
+impl SerializedMessage {
+    pub(crate) fn serialize(
+        value: &JsValue,
+        transfer_list: &[JsValue],
+        error_realm: &Realm,
+        ctx: &mut Context,
+    ) -> JsResult<Self> {
+        let mut bitmaps = Vec::new();
+        let graph = HistoryState::serialize_graph(
+            value,
+            transfer_list,
+            Some(&mut bitmaps),
+            error_realm,
+            ctx,
+        )?;
+        Ok(Self { graph, bitmaps })
+    }
+
+    pub(crate) fn deserialize(&self, ctx: &mut Context) -> JsResult<JsValue> {
+        self.graph.deserialize_graph(&self.bitmaps, ctx)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HistoryScrollRestoration {
@@ -142,12 +175,13 @@ fn buffer_maximum_length(object: &JsObject, ctx: &mut Context) -> JsResult<Optio
 
 impl HistoryState {
     pub(crate) fn serialize(value: &JsValue, ctx: &mut Context) -> JsResult<Self> {
-        Self::serialize_transferring(value, &[], &ctx.realm().clone(), ctx)
+        Self::serialize_graph(value, &[], None, &ctx.realm().clone(), ctx)
     }
 
-    pub(crate) fn serialize_transferring(
+    fn serialize_graph(
         value: &JsValue,
         transfer_list: &[JsValue],
+        mut bitmaps: Option<&mut Vec<Snapshot>>,
         error_realm: &Realm,
         ctx: &mut Context,
     ) -> JsResult<Self> {
@@ -155,6 +189,7 @@ impl HistoryState {
             value: &JsValue,
             queued: &mut Vec<JsObject>,
             seen: &mut HashMap<JsObject, usize>,
+            allow_bitmaps: bool,
             error_realm: &Realm,
             ctx: &mut Context,
         ) -> JsResult<Value> {
@@ -181,6 +216,7 @@ impl HistoryState {
                     || object.is::<OrdinaryObject>()
                     || object.is::<Date>()
                     || object.is::<ArrayBuffer>()
+                    || (allow_bitmaps && bitmap::is_bitmap(value))
             }) {
                 let index = *seen.entry(object.clone()).or_insert_with(|| {
                     let index = queued.len();
@@ -200,27 +236,33 @@ impl HistoryState {
         let mut seen = HashMap::new();
         let mut transfers = Vec::with_capacity(transfer_list.len());
         for entry in transfer_list {
-            let Some(object) = entry
-                .as_object()
-                .filter(|object| object.is::<ArrayBuffer>())
-            else {
+            let Some(object) = entry.as_object().filter(|object| {
+                object.is::<ArrayBuffer>() || (bitmaps.is_some() && bitmap::is_bitmap(entry))
+            }) else {
                 return Err(clone_error(
                     error_realm,
-                    "Only ArrayBuffers can be transferred between windows",
+                    "The value cannot be transferred between windows",
                     ctx,
                 ));
             };
             if seen.insert(object.clone(), queued.len()).is_some() {
                 return Err(clone_error(
                     error_realm,
-                    "The transfer list contains the same ArrayBuffer twice",
+                    "The transfer list contains the same object twice",
                     ctx,
                 ));
             }
-            transfers.push(JsArrayBuffer::from_object(object.clone())?);
+            transfers.push(object.clone());
             queued.push(object);
         }
-        let root = scalar(value, &mut queued, &mut seen, error_realm, ctx)?;
+        let root = scalar(
+            value,
+            &mut queued,
+            &mut seen,
+            bitmaps.is_some(),
+            error_realm,
+            ctx,
+        )?;
         let mut objects = Vec::new();
         // Reserve the first graph entries for transfers. Payload getters may
         // still change their bytes or resize the buffers during serialization.
@@ -247,6 +289,12 @@ impl HistoryState {
                 });
                 continue;
             }
+            let value = JsValue::from(object.clone());
+            if bitmap::is_bitmap(&value) {
+                let bitmaps = bitmaps.as_deref_mut().expect("message bitmap");
+                objects.push(serialize_bitmap(&value, bitmaps, false, error_realm, ctx)?);
+                continue;
+            }
             let array_length = if object.is_array() {
                 Some(JsArray::from_object(object.clone())?.length(ctx)?)
             } else {
@@ -271,7 +319,14 @@ impl HistoryState {
                     let value = object.get(key.clone(), ctx)?;
                     properties.push((
                         key.iter().collect(),
-                        scalar(&value, &mut queued, &mut seen, error_realm, ctx)?,
+                        scalar(
+                            &value,
+                            &mut queued,
+                            &mut seen,
+                            bitmaps.is_some(),
+                            error_realm,
+                            ctx,
+                        )?,
                     ));
                 }
             }
@@ -284,8 +339,15 @@ impl HistoryState {
             return Ok(Self(Arc::new(Graph { root, objects })));
         }
         let mut completed = Vec::with_capacity(queued.len());
-        for (buffer, object) in transfers.into_iter().zip(&queued) {
-            let maximum_length = buffer_maximum_length(object, ctx)?;
+        for object in transfers {
+            let value = JsValue::from(object.clone());
+            if bitmap::is_bitmap(&value) {
+                let bitmaps = bitmaps.as_deref_mut().expect("message bitmap");
+                completed.push(serialize_bitmap(&value, bitmaps, true, error_realm, ctx)?);
+                continue;
+            }
+            let maximum_length = buffer_maximum_length(&object, ctx)?;
+            let buffer = JsArrayBuffer::from_object(object)?;
             let bytes = buffer.detach(&JsValue::undefined()).map_err(|_| {
                 clone_error(error_realm, "The ArrayBuffer cannot be transferred", ctx)
             })?;
@@ -302,6 +364,10 @@ impl HistoryState {
     }
 
     pub(crate) fn deserialize(&self, ctx: &mut Context) -> JsResult<JsValue> {
+        self.deserialize_graph(&[], ctx)
+    }
+
+    fn deserialize_graph(&self, bitmaps: &[Snapshot], ctx: &mut Context) -> JsResult<JsValue> {
         fn value(value: &Value, objects: &[JsObject]) -> JsValue {
             match value {
                 Value::Undefined => JsValue::undefined(),
@@ -329,6 +395,7 @@ impl HistoryState {
                 ObjectData::Properties {
                     array_length: None, ..
                 } => JsObject::with_object_proto(ctx.intrinsics()),
+                ObjectData::Bitmap(index) => bitmap::into_object(bitmaps[*index].clone(), ctx)?,
                 ObjectData::Date(bits) => {
                     let date = JsDate::new(ctx);
                     date.set_time(f64::from_bits(*bits), ctx)?;
@@ -365,4 +432,23 @@ impl HistoryState {
         }
         Ok(value(&self.0.root, &objects))
     }
+}
+
+fn serialize_bitmap(
+    value: &JsValue,
+    bitmaps: &mut Vec<Snapshot>,
+    transfer: bool,
+    error_realm: &Realm,
+    ctx: &mut Context,
+) -> JsResult<ObjectData> {
+    let snapshot = bitmap::serializable_snapshot(value, transfer).ok_or_else(|| {
+        clone_error(
+            error_realm,
+            "ImageBitmap is detached or contains cross-origin pixels",
+            ctx,
+        )
+    })?;
+    let index = bitmaps.len();
+    bitmaps.push(snapshot);
+    Ok(ObjectData::Bitmap(index))
 }

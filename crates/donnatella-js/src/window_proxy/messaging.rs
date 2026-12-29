@@ -13,8 +13,9 @@ use boa_engine::{
 
 use super::{Window, WindowProxy, WindowTarget};
 use crate::dom_exception::new_error;
+use crate::history_state::SerializedMessage;
 use crate::origin::{Origin, OriginSource, caller_realm};
-use crate::{DomHost, HistoryState, bindings, events, hashchange::WINDOW_TARGET};
+use crate::{DomHost, bindings, events, hashchange::WINDOW_TARGET};
 
 #[derive(Clone, Trace, Finalize, JsData)]
 struct Intrinsics {
@@ -159,7 +160,7 @@ pub(super) fn install(
 #[derive(Trace, Finalize)]
 enum Payload {
     Local(JsValue),
-    Serialized(#[unsafe_ignore_trace] HistoryState),
+    Serialized(#[unsafe_ignore_trace] SerializedMessage),
 }
 
 #[derive(Trace, Finalize)]
@@ -317,7 +318,7 @@ fn prepare(
         for index in 0..transfer.length(ctx)? {
             entries.push(transfer.get(index as u32, ctx)?);
         }
-        Payload::Serialized(HistoryState::serialize_transferring(
+        Payload::Serialized(SerializedMessage::serialize(
             &args[0],
             &entries,
             error_realm,
