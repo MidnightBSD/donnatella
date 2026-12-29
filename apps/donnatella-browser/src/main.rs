@@ -65,6 +65,7 @@ mod webview;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gtk4::prelude::*;
 use gtk4::{glib, Application, ApplicationWindow, Button, Entry, Label, Notebook, ScrolledWindow};
@@ -2599,7 +2600,7 @@ enum PageCmd {
     MouseMotion(u64, Option<mouse_motion::Motion>),
     AccessKey(FormState, char, Instant),
     SelectKey(NodeId, gtk4::gdk::Key, bool, bool, Instant),
-    SelectText(Option<Box<FormState>>, NodeId, text_edit::Action),
+    SelectText(Option<Box<FormState>>, NodeId, text_edit::Action, Option<Arc<AtomicBool>>),
     Clipboard(clipboard::Request, Instant),
     RequestDialogClose(NodeId, dialog_input::CloseRequest),
     DismissPopovers { hit: Option<NodeId>, top: NodeId },
@@ -3367,6 +3368,13 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         } else {
                             page_runtime::activate_at_with_outcome(&mut engine, &activation, input_time)
                         };
+                        if let Activation::FormMouseButton { text: Some(text), .. } = &activation {
+                            if !activated.canceled && engine.focused_node() == Some(text.control)
+                                && live.edit_text(&mut engine, text.control, text_edit::Action::Place(text.offset)).is_some()
+                            {
+                                text.accepted.store(true, Ordering::Release);
+                            }
+                        }
                         let canceled = activated.canceled;
                         let text_key = match &activation {
                             _ if listbox_handled => Some(false),
@@ -3455,7 +3463,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         repaint |= engine.take_dirty();
                         continue;
                     }
-                    Ok(PageCmd::SelectText(forms, node, action)) => {
+                    Ok(PageCmd::SelectText(forms, node, action, accepted)) => {
+                        if accepted.is_some_and(|accepted| !accepted.load(Ordering::Acquire)) { continue; }
                         if let Some(forms) = forms { live.apply(&mut engine, &forms); }
                         if engine.focused_node() != Some(node) { continue; }
                         live.edit_text(&mut engine, node, action);
@@ -5745,7 +5754,10 @@ impl TextPointer {
         let eligible = |doc: &Document| doc.is_connected(node) && doc.focus_allowed(node)
             && disclosure_visible(doc, node) && doc.text_selection_applies(node);
         match &self.target {
-            TextPointerTarget::Local { .. } => with_document(page, |doc| eligible(doc)).unwrap_or(false),
+            TextPointerTarget::Local { accepted, .. } => {
+                accepted.as_ref().is_none_or(|accepted| accepted.load(Ordering::Acquire))
+                    && with_document(page, |doc| eligible(doc)).unwrap_or(false)
+            }
             TextPointerTarget::Direct { target, .. } => {
                 if !scripted_child_is_current(page, target) { return false; }
                 let state = page.borrow();
@@ -5773,7 +5785,7 @@ impl TextPointer {
 
 #[derive(Clone)]
 enum TextPointerTarget {
-    Local { node: NodeId, anchor: u32 },
+    Local { node: NodeId, anchor: u32, accepted: Option<Arc<AtomicBool>> },
     Direct { target: child_events::Target, node: NodeId },
     Nested { target: child_events::NestedTarget, node: NodeId },
 }
@@ -6075,7 +6087,7 @@ fn move_text_pointer(
     let mut sample = None;
     let mut sent_viewport = None;
     match capture.target {
-        TextPointerTarget::Local { node, anchor } => {
+        TextPointerTarget::Local { node, anchor, accepted } => {
             sample = with_document(page, |doc| {
                 with_control_box(page, node, |control| text_drag_at(doc, node, control, point, advance)).flatten()
             }).flatten();
@@ -6083,7 +6095,7 @@ fn move_text_pointer(
                 let state = page.borrow();
                 if let Some(live) = state.live.as_ref().filter(|live| live.navigation == state.navigation_seq) {
                     let action = text_edit::Action::Drag { anchor, focus: update.offset, scroll: update.scroll };
-                    let _ = live.sender.send(PageCmd::SelectText(None, node, action));
+                    let _ = live.sender.send(PageCmd::SelectText(None, node, action, accepted));
                 }
             }
         }
@@ -8690,9 +8702,9 @@ fn release_link(page: &Rc<RefCell<PageState>>, widget: &WebView, x: f64, y: f64,
             let input = viewport_click(page, x, y, input);
             let hit = with_document(page, |doc| press.click_target(doc, release)).flatten();
             if let Some(hit) = hit {
-                offer_to_page(page, Activation::Click { hit, x, y, pointer, input, form_mouse_release: Some(release) });
+                offer_to_page(page, Activation::Click { hit, x, y, pointer, input, form_mouse_release: Some((press, release)) });
             } else {
-                offer_to_page(page, Activation::FormMouseButton { hit: release, input, pressed: false });
+                offer_to_page(page, Activation::FormMouseButton { hit: release, input, pressed: false, text: None });
             }
         }
     }
@@ -8857,10 +8869,25 @@ fn handle_click(
     }
     let input = viewport_click(page, x, y, input);
     if input.pointer_type == "mouse" {
-        if let Some(press) = with_document(page, |doc| page_runtime::FormMousePress::new(doc, hit)).flatten() {
-            if offer_to_page(page, Activation::FormMouseButton { hit, input, pressed: true }) {
-                if let Some(capture) = page.borrow_mut().range_pointer.as_mut() {
+        let form_press = with_document(page, |doc| {
+            let press = page_runtime::FormMousePress::new(doc, hit)?;
+            let text = press.text_control(doc).and_then(|control| {
+                let offset = with_control_box(page, control, |box_node| text_caret_at(doc, control, box_node, [x, y])).flatten()?;
+                Some(page_runtime::TextMousePress { control, offset, accepted: Arc::new(AtomicBool::new(false)) })
+            });
+            Some((press, text))
+        }).flatten();
+        if let Some((press, text)) = form_press {
+            if offer_to_page(page, Activation::FormMouseButton { hit, input, pressed: true, text: text.clone() }) {
+                let mut state = page.borrow_mut();
+                let drag_focus = state.live.as_ref().map(|live| live.focus.clone());
+                if let Some(capture) = state.range_pointer.as_mut() {
                     capture.form_mouse = Some(press);
+                    if let Some((text, focus)) = text.zip(drag_focus) {
+                        capture.text = Some(TextPointer::new(TextPointerTarget::Local {
+                            node: text.control, anchor: text.offset, accepted: Some(text.accepted),
+                        }, focus));
+                    }
                 }
                 return;
             }
@@ -8973,7 +9000,7 @@ fn click_default(
             if hit == control {
                 begin_range_pointer(page, doc, control, [x, y], pointer);
             }
-            let caret = (hit == control && doc.text_selection_applies(control)).then(|| {
+            let caret = (!preserve_focus && hit == control && doc.text_selection_applies(control)).then(|| {
                 with_control_box(page, control, |b| text_caret_at(doc, control, b, [x, y])).flatten()
             }).flatten();
             let mut state = page.borrow_mut();
@@ -8991,7 +9018,7 @@ fn click_default(
                     let tree = state.tree.clone();
                     if let Some(capture) = state.range_pointer.as_mut().filter(|capture| capture.id == pointer) {
                         let point = capture.point;
-                        let mut text = TextPointer::new(TextPointerTarget::Local { node: control, anchor: offset }, drag_focus);
+                        let mut text = TextPointer::new(TextPointerTarget::Local { node: control, anchor: offset, accepted: None }, drag_focus);
                         if point != [x, y] {
                             // A fast drag can move or finish before the worker accepts the press.
                             let sample = with_control_box_tree(&tree, control, |box_node| {
@@ -9006,12 +9033,12 @@ fn click_default(
                             capture.text = Some(text);
                         }
                     }
-                    let _ = sender.send(PageCmd::SelectText(Some(Box::new(state.forms.clone())), control, selection));
+                    let _ = sender.send(PageCmd::SelectText(Some(Box::new(state.forms.clone())), control, selection, None));
                 }
             }
             return action;
         }
-        if label_control.is_some() {
+        if label_control.is_some() || preserve_focus {
             return ControlAction::None;
         }
         let focused = page.borrow_mut().forms.focus.take().is_some();

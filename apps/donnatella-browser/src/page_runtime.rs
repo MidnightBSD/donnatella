@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use donnatella_dom::{Document, NodeId, TextSelection};
@@ -168,8 +169,8 @@ impl MapClick {
 /// What the user did, so the default action can follow the page's handlers.
 #[derive(Debug, Clone)]
 pub(crate) enum Activation {
-    Click { hit: NodeId, x: f64, y: f64, pointer: u64, input: PointerClick, form_mouse_release: Option<NodeId> },
-    FormMouseButton { hit: NodeId, input: PointerClick, pressed: bool },
+    Click { hit: NodeId, x: f64, y: f64, pointer: u64, input: PointerClick, form_mouse_release: Option<(FormMousePress, NodeId)> },
+    FormMouseButton { hit: NodeId, input: PointerClick, pressed: bool, text: Option<TextMousePress> },
     MapClick(MapClick),
     Keyboard { path: NodePath },
     ImplicitSubmit { path: NodePath },
@@ -177,6 +178,13 @@ pub(crate) enum Activation {
     KeyDown { path: NodePath, key: gtk4::gdk::Key, shift: bool, control: bool },
     /// Sent once the key's default action is in the forms.
     KeyUp { path: NodePath, key: gtk4::gdk::Key, shift: bool, control: bool },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TextMousePress {
+    pub(crate) control: NodeId,
+    pub(crate) offset: u32,
+    pub(crate) accepted: Arc<AtomicBool>,
 }
 
 /// Report an activation to the page. Returns whether its default was canceled.
@@ -204,12 +212,11 @@ pub(crate) fn activate_at_with_outcome(
     activation: &Activation,
     input_time: Instant,
 ) -> ActivationOutcome {
-    if let Activation::FormMouseButton { hit, input, pressed } = activation {
+    if let Activation::FormMouseButton { hit, input, pressed, .. } = activation {
         if *pressed {
-            press_form_button(engine, *hit, *input, input_time);
-        } else {
-            release_form_button(engine, *hit, *input);
+            return outcome(!press_form_button(engine, *hit, *input, input_time));
         }
+        release_form_button(engine, *hit, *input);
         return outcome(true);
     }
     if let Activation::KeyDown { path, key, shift, control } | Activation::KeyUp { path, key, shift, control } = activation {
@@ -240,8 +247,11 @@ pub(crate) fn activate_at_with_outcome(
         return outcome(engine.dispatch_ui_event(click.area, UiEvent::cancelable("click")).unwrap_or(false)
             || !click.is_current(&engine.host.doc.borrow()));
     }
-    if let Activation::Click { input, form_mouse_release: Some(release), .. } = activation {
+    if let Activation::Click { hit, input, form_mouse_release: Some((press, release)), .. } = activation {
         release_form_button(engine, *release, *input);
+        if press.click_target(&engine.host.doc.borrow(), *release) != Some(*hit) {
+            return outcome(true);
+        }
     }
     let previously_open = match activation {
         Activation::Click { hit, .. } => crate::listbox_input::dismiss_outside_picker(engine, *hit),
@@ -349,7 +359,7 @@ pub(crate) fn activate_at_with_outcome(
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct FormMousePress {
     hit: NodeId,
     owner: NodeId,
@@ -360,10 +370,17 @@ impl FormMousePress {
         form_mouse_target(doc, hit).map(|owner| Self { hit, owner })
     }
 
+    pub(crate) fn text_control(self, doc: &Document) -> Option<NodeId> {
+        doc.text_selection_applies(self.owner).then_some(self.owner)
+    }
+
     pub(crate) fn click_target(self, doc: &Document, release: NodeId) -> Option<NodeId> {
         if form_mouse_target(doc, self.hit) != Some(self.owner)
-            || form_mouse_target(doc, release) != Some(self.owner)
+            || !visible_target(doc, release) || !doc.dialog_allows_interaction(release)
         {
+            return None;
+        }
+        if self.text_control(doc).is_none() && form_mouse_target(doc, release) != Some(self.owner) {
             return None;
         }
         std::iter::successors(Some(release), |&node| doc.parent(node))
@@ -380,21 +397,21 @@ fn form_mouse_target(doc: &Document, hit: NodeId) -> Option<NodeId> {
         return Some(label);
     }
     let node = hit_control(doc, hit).filter(|&node| !is_disabled(doc, node))?;
-    (doc.is_html_element(node, "button")
+    (doc.text_selection_applies(node) || doc.is_html_element(node, "button")
         || doc.is_html_element(node, "input")
             && matches!(input_type(doc, node).as_str(), "button" | "submit" | "reset" | "image" | "checkbox" | "radio"))
         .then_some(node)
 }
 
-pub(crate) fn press_form_button(engine: &mut JsEngine, hit: NodeId, input: PointerClick, time: Instant) {
+pub(crate) fn press_form_button(engine: &mut JsEngine, hit: NodeId, input: PointerClick, time: Instant) -> bool {
     let (target, was_label) = {
         let doc = engine.host.doc.borrow();
-        let Some(target) = form_mouse_target(&doc, hit) else { return };
+        let Some(target) = form_mouse_target(&doc, hit) else { return false };
         (target, doc.is_html_element(target, "label"))
     };
     engine.notify_user_activation(time);
     if !engine.dispatch_native_mouse_button(hit, input, true).unwrap_or(false) {
-        return;
+        return false;
     }
     let focus = {
         let doc = engine.host.doc.borrow();
@@ -405,10 +422,11 @@ pub(crate) fn press_form_button(engine: &mut JsEngine, hit: NodeId, input: Point
         } else if was_label && !doc.is_connected(target) {
             None
         } else {
-            return;
+            return false;
         }
     };
     let _ = engine.set_native_focus(focus);
+    true
 }
 
 pub(crate) fn release_form_button(engine: &mut JsEngine, hit: NodeId, input: PointerClick) {

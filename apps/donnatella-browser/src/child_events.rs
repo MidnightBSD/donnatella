@@ -298,13 +298,22 @@ impl State {
                     let _ = engine.dismiss_popovers_at(Some(hit));
                     pointer_changed = engine.set_pointer_active(Some(hit));
                     Action::PointerRelease(None)
-                } else if let (Some(_), Action::Click { hit, input, .. }) = (self.pressed_form_mouse, action.as_ref()) {
+                } else if let (Some(press), Action::Click { hit, input, caret, .. }) = (self.pressed_form_mouse, action.as_ref()) {
                     self.range_drag = None;
                     pointer_changed = engine.set_pointer_active(Some(*hit));
-                    crate::page_runtime::press_form_button(engine, *hit, *input, input_time);
+                    let allowed = crate::page_runtime::press_form_button(engine, *hit, *input, input_time);
                     let focus = engine.focused_node();
                     self.focus(engine, focus);
                     focus_update = Some(focus);
+                    let control = press.text_control(&engine.host.doc.borrow());
+                    if let Some((node, offset)) = caret.filter(|(node, _)| allowed && Some(*node) == control && Some(*node) == focus) {
+                        if self.live.edit_text(engine, node, crate::text_edit::Action::Place(offset)).is_some() {
+                            self.text_drag = Some((id, node, offset));
+                            if let Some(focus) = drag_focus.take() {
+                                engine.publish_focus_to(focus);
+                            }
+                        }
+                    }
                     Action::PointerRelease(None)
                 } else {
                     *action
@@ -1397,6 +1406,60 @@ mod tests {
         assert!(engine.eval(r#"
             trace.some(s => s.startsWith('click:first:')) &&
             !trace.some(s => s.startsWith('click:toggle:'))
+        "#).unwrap().to_boolean());
+    }
+
+    #[test]
+    fn child_mouse_press_gates_text_drag_before_release_click() {
+        let doc = donnatella_html::parse(
+            "<div id=stage><textarea id=text>abcdef</textarea><span id=other>Other</span></div>",
+        );
+        let text = doc.get_element_by_id("text").unwrap();
+        let other = doc.get_element_by_id("other").unwrap();
+        let mut engine = JsEngine::new(doc).unwrap();
+        engine.eval(r#"
+            const text = document.getElementById('text');
+            const trace = [];
+            let cancelDown = false;
+            for (const type of ['mousedown', 'focus', 'mouseup', 'click']) {
+                document.addEventListener(type, e => {
+                    if (type === 'mousedown' && cancelDown) e.preventDefault();
+                    trace.push(type + ':' + e.target.id + ':' + text.selectionStart + '/' + text.selectionEnd);
+                }, true);
+            }
+            text.setSelectionRange(2, 4, 'backward');
+        "#).unwrap();
+        let mut state = State::default();
+        let input = PointerClick { pointer_type: "mouse", detail: 1, ..Default::default() };
+        let press = |id, focus| Action::PointerPress(id, Box::new(Action::Click {
+            hit: text, focus: Some(text), input, coordinates: (0, 0),
+            range: None, nested_fragment: None, caret: Some((text, 1)),
+        }), Some(focus));
+        let drag = |id| Action::TextDrag { id, offset: 5, scroll: None, viewport: None };
+        let release = |node| Action::PointerRelease(Some(PointerHit {
+            node, point: [0.0; 2], viewport_offset: [0.0; 2], image: None, input,
+        }));
+
+        let accepted_focus = NativeFocus::default();
+        state.interact(&mut engine, press(1, accepted_focus.clone()));
+        assert_eq!(accepted_focus.get(), Some(text));
+        state.interact(&mut engine, drag(1));
+        state.interact(&mut engine, release(other));
+        assert_eq!(engine.focused_node(), Some(text));
+        assert!(engine.eval(r#"
+            trace.join() === 'mousedown:text:2/4,focus:text:2/4,mouseup:other:1/5,click:stage:1/5'
+        "#).unwrap().to_boolean());
+
+        engine.eval("trace.length = 0; text.setSelectionRange(2, 4, 'backward'); cancelDown = true").unwrap();
+        let rejected_focus = NativeFocus::default();
+        state.interact(&mut engine, press(2, rejected_focus.clone()));
+        assert_eq!(rejected_focus.get(), None);
+        state.interact(&mut engine, drag(2));
+        state.interact(&mut engine, release(text));
+        assert_eq!(engine.focused_node(), Some(text));
+        assert!(engine.eval(r#"
+            trace.join() === 'mousedown:text:2/4,mouseup:text:2/4,click:text:2/4'
+                && text.selectionDirection === 'backward'
         "#).unwrap().to_boolean());
     }
 
