@@ -6028,7 +6028,9 @@ fn layout_vertical_measured_grid(
                         || (fixed && matches!(cell.props.height, Some(Length::Percent(_)))))
                     || (intrinsic_cell(&cell.props) && vertical_cell_intrinsic(cell, l).is_none())
                     || cell.props.min_width.is_some() || cell.props.max_width.is_some()
-                    || cell.props.min_height.is_some() || cell.props.max_height.is_some()
+                    || [cell.props.min_height, cell.props.max_height].into_iter().any(|limit| {
+                        !auto(limit) && (fixed || !definite(limit))
+                    })
                     || cell.props.table_char_alignment.is_some()
                     || cell.props.html_align_hint.is_some() || cell.props.html_align_char
                     || cell.children.iter().any(has_percentage_height)
@@ -6264,11 +6266,12 @@ fn layout_vertical_measured_grid(
                 }
             }
             let edges = cell_vertical_edges(cell, l);
-            let specified = cell.props.height.filter(|height| *height != Length::Auto)
-                .map(|height| l.resolve_len(&height, &cell.props, None).max(0.0))
-                .map_or(0.0, |height| {
-                    if cell.props.box_sizing == BoxSizing::BorderBox { height.max(edges) } else { height + edges }
-                });
+            let inline_size = |value| table_height_value(value, &cell.props, None, l).map(|height| {
+                if cell.props.box_sizing == BoxSizing::BorderBox { height.max(edges) } else { height + edges }
+            });
+            let specified = inline_size(cell.props.height).unwrap_or(0.0);
+            let min_inline = inline_size(cell.props.min_height).unwrap_or(0.0);
+            let max_inline = inline_size(cell.props.max_height).unwrap_or(f64::INFINITY);
             // In vertical writing the cell's physical height is its inline
             // size hint, not a row minimum. A definite table height can
             // shrink the track toward the content's intrinsic minimum.
@@ -6282,7 +6285,10 @@ fn layout_vertical_measured_grid(
                     (min + edges, content.size[1] + edges)
                 }
             );
-            let preferred = specified.max(preferred);
+            // A maximum limits the preferred size without clipping the
+            // cell's minimum content size or overriding its minimum.
+            let minimum = minimum.max(min_inline);
+            let preferred = specified.max(preferred).min(max_inline).max(minimum);
             if cs == 1 {
                 constrained_cols[column] |= !auto(cell.props.height) && !cell.props.height.is_some_and(|height| height.has_percent());
                 auto_tracks[column].percentage = auto_tracks[column].percentage

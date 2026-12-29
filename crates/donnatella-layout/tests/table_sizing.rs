@@ -1260,6 +1260,49 @@ fn vertical_tables_compact_collapsed_tracks_and_clip_spans_on_physical_axes() {
 }
 
 #[test]
+fn collapsed_vertical_tracks_use_definite_cell_inline_minimums() {
+    let doc = donnatella_html::parse("<!doctype html><table id=table>
+        <col><col><col style='visibility:collapse'><col>
+        <tr><td id=first><td id=second><td id=column><td id=last>
+        <tr><td id=span colspan=2 rowspan=2><td><td>
+        <tr style='visibility:collapse'><td><td id=row>
+        <tr><td><td><td colspan=2>
+        </table>");
+    for mode in ["vertical-rl", "vertical-lr", "sideways-rl", "sideways-lr"] {
+        for direction in ["ltr", "rtl"] {
+            let css = format!("table {{writing-mode:{mode};direction:{direction}}}
+                table,td {{border:1px solid;width:32px;min-inline-size:32px;white-space:nowrap;padding:0}}");
+            let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+            let node = |id| element_box(&tree.root, &doc, id);
+            assert_eq!((node("table").width, node("table").height), (112.0, 112.0), "{mode} {direction}");
+            assert_eq!(node("span").height, 70.0);
+            assert_eq!(node("span").width, 34.0);
+            let reverse_inline = (mode == "sideways-lr") != (direction == "rtl");
+            assert_eq!(node("first").y > node("last").y, reverse_inline);
+            assert!(node("row").table_cell_fully_collapsed);
+            assert!(node("column").table_cell_fully_collapsed);
+        }
+    }
+}
+
+#[test]
+fn vertical_auto_table_cell_inline_limits_preserve_offsets_and_minimums() {
+    for (sizing, minimum, maximum, expected) in [
+        ("content-box", 0, 25, 31.0),
+        ("content-box", 36, 25, 42.0),
+        ("border-box", 36, 25, 36.0),
+    ] {
+        let css = format!("table {{writing-mode:vertical-lr;border-spacing:0}}
+            td {{width:20px;height:48px;min-height:{minimum}px;max-height:{maximum}px;
+                box-sizing:{sizing};border:1px solid;padding:2px}}");
+        assert_eq!(geometry("<!doctype html><table><tr><td id=cell></table>", &css, "cell").1, expected);
+    }
+    let css = "table {writing-mode:vertical-lr;border-spacing:0}
+        td {max-inline-size:10px;font-size:20px;line-height:20px;border:1px solid;padding:2px}";
+    assert_eq!(geometry("<!doctype html><table><tr><td id=cell>AAAA</table>", css, "cell").1, 46.0);
+}
+
+#[test]
 fn vertical_table_group_collapse_keeps_explicit_visibility_and_uncovered_tracks() {
     let doc = donnatella_html::parse("<!doctype html><table id=table>
         <colgroup style='visibility:collapse'><col style='visibility:visible'><col></colgroup><col>
