@@ -637,8 +637,9 @@ pub enum BgRepeat {
 }
 
 /// CSS `border-style` (per side).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BorderStyle {
+    #[default]
     None,
     Hidden,
     Solid,
@@ -652,6 +653,21 @@ pub enum BorderStyle {
 }
 
 impl BorderStyle {
+    pub fn to_css(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Hidden => "hidden",
+            Self::Solid => "solid",
+            Self::Dashed => "dashed",
+            Self::Dotted => "dotted",
+            Self::Double => "double",
+            Self::Ridge => "ridge",
+            Self::Outset => "outset",
+            Self::Groove => "groove",
+            Self::Inset => "inset",
+        }
+    }
+
     pub fn parse(s: &str) -> BorderStyle {
         match s.to_ascii_lowercase().as_str() {
             "hidden" => BorderStyle::Hidden,
@@ -1634,6 +1650,14 @@ pub struct BoxNode {
 }
 
 impl BoxNode {
+    /// Computed border properties before any collapsed-border conflict resolution.
+    pub fn computed_border(&self) -> (&[Length; 4], &[BorderStyle; 4]) {
+        self.table_border_style.as_ref().map_or(
+            (&self.props.border_width, &self.props.border_style),
+            |border| (&border.width, &border.style),
+        )
+    }
+
     pub fn paints_dom_text(&self) -> bool {
         self.kind == BoxKind::TextRun && self.generated_from.is_none()
     }

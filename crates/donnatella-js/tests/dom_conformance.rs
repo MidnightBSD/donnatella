@@ -205,6 +205,27 @@ fn computed_writing_mode_exposes_the_live_cascaded_value() {
 }
 
 #[test]
+fn collapsed_borders_report_computed_widths_and_styles() {
+    holds(
+        "<style>table {border-collapse:collapse} #a {border-right:14px dashed green}
+         #b {border-left:6px dotted red}</style>
+         <table id=t border=8><tr><td id=a>1</td><td id=b>2</td></tr></table>",
+        r#"
+        const byId = id => document.getElementById(id);
+        const table = getComputedStyle(byId('t')), a = getComputedStyle(byId('a')), b = getComputedStyle(byId('b'));
+        check('table attributes', table.borderWidth === '8px' && table.borderStyle === 'outset');
+        check('winning border', a.borderRightWidth === '14px' && a.borderRightStyle === 'dashed');
+        check('losing border', b.borderLeftWidth === '6px' && b.borderLeftStyle === 'dotted');
+        check('shorthand', b.borderWidth === '1px 1px 1px 6px' && b.borderStyle === 'inset inset inset dotted');
+        check('client geometry', byId('b').clientLeft === 7);
+        byId('a').style.borderRightWidth = '18px';
+        check('live CSSOM', a.borderRightWidth === '18px' && b.borderLeftWidth === '6px');
+        check('live client geometry', byId('b').clientLeft === 9);
+        "#,
+    );
+}
+
+#[test]
 fn errors_cloning_and_abort_order() {
     holds(
         "<div id=t class=a>text</div>",

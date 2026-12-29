@@ -231,6 +231,8 @@ fn computed_value(cap: &ElCap, name: &str) -> String {
     let sides = match name {
         "padding" => Some(["padding-top", "padding-right", "padding-bottom", "padding-left"]),
         "border-color" => Some(["border-top-color", "border-right-color", "border-bottom-color", "border-left-color"]),
+        "border-style" => Some(["border-top-style", "border-right-style", "border-bottom-style", "border-left-style"]),
+        "border-width" => Some(["border-top-width", "border-right-width", "border-bottom-width", "border-left-width"]),
         _ => None,
     };
     if let Some(sides) = sides {
@@ -379,6 +381,10 @@ fn computed_value(cap: &ElCap, name: &str) -> String {
                 return value;
             }
         }
+        if matches!(name, "border-top-style" | "border-right-style" | "border-bottom-style" | "border-left-style") {
+            return cap.host.computed_cascaded_value(cap.node, name, "none")
+                .map_or_else(|| "none".into(), |value| value.to_ascii_lowercase());
+        }
         return value_of(cap, name);
     };
     let px = |value: f64| format!("{}px", (value * 100.0).round() / 100.0);
@@ -411,7 +417,11 @@ fn computed_value(cap: &ElCap, name: &str) -> String {
                 .and_then(|rest| rest.strip_suffix("-width"))
                 .and_then(edge)
             {
-                px(rect.border[i])
+                px(rect.css_border_width[i])
+            } else if let Some(i) = name.strip_prefix("border-")
+                .and_then(|rest| rest.strip_suffix("-style")).and_then(edge)
+            {
+                rect.css_border_style[i].to_css().into()
             } else {
                 value_of(cap, name)
             }

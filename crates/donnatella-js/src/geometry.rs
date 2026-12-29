@@ -5,7 +5,7 @@
 use crate::host::{DomHost, Loader};
 use donnatella_css::selector::PseudoElement;
 use donnatella_dom::{DOCUMENT_NODE, Document, NodeId};
-use donnatella_layout::box_tree::{BoxKind, BoxNode, BoxSizing, BoxTree, Display, Position};
+use donnatella_layout::box_tree::{BorderStyle, BoxKind, BoxNode, BoxSizing, BoxTree, Display, Position};
 use donnatella_render::{ImageViewport, StylesheetResource};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -48,6 +48,8 @@ pub(crate) struct ElementBox {
     pub margin: [f64; 4],
     pub padding: [f64; 4],
     pub border: [f64; 4],
+    pub css_border_width: [f64; 4],
+    pub css_border_style: [BorderStyle; 4],
     /// `None` for inline elements, which have no box of their own.
     pub display: Option<Display>,
     pub(crate) rendered_legend: bool,
@@ -907,11 +909,14 @@ fn collect(
         height: node.height,
         ..ElementBox::default()
     };
+    let (border_width, border_style) = node.computed_border();
     let measured = || ElementBox {
         margin: node.used_inline_margin.as_deref().copied()
             .unwrap_or_else(|| std::array::from_fn(|i| px(&props.margin[i]))),
         padding: std::array::from_fn(|i| px(&props.padding[i])),
         border: std::array::from_fn(|i| px(&props.border_width[i])),
+        css_border_width: border_width.map(|width| px(&width)),
+        css_border_style: *border_style,
         display: Some(props.display),
         rendered_legend: node.rendered_legend,
         base_select_listbox: node.is_base_select_listbox(),

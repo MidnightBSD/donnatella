@@ -165,6 +165,10 @@ const INITIAL: &[(&str, &str)] = &[
     ("border-right-color", "currentcolor"),
     ("border-bottom-color", "currentcolor"),
     ("border-left-color", "currentcolor"),
+    ("border-top-style", "none"),
+    ("border-right-style", "none"),
+    ("border-bottom-style", "none"),
+    ("border-left-style", "none"),
     ("box-sizing", "content-box"),
     ("color", "black"),
     ("content", "normal"),
@@ -399,7 +403,13 @@ fn used_value(rect: &ElementBox, name: &str) -> Option<String> {
         }
         name if name.starts_with("padding-") => rect.padding[side(name.strip_prefix("padding-")?)?],
         name if name.starts_with("margin-") => rect.margin[side(name.strip_prefix("margin-")?)?],
-        name => rect.border[side(name.strip_prefix("border-")?.strip_suffix("-width")?)?],
+        name => {
+            let border = name.strip_prefix("border-")?;
+            if let Some(edge) = border.strip_suffix("-style") {
+                return Some(rect.css_border_style[side(edge)?].to_css().into());
+            }
+            rect.css_border_width[side(border.strip_suffix("-width")?)?]
+        }
     };
     Some(format!("{}px", (value * 100.0).round() / 100.0))
 }
