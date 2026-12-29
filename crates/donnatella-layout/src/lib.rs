@@ -15,6 +15,7 @@
 pub mod box_tree;
 mod first_letter;
 mod first_line;
+mod inline_text;
 mod counter_style;
 mod counters;
 mod quote_delimiters;

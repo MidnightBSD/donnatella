@@ -16,6 +16,9 @@ use crate::box_tree::{
     ResolvedProps, RubyOverhang, RubySpacing, RubyTrackRow, StaticEdge, TableCellBackground, TableLayout, TableRowGroupKind,
     TableBackgroundImage, TableBackgroundLayer, TableBackgroundSource, TableTrackStyle, TextAlign, VAlign, Visibility, WritingMode,
 };
+use crate::inline_text::{
+    self, LineSegment, TextMeasurement, TextShaping, WordSeparators,
+};
 use crate::table_border::{CollapsedGrid, Origin as BorderOrigin};
 use crate::table_axes::TableAxes;
 use donnatella_css::{FontSpec, Length};
@@ -7942,30 +7945,34 @@ impl PreferredInlineWidth {
                 }
             }
             BoxKind::TextRun => {
-                let ls = l.resolve_len(&b.props.letter_spacing, &b.props, None);
-                let ws = l.resolve_len(&b.props.word_spacing, &b.props, None);
-                let width = |text: &str| l.metrics.text_width_override(text, &b.props.font, ls, ws, b.props.bidi_overrides.last().map(|scope| scope.1));
+                let measurement = TextMeasurement {
+                    font: &b.props.font,
+                    letter_spacing: l.resolve_len(&b.props.letter_spacing, &b.props, None),
+                    word_spacing: l.resolve_len(&b.props.word_spacing, &b.props, None),
+                    shaping: TextShaping::Override(b.props.bidi_overrides.last().map(|scope| scope.1)),
+                };
+                let width = |text: &str| measurement.width(text, l.metrics);
                 let wrap = self.minimum && b.props.white_space.wraps();
-                let preserves_newlines = b.props.white_space.preserves_newlines();
-                for segment in b.text.split_inclusive(|ch| preserves_newlines && ch == '\n') {
-                    let text = segment.strip_suffix('\n').filter(|_| preserves_newlines).unwrap_or(segment);
+                for LineSegment { text, forced_break } in
+                    inline_text::line_segments(&b.text, b.props.white_space.preserves_newlines())
+                {
                     if b.props.white_space_pre {
                         if wrap {
-                            for word in text.split_inclusive([' ', '\t']) {
-                                let break_after = word.ends_with([' ', '\t']);
+                            for piece in inline_text::word_pieces(text, WordSeparators::Preserved) {
+                                let text = piece.text();
                                 if b.props.white_space == crate::box_tree::WhiteSpace::BreakSpaces {
                                     let mut start = 0;
-                                    let text = word.trim_end_matches([' ', '\t']);
                                     for end in line_breaks_inside(text) {
-                                        self.push(width(&word[start..end]));
+                                        self.push(width(&text[start..end]));
                                         self.end_line();
                                         start = end;
                                     }
-                                    self.push(width(&word[start..]));
+                                    // Preserve the final separator advance in this intrinsic path.
+                                    self.push(width(&piece.source[start..]));
                                 } else {
-                                    self.push(width(word.trim_end_matches([' ', '\t'])));
+                                    self.push(width(text));
                                 }
-                                if break_after {
+                                if piece.separator.is_some() {
                                     self.end_line();
                                 }
                             }
@@ -7973,13 +7980,13 @@ impl PreferredInlineWidth {
                             self.push(width(text));
                         }
                     } else {
-                        let text = collapse_ws(text);
-                        let mut words = text.split(' ').peekable();
-                        while let Some(word) = words.next() {
-                            if !word.is_empty() {
-                                self.push(width(word));
+                        let text = inline_text::collapse_whitespace(text);
+                        for piece in inline_text::word_pieces(&text, WordSeparators::Collapsed) {
+                            let text = piece.text();
+                            if !text.is_empty() {
+                                self.push(width(text));
                             }
-                            if words.peek().is_some() {
+                            if piece.separator.is_some() {
                                 if wrap {
                                     self.end_line();
                                 } else {
@@ -7988,7 +7995,7 @@ impl PreferredInlineWidth {
                             }
                         }
                     }
-                    if text.len() != segment.len() {
+                    if forced_break {
                         self.end_line();
                     }
                 }
@@ -8987,14 +8994,18 @@ impl InlineItem {
 
     fn width(&self, l: &Layout) -> f64 {
         match &self.text {
-            Some(t) => if self.bidi_overrides.is_empty() {
-                self.resolved_bidi_level.map_or_else(
-                    || l.metrics.text_width_spacing(t, &self.font, self.letter_spacing, self.word_spacing),
-                    |level| l.metrics.text_width_bidi_level(t, &self.font, self.letter_spacing, self.word_spacing, level),
-                )
-            } else {
-                l.metrics.text_width_override(t, &self.font, self.letter_spacing, self.word_spacing, self.bidi_overrides.last().map(|scope| scope.1))
-            },
+            Some(text) => {
+                let shaping = match self.bidi_overrides.last() {
+                    Some(&(_, direction)) => TextShaping::Override(Some(direction)),
+                    None => self.resolved_bidi_level.map_or(TextShaping::Plain, TextShaping::ResolvedLevel),
+                };
+                TextMeasurement {
+                    font: &self.font,
+                    letter_spacing: self.letter_spacing,
+                    word_spacing: self.word_spacing,
+                    shaping,
+                }.width(text, l.metrics)
+            }
             None => self
                 .replaced
                 .map(|(w, _)| w + self.fixed_w)
@@ -9193,19 +9204,18 @@ fn flatten_inline(
                 if item.line_break.is_some() || item.soft_break && b.props.white_space.wraps() {
                     out.push(item);
                 } else if b.props.white_space.preserves_newlines() && !inside_marker {
-                    for segment in b.text.split_inclusive('\n') {
-                        let text = segment.strip_suffix('\n').unwrap_or(segment);
+                    for LineSegment { text, forced_break } in inline_text::line_segments(&b.text, true) {
                         if !text.is_empty() {
                             out.push(item.text_piece(text.to_string()));
                         }
-                        if text.len() != segment.len() {
+                        if forced_break {
                             let mut line_break = item.text_piece(String::new());
                             line_break.line_break = Some(InlineBreak::PreservedLineFeed);
                             out.push(line_break);
                         }
                     }
                 } else {
-                    let text = if b.props.white_space.preserves_spaces() { b.text } else { collapse_ws(&b.text) };
+                    let text = if b.props.white_space.preserves_spaces() { b.text } else { inline_text::collapse_whitespace(&b.text) };
                     if !text.is_empty() {
                         item.text = Some(text);
                         out.push(item);
@@ -9364,20 +9374,6 @@ fn flatten_inline(
             _ => {}
         }
     }
-}
-
-fn collapse_ws(text: &str) -> String {
-    let mut collapsed = String::with_capacity(text.len());
-    for character in text.chars() {
-        if is_collapsible_space(character) {
-            if !collapsed.ends_with(' ') {
-                collapsed.push(' ');
-            }
-        } else {
-            collapsed.push(character);
-        }
-    }
-    collapsed
 }
 
 fn line_breaks_inside(text: &str) -> impl Iterator<Item = usize> + '_ {
@@ -10787,9 +10783,8 @@ fn layout_inline_run_f(
                     // stops relative to the run origin (the line start)
                     lb.push(item.text_piece(text.to_owned()), l);
                 } else {
-                    for segment in text.split_inclusive([' ', '\t']) {
-                        let separator = segment.chars().last().filter(|ch| matches!(ch, ' ' | '\t'));
-                        let word = separator.map_or(segment, |ch| &segment[..segment.len() - ch.len_utf8()]);
+                    for piece in inline_text::word_pieces(text, WordSeparators::Preserved) {
+                        let word = piece.text();
                         let mut start = 0;
                         if item.break_spaces {
                             for end in line_breaks_inside(word) {
@@ -10802,7 +10797,7 @@ fn layout_inline_run_f(
                         if !word.is_empty() {
                             lb.push_word(&item, word, &mut pending_space, l, cb);
                         }
-                        let Some(separator) = separator else { continue };
+                        let Some(separator) = piece.separator else { continue };
                         if !item.break_spaces {
                             lb.flush_word(&mut pending_space, l, cb);
                         }
@@ -10843,12 +10838,12 @@ fn layout_inline_run_f(
                     lb.word.push((piece, width));
                 }
             } else {
-                let mut words = text.split(' ').peekable();
-                while let Some(word) = words.next() {
+                for piece in inline_text::word_pieces(text, WordSeparators::Collapsed) {
+                    let word = piece.text();
                     if !word.is_empty() {
                         lb.push_word(&item, word, &mut pending_space, l, cb);
                     }
-                    if words.peek().is_some() {
+                    if piece.separator.is_some() {
                         if word.is_empty() {
                             lb.trim_word_trailing_collapsible_space(l);
                         }
