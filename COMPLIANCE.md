@@ -390,8 +390,8 @@ Layout measurements (`offset*`, `client*`, `getBoundingClientRect`, `getClientRe
 - Logical margins and size constraints cascade against their physical equivalents and follow direction and writing mode.
 - Outlines on painted boxes support width, line style, color, and positive, negative or inset offsets. Solid, dashed, dotted and double outlines follow the supported circular border radii. Relief outlines use rectangular edges. Automatic outline colors use the accent color when available. Outlines on flattened inline boxes and native automatic focus-ring shapes remain incomplete.
 - `display` participates in origin ranking, so normal author declarations override normal UA defaults even when the UA selector is more specific. The UA-important `input[type=hidden]` rule preserves that input state; the generic `[hidden]` rule stays author-overridable.
-- `font` shorthand: the line height after `/` is ignored.
-- Percentage and `em` `line-height` compute to a length on the declaring element.
+- The `font` shorthand cascades a number, length, percentage or `normal` after `/` as `line-height`. Omitting it resets `line-height` to `normal`. Math functions and custom property substitution in the shorthand do not expand to this longhand. Percentage and `em` `line-height` compute to a length on the declaring element.
+- In the pinned CSS2 font tests `font-029.xht` through `font-032.xht` and `font-043.xht`, Ahem's natural line height differs from the test's explicit `1em`. All five renders match pixel for pixel when the reference also specifies `1em`.
 
 ### Box model and block layout
 
@@ -486,7 +486,7 @@ WPT static suite (`tools/wpt/run_css_lists.py`, revision `078ddfbdf50e1444e3de9f
 ### Grid and subgrid
 
 - `grid`/`inline-grid`: template tracks (lengths, percentages, `auto`, `fr`, `minmax`, min/max-content, `repeat` with `auto-fill`/`auto-fit`), auto tracks and flow (dense included), named lines and areas, spans, negative lines, gaps (and `grid-*gap` aliases), alignment, `grid-template` and the equivalent explicit `grid` shorthand forms, including named-area templates. Definite grid heights stretch automatic rows with `align-content: normal` or `stretch`.
-- A stretched horizontal table without captions passes both auto dimensions to table layout so its cells share the used size. Grid item stretching respects content-box min/max height. In the pinned table min/max fixture the table and cell rectangles match Chromium. The WPT reference still differs by up to two vertical pixels in placement.
+- A stretched horizontal table without captions passes both auto dimensions to table layout so its cells share the used size. Grid item stretching respects content-box min/max height. The pinned `min-max-size-table-content-box.html` reference matches pixel for pixel.
 - Direct `::before` and `::after` generated boxes participate as grid items with their own placement. At WPT revision `078ddfbdf`, the scripted `grid-placement-using-named-grid-lines-007.html` comparison improves from 90,000 differing pixels to a pixel-exact match.
 - Subgrid: inherits fixed, `auto`, `fr` and implicit parent tracks, contributes to their sizing, handles its own gaps, margins, borders and padding, and inherits line names.
 - Inline CSSOM validates and expands `grid-template` into its three longhands. It serializes the shorthand when the longhands can be represented together and respects their priorities. `CSS.supports()` uses the same template parser. Seven pinned template shorthand and subgrid parsing fixtures pass all 213 assertions.
@@ -675,6 +675,8 @@ The sideways-table change measured 1.787 CPU seconds for tables, 1.497 for mixed
 The legacy `basefont` computed-style change kept median CPU time within 1.1% across the same three headless workloads. Peak resident memory varied by at most 0.1 MiB.
 
 Adding per-run formatting to vertical and sideways table cells kept median CPU time within 1.6% of the preceding sideways-table build across the three headless workloads. Peak resident memory medians matched within 0.1 MiB.
+
+Relative to `2442795`, cascading `line-height` from `font` kept median CPU and elapsed time within 1% across the three headless workloads in seven runs. Peak resident memory medians differed by at most 0.1 MiB.
 
 After the HTML tag audit work is complete, repeat the performance comparison with release builds and check browser startup, live page load, and interaction. Review the audited tag paths for security issues, including parsing, form submission, navigation, and embedded document boundaries.
 

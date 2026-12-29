@@ -954,6 +954,28 @@ fn font_shorthand_cascades_and_inherits() {
 }
 
 #[test]
+fn font_shorthand_cascades_line_height() {
+    let body = "<body><div><p id=t>x</p></div></body>";
+    for (css, expected) in [
+        ("div { font: 16px/0 monospace }", "0"),
+        ("div { font: 20px/150% serif } p { font-size: 10px }", "30px"),
+        ("div { font: 20px/1.5 serif } p { font-size: 10px }", "1.5"),
+        ("div { font: 20px/2em serif } p { font: inherit }", "40px"),
+        ("div { font: 20px/0 serif } p { font: unset }", "0"),
+        ("div { font: 20px/0 serif } p { font: initial }", "normal"),
+        ("div { font: 20px/0 serif } p { font: 10px/2 serif; font: revert }", "0"),
+        ("div { line-height: 2 } p { font: 10px serif }", "normal"),
+        ("p { line-height: 2; font: 10px serif }", "normal"),
+        ("p { font: 10px/0 serif; line-height: 2 }", "2"),
+        ("p { font: 10px/0 serif !important; line-height: 2 }", "0"),
+        ("p { line-height: 2; font: 10px/-1 serif }", "2"),
+        ("p { line-height: 2; font: 10px/0 }", "2"),
+    ] {
+        assert_eq!(computed_line_height(css, body), expected, "{css}");
+    }
+}
+
+#[test]
 fn font_family_text_cannot_add_declarations() {
     let d = doc("<body><p>x</p></body>");
     let mut engine = StyleEngine::new();

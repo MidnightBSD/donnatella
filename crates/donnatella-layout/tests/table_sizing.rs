@@ -728,7 +728,7 @@ fn vertical_cell_keeps_orthogonal_inline_block_contents_unrotated() {
     for mode in ["vertical-rl", "sideways-lr"] {
         let css = format!("table {{writing-mode:{mode};border-spacing:0;font:20px/20px sans-serif}}
             td {{padding:0}} span {{display:inline-block;writing-mode:horizontal-tb;
-                width:44px;height:24px;padding:2px;border:1px solid}}");
+                width:44px;height:24px;padding:2px;border:1px solid;line-height:normal}}");
         let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
         let block = element_box(&tree.root, &doc, "block");
         assert_eq!((block.width, block.height), (50.0, 30.0));

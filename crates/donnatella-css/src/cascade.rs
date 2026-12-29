@@ -1630,7 +1630,8 @@ fn apply_table_alignment_defaults(
 fn has_origin_rank(name: &str) -> bool {
     matches!(name, "display" | "color" | "font-family" | "font-size" | "empty-cells" | "visibility" | "width" | "min-width"
         | "contain" | "contain-intrinsic-size" | "border-collapse" | "border-spacing" | "vertical-align" | "text-align" | "white-space"
-        | "content-visibility" | "object-fit" | "object-position" | "overflow-x" | "overflow-y" | "box-shadow" | "quotes")
+        | "content-visibility" | "object-fit" | "object-position" | "overflow-x" | "overflow-y" | "box-shadow" | "quotes"
+        | "line-height")
         // any author `* { margin: 0 }` beats a more specific built-in rule
         || name.starts_with("margin")
         || name.starts_with("padding")
@@ -1991,8 +1992,8 @@ fn font_declarations(declaration: Declaration) -> Vec<Declaration> {
     // a `;` inside a quoted family name must not start a new declaration.
     let value = tokens_to_string(&declaration.value);
     let longhands = match value.trim().to_ascii_lowercase().as_str() {
-        keyword @ ("inherit" | "initial" | "unset") => {
-            ["font-style", "font-weight", "font-size", "font-family"]
+        keyword if crate::values::css_wide(keyword) => {
+            ["font-style", "font-weight", "font-size", "line-height", "font-family"]
                 .map(|name| (name, vec![Token::Ident(keyword.into())]))
                 .to_vec()
         }
@@ -2003,6 +2004,7 @@ fn font_declarations(declaration: Declaration) -> Vec<Declaration> {
                     ("font-style", vec![Token::Ident(style.into())]),
                     ("font-weight", vec![Token::Number(font.weight.into())]),
                     ("font-size", vec![font.size]),
+                    ("line-height", vec![font.line_height.unwrap_or_else(|| Token::Ident("normal".into()))]),
                 ];
                 if !font.family.is_empty() {
                     longhands.push(("font-family", font.family));
@@ -2139,6 +2141,7 @@ fn resolve_inherited_keywords(style: &mut ComputedStyle, parent: Option<&Compute
     for (name, initial) in LONGHANDS.into_iter().chain([
         ("quotes", "auto"), ("direction", "ltr"), ("writing-mode", "horizontal-tb"),
         ("ruby-align", "space-around"), ("text-align", "start"), ("text-justify", "auto"),
+        ("line-height", "normal"),
         ("empty-cells", "show"), ("visibility", "visible"), ("cursor", "auto"), ("border-spacing", "0px"),
         ("flex-direction", "row"), ("flex-wrap", "nowrap"), ("row-gap", "normal"), ("column-gap", "normal"),
     ]) {

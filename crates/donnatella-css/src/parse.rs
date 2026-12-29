@@ -396,9 +396,15 @@ pub fn parse_font_shorthand(value: &str) -> Option<FontShorthand> {
         }
     }
     let mut family = pos + 1;
-    let line_height = if family + 1 < tokens.len() && matches!(tokens[family], Token::Delim('/')) {
+    let line_height = if matches!(tokens.get(family), Some(Token::Delim('/'))) {
+        let height = match tokens.get(family + 1)? {
+            token @ Token::Ident(keyword) if keyword.eq_ignore_ascii_case("normal") => token,
+            token @ (Token::Number(value) | Token::Percentage(value) | Token::Dimension(value, _))
+                if *value >= 0.0 => token,
+            _ => return None,
+        };
         family += 2;
-        Some(tokens[family - 1].clone())
+        Some(height.clone())
     } else {
         None
     };
@@ -408,7 +414,7 @@ pub fn parse_font_shorthand(value: &str) -> Option<FontShorthand> {
         weight,
         size: tokens[pos].clone(),
         line_height,
-        family: tokens.get(family..).unwrap_or_default().to_vec(),
+        family: tokens.get(family..).filter(|family| !family.is_empty())?.to_vec(),
     })
 }
 
