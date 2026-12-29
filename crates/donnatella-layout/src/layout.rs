@@ -5388,18 +5388,67 @@ struct VerticalIntrinsic {
 enum VerticalCellContent {
     Block,
     Image(NodeId),
-    Text { min_inline: f64, first_baseline: f64 },
+    Inline { min_inline: f64, first_baseline: f64 },
 }
 
 impl VerticalIntrinsic {
-    fn is_text(self) -> bool {
-        matches!(self.content, VerticalCellContent::Text { .. })
+    fn is_inline(self) -> bool {
+        matches!(self.content, VerticalCellContent::Inline { .. })
     }
 }
 
-fn vertical_text_children(nodes: &[BoxNode], mode: WritingMode) -> Option<bool> {
+/// Physical border-box dimensions for the atomic inline content the vertical
+/// table formatter can place without formatting a nested writing-mode context.
+fn vertical_atomic_size(node: &BoxNode, l: &Layout) -> Option<[f64; 2]> {
+    let p = &node.props;
+    let pixel_or_auto = |size: Option<Length>| match size {
+        None | Some(Length::Auto) => Some(0.0),
+        Some(Length::Px(px)) => Some(px.max(0.0)),
+        _ => None,
+    };
+    let content_width = pixel_or_auto(p.width)?;
+    let content_height = pixel_or_auto(p.height)?;
+    if p.position != Position::Static || p.float != FloatSide::None || !p.transform.is_empty()
+        || p.vertical_align != VAlign::Baseline
+        || p.min_width.is_some() || p.max_width.is_some() || p.min_height.is_some() || p.max_height.is_some()
+        || p.margin.iter().any(|margin| !matches!(margin, Length::Px(0.0) | Length::Auto))
+        || p.padding.iter().chain(&p.border_width).any(|edge| !matches!(edge, Length::Px(_)))
+        || !p.bidi_overrides.is_empty()
+    {
+        return None;
+    }
+    match node.kind {
+        BoxKind::Replaced if p.is_html_image && p.display == Display::Inline && node.children.is_empty()
+            && node.natural_size.is_some_and(|(width, height)| width > 0.0 && height > 0.0) =>
+        {
+            let (width, height) = replaced_size_with_width_base(node, l, None);
+            let [top, right, bottom, left] = crate::box_tree::replaced_box_insets(p, None, l.root_font_size);
+            Some([width + left + right, height + top + bottom])
+        }
+        BoxKind::InlineBlock if p.display == Display::InlineBlock && !node.button
+            && node.outside_marker.is_none() && node.ruby_base_row.is_none() && !p.marquee_viewport
+            && p.aspect_ratio.is_none() && p.intrinsic_width.is_none()
+            && (node.children.is_empty() || (p.writing_mode == WritingMode::HorizontalTb
+                && matches!(p.width, Some(Length::Px(_))) && matches!(p.height, Some(Length::Px(_))))) =>
+        {
+            let insets = |sides: [usize; 2]| sides.into_iter()
+                .map(|side| l.resolve_len(&p.padding[side], p, None) + l.resolve_len(&p.border_width[side], p, None))
+                .sum::<f64>();
+            let width_insets = insets([1, 3]);
+            let height_insets = insets([0, 2]);
+            Some(if p.box_sizing == BoxSizing::BorderBox {
+                [content_width.max(width_insets), content_height.max(height_insets)]
+            } else {
+                [content_width + width_insets, content_height + height_insets]
+            })
+        }
+        _ => None,
+    }
+}
+
+fn vertical_inline_children(nodes: &[BoxNode], mode: WritingMode, l: &Layout) -> Option<bool> {
     use crate::box_tree::{LineBreak, WhiteSpace, WordBreak};
-    nodes.iter().try_fold(false, |has_text, node| {
+    nodes.iter().try_fold(false, |has_inline, node| {
         let p = &node.props;
         let content = match node.kind {
             BoxKind::TextRun if matches!(p.white_space, WhiteSpace::Normal | WhiteSpace::Nowrap)
@@ -5418,16 +5467,17 @@ fn vertical_text_children(nodes: &[BoxNode], mode: WritingMode) -> Option<bool> 
                 && p.box_shadows.is_none()
                 && matches!(p.vertical_align, VAlign::Baseline | VAlign::Sub | VAlign::Super) =>
             {
-                vertical_text_children(&node.children, mode)?
+                vertical_inline_children(&node.children, mode, l)?
             }
-            BoxKind::AnonymousBlock => vertical_text_children(&node.children, mode)?,
+            BoxKind::AnonymousBlock => vertical_inline_children(&node.children, mode, l)?,
+            BoxKind::Replaced | BoxKind::InlineBlock if vertical_atomic_size(node, l).is_some() => true,
             _ => return None,
         };
-        Some(has_text || content)
+        Some(has_inline || content)
     })
 }
 
-fn vertical_cell_text_intrinsic(cell: &BoxNode, l: &Layout) -> Option<VerticalIntrinsic> {
+fn vertical_cell_inline_intrinsic(cell: &BoxNode, l: &Layout) -> Option<VerticalIntrinsic> {
     use crate::box_tree::WhiteSpace;
     if (!cell.props.mixed_vertical_text && !cell.props.writing_mode.is_sideways()) || cell.props.bidi_plaintext
         || cell.props.word_break == crate::box_tree::WordBreak::BreakAll
@@ -5438,24 +5488,23 @@ fn vertical_cell_text_intrinsic(cell: &BoxNode, l: &Layout) -> Option<VerticalIn
         return None;
     }
     let [wrapper] = cell.table_cell_source_content.as_deref().unwrap_or(&cell.children) else { return None };
-    if wrapper.kind != BoxKind::AnonymousBlock || !vertical_text_children(&wrapper.children, cell.props.writing_mode)? {
+    if wrapper.kind != BoxKind::AnonymousBlock || !vertical_inline_children(&wrapper.children, cell.props.writing_mode, l)? {
         return None;
     }
-    let preferred = measure_inline_width(&wrapper.children, l, false);
-    let minimum = measure_inline_width(&wrapper.children, l, true).min(preferred);
+    let preferred = measure_inline_width_on_axis(&wrapper.children, l, false, true);
+    let minimum = measure_inline_width_on_axis(&wrapper.children, l, true, true).min(preferred);
     let first_line = l.line_height_px(&cell.props);
     Some(VerticalIntrinsic {
         size: [first_line, preferred],
-        content: VerticalCellContent::Text { min_inline: minimum, first_baseline: first_line / 2.0 },
+        content: VerticalCellContent::Inline { min_inline: minimum, first_baseline: first_line / 2.0 },
     })
 }
 
-/// A loaded block image, or a sole baseline inline image with zero line
-/// height, has a physical intrinsic size without a vertical text strut.
-/// Other inline or unavailable images remain on the ordinary path.
+/// The physical-size fallback also handles loaded block images and sole
+/// inline images in a zero-height strut outside the inline formatter's scope.
 fn vertical_cell_intrinsic(cell: &BoxNode, l: &Layout) -> Option<VerticalIntrinsic> {
-    if let Some(text) = vertical_cell_text_intrinsic(cell, l) {
-        return Some(text);
+    if let Some(inline) = vertical_cell_inline_intrinsic(cell, l) {
+        return Some(inline);
     }
     if let Some(size) = vertical_simple_intrinsic(cell) {
         return Some(VerticalIntrinsic { size, content: VerticalCellContent::Block });
@@ -5486,7 +5535,7 @@ fn vertical_cell_intrinsic(cell: &BoxNode, l: &Layout) -> Option<VerticalIntrins
     Some(VerticalIntrinsic { size: [width, height], content: VerticalCellContent::Image(image.element?) })
 }
 
-fn measure_vertical_table_text(cell: &mut BoxNode, inline: f64, l: &Layout, cb: Cb) -> (f64, f64) {
+fn measure_vertical_table_inline(cell: &mut BoxNode, inline: f64, l: &Layout, cb: Cb) -> (f64, f64) {
     let p = &cell.props;
     let inline = (inline - cell_vertical_edges(cell, l)).max(0.0);
     let wrapper = &mut cell.children[0];
@@ -5499,7 +5548,7 @@ fn measure_vertical_table_text(cell: &mut BoxNode, inline: f64, l: &Layout, cb: 
     (block_size, first_baseline.unwrap_or_default())
 }
 
-fn place_vertical_table_text(
+fn place_vertical_table_inline(
     cell: &mut BoxNode,
     block_offset: f64,
     block_extent: f64,
@@ -5523,8 +5572,16 @@ fn place_vertical_table_text(
                 (x + line.height - run_block - run.height, top + run.x)
             };
             (run.x, run.y, run.width, run.height) = (physical_x, physical_y, run.height, run.width);
-            run.props.writing_mode = p.writing_mode;
-            run.vertical_text = true;
+            if run.kind == BoxKind::TextRun {
+                run.props.writing_mode = p.writing_mode;
+                run.vertical_text = true;
+            } else {
+                // Orthogonal inline-block contents were laid out locally in
+                // physical coordinates and move with the unrotated border box.
+                for child in &mut run.children {
+                    translate(child, physical_x, physical_y);
+                }
+            }
         }
         (line.x, line.y, line.width, line.height) = (x, top, line.height, inline);
     }
@@ -5588,7 +5645,7 @@ fn layout_vertical_measured_grid(
                     || cell.props.position != Position::Static
                     || (cell.props.table_vertical_align.is_some() && !baseline)
                     || (baseline && (cell.rowspan != 1 || (vertical_simple_intrinsic(cell).is_none()
-                        && vertical_cell_text_intrinsic(cell, l).is_none())))
+                        && vertical_cell_inline_intrinsic(cell, l).is_none())))
                     || cell.props.writing_mode != p.writing_mode
                     || !(auto(cell.props.width) || cyclic_cell_width(cell.props.width)
                         || matches!(cell.props.width, Some(Length::Px(_))))
@@ -5608,7 +5665,7 @@ fn layout_vertical_measured_grid(
     // the resulting tracks, including children of explicitly sized cells.
     let has_intrinsic = rows.iter().flat_map(|row| &row.children)
         .any(|cell| intrinsic_cell(&cell.props) || vertical_cell_baseline_alignment(cell)
-            || vertical_cell_text_intrinsic(cell, l).is_some());
+            || vertical_cell_inline_intrinsic(cell, l).is_some());
     let mut occupied = vec![Vec::new(); rows.len()];
     let mut placements = vec![Vec::new(); rows.len()];
     let mut ncols = 0;
@@ -5678,7 +5735,7 @@ fn layout_vertical_measured_grid(
     let mut intrinsic_content: Vec<Vec<_>> = rows.iter().map(|row| {
         row.children.iter().map(|cell| has_intrinsic.then(|| vertical_cell_intrinsic(cell, l)).flatten()).collect()
     }).collect();
-    let has_text = intrinsic_content.iter().flatten().flatten().any(|content| content.is_text());
+    let has_inline = intrinsic_content.iter().flatten().flatten().any(|content| content.is_inline());
     let baseline_sides = |cell: &BoxNode, intrinsic: Option<VerticalIntrinsic>| {
         // Empty cells do not contribute a shared baseline for their row.
         if !vertical_cell_baseline_alignment(cell) || cell.children.is_empty() { return None; }
@@ -5686,7 +5743,7 @@ fn layout_vertical_measured_grid(
         let edge = |side: usize| l.resolve_len(&cell.props.padding[side], &cell.props, None)
             + l.resolve_len(&cell.props.border_width[side], &cell.props, None);
         let intrinsic = intrinsic?;
-        if let VerticalCellContent::Text { first_baseline, .. } = intrinsic.content {
+        if let VerticalCellContent::Inline { first_baseline, .. } = intrinsic.content {
             return Some([edge(start) + first_baseline, edge(end) + intrinsic.size[0] - first_baseline]);
         }
         // Without a line box the baseline is the block-end content edge.
@@ -5701,7 +5758,7 @@ fn layout_vertical_measured_grid(
         let specified = width.map_or(natural, |width| {
             if cell.props.box_sizing == BoxSizing::BorderBox { width.max(edges) } else { width + edges }
         });
-        let minimum = if intrinsic.is_some_and(VerticalIntrinsic::is_text) {
+        let minimum = if intrinsic.is_some_and(VerticalIntrinsic::is_inline) {
             natural
         } else {
             min_content_width(cell, l)
@@ -5773,7 +5830,7 @@ fn layout_vertical_measured_grid(
                 cell.table_cell_source_content = Some(cell.children.clone().into());
             }
             let width = row_widths[r..r + rs].iter().sum::<f64>() + hs * (rs - 1) as f64;
-            let fallback = if !has_text {
+            let fallback = if !has_inline {
                 layout_cell_content(cell, 0.0, 0.0, width, &context, cb);
                 cell.height
             } else if intrinsic.is_none() && !fixed {
@@ -5801,7 +5858,7 @@ fn layout_vertical_measured_grid(
                 || (fallback.max(edges), fallback.max(edges)),
                 |content| {
                     let min = match content.content {
-                        VerticalCellContent::Text { min_inline, .. } => min_inline,
+                        VerticalCellContent::Inline { min_inline, .. } => min_inline,
                         _ => content.size[1],
                     };
                     (min + edges, content.size[1] + edges)
@@ -5849,7 +5906,7 @@ fn layout_vertical_measured_grid(
         let preferred = col_heights.iter().sum::<f64>();
         let minimum = min_col_heights.iter().sum::<f64>();
         let preferred_box = preferred + track_gutters + inline_edges - inline_inset;
-        let automatic = if has_text {
+        let automatic = if has_inline {
             l.containing_height.map_or(preferred_box, |height| {
                 preferred_box.min(height - margin[0] - margin[2] - inline_inset)
             })
@@ -5872,13 +5929,13 @@ fn layout_vertical_measured_grid(
     let inline_extent = |column: usize, span: usize| {
         col_heights[column..column + span].iter().sum::<f64>() + vs * (span - 1) as f64
     };
-    if has_text {
+    if has_inline {
         for (r, row) in rows.iter_mut().enumerate() {
             for ((cell, &(column, span, _)), intrinsic) in row.children.iter_mut().zip(&placements[r]).zip(&mut intrinsic_content[r]) {
                 if let Some(VerticalIntrinsic {
-                    size, content: VerticalCellContent::Text { first_baseline, .. },
+                    size, content: VerticalCellContent::Inline { first_baseline, .. },
                 }) = intrinsic {
-                    (size[0], *first_baseline) = measure_vertical_table_text(cell, inline_extent(column, span), l, cb);
+                    (size[0], *first_baseline) = measure_vertical_table_inline(cell, inline_extent(column, span), l, cb);
                 }
             }
         }
@@ -5913,10 +5970,10 @@ fn layout_vertical_measured_grid(
             let block_extent = row_widths[row_index..row_index + rs].iter().sum::<f64>() + hs * (rs - 1) as f64;
             let [cx, cy, cw, ch] = axes.rect(origin, [inline_size, block_size], [inline, block, inline_extent, block_extent]);
             let content = intrinsic_content[row_index][i];
-            if has_text && !content.is_some_and(VerticalIntrinsic::is_text) {
+            if has_inline && !content.is_some_and(VerticalIntrinsic::is_inline) {
                 layout_cell_content(cell, 0.0, 0.0, cw, &context, cb);
             }
-            if content.is_some_and(VerticalIntrinsic::is_text) {
+            if content.is_some_and(VerticalIntrinsic::is_inline) {
                 (cell.x, cell.y) = (cx, cy);
             } else {
                 translate(cell, cx - cell.x, cy - cell.y);
@@ -5949,8 +6006,8 @@ fn layout_vertical_measured_grid(
                         if reverse_block { block_extra - offset } else { offset }
                     } else if cell.props.vertical_align == VAlign::Middle { block_extra / 2.0 }
                         else if reverse_block { block_extra } else { 0.0 };
-                    if content.is_text() {
-                        place_vertical_table_text(cell, dx, content_width, l);
+                    if content.is_inline() {
+                        place_vertical_table_inline(cell, dx, content_width, l);
                     } else if let [child] = cell.children.as_mut_slice() {
                         // The measured empty block uses its content width
                         // on the block axis and stretches on the inline axis.
@@ -6537,6 +6594,7 @@ fn horizontal_margins(b: &BoxNode, l: &Layout) -> f64 {
 #[derive(Default)]
 struct PreferredInlineWidth {
     minimum: bool,
+    vertical: bool,
     line: f64,
     widest_line: f64,
     pending_space: Option<f64>,
@@ -6555,6 +6613,15 @@ impl PreferredInlineWidth {
     }
 
     fn measure(&mut self, b: &BoxNode, l: &Layout) {
+        if self.vertical {
+            if let Some([_, inline]) = vertical_atomic_size(b, l) {
+                let wrap = self.minimum && b.props.white_space.wraps();
+                if wrap { self.end_line(); }
+                self.push(inline);
+                if wrap { self.end_line(); }
+                return;
+            }
+        }
         match b.kind {
             BoxKind::TextRun if b.forced_break => self.end_line(),
             BoxKind::TextRun if b.soft_break => {
@@ -6653,7 +6720,11 @@ impl PreferredInlineWidth {
 }
 
 fn measure_inline_width(boxes: &[BoxNode], l: &Layout, minimum: bool) -> f64 {
-    let mut measure = PreferredInlineWidth { minimum, ..Default::default() };
+    measure_inline_width_on_axis(boxes, l, minimum, false)
+}
+
+fn measure_inline_width_on_axis(boxes: &[BoxNode], l: &Layout, minimum: bool, vertical: bool) -> f64 {
+    let mut measure = PreferredInlineWidth { minimum, vertical, ..Default::default() };
     for b in boxes {
         measure.measure(b, l);
     }
@@ -7307,6 +7378,45 @@ struct InlineItem {
 }
 
 impl InlineItem {
+    fn atomic(node: BoxNode, width: f64, line_height: f64, baseline_shift: f64) -> Self {
+        let p = &node.props;
+        Self {
+            text: None,
+            baseline_shift,
+            background: None,
+            replaced: None,
+            natural_size: None,
+            image_object_style: None,
+            inline_svg: None,
+            fixed_w: width,
+            element: node.element,
+            generated_from: node.generated_from,
+            alt_text: None,
+            font: p.font.clone(),
+            control: None,
+            style: None,
+            color: p.color,
+            line_height,
+            break_clear: None,
+            soft_break: false,
+            inside_marker: false,
+            preserve_whitespace: false,
+            can_wrap: true,
+            nowrap: false,
+            break_spaces: false,
+            letter_spacing: 0.0,
+            tab_size: 8.0,
+            word_spacing: 0.0,
+            text_decoration: Default::default(),
+            visibility: p.visibility,
+            bidi_overrides: p.bidi_overrides.clone(),
+            bidi_scopes: p.bidi_scopes.clone(),
+            resolved_bidi_level: None,
+            bidi_ghost: false,
+            ibox: Some(node),
+        }
+    }
+
     fn text_piece(&self, text: String) -> Self {
         Self {
             text: Some(text),
@@ -7394,15 +7504,26 @@ fn inline_table_size(
 /// Flatten inline-level boxes into measurable items. `avail` is the available
 /// inline width (used for inline-block shrink-to-fit). Consumes the boxes so
 /// inline-block boxes can be carried into the line for layout.
-fn flatten_inline(boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, out: &mut Vec<InlineItem>) {
-    flatten_inline_with_shift(boxes, l, avail, cb, 0.0, None, out);
-}
-
-fn flatten_inline_with_shift(
+fn flatten_inline(
     boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, parent_shift: f64,
-    parent_background: Option<donnatella_css::Color>, out: &mut Vec<InlineItem>,
+    parent_background: Option<donnatella_css::Color>, vertical: bool, out: &mut Vec<InlineItem>,
 ) {
     for mut b in boxes {
+        if vertical {
+            if let Some([block, inline]) = vertical_atomic_size(&b, l) {
+                if b.kind == BoxKind::Replaced {
+                    resolve_replaced_edges(&mut b, None, l);
+                } else if !b.children.is_empty() {
+                    b.props.margin = [Length::Px(0.0); 4];
+                    let context = l.with_containing_height(Some(inline));
+                    layout_block_f(&mut b, 0.0, 0.0, block, &context, &mut Vec::new(), cb);
+                }
+                b.width = inline;
+                b.height = block;
+                out.push(InlineItem::atomic(b, inline, block, parent_shift));
+                continue;
+            }
+        }
         match b.kind {
             BoxKind::TextRun | BoxKind::Marker => {
                 let spacing = (
@@ -7566,14 +7687,7 @@ fn flatten_inline_with_shift(
                 });
             }
             BoxKind::InlineBlock => {
-                let element = b.element;
-                let generated_from = b.generated_from;
-                let font = b.props.font.clone();
-                let color = b.props.color;
                 let line_height = l.line_height_px(&b.props);
-                let vis = b.props.visibility;
-                let bidi_overrides = b.props.bidi_overrides.clone();
-                let bidi_scopes = b.props.bidi_scopes.clone();
                 let (w, lh) = if b.props.display == Display::InlineTable {
                     let (width, height) = inline_table_size(&mut b, avail, l, cb);
                     (width, height.max(line_height))
@@ -7616,41 +7730,7 @@ fn flatten_inline_with_shift(
                 // the item occupies its margin box on the line
                 let margin = inline_block_margins(&b, Some(avail.max(0.0)), l);
                 let w = w + margin[1] + margin[3];
-                out.push(InlineItem {
-                    text: None,
-                    baseline_shift: parent_shift,
-                    background: None,
-                    replaced: None,
-                    natural_size: None,
-                    image_object_style: None,
-                    inline_svg: None,
-                    ibox: Some(b),
-                    fixed_w: w,
-                    element,
-                    generated_from,
-                    alt_text: None,
-                    font,
-                    control: None,
-                    style: None,
-                    color,
-                    line_height: lh,
-                    break_clear: None,
-                    soft_break: false,
-                    inside_marker: false,
-                    preserve_whitespace: false,
-                    can_wrap: true,
-                    nowrap: false,
-                    break_spaces: false,
-                    letter_spacing: 0.0,
-                    tab_size: 8.0,
-                    word_spacing: 0.0,
-                    text_decoration: Default::default(),
-                    visibility: vis,
-                    bidi_overrides,
-                    bidi_scopes,
-                    resolved_bidi_level: None,
-                    bidi_ghost: false,
-                });
+                out.push(InlineItem::atomic(b, w, lh, parent_shift));
             }
             BoxKind::Inline | BoxKind::AnonymousBlock => {
                 // inline elements wrap their text runs in an anonymous block;
@@ -7660,9 +7740,9 @@ fn flatten_inline_with_shift(
                     VAlign::Super => -b.props.font.size_px * 0.35,
                     _ => 0.0,
                 };
-                flatten_inline_with_shift(
+                flatten_inline(
                     b.children, l, avail, cb, parent_shift + own_shift,
-                    b.props.background.filter(|color| color.a > 0.0).or(parent_background), out,
+                    b.props.background.filter(|color| color.a > 0.0).or(parent_background), vertical, out,
                 );
             }
             _ => {}
@@ -8419,6 +8499,14 @@ impl<'f> LineBuilder<'f> {
                 w += extra;
             }
             if let Some(mut ib) = item.ibox {
+                if self.vertical_strut.is_some() {
+                    ib.x = cx;
+                    ib.y = self.line_y;
+                    ib.inline_baseline_shift = item.baseline_shift;
+                    placed.push(ib);
+                    cx += w + ruby_gap;
+                    continue;
+                }
                 if ib.props.display == Display::InlineTable {
                     let (dx, dy) = if ib.props.position == Position::Relative {
                         relative_offset(&ib.props, l, self.width)
@@ -8522,7 +8610,14 @@ impl<'f> LineBuilder<'f> {
         });
         if let Some(strut) = self.vertical_strut {
             let baselines: Vec<_> = placed.iter().zip(&run_heights).map(|(item, &height)| {
-                strut.run_baseline(&item.text, &item.props.font, height, l) - item.inline_baseline_shift
+                let baseline = if item.kind != BoxKind::TextRun && strut.alphabetic {
+                    // An atomic inline without a line box synthesizes its
+                    // alphabetic baseline at the line-under edge.
+                    height
+                } else {
+                    strut.run_baseline(&item.text, &item.props.font, height, l)
+                };
+                baseline - item.inline_baseline_shift
             }).collect();
             let mut before = strut.baseline;
             let mut after = strut.height - strut.baseline;
@@ -8784,7 +8879,7 @@ fn layout_inline_run_f(
     vertical: Option<&ResolvedProps>,
 ) -> (Vec<BoxNode>, f64, Option<f64>) {
     let mut items = Vec::new();
-    flatten_inline(run, l, width, cb, &mut items);
+    flatten_inline(run, l, width, cb, 0.0, None, vertical.is_some(), &mut items);
     // A non-wrapping line context (for example a synthetic ruby row) already
     // prevents soft wraps at the line-builder level. Do not reinterpret its
     // inherited white-space as an inline nowrap boundary: ruby rows split
@@ -8949,11 +9044,12 @@ mod vertical_intrinsic_tests {
     use super::*;
 
     #[test]
-    fn image_intrinsic_requires_a_loaded_unstyled_image_without_a_strut() {
+    fn physical_image_fallback_requires_a_loaded_unstyled_image_without_a_strut() {
         let metrics = crate::MockMetrics;
         let l = Layout::new(&metrics);
         let mut cell = BoxNode::new(BoxKind::TableCell, None, ResolvedProps::default());
         cell.props.vertical_align = VAlign::Middle;
+        cell.props.mixed_vertical_text = false;
         let mut wrapper = BoxNode::new(BoxKind::AnonymousBlock, None, ResolvedProps::default());
         let mut image = BoxNode::new(BoxKind::Replaced, Some(1), ResolvedProps::default());
         image.props.is_html_image = true;

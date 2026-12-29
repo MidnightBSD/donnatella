@@ -682,6 +682,71 @@ fn formatted_vertical_cells_preserve_runs_and_wrap_between_words() {
 }
 
 #[test]
+fn vertical_cells_wrap_around_atomic_inlines_with_physical_dimensions() {
+    let doc = donnatella_html::parse("<!doctype html><table id=table><tr><td id=cell>
+        A<img id=image src=marker.png><i id=block></i>B</td></tr></table>");
+    let image_id = doc.get_element_by_id("image").unwrap();
+    let images = [(image_id, (30, 12))].into_iter().collect();
+    for mode in ["vertical-rl", "vertical-lr", "sideways-rl", "sideways-lr"] {
+        for direction in ["ltr", "rtl"] {
+            let css = format!("table {{ writing-mode:{mode}; direction:{direction};
+                    height:40px; border-spacing:0; font-size:20px; line-height:20px }}
+                td {{padding:0}}
+                i {{display:inline-block; width:34px; height:20px; box-sizing:border-box; border:2px solid}}");
+            let tree = donnatella_layout::build_and_layout_with_images_vh(
+                &doc, &css, 640.0, Some(480.0), &MockMetrics, &images,
+            );
+            let node = |id| element_box(&tree.root, &doc, id);
+            let lines = &node("cell").children[0].children;
+            assert_eq!(node("table").height, 40.0, "{mode} {direction}");
+            assert_eq!(lines.len(), 2, "{mode} {direction}");
+            let (image, block) = (node("image"), node("block"));
+            assert_eq!((image.width, image.height, block.width, block.height), (30.0, 12.0, 34.0, 20.0));
+            assert_eq!(image.x > block.x, matches!(mode, "vertical-rl" | "sideways-rl"));
+            assert!(!image.vertical_text && !block.vertical_text);
+            let line_ink = lines[0].children.iter().find(|run| run.kind == BoxKind::TextRun).unwrap();
+            if direction == "ltr" {
+                assert_eq!(line_ink.y > image.y, mode == "sideways-lr");
+            }
+            let ink_x = line_ink.x - lines[0].x;
+            let img_x = image.x - lines[0].x;
+            if mode.starts_with("vertical") {
+                assert_eq!(ink_x + line_ink.width / 2.0, img_x + image.width / 2.0);
+            }
+            assert_eq!(
+                donnatella_layout::hit_test(&tree.root, image.x + 15.0, image.y + 6.0),
+                Some(image_id),
+            );
+        }
+    }
+}
+
+#[test]
+fn vertical_cell_keeps_orthogonal_inline_block_contents_unrotated() {
+    let doc = donnatella_html::parse("<!doctype html><table><tr><td id=cell>
+        A<span id=block>B C</span>D</td></tr></table>");
+    for mode in ["vertical-rl", "sideways-lr"] {
+        let css = format!("table {{writing-mode:{mode};border-spacing:0;font:20px/20px sans-serif}}
+            td {{padding:0}} span {{display:inline-block;writing-mode:horizontal-tb;
+                width:44px;height:24px;padding:2px;border:1px solid}}");
+        let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+        let block = element_box(&tree.root, &doc, "block");
+        assert_eq!((block.width, block.height), (50.0, 30.0));
+        fn first_text(box_node: &BoxNode) -> Option<&BoxNode> {
+            if box_node.kind == BoxKind::TextRun {
+                Some(box_node)
+            } else {
+                box_node.children.iter().find_map(first_text)
+            }
+        }
+        let child = first_text(block).unwrap();
+        assert_eq!(child.text, "B");
+        assert_eq!((child.x - block.x, child.y - block.y), (3.0, 3.0));
+        assert!(!child.vertical_text);
+    }
+}
+
+#[test]
 fn vertical_table_baseline_aligns_plain_text_line_centers() {
     for mode in ["vertical-lr", "vertical-rl"] {
         for (text, table_size, second_font, lines, expected) in [
