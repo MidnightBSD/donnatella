@@ -5324,3 +5324,54 @@ fn hidden_embed_cssom_preserves_zero_dimensions_and_author_overrides() {
             throw Error("incorrect style for a hidden embed without a resource");
     "#).unwrap();
 }
+
+#[test]
+fn disabling_a_fieldset_repairs_focus_and_honors_the_first_legend() {
+    let mut e = engine_with(r#"
+        <fieldset id=outer>
+          <legend id=caption><input id=exempt></legend>
+          <legend id=other>Other caption</legend>
+          <fieldset><legend><input id=nested></legend></fieldset>
+        </fieldset>
+    "#);
+    e.eval(r#"
+        const focused = [];
+        document.addEventListener("blur", event => focused.push(event.target.id), true);
+        nested.focus();
+        if (document.activeElement !== nested) throw Error("nested control was not focused");
+        outer.disabled = true;
+    "#).unwrap();
+    e.pump_animation_frame().unwrap();
+    e.eval(r#"
+        if (document.activeElement !== document.body || focused.join(",") !== "nested")
+            throw Error("disabling the outer fieldset did not clear descendant focus once");
+        exempt.focus();
+    "#).unwrap();
+    e.pump_animation_frame().unwrap();
+    e.eval(r#"
+        if (document.activeElement !== exempt) throw Error("first legend lost focus");
+        outer.moveBefore(other, caption);
+    "#).unwrap();
+    e.pump_animation_frame().unwrap();
+    e.eval(r#"
+        if (document.activeElement !== document.body || focused.join(",") !== "nested,exempt")
+            throw Error("changing the first legend did not update descendant focus");
+    "#).unwrap();
+}
+
+#[test]
+fn disabling_a_fieldset_repairs_focus_inside_a_customizable_listbox() {
+    let mut e = engine_with(r#"
+        <style>select { appearance: base-select }</style>
+        <fieldset id=outer><select id=list size=3><option>One</option><option>Two</option></select></fieldset>
+    "#);
+    e.eval(r#"
+        list.focus();
+        if (document.activeElement !== list.options[0]) throw Error("listbox option was not focused");
+        outer.disabled = true;
+    "#).unwrap();
+    e.pump_animation_frame().unwrap();
+    e.eval(r#"
+        if (document.activeElement !== document.body) throw Error("disabled listbox retained focus");
+    "#).unwrap();
+}

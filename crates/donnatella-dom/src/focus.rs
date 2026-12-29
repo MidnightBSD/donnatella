@@ -41,11 +41,7 @@ impl Document {
     }
 
     fn access_key_available(&self, node: NodeId) -> bool {
-        self.focus_allowed(node)
-            && !self.is_input_type(node, "hidden")
-            && !self.form_control_disabled(node)
-            && (!self.is_html_element(node, "option")
-                || !self.option_select(node).is_some_and(|select| self.form_control_disabled(select)))
+        self.focus_allowed(node) && !self.is_input_type(node, "hidden")
     }
 
     /// A link or control with a click action even without its own access key.
@@ -97,7 +93,9 @@ impl Document {
     /// The caller supplies CSS visibility separately if it has the used styles.
     pub fn focus_allowed(&self, mut node: NodeId) -> bool {
         if !self.is_live_node(node) || !self.dialog_allows_interaction(node)
-            || self.in_dormant_object_declaration(node)
+            || self.in_dormant_object_declaration(node) || self.form_control_disabled(node)
+            || self.is_html_element(node, "option")
+                && self.option_select(node).is_some_and(|select| self.form_control_disabled(select))
         {
             return false;
         }
