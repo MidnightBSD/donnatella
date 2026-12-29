@@ -8263,6 +8263,12 @@ struct InlineControl {
     placeholder_style: Option<Box<ControlPlaceholderStyle>>,
 }
 
+#[derive(Clone, Copy)]
+enum InlineBreak {
+    Element(ClearSide),
+    PreservedLineFeed,
+}
+
 /// One inline item: a text run or a replaced box.
 struct InlineItem {
     text: Option<String>,
@@ -8287,7 +8293,7 @@ struct InlineItem {
     font: FontSpec,
     color: donnatella_css::Color,
     line_height: f64,
-    break_clear: Option<ClearSide>, // forced break from <br> or a preserved newline
+    line_break: Option<InlineBreak>,
     soft_break: bool,  // <wbr>
     inside_marker: bool,
     preserve_whitespace: bool,
@@ -8325,7 +8331,7 @@ impl InlineItem {
             style: None,
             color: p.color,
             line_height,
-            break_clear: None,
+            line_break: None,
             soft_break: false,
             inside_marker: false,
             preserve_whitespace: false,
@@ -8364,7 +8370,7 @@ impl InlineItem {
             font: self.font.clone(),
             color: self.color,
             line_height: self.line_height,
-            break_clear: None,
+            line_break: None,
             soft_break: false,
             inside_marker: self.inside_marker,
             preserve_whitespace: self.preserve_whitespace,
@@ -8434,7 +8440,8 @@ fn inline_table_size(
 /// inline-block boxes can be carried into the line for layout.
 fn flatten_inline(
     boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, parent_shift: f64,
-    parent_background: Option<donnatella_css::Color>, vertical: bool, out: &mut Vec<InlineItem>,
+    parent_background: Option<donnatella_css::Color>, inline_parent: Option<&ResolvedProps>,
+    vertical: bool, out: &mut Vec<InlineItem>,
 ) {
     for mut b in boxes {
         if vertical {
@@ -8483,7 +8490,7 @@ fn flatten_inline(
                         font: b.props.font.clone(),
                         color: b.props.color,
                         line_height: l.line_height_px(&b.props).max(h),
-                        break_clear: None,
+                        line_break: None,
                         soft_break: false,
                         inside_marker,
                         preserve_whitespace: true,
@@ -8503,6 +8510,13 @@ fn flatten_inline(
                     });
                     continue;
                 }
+                // A standards-mode <br> ends its inline box. Its own styling
+                // does not add height beyond the enclosing inline and block.
+                let line_box = if b.forced_break && !vertical && !l.omit_inline_strut {
+                    inline_parent
+                } else {
+                    Some(&b.props)
+                };
                 let mut item = InlineItem {
                     text: None,
                     baseline_shift: parent_shift,
@@ -8518,10 +8532,10 @@ fn flatten_inline(
                     alt_text: None,
                     control: None,
                     style: None,
-                    font: b.props.font.clone(),
+                    font: line_box.unwrap_or(&b.props).font.clone(),
                     color: b.props.color,
-                    line_height: l.line_height_px(&b.props),
-                    break_clear: b.forced_break.then_some(b.props.clear),
+                    line_height: line_box.map_or(0.0, |props| l.line_height_px(props)),
+                    line_break: b.forced_break.then_some(InlineBreak::Element(b.props.clear)),
                     soft_break: b.soft_break,
                     inside_marker,
                     preserve_whitespace: b.props.white_space_pre,
@@ -8539,7 +8553,7 @@ fn flatten_inline(
                     resolved_bidi_level: None,
                     bidi_ghost: false,
                 };
-                if item.break_clear.is_some() || item.soft_break && b.props.white_space.wraps() {
+                if item.line_break.is_some() || item.soft_break && b.props.white_space.wraps() {
                     out.push(item);
                 } else if b.props.white_space.preserves_newlines() && !inside_marker {
                     for segment in b.text.split_inclusive('\n') {
@@ -8549,7 +8563,7 @@ fn flatten_inline(
                         }
                         if text.len() != segment.len() {
                             let mut line_break = item.text_piece(String::new());
-                            line_break.break_clear = Some(ClearSide::None);
+                            line_break.line_break = Some(InlineBreak::PreservedLineFeed);
                             out.push(line_break);
                         }
                     }
@@ -8606,7 +8620,7 @@ fn flatten_inline(
                     font: b.props.font.clone(),
                     color: b.props.color,
                     line_height,
-                    break_clear: None,
+                    line_break: None,
                     soft_break: false,
                     inside_marker: false,
                     preserve_whitespace: false,
@@ -8695,7 +8709,8 @@ fn flatten_inline(
                 };
                 flatten_inline(
                     b.children, l, avail, cb, parent_shift + own_shift,
-                    b.props.background.filter(|color| color.a > 0.0).or(parent_background), vertical, out,
+                    b.props.background.filter(|color| color.a > 0.0).or(parent_background),
+                    Some(&b.props), vertical, out,
                 );
             }
             _ => {}
@@ -8817,7 +8832,7 @@ fn resolve_bidi_paragraph(
         if let Some(text) = &item.text {
             input.push_str(text);
         } else {
-            input.push(if item.break_clear.is_some() {
+            input.push(if item.line_break.is_some() {
                 '\u{2028}'
             } else if item.soft_break {
                 '\u{200b}'
@@ -9375,16 +9390,16 @@ impl<'f> LineBuilder<'f> {
         }
     }
 
-    fn flush(&mut self, l: &Layout, cb: Cb, break_height: Option<f64>) {
-        self.flush_impl(l, cb, break_height, false)
+    fn flush(&mut self, l: &Layout, cb: Cb, line_break: Option<&InlineItem>) {
+        self.flush_impl(l, cb, line_break, false)
     }
 
-    fn flush_last(&mut self, l: &Layout, cb: Cb, break_height: Option<f64>) {
-        self.flush_impl(l, cb, break_height, true)
+    fn flush_last(&mut self, l: &Layout, cb: Cb) {
+        self.flush_impl(l, cb, None, true)
     }
 
-    fn flush_impl(&mut self, l: &Layout, cb: Cb, break_height: Option<f64>, is_last: bool) {
-        if self.cur.is_empty() && break_height.is_none() {
+    fn flush_impl(&mut self, l: &Layout, cb: Cb, line_break: Option<&InlineItem>, is_last: bool) {
+        if self.cur.is_empty() && line_break.is_none() {
             return;
         }
         let isolated = self.paragraph_bidi;
@@ -9392,9 +9407,14 @@ impl<'f> LineBuilder<'f> {
             reorder_resolved_line(&mut self.cur, self.direction);
             self.cur_width = self.cur.iter().map(|entry| entry.1).sum();
         }
-        if self.cur.is_empty() && break_height.is_none() {
+        if self.cur.is_empty() && line_break.is_none() {
             return;
         }
+        let line_break = line_break.filter(|item| {
+            self.vertical_strut.is_some() || !l.omit_inline_strut || self.cur.is_empty()
+                || matches!(item.line_break, Some(InlineBreak::PreservedLineFeed))
+        });
+        let break_height = line_break.map(|item| item.line_height);
         let h0 = self.cur_height.max(break_height.unwrap_or(0.0));
         // shrink the line box around floats intruding into this line's band
         if self.cur_width > 0.0 {
@@ -9603,10 +9623,24 @@ impl<'f> LineBuilder<'f> {
             // Each run's resolved font can have a different ascent, even when
             // CSS font properties match (for example a fallback Hebrew font).
             // Align them to the largest content or font-strut baseline.
+            let block_strut = self.horizontal_parent.filter(|_| !l.omit_inline_strut);
             let (target, baselines) = {
                 let mut target = f64::NEG_INFINITY;
+                let mut descent = f64::NEG_INFINITY;
                 let mut struts: Vec<(&FontSpec, f64)> = Vec::new();
                 let mut baselines = Vec::with_capacity(placed.len());
+                let mut add_strut = |font: &FontSpec, line_height: f64| {
+                    let baseline = l.metrics.text_baseline("", font)
+                        + (line_height - l.metrics.natural_line_height(font)) / 2.0;
+                    target = target.max(baseline);
+                    descent = descent.max(line_height - baseline);
+                };
+                if let Some(parent) = block_strut {
+                    add_strut(&parent.font, l.line_height_px(parent));
+                }
+                if let Some(item) = line_break.filter(|item| item.line_height > 0.0) {
+                    add_strut(&item.font, item.line_height);
+                }
                 for (item, line_height) in placed.iter().zip(&run_heights) {
                     if item.text.is_empty() {
                         baselines.push(None);
@@ -9624,9 +9658,12 @@ impl<'f> LineBuilder<'f> {
                         baseline
                     };
                     let baseline = l.metrics.text_baseline(&item.text, font);
-                    target = target.max(baseline + leading).max(strut);
+                    let ascent = baseline + leading;
+                    target = target.max(ascent).max(strut);
+                    descent = descent.max(line_height - strut);
                     baselines.push(Some(baseline));
                 }
+                h = h.max(target + descent);
                 (target, baselines)
             };
             for (item, baseline) in placed.iter_mut().zip(baselines) {
@@ -9850,7 +9887,7 @@ fn layout_inline_run_f(
     flow: InlineFlow<'_>,
 ) -> (Vec<BoxNode>, f64, Option<f64>) {
     let mut items = Vec::new();
-    flatten_inline(run, l, width, cb, 0.0, None, matches!(flow, InlineFlow::Vertical(_)), &mut items);
+    flatten_inline(run, l, width, cb, 0.0, None, None, matches!(flow, InlineFlow::Vertical(_)), &mut items);
     // A non-wrapping line context (for example a synthetic ruby row) already
     // prevents soft wraps at the line-builder level. Do not reinterpret its
     // inherited white-space as an inline nowrap boundary: ruby rows split
@@ -9869,7 +9906,7 @@ fn layout_inline_run_f(
         let mut paragraph = Vec::new();
         let mut end = None;
         for item in remaining.by_ref() {
-            if item.break_clear.is_some() {
+            if item.line_break.is_some() {
                 end = Some(item);
                 break;
             }
@@ -9900,11 +9937,15 @@ fn layout_inline_run_f(
         lb.paragraph_bidi = resolved;
         if item.bidi_ghost {
             lb.word.push((item, 0.0));
-        } else if let Some(clear) = item.break_clear {
+        } else if let Some(line_break) = item.line_break {
+            let clear = match line_break {
+                InlineBreak::Element(clear) => clear,
+                InlineBreak::PreservedLineFeed => ClearSide::None,
+            };
             lb.trim_word_trailing_collapsible_space(l);
             lb.flush_word(&mut pending_space, l, cb);
             pending_space = None;
-            lb.flush(l, cb, Some(item.line_height));
+            lb.flush(l, cb, Some(&item));
             lb.line_y = floats.iter()
                 .filter(|float| matches!((clear, float.side),
                     (ClearSide::Left, FloatSide::Left)
@@ -10008,7 +10049,7 @@ fn layout_inline_run_f(
     }
     lb.trim_word_trailing_collapsible_space(l);
     lb.flush_word(&mut pending_space, l, cb);
-    lb.flush_last(l, cb, None);
+    lb.flush_last(l, cb);
     let total = lb.total_height(y);
     (lb.lines, total, lb.first_vertical_baseline)
 }

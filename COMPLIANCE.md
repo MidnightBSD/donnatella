@@ -451,6 +451,8 @@ Supported: background color; one image layer (`url()`, linear and radial gradien
 
 Supported: `text-indent` (first line), `letter-spacing`, `word-spacing`, `text-transform`, `text-align` and `text-align-last` including justify, `white-space` including `break-spaces` and inherited inline wrapping behavior, Unicode line-break opportunities, fallback-font baseline alignment, and inline image baseline alignment with the parent font strut, including failed or empty sources.
 
+- Horizontal text lines in standards mode use the containing block's font and line height for their minimum height and baseline. In quirks and limited-quirks modes, text controls line height and a `<br>` only adds its own height to an empty line, following Chromium's blank-line behavior. All four assertions in the pinned `blocks-ignore-line-height.html` fixture pass, up from zero. A comparison of 303 static CSS2 line-box and CSS Ruby references retains all 93 pixel-exact matches. Ten existing mismatches shrink and 25 grow, with a maximum increase of 109 pixels.
+
 - `word-spacing` affects layout widths but is not applied to glyph painting.
 - Unicode break opportunities across styled runs, and some whitespace modes, are partial.
 - Adjacent ordinary baseline-aligned inline blocks on a line of their own use their last in-flow baseline or their bottom margin edge. The pinned `legend-position-relative.html` reference matches pixel for pixel. Lines mixing visible text with inline blocks, parent-strut behavior, and non-baseline inline `vertical-align` values remain incomplete.

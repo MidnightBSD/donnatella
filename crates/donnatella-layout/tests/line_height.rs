@@ -104,3 +104,21 @@ fn text_runs(b: &BoxNode) -> Vec<&BoxNode> {
     }
     runs
 }
+
+#[test]
+fn horizontal_text_lines_use_the_block_strut_only_in_standards_mode() {
+    const LIMITED_QUIRKS: &str = "<!DOCTYPE HTML PUBLIC '-//W3C//DTD HTML 4.01 Transitional//EN' 'http://www.w3.org/TR/html4/loose.dtd'>";
+    let markup = "<p><span>x</span></p>
+        <div><span>x</span><br style='line-height:90px'><span>x</span></div>
+        <section><br></section>
+        <aside><span>x\ny</span></aside>";
+    let css = "body { margin:0; font:20px/40px monospace } p { margin:0 }
+        span { font-size:10px; line-height:20px } aside { white-space:pre }";
+    for (doctype, single, double) in [("<!doctype html>", 40.0, 80.0), (LIMITED_QUIRKS, 20.0, 40.0), ("", 20.0, 40.0)] {
+        let doc = donnatella_html::parse(&format!("{doctype}{markup}"));
+        let tree = build_and_layout(&doc, css, 300.0, &MockMetrics);
+        for (tag, height) in [("p", single), ("div", double), ("section", 40.0), ("aside", double)] {
+            assert_eq!(height_of(&doc, &tree.root, tag), Some(height), "{doctype} <{tag}>");
+        }
+    }
+}
