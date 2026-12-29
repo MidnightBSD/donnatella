@@ -157,6 +157,15 @@ fn known_unsupported(property: &str, value: &[Token]) -> bool {
             !crate::table_values::valid(&property, &crate::Tokenizer::tokenize(&declaration))
         });
     }
+    if matches!(property.as_str(), "width" | "inline-size") {
+        if let Some(colon) = value.iter().position(|token| *token == Token::Delim(':')) {
+            let value = crate::values::tokens_to_string(&value[colon + 1..]);
+            let tokens = crate::Tokenizer::tokenize(&value);
+            if matches!(tokens.first(), Some(Token::Function(name)) if name.eq_ignore_ascii_case("fit-content")) {
+                return !crate::parse::valid_fit_content_limit(&tokens);
+            }
+        }
+    }
     if property == "grid-template" {
         return value.iter().position(|token| *token == Token::Delim(':')).is_none_or(|colon| {
             let tokens = &value[colon + 1..];

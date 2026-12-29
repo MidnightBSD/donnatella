@@ -43,6 +43,23 @@ fn table_bordercolor_hint_yields_to_author_border_colors() {
 }
 
 #[test]
+fn functional_fit_content_limits_horizontal_table_width() {
+    let auto = "<!doctype html><div><table id=table><tr><td><span></span> <span></span></td></tr></table></div>";
+    for (limit, width) in [("20px", 60.0), ("100px", 100.0), ("50%", 100.0), ("300px", 120.0)] {
+        let css = format!("div {{ width:200px }} table {{ width:fit-content({limit}); border-spacing:0;
+            font-size:0 }} td {{ padding:0 }} span {{ display:inline-block; width:60px }}");
+        assert_eq!(geometry(auto, &css, "table").0, width, "{limit}");
+    }
+
+    let fixed = "<!doctype html><table id=table><tr><td id=first></td><td id=last></td></tr></table>";
+    for limit in ["20px", "200px"] {
+        let css = format!("table {{ table-layout:fixed; width:fit-content({limit}); border-spacing:0 }}
+            td {{ padding:0 }} #first {{ width:50px }}");
+        assert_eq!(geometry(fixed, &css, "table").0, 50.0, "{limit}");
+    }
+}
+
+#[test]
 fn auto_table_sizing_includes_the_content_of_spanning_cells() {
     let html = "<!doctype html><table id=table><tr>
         <td id=span colspan=2><div></div></td><td id=single><div></div></td>

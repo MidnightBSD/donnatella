@@ -1108,6 +1108,7 @@ pub struct ResolvedProps {
     /// `table-layout` (table boxes)
     pub table_layout: TableLayout,
     pub(crate) intrinsic_width: Option<IntrinsicSize>,
+    pub(crate) width_fit_content_limit: Option<Box<Length>>,
     pub(crate) intrinsic_height: Option<IntrinsicSize>,
     /// `caption-side` (caption boxes)
     pub caption_side: CaptionSide,
@@ -1274,6 +1275,7 @@ impl Default for ResolvedProps {
             table_vertical_align: None,
             table_layout: TableLayout::Auto,
             intrinsic_width: None,
+            width_fit_content_limit: None,
             intrinsic_height: None,
             caption_side: CaptionSide::Top,
             text_decoration: TextDecoration::default(),
@@ -2599,7 +2601,14 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
             _ => None,
         }
     });
-    p.intrinsic_width = intrinsic("width");
+    p.width_fit_content_limit = get("width").and_then(|value| {
+        donnatella_css::parse::parse_fit_content_limit(&Tokenizer::tokenize(value))
+    }).map(Box::new);
+    p.intrinsic_width = if p.width_fit_content_limit.is_some() {
+        Some(IntrinsicSize::FitContent)
+    } else {
+        intrinsic("width")
+    };
     p.intrinsic_height = intrinsic("height");
     p.height = height.filter(|height| *height != Length::Auto);
     p.aspect_ratio = get("aspect-ratio")

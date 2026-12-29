@@ -1778,6 +1778,12 @@ fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
         };
         return valid.then_some(declaration).into_iter().collect();
     }
+    if matches!(declaration.name.as_str(), "width" | "inline-size")
+        && matches!(declaration.value.first(), Some(Token::Function(name)) if name.eq_ignore_ascii_case("fit-content"))
+    {
+        return crate::parse::valid_fit_content_limit(&declaration.value)
+            .then_some(declaration).into_iter().collect();
+    }
     if crate::table_values::initial(&declaration.name).is_some() {
         return crate::table_values::valid(&declaration.name, &declaration.value)
             .then_some(declaration).into_iter().collect();

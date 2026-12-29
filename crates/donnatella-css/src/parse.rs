@@ -192,6 +192,39 @@ pub fn parse_length_raw(tokens: &[Token]) -> Option<Length> {
     }
 }
 
+/// Parse the nonnegative length-percentage inside a fit-content sizing function.
+pub fn parse_fit_content_limit(tokens: &[Token]) -> Option<Length> {
+    let [Token::Function(name), argument @ .., Token::Delim(')')] = tokens else {
+        return None;
+    };
+    if !name.eq_ignore_ascii_case("fit-content") {
+        return None;
+    }
+    let first = argument.iter().position(|token| *token != Token::WhiteSpace)?;
+    let last = argument.iter().rposition(|token| *token != Token::WhiteSpace)?;
+    let argument = &argument[first..=last];
+    if matches!(argument, [Token::Number(number)] if *number != 0.0)
+        || matches!(argument, [Token::Dimension(number, _) | Token::Percentage(number)] if *number < 0.0)
+    {
+        return None;
+    }
+    parse_length_raw(argument).filter(|length| *length != Length::Auto)
+}
+
+/// Validate a fit-content sizing expression before viewport units resolve.
+pub fn valid_fit_content_limit(tokens: &[Token]) -> bool {
+    if crate::inset::pending(tokens) || parse_fit_content_limit(tokens).is_some() {
+        return true;
+    }
+    let normalized: Vec<_> = tokens.iter().map(|token| match token {
+        Token::Dimension(value, unit)
+            if viewport_length(*value, unit, Some(100.0), Some(100.0)).is_some() =>
+                Token::Dimension(*value, "px".into()),
+        token => token.clone(),
+    }).collect();
+    parse_fit_content_limit(&normalized).is_some()
+}
+
 /// Parse a CSS color for sRGB painting, including functional and system colors.
 pub fn parse_color(tokens: &[Token]) -> Option<Color> {
     match tokens {

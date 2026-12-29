@@ -448,7 +448,8 @@ fn block_geometry(b: &BoxNode, containing_width: f64, l: &Layout) -> BlockGeomet
     let edges = padding[1] + padding[3] + border[1] + border[3];
     let content_box_insets = if props.box_sizing == BoxSizing::ContentBox { edges } else { 0.0 };
     let intrinsic_width = props.intrinsic_width.map(|keyword| {
-        let available = containing_width - margin[1] - margin[3];
+        let available = fit_content_width_limit(props, Some(containing_width), l)
+            .unwrap_or(containing_width) - margin[1] - margin[3];
         let border_box = match keyword {
             MinContent => min_content_width(b, l),
             MaxContent => max_content_width(b, l),
@@ -5211,7 +5212,9 @@ fn layout_table_f(
     } else {
         border
     };
-    let avail = (containing_width - margin[1] - margin[3] - padding[1] - padding[3]
+    let available_width = fit_content_width_limit(&props, Some(containing_width), l)
+        .unwrap_or(containing_width);
+    let avail = (available_width - margin[1] - margin[3] - padding[1] - padding[3]
         - border[1] - border[3] - side_left - side_right).max(0.0);
 
     // pass 2: column widths
@@ -8087,6 +8090,21 @@ fn table_intrinsic_width(table: &BoxNode, l: &Layout, minimum: bool) -> f64 {
         + side_caption_intrinsic_width(table, l, minimum)
 }
 
+fn fit_content_width_limit(props: &ResolvedProps, basis: Option<f64>, l: &Layout) -> Option<f64> {
+    let length = props.width_fit_content_limit.as_deref()?;
+    if basis.is_none() && length.has_percent() {
+        return None;
+    }
+    Some(l.resolve_len(length, props, basis).max(0.0))
+}
+
+/// Border-box contribution of a definite fit-content() width. A cyclic
+/// percentage argument contributes the ordinary intrinsic size instead.
+fn definite_fit_content_width(b: &BoxNode, margins: f64, l: &Layout) -> Option<f64> {
+    let available = fit_content_width_limit(&b.props, None, l)? - margins;
+    Some(max_content_width(b, l).min(available).max(min_content_width(b, l)))
+}
+
 /// Min-content width of a child's margin box.
 fn outer_min_content_width(b: &BoxNode, l: &Layout) -> f64 {
     outer_min_content_width_with_width(b, l, fixed_width(&b.props))
@@ -8098,8 +8116,11 @@ fn outer_min_content_width_with_width(b: &BoxNode, l: &Layout, width: Option<Len
     let edges = inline_padding_and_border(p, l);
     let insets = if p.box_sizing == BoxSizing::ContentBox { edges } else { 0.0 };
     let grid_minimum = table.then(|| table_intrinsic_width(b, l, true));
+    let margins = l.resolve_len(&p.margin[1], p, None) + l.resolve_len(&p.margin[3], p, None);
     let preferred = if let Some(width) = width {
         l.resolve_len(&width, p, None) + insets
+    } else if let Some(width) = definite_fit_content_width(b, margins, l) {
+        width
     } else if p.intrinsic_width == Some(MaxContent) {
         max_content_width(b, l)
     } else {
@@ -8107,7 +8128,6 @@ fn outer_min_content_width_with_width(b: &BoxNode, l: &Layout, width: Option<Len
     };
     let definite = |length: Option<Length>| length.filter(|v| *v != Length::Auto && !v.has_percent())
         .map(|v| l.resolve_len(&v, p, None) + insets);
-    let margins = l.resolve_len(&p.margin[1], p, None) + l.resolve_len(&p.margin[3], p, None);
     preferred.min(definite(p.max_width).unwrap_or(f64::INFINITY))
         .max(definite(p.min_width).unwrap_or_default())
         .max(grid_minimum.unwrap_or(edges)) + margins
@@ -8117,7 +8137,9 @@ fn outer_min_content_width_with_width(b: &BoxNode, l: &Layout, width: Option<Len
 fn outer_max_content_width(b: &BoxNode, l: &Layout) -> f64 {
     let margins = l.resolve_len(&b.props.margin[1], &b.props, None)
         + l.resolve_len(&b.props.margin[3], &b.props, None);
-    let width = if fixed_width(&b.props).is_some() && b.props.box_sizing != crate::box_tree::BoxSizing::BorderBox {
+    let width = if let Some(width) = definite_fit_content_width(b, margins, l) {
+        width
+    } else if fixed_width(&b.props).is_some() && b.props.box_sizing != crate::box_tree::BoxSizing::BorderBox {
         max_content_width(b, l) + inline_padding_and_border(&b.props, l)
     } else {
         max_content_width(b, l)
@@ -8426,7 +8448,10 @@ fn layout_absolute(
     }
     let mut context = l.with_containing_height(h_base);
     context.inside_absolute = true;
-    if props.width.is_none() && left.is_some() && right.is_some() {
+    if props.width_fit_content_limit.is_some() {
+        // A percentage argument resolves against the containing block.
+        layout_block_f(b, x, y, cbw, &context, floats, cb);
+    } else if props.width.is_none() && left.is_some() && right.is_some() {
         // block layout applies the margins itself: hand it the margin box
         layout_block_f(b, x - ml, y, width + ml + mr, &context, floats, cb);
     } else if props.width.is_some() {
