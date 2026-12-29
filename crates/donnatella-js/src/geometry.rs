@@ -117,6 +117,8 @@ pub(crate) struct Geometry {
     spent: Duration,
     /// When a page over budget may be laid out again.
     next_layout: Option<Instant>,
+    /// When another table-dependent geometry read may bypass a layout pause.
+    next_table_refresh: Option<Instant>,
     /// When observers may have a changed page laid out again.
     next_observation: Option<Instant>,
     /// Nodes in the document at the last layout. Later ones have higher IDs.
@@ -155,6 +157,7 @@ impl Default for Geometry {
             pseudo_boxes: BTreeMap::new(),
             spent: Duration::ZERO,
             next_layout: None,
+            next_table_refresh: None,
             next_observation: None,
             known_nodes: 0,
             spent_alone: [Duration::ZERO; 2],
@@ -416,6 +419,24 @@ impl DomHost {
         let mut geometry = self.geometry.borrow_mut();
         if self.layout_stale.get() && geometry.paused() {
             let new = node as usize >= geometry.known_nodes;
+            // A cell laid out alone loses the rows and columns that give it
+            // its geometry. Give newly inserted table parts one exact refresh,
+            // without granting repeated exceptions to read/write loops.
+            if new && geometry.next_table_refresh.is_none_or(|next| Instant::now() >= next) {
+                let in_table = {
+                    let doc = self.doc.borrow();
+                    crate::bindings::table::table_of_row_or_cell(&doc, node)
+                        .is_some_and(|table| doc.is_connected(table))
+                };
+                if in_table {
+                    let previous_cooldown = geometry.next_layout.take();
+                    drop(geometry);
+                    let boxes = self.element_boxes();
+                    let mut geometry = self.geometry.borrow_mut();
+                    geometry.next_table_refresh = previous_cooldown.max(geometry.next_layout);
+                    return boxes.get(&node).copied();
+                }
+            }
             let affordable = geometry.spent_alone[usize::from(!new)] < ALONE_BUDGET;
             let change = self.layout_changes.get();
             let read = geometry.stale_reads.entry(node).or_default();
@@ -929,6 +950,53 @@ fn include_inline(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inserted_table_cells_get_one_exact_refresh_during_a_layout_pause() {
+        let doc = donnatella_html::parse_document(
+            "<style>body,table{margin:0;border-spacing:0} td{height:20px;padding:0;line-height:1}</style>
+             <table><tbody id=rows><tr><td>old</td></tr></tbody></table>",
+        );
+        let mut engine = crate::JsEngine::new(doc).unwrap();
+        engine.eval("var rows = document.getElementById('rows'); rows.offsetHeight").unwrap();
+        let cooldown = Instant::now() + Duration::from_secs(3600);
+        {
+            let mut geometry = engine.host.geometry.borrow_mut();
+            geometry.spent = LAYOUT_BUDGET;
+            geometry.spent_alone = [ALONE_BUDGET; 2];
+            geometry.next_layout = Some(cooldown);
+        }
+
+        let result = engine.eval(
+            "var misplaced = document.createElement('td');
+             document.body.append(misplaced);
+             misplaced.getBoundingClientRect().height",
+        ).unwrap();
+        assert_eq!(result.as_number(), Some(0.0));
+        assert!(engine.host.geometry.borrow().next_table_refresh.is_none());
+
+        let result = engine.eval(
+            "var cellMarkup = '<tr><td rowspan=2 id=a>span</td><td>one</td></tr>' +
+                              '<tr><td id=b>two</td></tr>';
+             rows.innerHTML = cellMarkup;
+             var bottom = id => document.getElementById(id).getBoundingClientRect().bottom;
+             bottom('a') === 40 && bottom('b') === 40",
+        ).unwrap();
+        assert_eq!(result.as_boolean(), Some(true));
+        assert_eq!(engine.host.geometry.borrow().next_table_refresh, Some(cooldown));
+
+        let cached_boxes = {
+            let mut geometry = engine.host.geometry.borrow_mut();
+            geometry.next_layout = Some(cooldown);
+            geometry.cache.clone().unwrap()
+        };
+        let result = engine.eval(
+            "rows.innerHTML = cellMarkup + '<tr><td id=third>three</td></tr>';
+             bottom('third')",
+        ).unwrap();
+        assert_eq!(result.as_number(), Some(0.0));
+        assert!(Rc::ptr_eq(engine.host.geometry.borrow().cache.as_ref().unwrap(), &cached_boxes));
+    }
 
     /// A menu loses entries until it fits, on a page over its layout budget.
     #[test]

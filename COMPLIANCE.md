@@ -500,7 +500,7 @@ Other vertical tables still place rows and columns on horizontal-table axes; aut
 #### Table DOM
 
 - Table, row-group, row and cell interfaces expose their members on the corresponding prototypes. Live `rows`, `tBodies` and `cells` maintain collection identity, including across adoption. Row and cell edits and caption/section replacement use DOM exceptions for invalid indices and hierarchies.
-- At WPT revision `078ddfbdf`, `span-limits.html` passes five of six assertions with an extended GTK debug timeout. The reflected span limits pass. After the second insertion of more than 65,000 rows, the bounding rectangles used to verify the maximum row span differ.
+- Geometry reads on newly inserted HTML rows and cells can refresh a paused layout once per cooldown so the measurements include their complete table grid. At WPT revision `078ddfbdf`, `span-limits.html` passes all six assertions with an extended GTK debug timeout.
 - Some other DOM APIs return array snapshots.
 
 #### Table accessibility

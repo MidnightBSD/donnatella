@@ -1198,17 +1198,25 @@ fn index_in(doc: &Document, parent: NodeId, child: NodeId, kind: Collection) -> 
         .into()
 }
 
+/// The HTML table that structurally owns a row or cell.
+pub(crate) fn table_of_row_or_cell(doc: &Document, node: NodeId) -> Option<NodeId> {
+    let row = match html_name(doc, node)? {
+        "tr" => node,
+        "td" | "th" => doc.parent(node).filter(|&parent| html_name(doc, parent) == Some("tr"))?,
+        _ => return None,
+    };
+    let parent = doc.parent(row)?;
+    match html_name(doc, parent) {
+        Some("table") => Some(parent),
+        Some("thead" | "tbody" | "tfoot") => doc.parent(parent)
+            .filter(|&grandparent| html_name(doc, grandparent) == Some("table")),
+        _ => None,
+    }
+}
+
 fn row_index(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsResult2<JsValue> {
     let doc = cap.host.doc.borrow();
-    let table = doc
-        .parent(cap.node)
-        .and_then(|parent| match html_name(&doc, parent) {
-            Some("table") => Some(parent),
-            Some("thead" | "tbody" | "tfoot") => doc
-                .parent(parent)
-                .filter(|&grandparent| html_name(&doc, grandparent) == Some("table")),
-            _ => None,
-        });
+    let table = table_of_row_or_cell(&doc, cap.node);
     Ok(table.map_or_else(
         || (-1).into(),
         |table| index_in(&doc, table, cap.node, Collection::TableRows),
