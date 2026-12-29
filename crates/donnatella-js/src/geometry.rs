@@ -856,7 +856,11 @@ fn collect(
             BoxKind::TextRun => add(runs, element, rect),
             BoxKind::Line | BoxKind::AnonymousBlock | BoxKind::Marker => {}
             _ => {
-                own.insert(element, measured());
+                // Anonymous ruby columns share their container's ID. A
+                // rendered legend has its own measured border box already.
+                if !node.is_ruby_column() || !own.get(&element).is_some_and(|outer| outer.rendered_legend) {
+                    own.insert(element, measured());
+                }
             }
         }
     } else if let Some((origin, pseudo)) = node.generated_pseudo() {

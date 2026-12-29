@@ -3504,6 +3504,11 @@ pub(crate) enum BaseSelectSizing {
 }
 
 impl BoxNode {
+    /// Whether this anonymous box contains a ruby base and its annotation rows.
+    pub fn is_ruby_column(&self) -> bool {
+        self.ruby_base_row.is_some()
+    }
+
     /// Whether this select renders its options as in-page boxes.
     pub fn is_base_select_listbox(&self) -> bool {
         matches!(self.base_select_sizing, Some(BaseSelectSizing::Listbox { .. }))

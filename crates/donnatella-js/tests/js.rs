@@ -4412,6 +4412,27 @@ fn computed_display_reports_ruby_box_type_transformations() {
 }
 
 #[test]
+fn rendered_ruby_legend_keeps_its_outer_border_box_in_cssom() {
+    let mut e = engine_with(
+        "<!doctype html><style>
+         fieldset { border: 0; padding: 0; margin: 0; }
+         legend { display: ruby; box-sizing: border-box; width: 200px; border: 1px solid; padding: 4px; }
+         .base { display: ruby-base; } .annotation { display: ruby-text; }
+         </style><fieldset><legend id=legend><span class=base>base</span><span id=annotation class=annotation>note</span></legend></fieldset>",
+    );
+    e.eval(r#"
+        const legend = document.getElementById('legend');
+        const annotation = document.getElementById('annotation');
+        const box = legend.getBoundingClientRect();
+        const text = annotation.getBoundingClientRect();
+        if (box.width !== 200 || legend.offsetWidth !== 200 || getComputedStyle(legend).display !== 'ruby')
+            throw new Error('the legend was measured from its anonymous ruby column');
+        if (!(text.height > 0 && text.top > box.top && text.bottom < box.bottom))
+            throw new Error('the annotation should retain its own laid-out geometry');
+    "#).unwrap();
+}
+
+#[test]
 fn ruby_align_cssom_rejects_invalid_values_and_resolves_inheritance() {
     let mut e = engine_with(r#"<ruby id=r style="ruby-align: CENTER; ruby-align: left"><rb id=b>A</rb><rt>B</rt></ruby>"#);
     let result = e.eval(r#"
