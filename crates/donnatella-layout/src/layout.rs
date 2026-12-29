@@ -5089,9 +5089,20 @@ fn layout_table_f(
                 } else {
                     maximum
                 };
-                // A small definite width contributes at least the cell's
-                // own min-content width, even if the other tracks are auto.
-                let minimum = min_content_width(cell, l);
+                // The track must fit the cell's min-content width and
+                // any definite minimum, including its content-box edges.
+                let declared_minimum = cell.props.min_width
+                    .filter(|width| *width != Length::Auto && !width.has_percent())
+                    .map_or(0.0, |width| {
+                        let width = l.resolve_len(&width, &cell.props, None);
+                        let edges = inline_padding_and_border(&cell.props, l);
+                        if cell.props.box_sizing == BoxSizing::BorderBox {
+                            width.max(edges)
+                        } else {
+                            width + edges
+                        }
+                    });
+                let minimum = min_content_width(cell, l).max(declared_minimum);
                 pref[col] = pref[col].max(maximum.max(minimum));
                 minw[col] = minw[col].max(minimum);
             }
