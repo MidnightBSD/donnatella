@@ -157,7 +157,7 @@ fn known_unsupported(property: &str, value: &[Token]) -> bool {
             !crate::table_values::valid(&property, &crate::Tokenizer::tokenize(&declaration))
         });
     }
-    if matches!(property.as_str(), "width" | "inline-size") {
+    if crate::parse::accepts_inline_fit_content_limit(&property) {
         if let Some(colon) = value.iter().position(|token| *token == Token::Delim(':')) {
             let value = crate::values::tokens_to_string(&value[colon + 1..]);
             let tokens = crate::Tokenizer::tokenize(&value);

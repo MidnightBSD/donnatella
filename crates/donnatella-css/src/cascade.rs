@@ -1778,7 +1778,7 @@ fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
         };
         return valid.then_some(declaration).into_iter().collect();
     }
-    if matches!(declaration.name.as_str(), "width" | "inline-size")
+    if crate::parse::accepts_inline_fit_content_limit(&declaration.name)
         && matches!(declaration.value.first(), Some(Token::Function(name)) if name.eq_ignore_ascii_case("fit-content"))
     {
         return crate::parse::valid_fit_content_limit(&declaration.value)

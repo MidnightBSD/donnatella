@@ -357,14 +357,21 @@ impl<'a> Layout<'a> {
     /// CSS 10.4/10.7: clamp a used width by max-width then min-width
     /// (min wins when min > max).
     fn clamp_width(&self, w: f64, props: &ResolvedProps, pct_base: f64) -> f64 {
-        let mut w = w;
-        if let Some(mx) = props.max_width {
-            w = w.min(self.resolve_len(&mx, props, Some(pct_base)));
-        }
-        if let Some(mn) = props.min_width {
-            w = w.max(self.resolve_len(&mn, props, Some(pct_base)));
-        }
-        w
+        self.clamp_width_with_fit(w, props, pct_base, [None, None])
+    }
+
+    fn clamp_width_with_fit(
+        &self, width: f64, props: &ResolvedProps, pct_base: f64, [fit_min, fit_max]: [Option<f64>; 2],
+    ) -> f64 {
+        let resolve = |length| self.resolve_len(&length, props, Some(pct_base));
+        let maximum = fit_max.or_else(|| props.max_width.map(resolve));
+        let minimum = fit_min.or_else(|| props.min_width.map(resolve));
+        let width = maximum.map_or(width, |bound| width.min(bound));
+        minimum.map_or(width, |bound| width.max(bound))
+    }
+
+    fn clamp_box_width(&self, width: f64, b: &BoxNode, basis: f64) -> f64 {
+        self.clamp_width_with_fit(width, &b.props, basis, fit_content_width_bounds(b, Some(basis), self, false))
     }
 
     fn clamp_height(&self, h: f64, props: &ResolvedProps, pct_base: Option<f64>) -> f64 {
@@ -462,13 +469,13 @@ fn block_geometry(b: &BoxNode, containing_width: f64, l: &Layout) -> BlockGeomet
         .filter(|width| b.fieldset.is_none() || *width != Length::Auto)
         .map(|w| l.resolve_len(&w, props, Some(containing_width)))
         .or(intrinsic_width)
-        .map(|w| l.clamp_width(w, props, containing_width))
+        .map(|w| l.clamp_box_width(w, b, containing_width))
         .or_else(|| {
-            if props.min_width.is_none() && props.max_width.is_none() {
+            if props.min_width.is_none() && props.max_width.is_none() && !has_fit_content_width_bounds(props) {
                 return None;
             }
             let automatic = (containing_width - margin[1] - margin[3] - content_box_insets).max(0.0);
-            let clamped = l.clamp_width(automatic, props, containing_width);
+            let clamped = l.clamp_box_width(automatic, b, containing_width);
             (clamped != automatic).then_some(clamped)
         });
     let (width, ml, _mr) = match specified_width {
@@ -1377,9 +1384,10 @@ fn layout_flex_f(
         && props.width.is_none_or(|width| width == Length::Auto)
         && props.intrinsic_width.is_none();
     let specified_content_width = (!shrink_width).then_some(content_width);
+    let fit_limits = fit_content_width_bounds(b, Some(containing_width), l, false);
     let clamp_content_width = |width| {
         let edges = if props.box_sizing == BoxSizing::BorderBox { width_edges } else { 0.0 };
-        (l.clamp_width(width + edges, &props, containing_width) - edges).max(0.0)
+        (l.clamp_width_with_fit(width + edges, &props, containing_width, fit_limits) - edges).max(0.0)
     };
     let specified_content_height = props
         .height
@@ -4762,7 +4770,7 @@ fn side_caption_width(caption: &BoxNode, available: f64, budget: f64, l: &Layout
     let clamp_outer = |width: f64| {
         let content_box = measure.props.box_sizing == BoxSizing::ContentBox;
         let sized = if content_box { (width - edges).max(0.0) } else { width };
-        let clamped = l.clamp_width(sized, &measure.props, available);
+        let clamped = l.clamp_box_width(sized, &measure, available);
         (if content_box { clamped + edges } else { clamped.max(edges) }) + margins
     };
     let minimum = clamp_outer(min_content_width(&measure, l)).max(0.0);
@@ -4800,6 +4808,7 @@ fn layout_side_captions(
         let original_sizing = box_node.props.box_sizing;
         let original_min = box_node.props.min_width;
         let original_max = box_node.props.max_width;
+        let original_fit = box_node.props.fit_content_widths.take();
         box_node.props.width = Some(Length::Px((outer_width - margins).max(0.0)));
         box_node.props.box_sizing = BoxSizing::BorderBox;
         box_node.props.min_width = None;
@@ -4809,6 +4818,7 @@ fn layout_side_captions(
         box_node.props.box_sizing = original_sizing;
         box_node.props.min_width = original_min;
         box_node.props.max_width = original_max;
+        box_node.props.fit_content_widths = original_fit;
         box_node.props.margin = original_margin;
         box_node.props.padding = original_padding;
         if box_node.props.position == Position::Relative {
@@ -4916,8 +4926,10 @@ fn layout_table_f(
     };
 
     let intrinsic_width = props.intrinsic_width;
+    let fit_limits = fit_content_width_bounds(b, Some(containing_width), l, false);
+    let clamp = |width| l.clamp_width_with_fit(width, &props, containing_width, fit_limits);
     let specified = props.width.filter(|width| *width != Length::Auto)
-        .map(|w| l.clamp_width(l.resolve_len(&w, &props, Some(containing_width)), &props, containing_width));
+        .map(|w| clamp(l.resolve_len(&w, &props, Some(containing_width))));
     let fixed = props.table_layout == TableLayout::Fixed
         && (specified.is_some() || matches!(intrinsic_width, Some(MinContent | FitContent)));
     let fixed_fit_content = fixed && intrinsic_width == Some(FitContent);
@@ -4996,8 +5008,12 @@ fn layout_table_f(
                 let minimum = tracks + (columns + 1) as f64 * hs;
                 let content_box_edges = if props.box_sizing == BoxSizing::ContentBox { edge_width } else { 0.0 };
                 let border_box_minimum = minimum + edge_width;
-                (l.clamp_width(border_box_minimum - content_box_edges, &props, containing_width)
+                (clamp(border_box_minimum - content_box_edges)
                     + content_box_edges).max(border_box_minimum)
+            }
+            None if has_fit_content_width_bounds(&props) => {
+                let edges = if props.box_sizing == BoxSizing::ContentBox { edge_width } else { 0.0 };
+                (clamp(edge_width - edges) + edges).max(edge_width)
             }
             _ => specified.unwrap_or(0.0) + edge_width,
         }.max(caption_min);
@@ -5236,7 +5252,7 @@ fn layout_table_f(
                 } else {
                     0.0
                 };
-                l.clamp_width(tracks + size_edges, &props, containing_width)
+                clamp(tracks + size_edges)
             });
             let col_space = (width - size_edges).max(caption_track_minimum);
             let axis = if fixed_fit_content { FixedTrackAxis::HorizontalFitContent } else { FixedTrackAxis::Horizontal };
@@ -5291,8 +5307,10 @@ fn layout_table_f(
                             width + edges
                         }
                     });
-                let minimum = min_content_width(cell, l).max(declared_minimum);
-                pref[col] = pref[col].max(maximum.max(minimum));
+                let [fit_min, fit_max] = fit_content_width_bounds(cell, None, l, true);
+                let minimum = min_content_width(cell, l).max(declared_minimum).max(fit_min.unwrap_or(0.0));
+                let maximum = maximum.min(fit_max.unwrap_or(f64::INFINITY)).max(minimum);
+                pref[col] = pref[col].max(maximum);
                 minw[col] = minw[col].max(minimum);
             }
         }
@@ -5436,7 +5454,7 @@ fn layout_table_f(
             Some(FitContent) | None => preferred.min(available),
         };
         let width = specified.unwrap_or_else(|| {
-            l.clamp_width(tracks + size_edges, &props, containing_width)
+            clamp(tracks + size_edges)
         });
         let col_space = (width - size_edges).max(minimum).max(caption_track_minimum);
         if percentage_sizing {
@@ -7696,7 +7714,7 @@ fn layout_float(
             if border_box { shrink } else { (shrink - pad_border).max(0.0) }
         }
     };
-    let specified = l.clamp_width(specified, &b.props, content_width);
+    let specified = l.clamp_box_width(specified, b, content_width);
     // pin it so layout does not resolve a percentage a second time
     b.props.width = Some(Length::Px(specified));
     let width = if border_box { specified } else { specified + pad_border };
@@ -7970,6 +7988,10 @@ fn fixed_width(props: &ResolvedProps) -> Option<Length> {
 /// shrink-to-fit sizing of absolutely positioned boxes with `width: auto`.
 /// Inline-level children share one whitespace collapse context.
 fn max_content_width(b: &BoxNode, l: &Layout) -> f64 {
+    max_content_width_using_preferred_size(b, l, true)
+}
+
+fn max_content_width_using_preferred_size(b: &BoxNode, l: &Layout, use_preferred_size: bool) -> f64 {
     if let Some((_, width)) = ruby_segment_widths(b, l) {
         return width;
     }
@@ -7979,7 +8001,7 @@ fn max_content_width(b: &BoxNode, l: &Layout) -> f64 {
     {
         return table_intrinsic_width(b, l, false);
     }
-    if let Some(w) = fixed_width(&b.props) {
+    if let Some(w) = fixed_width(&b.props).filter(|_| use_preferred_size) {
         let side = if matches!(b.props.display, Display::Table | Display::InlineTable) {
             side_caption_intrinsic_width(b, l, false)
         } else { 0.0 };
@@ -8096,11 +8118,47 @@ fn table_intrinsic_width(table: &BoxNode, l: &Layout, minimum: bool) -> f64 {
 }
 
 fn fit_content_width_limit(props: &ResolvedProps, basis: Option<f64>, l: &Layout) -> Option<f64> {
-    let length = props.width_fit_content_limit.as_deref()?;
+    let length = props.fit_content_widths.as_ref()?.preferred?;
     if basis.is_none() && length.has_percent() {
         return None;
     }
-    Some(l.resolve_len(length, props, basis).max(0.0))
+    Some(l.resolve_len(&length, props, basis).max(0.0))
+}
+
+fn has_fit_content_width_bounds(props: &ResolvedProps) -> bool {
+    props.fit_content_widths.as_ref().is_some_and(|widths| widths.min.is_some() || widths.max.is_some())
+}
+
+/// Resolve the fit-content minimum and maximum independently of the box's
+/// preferred width. With no basis, a cyclic minimum resolves against zero
+/// and a cyclic maximum uses the max-content bound.
+fn fit_content_width_bounds(b: &BoxNode, basis: Option<f64>, l: &Layout, border_box: bool) -> [Option<f64>; 2] {
+    let p = &b.props;
+    let Some(limits) = p.fit_content_widths.as_deref().filter(|_| has_fit_content_width_bounds(p)) else {
+        return [None, None];
+    };
+    let intrinsic_edges = inline_padding_and_border(p, l);
+    let used_edges = horizontal_edges(b, basis, l);
+    let margins = [1, 3].into_iter().map(|side| l.resolve_len(&p.margin[side], p, basis)).sum::<f64>();
+    let minimum = if matches!(p.display, Display::Table | Display::InlineTable) {
+        table_intrinsic_width(b, l, true)
+    } else {
+        min_content_width(b, l)
+    };
+    let maximum = max_content_width_using_preferred_size(b, l, false);
+    let edge_delta = used_edges - intrinsic_edges;
+    let inset = if border_box || p.box_sizing == BoxSizing::BorderBox { 0.0 } else { used_edges };
+    let fit = |limit: Option<Length>, maximum_constraint: bool| {
+        limit.map(|length| {
+            let available = if maximum_constraint && basis.is_none() && length.has_percent() {
+                f64::INFINITY
+            } else {
+                l.resolve_len(&length, p, basis.or(Some(0.0))).max(0.0) - margins
+            };
+            (available.min(maximum + edge_delta).max(minimum + edge_delta) - inset).max(0.0)
+        })
+    };
+    [fit(limits.min, false), fit(limits.max, true)]
 }
 
 /// Border-box contribution of a definite fit-content() width. A cyclic
@@ -8133,8 +8191,9 @@ fn outer_min_content_width_with_width(b: &BoxNode, l: &Layout, width: Option<Len
     };
     let definite = |length: Option<Length>| length.filter(|v| *v != Length::Auto && !v.has_percent())
         .map(|v| l.resolve_len(&v, p, None) + insets);
-    preferred.min(definite(p.max_width).unwrap_or(f64::INFINITY))
-        .max(definite(p.min_width).unwrap_or_default())
+    let [fit_min, fit_max] = fit_content_width_bounds(b, None, l, true);
+    preferred.min(fit_max.or_else(|| definite(p.max_width)).unwrap_or(f64::INFINITY))
+        .max(fit_min.or_else(|| definite(p.min_width)).unwrap_or_default())
         .max(grid_minimum.unwrap_or(edges)) + margins
 }
 
@@ -8149,6 +8208,19 @@ fn outer_max_content_width(b: &BoxNode, l: &Layout) -> f64 {
     } else {
         max_content_width(b, l)
     };
+    let width = if has_fit_content_width_bounds(&b.props) {
+        let props = &b.props;
+        let [fit_min, fit_max] = fit_content_width_bounds(b, None, l, true);
+        let insets = if props.box_sizing == BoxSizing::ContentBox {
+            inline_padding_and_border(props, l)
+        } else {
+            0.0
+        };
+        let definite = |limit: Option<Length>| limit.filter(|length| *length != Length::Auto && !length.has_percent())
+            .map(|length| l.resolve_len(&length, props, None) + insets);
+        width.min(fit_max.or_else(|| definite(props.max_width)).unwrap_or(f64::INFINITY))
+            .max(fit_min.or_else(|| definite(props.min_width)).unwrap_or(0.0))
+    } else { width };
     width + margins
 }
 
@@ -8414,15 +8486,15 @@ fn layout_absolute(
         avail
     };
     let width = match props.width {
-        Some(w) => l.clamp_width(l.resolve_len(&w, &props, Some(cbw)), &props, cbw),
+        Some(w) => l.clamp_box_width(l.resolve_len(&w, &props, Some(cbw)), b, cbw),
         // with both offsets set, an auto width fills the space between them
         None if left.is_some() && right.is_some() => {
-            l.clamp_width(avail.max(0.0), &props, cbw)
+            l.clamp_box_width(avail.max(0.0), b, cbw)
         }
         None => {
             // shrink-to-fit (CSS 10.3.7): min(max-content, available)
             let preferred = max_content_width(b, l);
-            l.clamp_width(preferred.min(avail).max(0.0), &props, cbw)
+            l.clamp_box_width(preferred.min(avail).max(0.0), b, cbw)
         }
     };
     let x = position_x(width);
@@ -8453,9 +8525,17 @@ fn layout_absolute(
     }
     let mut context = l.with_containing_height(h_base);
     context.inside_absolute = true;
-    if props.width_fit_content_limit.is_some() {
+    if props.fit_content_widths.as_ref().is_some_and(|limits| limits.preferred.is_some()) {
         // A percentage argument resolves against the containing block.
         layout_block_f(b, x, y, cbw, &context, floats, cb);
+    } else if props.width.is_none() && has_fit_content_width_bounds(&props)
+        && !matches!(props.display, Display::Table | Display::InlineTable)
+    {
+        // Give the auto-width box its resolved width while retaining the
+        // containing block as the basis for percentage arguments.
+        b.props.width = Some(Length::Px(width));
+        layout_block_f(b, x, y, cbw, &context, floats, cb);
+        b.props.width = None;
     } else if props.width.is_none() && left.is_some() && right.is_some() {
         // block layout applies the margins itself: hand it the margin box
         layout_block_f(b, x - ml, y, width + ml + mr, &context, floats, cb);

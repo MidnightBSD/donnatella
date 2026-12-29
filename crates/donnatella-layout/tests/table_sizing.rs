@@ -1938,3 +1938,47 @@ fn vertical_auto_cells_use_zero_line_height_inline_images() {
         }
     }
 }
+
+#[test]
+fn fit_content_width_bounds_use_unconstrained_content_and_minimum_precedence() {
+    let doc = donnatella_html::parse(concat!(
+        "<!doctype html><main><div id=minimum><i></i> <i></i></div>",
+        "<div id=maximum><i></i> <i></i></div><div id=conflict><i></i> <i></i></div></main>",
+        "<section><div id=child><i></i> <i></i></div></section>",
+    ));
+    let css = "
+        main {width:200px}
+        i {display:inline-block;width:60px}
+        main > div, #child {font-size:0}
+        #minimum {width:10px; min-inline-size:fit-content(50%); max-width:70px}
+        #maximum {width:200px; min-width:110px; max-inline-size:fit-content(50%)}
+        #conflict {width:20px; min-width:fit-content(100px); max-width:fit-content(70px)}
+        section {width:min-content}
+        #child {width:10px; min-width:fit-content(50%)}
+    ";
+    let tree = donnatella_layout::build_and_layout(&doc, css, 400.0, &MockMetrics);
+    for (id, expected) in [("minimum", 100.0), ("maximum", 110.0), ("conflict", 100.0), ("child", 60.0)] {
+        assert_eq!(element_box(&tree.root, &doc, id).width, expected, "{id}");
+    }
+}
+
+#[test]
+fn table_fit_content_width_bounds_size_cells_and_the_grid() {
+    let doc = donnatella_html::parse(concat!(
+        "<!doctype html><table id=t><tr><td id=cell colspan=2><i></i> <i></i> <i></i></td></tr>",
+        "<tr><td></td><td></td></tr></table>",
+        "<table id=limited><tr><td><i></i> <i></i> <i></i></td></tr></table>",
+    ));
+    let css = "
+        table {border-spacing:0;font-size:0}
+        td {padding:0}
+        i {display:inline-block;width:50px}
+        #t {width:0}
+        #cell {min-width:fit-content(120px); max-width:fit-content(20px)}
+        #limited {width:200px; max-width:fit-content(120px)}
+    ";
+    let tree = donnatella_layout::build_and_layout(&doc, css, 400.0, &MockMetrics);
+    for id in ["t", "cell", "limited"] {
+        assert_eq!(element_box(&tree.root, &doc, id).width, 120.0, "{id}");
+    }
+}

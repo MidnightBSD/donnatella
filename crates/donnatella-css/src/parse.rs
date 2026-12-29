@@ -192,6 +192,10 @@ pub fn parse_length_raw(tokens: &[Token]) -> Option<Length> {
     }
 }
 
+pub fn accepts_inline_fit_content_limit(property: &str) -> bool {
+    matches!(property, "width" | "min-width" | "max-width" | "inline-size" | "min-inline-size" | "max-inline-size")
+}
+
 /// Parse the nonnegative length-percentage inside a fit-content sizing function.
 pub fn parse_fit_content_limit(tokens: &[Token]) -> Option<Length> {
     let [Token::Function(name), argument @ .., Token::Delim(')')] = tokens else {

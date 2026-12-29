@@ -160,7 +160,7 @@ fn write(cap: &ElCap, name: &str, value: &str, important: bool) {
     if !valid_name || declarations(value).len() > 1 || value.ends_with(';') {
         return;
     }
-    if matches!(name, "width" | "inline-size") {
+    if donnatella_css::parse::accepts_inline_fit_content_limit(name) {
         let tokens = donnatella_css::Tokenizer::tokenize(value);
         if matches!(tokens.first(), Some(donnatella_css::Token::Function(name)) if name.eq_ignore_ascii_case("fit-content"))
             && !donnatella_css::parse::valid_fit_content_limit(&tokens)
