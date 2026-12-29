@@ -13,6 +13,7 @@ struct Track {
     axis: usize,
     content_start: f64,
     playback: Playback,
+    running: bool,
 }
 
 /// Tracks are kept across page repaints, and this instance belongs to one
@@ -42,20 +43,36 @@ impl Animations {
                 loops: u32::try_from(settings.loop_count).ok().and_then(NonZeroU32::new),
             };
             let playback = previous.get(&node).map_or_else(Playback::default, |track| track.playback);
-            Some((node, Track { motion, axis, content_start: geometry.content_start[axis], playback }))
+            Some((node, Track { motion, axis, content_start: geometry.content_start[axis], playback, running: false }))
         }).collect();
         self.sample(doc, now);
     }
 
     pub(crate) fn sample(&mut self, doc: &Document, now: Instant) -> bool {
+        self.sample_tracks(now, |node| doc.is_connected(node).then(|| doc.marquee_is_running(node)))
+    }
+
+    pub(crate) fn sample_preview(&mut self, now: Instant) -> bool {
+        self.sample_tracks(now, |_| Some(true))
+    }
+
+    /// A stopped track has no timer. Re-arm it when script changes its state.
+    pub(crate) fn wake_for_control_changes(&mut self, doc: &Document, now: Instant) {
+        if self.tracks.iter().any(|(&node, track)| {
+            (doc.is_connected(node) && doc.marquee_is_running(node)) != track.running
+        }) {
+            self.next_frame = Some(now);
+        }
+    }
+
+    fn sample_tracks(&mut self, now: Instant, running: impl Fn(NodeId) -> Option<bool>) -> bool {
         let mut animate = false;
         let mut offsets = HashMap::new();
         for (&node, track) in &mut self.tracks {
-            if !doc.is_connected(node) {
-                continue;
-            }
-            let running = doc.marquee_is_running(node);
-            track.playback.set_running(now, running);
+            let state = running(node);
+            track.running = state.unwrap_or(false);
+            track.playback.set_running(now, track.running);
+            let Some(running) = state else { continue };
             let elapsed = track.playback.elapsed(now);
             let sample = track.motion.sample(elapsed);
             if running && sample.moving {

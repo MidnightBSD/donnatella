@@ -168,6 +168,7 @@ pub(crate) struct MarqueeUpdate {
     pub(crate) token: Arc<()>,
     pub(crate) offsets: Option<HashMap<NodeId, [f64; 2]>>,
     pub(crate) nested: Vec<MarqueeUpdate>,
+    pub(crate) previews: HashMap<u64, HashMap<NodeId, [f64; 2]>>,
 }
 
 enum ChildDocument {
@@ -1045,6 +1046,7 @@ impl ChildDocuments {
     pub(crate) fn next_marquee_frame(&self) -> Option<Instant> {
         self.slots.values().flat_map(|child| [
             child.marquees.next_frame(), child.embedded_objects.next_marquee_frame(),
+            child.nested_iframes.next_marquee_frame(),
         ]).flatten().min()
     }
 
@@ -1063,8 +1065,9 @@ impl ChildDocuments {
                     due && marquees.sample(doc, now), descendants.sample_marquees(now, None),
                 ),
             };
-            (changed || !nested.is_empty()).then(|| MarqueeUpdate {
-                node, token: child.token.clone(), offsets: changed.then(|| marquees.offsets().clone()), nested,
+            let previews = child.nested_iframes.sample_marquees(now);
+            (changed || !nested.is_empty() || !previews.is_empty()).then(|| MarqueeUpdate {
+                node, token: child.token.clone(), offsets: changed.then(|| marquees.offsets().clone()), nested, previews,
             })
         }).collect()
     }
@@ -1073,6 +1076,7 @@ impl ChildDocuments {
         for child in self.slots.values_mut() {
             child.marquees.delay_next_frame(next);
             child.embedded_objects.delay_marquee_frames(next);
+            child.nested_iframes.delay_marquee_frames(next);
         }
     }
 
@@ -1096,6 +1100,7 @@ impl ChildDocuments {
                         &child.security_url, child.scripts.opaque_origin, &mut child.image_cache);
                 }
                 let nested_dirty = child.embedded_objects.pump_timers(Some(engine));
+                child.marquees.wake_for_control_changes(&engine.host.doc.borrow(), Instant::now());
                 report(engine);
                 engine.take_dirty() | nested_dirty | child.events.script_actions.has_navigation()
                     | engine.has_pending_child_navigation()

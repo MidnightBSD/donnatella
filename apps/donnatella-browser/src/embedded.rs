@@ -26,6 +26,7 @@ pub(crate) struct EmbeddedDocument {
     pub(crate) nested: HashMap<NodeId, EmbeddedDocument>,
     embedding_source: Option<NestedSource>,
     static_iframe_id: Option<u64>,
+    preview_id: Option<u64>,
     owner_resource: Option<LiveSource>,
     offset: [f64; 2],
     pub(crate) paint: ChildPaint,
@@ -206,6 +207,21 @@ pub(crate) fn live_nested_focus_targets(
 }
 
 impl EmbeddedDocument {
+    fn repaint_marquees(
+        &mut self, offsets: Option<&HashMap<NodeId, [f64; 2]>>, descendant_changed: bool, metrics: &PangoMetrics,
+    ) -> bool {
+        if let Some(offsets) = offsets {
+            self.paint.update_marquee_frame(&mut self.tree, &mut self.image, self.offset, offsets, metrics)
+        } else if descendant_changed {
+            self.paint.render(&self.tree, self.offset, metrics).is_some_and(|image| {
+                self.image = image;
+                true
+            })
+        } else {
+            false
+        }
+    }
+
     fn focus_targets(&self) -> Vec<(Vec<LiveHop>, NodeId, crate::link_focus::Rect)> {
         let mut ordered = Vec::new();
         let targets = crate::frames::child_focus_targets(&self.document, &self.tree);
@@ -1291,6 +1307,10 @@ fn paint_embedded_document_bounded(
         );
         paint.lazy_iframes.deferred = crate::lazy_images::laid_out_loads(&tree.root, &mut deferred);
     }
+    if let Some(id) = owner {
+        paint.marquee_offsets = nested_paint.iframes.prepare_marquees(id, &doc, &tree, std::time::Instant::now());
+        (tree, paint.marquee_base) = paint.marquee_layout(tree);
+    }
     let image = paint.render(&tree, offset, &metrics)?;
     // FrameLoads decides whether a live iframe's navigation delays its parent.
     let load_pending = object_fetch_pending
@@ -1305,6 +1325,7 @@ fn paint_embedded_document_bounded(
         nested,
         embedding_source: None,
         static_iframe_id: None,
+        preview_id: owner,
         owner_resource: None,
         paint,
         offset,
@@ -1556,18 +1577,26 @@ impl ChildPaint {
             let Some(child) = nested.get_mut(&update.node) else { continue };
             if !Arc::ptr_eq(&child.document_token, &update.token) { continue; }
             let descendants = child.paint.update_nested_marquees(&mut child.nested, &update.nested, metrics);
-            let painted = if let Some(offsets) = &update.offsets {
-                child.paint.update_marquee_frame(&mut child.tree, &mut child.image, child.offset, offsets, metrics)
-            } else if descendants {
-                child.paint.render(&child.tree, child.offset, metrics).is_some_and(|image| {
-                    child.image = image;
-                    true
-                })
-            } else {
-                false
-            };
-            if painted {
+            let previews = child.paint.update_preview_marquees(&mut child.nested, &update.previews, metrics);
+            if child.repaint_marquees(update.offsets.as_ref(), descendants || previews, metrics) {
                 self.set_image(update.node, child.image.clone());
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub(crate) fn update_preview_marquees(
+        &mut self, nested: &mut HashMap<NodeId, EmbeddedDocument>,
+        updates: &HashMap<u64, HashMap<NodeId, [f64; 2]>>, metrics: &PangoMetrics,
+    ) -> bool {
+        if updates.is_empty() { return false; }
+        let mut changed = false;
+        for (&node, child) in nested {
+            let Some(id) = child.preview_id else { continue };
+            let descendants = child.paint.update_preview_marquees(&mut child.nested, updates, metrics);
+            if child.repaint_marquees(updates.get(&id), descendants, metrics) {
+                self.set_image(node, child.image.clone());
                 changed = true;
             }
         }
@@ -2575,6 +2604,52 @@ fn load_object_fixture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_static_preview_marquee_moves_pixels_and_hit_geometry_until_replacement() {
+        let source = "<!doctype html><style>body{margin:0}iframe{border:0}</style>
+            <iframe id=preview width=180 height=50 srcdoc=\"<style>body{margin:0}a{display:inline-block;width:18px;height:18px;background:magenta}</style>
+            <marquee id=m width=150 height=25 behavior=alternate direction=right scrolldelay=60 scrollamount=6><a id=link href='/next'>x</a></marquee>\"></iframe>";
+        let mut doc = donnatella_html::parse_document(source);
+        doc.set_url(Some("https://example.test/parent".into()));
+        let preview_node = doc.get_element_by_id("preview").unwrap();
+        let mut registry = crate::nested_iframes::NestedIframes::default();
+        let mut cache = NestedResponseCache::default();
+        let paint = |doc: &Document, registry: &mut crate::nested_iframes::NestedIframes, cache: &mut NestedResponseCache| {
+            registry.begin_paint(HashSet::new());
+            paint_embedded_document(
+                doc.clone(), Arc::from(source), [200, 60], 1.0,
+                "https://example.test/parent", "https://example.test/parent",
+                None, None, Default::default(), &|_| None, &|_| None, &|_, _| None,
+                None, cache, registry, false, None, None,
+                PreviewPolicy { allow_meta_refresh: false, opaque_origin: false },
+            ).unwrap()
+        };
+        let mut parent = paint(&doc, &mut registry, &mut cache);
+        let preview = &parent.nested[&preview_node];
+        let preview_id = preview.preview_id.unwrap();
+        let marquee = preview.document.get_element_by_id("m").unwrap();
+        let link = preview.document.get_element_by_id("link").unwrap();
+        let initial_image = preview.image.rgba.clone();
+        let now = registry.next_marquee_frame().unwrap() + std::time::Duration::from_millis(420);
+        let updates = registry.sample_marquees(now);
+        let dx = updates[&preview_id][&marquee][0];
+        assert!(dx > 20.0);
+        assert!(parent.paint.update_preview_marquees(&mut parent.nested, &updates, &PangoMetrics::new()));
+        let preview = &parent.nested[&preview_node];
+        let hit_link = |x| donnatella_layout::hit_test(&preview.tree.root, x, 8.0)
+            .and_then(|node| crate::pressed_anchor(&preview.document, node));
+        assert_eq!(hit_link(dx + 8.0), Some(link));
+        assert_ne!(hit_link(8.0), Some(link));
+        assert_ne!(preview.image.rgba.as_ref(), initial_image.as_ref());
+        let repainted = paint(&doc, &mut registry, &mut cache);
+        assert_eq!(repainted.nested[&preview_node].preview_id, Some(preview_id));
+        doc.set_attribute(preview_node, "srcdoc", "<p>replacement</p>");
+        let mut replaced = paint(&doc, &mut registry, &mut cache);
+        assert_ne!(replaced.nested[&preview_node].preview_id, Some(preview_id));
+        assert!(registry.next_marquee_frame().is_none());
+        assert!(!replaced.paint.update_preview_marquees(&mut replaced.nested, &updates, &PangoMetrics::new()));
+    }
 
     fn load_iframe_fixture(
         parent: &Document,

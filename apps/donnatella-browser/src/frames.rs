@@ -1450,13 +1450,14 @@ impl FrameContent {
     ) -> bool {
         if !Arc::ptr_eq(&self.document_token, &update.token) { return false; }
         let nested = self.paint.update_nested_marquees(&mut self.nested, &update.nested, metrics);
+        let previews = self.paint.update_preview_marquees(&mut self.nested, &update.previews, metrics);
         if let Some(offsets) = &update.offsets {
             if !self.paint.update_marquee_frame(&mut self.tree, &mut self.image, self.offset, offsets, metrics) {
                 return false;
             }
             self.targets = child_focus_targets(&self.document, &self.tree);
             true
-        } else if nested {
+        } else if nested || previews {
             self.paint.render(&self.tree, self.offset, metrics).is_some_and(|image| {
                 self.image = image;
                 true
@@ -1922,19 +1923,21 @@ mod navigation_tests {
             node: frame.slot.node, token: Arc::new(()),
             offsets: Some(HashMap::from([(marquee, [42.0, 0.0])])),
             nested: Vec::new(),
+            previews: HashMap::new(),
         };
-        assert_eq!(frame.hit_at(8.0, 8.0), Some(link));
+        let hit_link = |frame: &FrameContent, x| frame.hit_at(x, 8.0).and_then(|node| frame.link_node(node));
+        assert_eq!(hit_link(&frame, 8.0), Some(link));
         assert!(!frame.update_marquees(&update, &metrics));
         update.token = frame.document_token.clone();
         assert!(frame.update_marquees(&update, &metrics));
-        assert_eq!(frame.hit_at(50.0, 8.0), Some(link));
+        assert_eq!(hit_link(&frame, 50.0), Some(link));
         let paint = frame.paint_controls(&metrics).unwrap();
         frame.install_form_paint(paint);
-        assert_eq!(frame.hit_at(50.0, 8.0), Some(link));
+        assert_eq!(hit_link(&frame, 50.0), Some(link));
         update.offsets = Some(HashMap::from([(marquee, [64.0, 0.0])]));
         assert!(frame.update_marquees(&update, &metrics));
-        assert_eq!(frame.hit_at(72.0, 8.0), Some(link));
-        assert_ne!(frame.hit_at(50.0, 8.0), Some(link));
+        assert_eq!(hit_link(&frame, 72.0), Some(link));
+        assert_ne!(hit_link(&frame, 50.0), Some(link));
     }
 
     #[test]
