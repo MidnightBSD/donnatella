@@ -1653,6 +1653,8 @@ pub struct BoxNode {
     pub legend_paint_parent_width: Option<f64>,
     /// The base row of an inline ruby column, used for baseline alignment.
     pub(crate) ruby_base_row: Option<usize>,
+    /// Unlaid rows for vertical Ruby layout, which can be measured more than once.
+    pub(crate) ruby_source_rows: Option<Arc<[BoxNode]>>,
     /// Placement of cells on the segment's shared base and separator tracks.
     pub(crate) ruby_track_row: RubyTrackRow,
     pub element: Option<NodeId>,
@@ -1904,6 +1906,7 @@ impl BoxNode {
             rendered_legend: false,
             legend_paint_parent_width: None,
             ruby_base_row: None,
+            ruby_source_rows: None,
             ruby_track_row: RubyTrackRow::None,
             element,
             generated_from: None,

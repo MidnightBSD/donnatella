@@ -689,22 +689,38 @@ fn ruby_column(
             font: props.font.clone(),
             direction: props.direction,
             visibility: props.visibility,
+            writing_mode: props.writing_mode,
+            mixed_vertical_text: props.mixed_vertical_text,
+            upright_vertical_text: props.upright_vertical_text,
             ..Default::default()
         },
     );
-    let mut below = Vec::new();
+    let mut before = Vec::new();
+    let mut after = Vec::new();
     for annotation in annotations {
-        if annotation.under {
-            below.push(annotation.row);
+        // Horizontal over is before the base. Vertical ruby over is on the
+        // right and under on the left, independent of vertical-rl versus
+        // vertical-lr block progression.
+        let before_base = if props.writing_mode.is_vertical() {
+            (props.writing_mode == super::WritingMode::VerticalRl) != annotation.under
         } else {
-            inline.children.push(annotation.row);
+            !annotation.under
+        };
+        if before_base {
+            before.push(annotation.row);
+        } else {
+            after.push(annotation.row);
         }
     }
     // The closest annotation level is first in the source.
-    inline.children.reverse();
+    before.reverse();
+    inline.children = before;
     inline.ruby_base_row = Some(inline.children.len());
     inline.children.push(base);
-    inline.children.extend(below);
+    inline.children.extend(after);
+    if props.writing_mode.is_vertical() {
+        inline.ruby_source_rows = Some(inline.children.clone().into());
+    }
     inline
 }
 
@@ -742,6 +758,9 @@ fn row(contents: Vec<BoxNode>, parent: &ResolvedProps, align: TextAlign) -> BoxN
         text_align: align,
         direction: parent.direction,
         visibility: parent.visibility,
+        writing_mode: parent.writing_mode,
+        mixed_vertical_text: parent.mixed_vertical_text,
+        upright_vertical_text: parent.upright_vertical_text,
         white_space: WhiteSpace::Nowrap,
         ..Default::default()
     };

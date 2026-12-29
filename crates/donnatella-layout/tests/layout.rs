@@ -4246,6 +4246,31 @@ fn ruby_pairs_annotations_and_aligns_bases_with_neighboring_text() {
 }
 
 #[test]
+fn vertical_ruby_places_over_right_and_under_left_in_both_modes() {
+    for (mode, position, right) in [
+        ("vertical-rl", "over", true),
+        ("vertical-rl", "under", false),
+        ("vertical-lr", "over", true),
+        ("vertical-lr", "under", false),
+    ] {
+        let tree = layout(
+            &format!("<div><ruby style='ruby-position: {position}'><span>AB</span><rt>xyz</rt></ruby><ruby style='ruby-position: {position}'><span>CD</span><rt>uvw</rt></ruby></div>"),
+            &format!("div {{ writing-mode: {mode}; height: 200px; font: 20px/1.2 sans-serif }} rt {{ font-size: 12px }}"),
+            200.0,
+        );
+        let text = |word| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == word).unwrap();
+        let (base, annotation) = (text("AB"), text("xyz"));
+        assert!(base.vertical_text && annotation.vertical_text, "{mode} {position}: both rows use vertical text placement");
+        assert!(base.y < annotation.y + annotation.height && annotation.y < base.y + base.height,
+            "{mode} {position}: annotation shares the base's vertical inline range");
+        assert_eq!(annotation.x > base.x, right, "{mode} {position}: annotation block side");
+        let next = text("CD");
+        assert_eq!(next.x, base.x, "{mode} {position}: successive bases share their block position");
+        assert!(next.y + 0.01 >= base.y + base.height, "{mode} {position}: bases advance along the inline axis");
+    }
+}
+
+#[test]
 fn ruby_supports_legacy_annotation_levels_and_under_position() {
     let tree = layout(
         "<p><ruby><rb>AA<rb>BB<rtc><rt>one<rt>two<rtc class=under><rt>red<rt>blue</ruby></p>",

@@ -5796,6 +5796,11 @@ fn vertical_atomic_size(node: &BoxNode, l: &Layout) -> Option<[f64; 2]> {
         return None;
     }
     match node.kind {
+        BoxKind::InlineBlock if node.ruby_base_row.is_some() && p.display == Display::InlineBlock
+            && p.writing_mode.is_vertical() => {
+                let mut measured = node.clone();
+                vertical_ruby_layout(&mut measured, l, (0.0, 0.0, 0.0, 0.0))
+            }
         BoxKind::Replaced if p.is_html_image && p.display == Display::Inline && node.children.is_empty()
             && node.natural_size.is_some_and(|(width, height)| width > 0.0 && height > 0.0) =>
         {
@@ -5839,6 +5844,47 @@ fn vertical_atomic_size(node: &BoxNode, l: &Layout) -> Option<[f64; 2]> {
         }
         _ => None,
     }
+}
+
+/// Lay out the generated rows of a vertical Ruby inline atom. Ruby rows are
+/// independent vertical inline formatting contexts; measuring them as generic
+/// block children loses their inline-axis height and can collapse the atom.
+fn vertical_ruby_layout(
+    ruby: &mut BoxNode, l: &Layout, cb: Cb,
+) -> Option<[f64; 2]> {
+    if ruby.ruby_base_row.is_none() || !ruby.props.writing_mode.is_vertical() {
+        return None;
+    }
+    let mode = ruby.props.writing_mode;
+    let source_rows = ruby.ruby_source_rows.as_deref().unwrap_or(&ruby.children);
+    let inline = source_rows.iter()
+        .map(|row| measure_inline_width_on_axis(&row.children, l, false, true))
+        .fold(0.0, f64::max);
+    let mut rows = Vec::with_capacity(source_rows.len());
+    let mut block_extent = 0.0;
+    for mut row in source_rows.to_vec() {
+        let props = row.props.clone();
+        let (row_block, _) = measure_vertical_inline(&mut row, &props, inline, l, cb);
+        place_vertical_inline_lines(&mut row, mode, [0.0, 0.0], inline, row_block);
+        block_extent += row_block;
+        rows.push(row);
+    }
+    let mut cursor = 0.0;
+    for row in &mut rows {
+        let row_x = if mode.block_reversed() {
+            block_extent - cursor - row.width
+        } else {
+            cursor
+        };
+        translate(row, row_x - row.x, -row.y);
+        cursor += row.width;
+    }
+    ruby.children = rows;
+    ruby.x = 0.0;
+    ruby.y = 0.0;
+    ruby.width = block_extent;
+    ruby.height = inline;
+    Some([block_extent, inline])
 }
 
 fn vertical_inline_children(
@@ -8686,6 +8732,12 @@ fn flatten_inline(
                         [measured.width, measured.height]
                     });
                     (width, height.max(line_height))
+                } else if b.ruby_base_row.is_some() && vertical {
+                    if let Some([block, inline]) = vertical_ruby_layout(&mut b, l, cb) {
+                        (inline, block.max(line_height))
+                    } else {
+                        (max_content_width(&b, l), line_height)
+                    }
                 } else if b.ruby_base_row.is_some() {
                     (max_content_width(&b, l), line_height)
                 } else if b.props.display == Display::InlineGrid && b.fieldset.is_some()
@@ -9492,7 +9544,7 @@ impl<'f> LineBuilder<'f> {
         let mut cx = line_x + offset;
         let mut h = h0;
         let mut placed: Vec<BoxNode> = Vec::new();
-        let run_heights: Vec<f64> = self.cur.iter().map(|(item, _)| item.line_height).collect();
+        let mut run_heights: Vec<f64> = self.cur.iter().map(|(item, _)| item.line_height).collect();
         let run_margins: Vec<(f64, f64)> = self.cur.iter().map(|(item, _)| {
             let props = item.ibox.as_ref().map(|node| &node.props).or(item.style.as_deref());
             props.map_or((0.0, 0.0), |props| {
@@ -9515,6 +9567,15 @@ impl<'f> LineBuilder<'f> {
             }
             if let Some(mut ib) = item.ibox {
                 if self.vertical_strut.is_some() {
+                    if ib.ruby_base_row.is_some() && ib.props.writing_mode.is_vertical() {
+                        if let Some([block, inline]) = vertical_ruby_layout(&mut ib, l, cb) {
+                            // The outer line maps this logical box to physical
+                            // coordinates and moves its locally laid-out rows.
+                            ib.width = inline;
+                            ib.height = block;
+                            run_heights[index] = block;
+                        }
+                    }
                     ib.x = cx;
                     ib.y = self.line_y;
                     ib.inline_baseline_shift = item.baseline_shift;
