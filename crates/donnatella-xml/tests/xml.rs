@@ -48,6 +48,37 @@ fn internal_entity_declaration() {
 }
 
 #[test]
+fn standard_xhtml_doctype_resolves_named_character_references() {
+    let doc = parse(
+        r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "relative.dtd" [
+            <!ENTITY euro "override">
+            <!ENTITY euro "ignored">
+        ]>
+        <html xmlns="http://www.w3.org/1999/xhtml">
+          <p title="&Aacute;&NotEqualTilde;">&nbsp;&euro;&AMP;nbsp;</p>
+        </html>"#,
+    )
+    .unwrap();
+    let p = doc.get_elements_by_tag_name("p")[0];
+    assert_eq!(doc.get_attribute(p, "title"), Some("Á\u{2242}\u{338}"));
+    assert_eq!(doc.text_content(p), "\u{a0}override&nbsp;");
+}
+
+#[test]
+fn named_catalog_respects_xml_entity_boundaries() {
+    let standard = r#"PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "relative.dtd""#;
+    for declaration in [
+        r#"<!DOCTYPE html SYSTEM "https://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd">"#.to_string(),
+        format!(r#"<!DOCTYPE html {standard} [<!ENTITY nbsp SYSTEM "local.dtd">]>"#),
+        format!(r#"<?xml version="1.0" standalone="yes"?><!DOCTYPE html {standard}>"#),
+    ] {
+        let source = format!("{declaration}<html>&nbsp;</html>");
+        assert!(parse(&source).unwrap_err().message.contains("undefined entity"));
+    }
+    assert!(parse(&format!("<!DOCTYPE html {standard}><html>&nbsp</html>")).is_err());
+}
+
+#[test]
 fn prefix_resolution() {
     let doc = parse(
         r#"<r xmlns:x="http://www.w3.org/1999/xhtml" xmlns:xl="http://www.w3.org/1999/xlink"><x:a xl:href="u"/></r>"#,

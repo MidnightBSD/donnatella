@@ -3,8 +3,9 @@
 //! A small, strict XML 1.0 parser used for XHTML documents. It resolves
 //! namespace prefixes against in-scope `xmlns` declarations, expands the
 //! five predefined entities plus numeric character references plus simple
-//! internal general entities declared in the doctype's internal subset, and
-//! supports CDATA sections, comments and processing instructions.
+//! internal general entities and the named character references for standard
+//! XHTML and MathML public doctypes. It supports CDATA sections, comments
+//! and processing instructions.
 //!
 //! On malformed input it returns [`XmlError`] with a line/column position.
 //!
@@ -16,6 +17,7 @@
 //! ```
 
 use donnatella_dom::{Document, Namespace, NodeId, NodeKind, QuirksMode, DOCUMENT_NODE};
+use donnatella_html::entities::NAMED;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
@@ -156,7 +158,10 @@ struct Parser<'a> {
     stack: Vec<NodeId>,
     /// prefix -> namespace URI, innermost scope last
     ns_scopes: Vec<Vec<(String, String)>>,
-    entities: HashMap<String, String>,
+    // None records a declaration whose external replacement is unavailable.
+    entities: HashMap<String, Option<String>>,
+    standalone: bool,
+    standard_named_entities: bool,
     _marker: std::marker::PhantomData<&'a ()>,
 }
 
@@ -171,6 +176,8 @@ pub fn parse(input: &str) -> Result<Document> {
         stack: Vec::new(),
         ns_scopes: Vec::new(),
         entities: HashMap::new(),
+        standalone: false,
+        standard_named_entities: false,
         _marker: std::marker::PhantomData,
     };
     if let Some(position) = p.input.iter().position(|&ch| !xml_character(ch)) {
@@ -313,11 +320,14 @@ impl<'a> Parser<'a> {
             if self.eof() {
                 return self.err("unterminated XML declaration");
             }
-            let _name = self.parse_name()?;
+            let name = self.parse_name()?;
             self.skip_ws();
             self.expect("=")?;
             self.skip_ws();
-            let _value = self.parse_quoted()?;
+            let value = self.parse_quoted()?;
+            if name == "standalone" {
+                self.standalone = value == "yes";
+            }
         }
     }
 
@@ -340,6 +350,23 @@ impl<'a> Parser<'a> {
             self.require_space()?;
             system_id = Some(self.parse_external_identifier()?);
         }
+        // https://html.spec.whatwg.org/multipage/xhtml.html#parsing-xml-documents
+        self.standard_named_entities = !self.standalone && matches!(
+            public_id.as_deref(),
+            Some(
+                "-//W3C//DTD XHTML 1.0 Strict//EN"
+                    | "-//W3C//DTD XHTML 1.0 Transitional//EN"
+                    | "-//W3C//DTD XHTML 1.0 Frameset//EN"
+                    | "-//W3C//DTD XHTML 1.1//EN"
+                    | "-//W3C//DTD XHTML Basic 1.0//EN"
+                    | "-//W3C//DTD XHTML 1.1 plus MathML 2.0//EN"
+                    | "-//W3C//DTD XHTML 1.1 plus MathML 2.0 plus SVG 1.1//EN"
+                    | "-//W3C//DTD MathML 2.0//EN"
+                    | "-//WAPFORUM//DTD XHTML Mobile 1.0//EN"
+                    | "-//WAPFORUM//DTD XHTML Mobile 1.1//EN"
+                    | "-//WAPFORUM//DTD XHTML Mobile 1.2//EN"
+            )
+        );
         self.skip_ws();
         if self.peek() == Some('[') {
             self.pos += 1;
@@ -433,9 +460,8 @@ impl<'a> Parser<'a> {
         }
         let name = self.parse_name()?;
         self.skip_ws();
-        if self.peek() == Some('"') || self.peek() == Some('\'') {
-            let value = self.parse_quoted()?;
-            self.entities.insert(name, value);
+        let value = if self.peek() == Some('"') || self.peek() == Some('\'') {
+            Some(self.parse_quoted()?)
         } else {
             // external entity: skip SYSTEM/PUBLIC ids
             self.parse_name()?;
@@ -447,10 +473,12 @@ impl<'a> Parser<'a> {
                     self.parse_quoted()?;
                 }
             }
-        }
+            None
+        };
         self.skip_ws();
         if self.peek() == Some('>') {
             self.pos += 1;
+            self.entities.entry(name).or_insert(value);
             Ok(())
         } else {
             self.err("expected '>' in entity declaration")
@@ -548,7 +576,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Parse a reference in content or attribute value: predefined, numeric,
-    /// or a declared internal entity.
+    /// a declared internal entity, or a standard doctype's character reference.
     fn parse_reference(&mut self) -> Result<String> {
         if self.starts_with("#x") || self.starts_with("#X") {
             self.pos += 2;
@@ -593,7 +621,7 @@ impl<'a> Parser<'a> {
                 None => self.err("invalid XML character reference"),
             };
         }
-        let name = self.parse_name()?;
+        let mut name = self.parse_name()?;
         if self.peek() == Some(';') {
             self.pos += 1;
         } else {
@@ -606,10 +634,15 @@ impl<'a> Parser<'a> {
             "apos" => "'".to_string(),
             "quot" => "\"".to_string(),
             other => match self.entities.get(other) {
-                Some(v) => v.clone(),
-                None => {
-                    return self.err(&format!("undefined entity &{};", other));
+                Some(Some(v)) => v.clone(),
+                None if self.standard_named_entities => {
+                    name.push(';');
+                    if let Ok(index) = NAMED.binary_search_by_key(&name.as_str(), |&(key, _)| key) {
+                        return Ok(NAMED[index].1.to_string());
+                    }
+                    return self.err(&format!("undefined entity &{name}"));
                 }
+                _ => return self.err(&format!("undefined entity &{name};")),
             },
         };
         Ok(v)

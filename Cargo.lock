@@ -686,6 +686,7 @@ name = "donnatella-xml"
 version = "0.1.0"
 dependencies = [
  "donnatella-dom",
+ "donnatella-html",
 ]
 
 [[package]]

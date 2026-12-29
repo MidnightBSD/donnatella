@@ -7,3 +7,4 @@ license.workspace = true
 
 [dependencies]
 donnatella-dom = { path = "../donnatella-dom" }
+donnatella-html = { path = "../donnatella-html" }

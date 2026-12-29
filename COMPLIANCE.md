@@ -12,6 +12,7 @@ or test-run logs; git history and commit messages hold those.
 ### HTML parsing and element coverage
 
 - Parser coverage includes all 91 HTML 4.01 element names (Strict, Transitional, Frameset). In HTML4 mode, `isindex` serializes as its generated form.
+- XML documents with a [recognized XHTML or MathML public doctype](https://html.spec.whatwg.org/multipage/xhtml.html#parsing-xml-documents) resolve named character references from the built-in HTML table unless marked standalone. Internal entity declarations take precedence. DTD and external entity URLs are never fetched. All 2,125 semicolon-terminated names from the pinned WPT data decode correctly for each of the 11 recognized public identifiers.
 - Adoption agency recovery, formatting reconstruction and per-template insertion modes are implemented.
 - HTML5 doctype classification uses the standard public and system identifiers for quirks and limited-quirks mode. HTML 4.01 Transitional and Frameset doctypes in this parser mode use quirks with a missing or empty system identifier and limited quirks with a nonempty one.
 - A table start tag can stay inside an open paragraph in quirks mode. In standards and limited quirks modes it closes the paragraph when it is in button scope.
