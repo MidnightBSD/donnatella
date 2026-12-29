@@ -117,7 +117,6 @@ pub(crate) struct FrameDivider {
     /// Span of the other axis, in parent viewport coordinates.
     pub start: f64,
     pub end: f64,
-    pub track_count: usize,
     pub track_sizes: Vec<f64>,
     pub container: [f64; 4],
     pub resizable: bool,
@@ -132,7 +131,7 @@ pub(crate) struct DividerDrag {
     pub frameset: NodeId,
     pub axis: DividerAxis,
     pub boundary: usize,
-    pub origin: [f64; 4],
+    pub pointer_offset: f64,
     pub generation: u64,
 }
 
@@ -325,7 +324,7 @@ pub(crate) fn frame_layout(
             let coordinate = bounds[0] + cols[..boundary].iter().sum::<f64>();
             dividers.push(FrameDivider { frameset: set, axis: DividerAxis::Columns, boundary, coordinate,
                 start: bounds[1], end: bounds[1] + bounds[3], resizable,
-                track_count: cols.len(), track_sizes: cols.clone(), container: bounds,
+                track_sizes: cols.clone(), container: bounds,
                 bounds: [coordinate - 3.0, bounds[1], 6.0, bounds[3]], border_segments });
         }
         for boundary in 1..rows.len() {
@@ -347,7 +346,7 @@ pub(crate) fn frame_layout(
             let coordinate = bounds[1] + rows[..boundary].iter().sum::<f64>();
             dividers.push(FrameDivider { frameset: set, axis: DividerAxis::Rows, boundary, coordinate,
                 start: bounds[0], end: bounds[0] + bounds[2], resizable,
-                track_count: rows.len(), track_sizes: rows.clone(), container: bounds,
+                track_sizes: rows.clone(), container: bounds,
                 bounds: [bounds[0], coordinate - 3.0, bounds[2], 6.0], border_segments });
         }
         for (index, child) in children.into_iter().enumerate() {
@@ -415,15 +414,59 @@ mod geometry_tests {
     fn divider_resize_preserves_other_tracks_and_updates_nested_geometry() {
         let doc = donnatella_html::parse("<frameset cols='100,25%,*'><frame><frameset rows='*,*'><frame><frame></frameset><frame></frameset>");
         let (_, dividers) = frame_layout(&doc, 800.0, 600.0, &HashMap::new()).unwrap();
-        let (frameset, axis, boundary, origin) = dividers.iter().find(|d| d.axis == DividerAxis::Columns)
-            .map(|d| (d.frameset, d.axis, d.boundary, d.container)).unwrap();
+        let (frameset, axis, boundary) = dividers.iter().find(|d| d.axis == DividerAxis::Columns)
+            .map(|d| (d.frameset, d.axis, d.boundary)).unwrap();
         let mut state = FrameState { generation: 9, presented: 9, dividers, ..Default::default() };
-        let drag = DividerDrag { frameset, axis, boundary, origin, generation: 9 };
+        let drag = DividerDrag { frameset, axis, boundary, pointer_offset: 0.0, generation: 9 };
         assert!(state.resize_divider(drag, 180.0));
         let (slots, _) = frame_layout(&doc, 800.0, 600.0, &state.track_overrides).unwrap();
-        assert_eq!(slots[0].bounds[2], 180.0);
-        assert!((slots[1].bounds[0] - 180.0).abs() < 0.001);
-        assert!((slots[1].bounds[2] / slots[3].bounds[2] - 200.0 / 500.0).abs() < 0.001);
+        let bounds: Vec<_> = slots.iter().map(|slot| slot.bounds).collect();
+        assert_eq!(bounds, [
+            [0.0, 0.0, 180.0, 600.0],
+            [180.0, 0.0, 120.0, 300.0],
+            [180.0, 300.0, 120.0, 300.0],
+            [300.0, 0.0, 500.0, 600.0],
+        ]);
+    }
+
+    #[test]
+    fn divider_moves_only_its_adjacent_tracks_between_noresize_frames() {
+        for (attribute, axis, dimension) in [
+            ("cols", DividerAxis::Columns, 2),
+            ("rows", DividerAxis::Rows, 3),
+        ] {
+            let markup = format!("<frameset {attribute}='100,*,*,300'>
+                <frame noresize='noresize'/><frame/><frame/><frame noresize='noresize'/></frameset>");
+            let documents = [
+                donnatella_html::parse_with_mode(&markup, donnatella_html::ParserMode::Html4),
+                donnatella_xml::parse(&format!(
+                    "<html xmlns='http://www.w3.org/1999/xhtml'>{markup}</html>"
+                )).unwrap(),
+            ];
+            for doc in documents {
+                let (_, dividers) = frame_layout(&doc, 800.0, 800.0, &HashMap::new()).unwrap();
+                let set = dividers[0].frameset;
+                let mut state = FrameState { generation: 1, dividers, ..Default::default() };
+                let drag = DividerDrag {
+                    frameset: set, axis, boundary: 2, pointer_offset: 2.0, generation: 1,
+                };
+                assert!(!state.resize_divider(DividerDrag { boundary: 1, ..drag }, 150.0));
+                assert!(!state.resize_divider(DividerDrag { boundary: 3, ..drag }, 550.0));
+                for (pointer, expected) in [
+                    (302.0, [100.0, 200.0, 200.0, 300.0]),
+                    (362.0, [100.0, 260.0, 140.0, 300.0]),
+                    (10.0, [100.0, 8.0, 392.0, 300.0]),
+                    (750.0, [100.0, 392.0, 8.0, 300.0]),
+                    (362.0, [100.0, 260.0, 140.0, 300.0]),
+                ] {
+                    assert!(state.resize_divider(drag, pointer));
+                    let (slots, dividers) = frame_layout(&doc, 800.0, 800.0, &state.track_overrides).unwrap();
+                    let sizes: Vec<_> = slots.iter().map(|slot| slot.bounds[dimension]).collect();
+                    assert_eq!(sizes, expected, "{attribute} at {pointer}");
+                    state.dividers = dividers;
+                }
+            }
+        }
     }
 
     #[test]
@@ -977,34 +1020,27 @@ impl FrameState {
                 && divider.boundary == drag.boundary && divider.resizable
         }) else { return false };
         let axis = match drag.axis { DividerAxis::Columns => 0, DividerAxis::Rows => 1 };
-        let start = drag.origin[axis];
-        let length = drag.origin[axis + 2];
-        if length <= 0.0 { return false; }
-        // The first pass supports the common two-track resizing case. For
-        // larger grids, retain all existing proportions on either side.
-        let before = (coordinate - start).clamp(8.0, (length - 8.0).max(8.0));
-        let fraction = before / length;
-        let values = if drag.axis == DividerAxis::Columns {
-            self.track_overrides.get(&drag.frameset).and_then(|v| v.columns.clone())
-        } else {
-            self.track_overrides.get(&drag.frameset).and_then(|v| v.rows.clone())
-        };
-        let count = values.as_ref().map_or(divider.track_count, Vec::len);
-        if drag.boundary == 0 || drag.boundary >= count { return false; }
-        let values = values.unwrap_or_else(|| divider.track_sizes.clone());
-        let left_sum: f64 = values[..drag.boundary].iter().sum();
-        let right_sum: f64 = values[drag.boundary..].iter().sum();
-        if left_sum <= 0.0 || right_sum <= 0.0 { return false; }
-        let mut resized = values;
-        let total: f64 = resized.iter().sum();
-        let left_target = total * fraction;
-        let right_target = total - left_target;
-        for value in &mut resized[..drag.boundary] { *value *= left_target / left_sum; }
-        for value in &mut resized[drag.boundary..] { *value *= right_target / right_sum; }
+        let boundary = drag.boundary;
+        if boundary == 0 || boundary >= divider.track_sizes.len() {
+            return false;
+        }
+        let mut resized = divider.track_sizes.clone();
+        let previous = boundary - 1;
+        let pair_start = divider.container[axis] + resized[..previous].iter().sum::<f64>();
+        let pair_size = resized[previous] + resized[boundary];
+        // Keep the other boundaries fixed, including distant noresize
+        // frames. Clamp the dragged divider within its immediate neighbors.
+        const MIN_TRACK_SIZE: f64 = 8.0;
+        if pair_size < 2.0 * MIN_TRACK_SIZE {
+            return false;
+        }
+        let before = (coordinate - drag.pointer_offset - pair_start)
+            .clamp(MIN_TRACK_SIZE, pair_size - MIN_TRACK_SIZE);
+        resized[previous] = before;
+        resized[boundary] = pair_size - before;
         let override_entry = self.track_overrides.entry(drag.frameset).or_default();
         if drag.axis == DividerAxis::Columns { override_entry.columns = Some(resized); }
         else { override_entry.rows = Some(resized); }
-        let _ = divider;
         true
     }
 

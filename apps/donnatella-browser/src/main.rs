@@ -6927,11 +6927,15 @@ fn frame_divider_at(page: &Rc<RefCell<PageState>>, x: f64, y: f64) -> Option<(fr
 
 fn begin_frame_divider_drag(page: &Rc<RefCell<PageState>>, widget: &WebView, x: f64, y: f64) -> bool {
     let Some((divider, generation)) = frame_divider_at(page, x, y) else { return false };
+    let pointer = match divider.axis {
+        frames::DividerAxis::Columns => x,
+        frames::DividerAxis::Rows => y,
+    };
     page.borrow_mut().divider_drag = Some(frames::DividerDrag {
         frameset: divider.frameset,
         axis: divider.axis,
         boundary: divider.boundary,
-        origin: divider.container,
+        pointer_offset: pointer - divider.coordinate,
         generation,
     });
     widget.set_cursor_from_name(Some(match divider.axis {
