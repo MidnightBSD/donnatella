@@ -2,7 +2,7 @@
 //! live document; the UI sends it renders and the user's actions.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -88,10 +88,15 @@ fn scripted_link(
     Some(ScriptedLink { url, target, user_activation, policy })
 }
 
-/// Capture a scripted navigation before script can mutate its source element.
+struct PendingScriptAction {
+    form: Option<NodeId>,
+    action: ControlAction,
+}
+
+/// Capture scripted requests before listeners can mutate their source elements.
 #[derive(Default)]
 pub(crate) struct ScriptActions {
-    pending: RefCell<Option<ControlAction>>,
+    pending: RefCell<VecDeque<PendingScriptAction>>,
 }
 
 impl ScriptActions {
@@ -103,7 +108,7 @@ impl ScriptActions {
             let user_activation = host.upgrade().is_some_and(|host| host.has_transient_activation());
             let action = submission_navigation_from_entries(doc, form, submitter, entries, allow_local_files, user_activation);
             if !matches!(action, ControlAction::None) {
-                *state.pending.borrow_mut() = Some(action);
+                state.schedule(Some(form), action);
             }
         }));
         let state = self.clone();
@@ -116,18 +121,29 @@ impl ScriptActions {
                 } else {
                     ControlAction::FollowLink(link)
                 };
-                *state.pending.borrow_mut() = Some(action);
+                state.schedule(None, action);
             }
         }));
     }
 
-    pub(crate) fn has_navigation(&self) -> bool {
-        matches!(&*self.pending.borrow(),
-            Some(ControlAction::Navigate { .. } | ControlAction::FollowLink(_)))
+    fn schedule(&self, form: Option<NodeId>, action: ControlAction) {
+        let mut pending = self.pending.borrow_mut();
+        // A form with new submission data replaces only its own planned task.
+        // Link activations retain their existing single pending action.
+        pending.retain(|entry| entry.form != form);
+        pending.push_back(PendingScriptAction { form, action });
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.pending.borrow().is_empty()
     }
 
     pub(crate) fn take(&self) -> Option<ControlAction> {
-        self.pending.borrow_mut().take()
+        self.pending.borrow_mut().pop_front().map(|entry| entry.action)
+    }
+
+    pub(crate) fn take_all(&self) -> impl ExactSizeIterator<Item = ControlAction> + use<> {
+        std::mem::take(&mut *self.pending.borrow_mut()).into_iter().map(|entry| entry.action)
     }
 }
 
@@ -757,9 +773,49 @@ mod tests {
         actions.attach(&page, true, LinkPolicy::Unrestricted);
         page.eval("setTimeout(() => document.getElementById('f').requestSubmit(), 0)").unwrap();
         page.pump_timers_until_quiet(50).unwrap();
-        assert!(actions.has_navigation());
+        assert!(actions.has_pending());
         assert!(matches!(actions.take(), Some(ControlAction::Navigate { request: crate::forms::Submission::Post { .. }, .. })));
-        assert!(!actions.has_navigation());
+        assert!(!actions.has_pending());
+    }
+
+    #[test]
+    fn scripted_submissions_replace_only_the_same_forms_pending_navigation() {
+        let mut page = engine(
+            "<form id=first action='/old' target=one></form>
+             <form id=second action='/separate' target=two method=post>
+               <input name=q value=body>
+             </form>",
+            "",
+        );
+        let actions = Rc::new(ScriptActions::default());
+        actions.attach(&page, true, LinkPolicy::Unrestricted);
+        page.eval(r#"
+            const first = document.getElementById('first');
+            const second = document.getElementById('second');
+            first.submit();
+            second.submit();
+            Promise.resolve().then(() => {
+                first.action = '/new';
+                first.target = 'three';
+                first.submit();
+            });
+        "#).unwrap();
+        page.pump_timers_until_quiet(50).unwrap();
+
+        let mut pending = actions.take_all();
+        let Some(ControlAction::Navigate {
+            request: crate::Submission::Post { url, body, .. }, target, ..
+        }) = pending.next() else { panic!("the independent form's POST is queued first"); };
+        assert_eq!(url, "https://example.test/separate");
+        assert_eq!(body, b"q=body");
+        assert_eq!(target.as_deref(), Some("two"));
+        let Some(ControlAction::Navigate {
+            request: crate::Submission::Get { url }, target, ..
+        }) = pending.next() else { panic!("the first form's new GET replaces its old task"); };
+        assert_eq!(url, "https://example.test/new?");
+        assert_eq!(target.as_deref(), Some("three"));
+        assert!(pending.next().is_none());
+        assert!(!actions.has_pending());
     }
 
     #[test]

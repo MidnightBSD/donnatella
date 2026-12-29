@@ -262,7 +262,7 @@ enum InboxMsg {
     NestedPicker { tab_id: usize, navigation: u64, pointer: Option<u64>, target: child_events::NestedTarget, picker: child_events::NestedPicker },
     NestedExternalNavigation { tab_id: usize, navigation: u64, target: child_events::NestedTarget, external: child_events::ExternalNavigation },
     ChildNavigate { tab_id: usize, navigation: u64, target: child_events::Target, output: child_runtime::HistoryOutput },
-    ScriptAction { tab_id: usize, navigation: u64, action: ControlAction },
+    ScriptActions { tab_id: usize, navigation: u64, actions: Vec<ControlAction> },
     OpenTarget { tab_id: usize, navigation: u64, request: Submission, name: Option<String> },
 }
 
@@ -884,6 +884,24 @@ fn build_ui(app: &Application) {
                 devtools_due = Instant::now() + Duration::from_millis(100);
                 devtools.tick();
             }
+            let open_tab_target = |group, request, name: Option<String>| {
+                let existing = name.as_ref().and_then(|name| {
+                    tabs.borrow().iter().find(|tab| {
+                        tab.context_group == group && tab.target_name.as_ref() == Some(name)
+                    }).cloned()
+                });
+                if let Some(tab) = existing {
+                    if let Some(panel) = tab.webview.ancestor(ScrolledWindow::static_type()) {
+                        notebook.set_current_page(notebook.page_num(&panel));
+                    }
+                    load_request(tab.id, &tab.page, request, &url_entry, &status);
+                } else {
+                    let id = next_id.get();
+                    next_id.set(id + 1);
+                    let group = if name.is_some() { group } else { id };
+                    make_tab(&notebook, &url_entry, &status, &tabs, id, request, name, group);
+                }
+            };
             let msgs: Vec<InboxMsg> = std::mem::take(&mut *inbox().lock().unwrap());
             for msg in msgs {
                 match msg {
@@ -1307,12 +1325,46 @@ fn build_ui(app: &Application) {
                             }
                         }
                     }
-                    InboxMsg::ScriptAction { tab_id, navigation, action } => {
+                    InboxMsg::ScriptActions { tab_id, navigation, actions } => {
                         let tab = tabs.borrow().iter().find(|tab| {
                             tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
                         }).cloned();
-                        if let Some(tab) = tab {
-                            perform_control_action(action, &tab.page, &tab.webview, 0.0, 0.0, &url_entry, &status);
+                        let Some(tab) = tab else { continue };
+                        let mut requests = Vec::new();
+                        for action in actions {
+                            if tab.page.borrow().navigation_seq != navigation {
+                                break;
+                            }
+                            if let ControlAction::Navigate { request, target, .. } = action {
+                                let destination = form_destination(&tab.page, target.as_deref());
+                                if destination != frames::Target::New(None) {
+                                    requests.retain(|(target, _)| target != &destination);
+                                }
+                                requests.push((destination, request));
+                            } else {
+                                perform_control_action(action, &tab.page, &tab.webview, 0.0, 0.0, &url_entry, &status);
+                            }
+                        }
+                        if tab.page.borrow().navigation_seq != navigation {
+                            continue;
+                        }
+                        let mut top_request = None;
+                        let mut auxiliary_requests = Vec::new();
+                        for (target, request) in requests {
+                            match target {
+                                frames::Target::Top => top_request = Some(request),
+                                frames::Target::Frame(node) => navigate_child_request(&tab.page,
+                                    frames::Focus::Inline(node), request, &status, None, None),
+                                frames::Target::New(name) => auxiliary_requests.push((request, name)),
+                            }
+                        }
+                        // Starting a top navigation advances the tab generation. The other
+                        // targets in this batch have already been resolved for the source.
+                        if let Some(request) = top_request {
+                            load_request(tab_id, &tab.page, request, &url_entry, &status);
+                        }
+                        for (request, name) in auxiliary_requests {
+                            open_tab_target(tab.context_group, request, name);
                         }
                     }
                     InboxMsg::ChildInteraction { tab_id, navigation, target, result, output } => {
@@ -1349,22 +1401,8 @@ fn build_ui(app: &Application) {
                         let group = tabs.borrow().iter().find(|tab| {
                             tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
                         }).map(|tab| tab.context_group);
-                        let Some(group) = group else { continue };
-                        let existing = name.as_ref().and_then(|name| {
-                            tabs.borrow().iter().find(|tab| {
-                                tab.context_group == group && tab.target_name.as_ref() == Some(name)
-                            }).cloned()
-                        });
-                        if let Some(tab) = existing {
-                            if let Some(panel) = tab.webview.ancestor(ScrolledWindow::static_type()) {
-                                notebook.set_current_page(notebook.page_num(&panel));
-                            }
-                            load_request(tab.id, &tab.page, request, &url_entry, &status);
-                        } else {
-                            let id = next_id.get();
-                            next_id.set(id + 1);
-                            let group = if name.is_some() { group } else { id };
-                            make_tab(&notebook, &url_entry, &status, &tabs, id, request, name, group);
+                        if let Some(group) = group {
+                            open_tab_target(group, request, name);
                         }
                     }
                     InboxMsg::LoadError { tab_id, seq, message } => {
@@ -2449,18 +2487,23 @@ fn report_scripted_action(engine: &JsEngine, script_actions: &ScriptActions, tab
     let picker = engine.take_picker_request();
     if let Some(node) = engine.take_validation_feedback() {
         dom_slot.lock().unwrap().1 = Some(engine.host.doc.borrow().clone());
-        inbox().lock().unwrap().push(InboxMsg::ScriptAction {
-            tab_id, navigation, action: ControlAction::Validation { node },
+        inbox().lock().unwrap().push(InboxMsg::ScriptActions {
+            tab_id, navigation, actions: vec![ControlAction::Validation { node }],
         });
     }
-    let action = script_actions.take()
-        .or_else(|| script_picker_action(&engine.host.doc.borrow(), picker?));
-    if let Some(action) = action {
-        if matches!(&action, ControlAction::Navigate { target: Some(_), .. }) {
-            // The form may have just created its named destination in script.
-            dom_slot.lock().unwrap().1 = Some(engine.host.doc.borrow().clone());
-        }
-        inbox().lock().unwrap().push(InboxMsg::ScriptAction { tab_id, navigation, action });
+    let actions = script_actions.take_all();
+    let picker_action = if actions.len() == 0 {
+        picker.and_then(|node| script_picker_action(&engine.host.doc.borrow(), node))
+    } else {
+        None
+    };
+    let actions: Vec<_> = actions.chain(picker_action).collect();
+    if actions.iter().any(|action| matches!(action, ControlAction::Navigate { target: Some(_), .. })) {
+        // A form may have just created its named destination in script.
+        dom_slot.lock().unwrap().1 = Some(engine.host.doc.borrow().clone());
+    }
+    if !actions.is_empty() {
+        inbox().lock().unwrap().push(InboxMsg::ScriptActions { tab_id, navigation, actions });
     }
     picker
 }
@@ -6186,6 +6229,13 @@ fn open_link(page: &Rc<RefCell<PageState>>, url: String, name: Option<String>) {
     open_target(page, Submission::Get { url }, name);
 }
 
+fn form_destination(page: &Rc<RefCell<PageState>>, target: Option<&str>) -> frames::Target {
+    let state = page.borrow().iframe_frames.clone();
+    let mut state = state.lock().unwrap();
+    with_document(page, |doc| state.form_target(doc, target))
+        .unwrap_or_else(|| frames::top_level_target(&state.slots, target))
+}
+
 fn follow_target(
     page: &Rc<RefCell<PageState>>,
     request: Submission,
@@ -6194,13 +6244,7 @@ fn follow_target(
     status: &Label,
     from_link: bool,
 ) {
-    let destination = {
-        let state = page.borrow().iframe_frames.clone();
-        let mut state = state.lock().unwrap();
-        with_document(page, |doc| state.form_target(doc, target.as_deref()))
-            .unwrap_or_else(|| frames::top_level_target(&state.slots, target.as_deref()))
-    };
-    match destination {
+    match form_destination(page, target.as_deref()) {
         frames::Target::Top => {
             let (id, visit) = {
                 let page = page.borrow();

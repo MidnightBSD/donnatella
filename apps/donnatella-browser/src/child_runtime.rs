@@ -1054,7 +1054,7 @@ impl ChildDocuments {
     pub(crate) fn next_timer_delay(&mut self, mut agent: Option<&mut JsEngine>) -> Option<Duration> {
         self.slots.values_mut().filter_map(|child| {
             if child.pending_repaint || child.nested_navigation.post_completed()
-                || child.nested_navigation.has_pending_output() || child.events.script_actions.has_navigation() {
+                || child.nested_navigation.has_pending_output() || child.events.script_actions.has_pending() {
                 return Some(Duration::ZERO);
             }
             let pending_post = child.nested_navigation.post_pending().then_some(Duration::from_millis(20));
@@ -1120,7 +1120,7 @@ impl ChildDocuments {
         let dpr = self.dpr.unwrap_or(1.0);
         for child in self.slots.values_mut() {
             dirty |= child.pending_repaint || child.nested_navigation.post_completed()
-                || child.nested_navigation.has_pending_output() || child.events.script_actions.has_navigation()
+                || child.nested_navigation.has_pending_output() || child.events.script_actions.has_pending()
                 || child.nested_iframes.next_refresh_delay().is_some_and(|delay| delay.is_zero());
             dirty |= child.document.with_engine(agent.as_deref_mut(), |engine| {
                 let _ = engine.pump_animation_frame();
@@ -1138,7 +1138,7 @@ impl ChildDocuments {
                     marquees.wake_for_control_changes(&engine.host.doc.borrow(), Instant::now());
                 }
                 report(engine);
-                engine.take_dirty() | nested_dirty | child.events.script_actions.has_navigation()
+                engine.take_dirty() | nested_dirty | child.events.script_actions.has_pending()
                     | engine.has_pending_child_navigation()
                     | engine.next_timer_delay().is_some_and(|delay| delay.is_zero())
             }).unwrap_or_else(|| child.static_refresh.next_delay().is_some_and(|delay| delay.is_zero()));
