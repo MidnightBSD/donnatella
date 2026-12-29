@@ -825,6 +825,7 @@ fn layout_block_with_child_height_context(
         fieldset.border_left_offset = 0.0;
         fieldset.border_right_offset = 0.0;
         fieldset.legend_gap = None;
+        fieldset.legend_reserve = [0.0; 4];
         if let Some(align) = fieldset.legend_alignment {
             let mut child = b.children.remove(0);
             legend_at_bottom = fieldset.legend_at_bottom;
@@ -860,8 +861,10 @@ fn layout_block_with_child_height_context(
                 fieldset.legend_gap = Some([static_x - b.x, static_y - b.y, child.width, child.height]);
                 side_legend_height = (margins[0] + child.height + margins[2]).max(0.0);
                 content_width -= reserve;
+                fieldset.legend_reserve[if side == LegacyLegendSide::Left { 3 } else { 1 }] = reserve;
             } else {
                 legend_extra = extra;
+                fieldset.legend_reserve[if legend_at_bottom { 2 } else { 0 }] = extra;
                 if legend_at_bottom { fieldset.border_bottom_offset = offset; }
                 else { fieldset.border_offset = offset; }
                 fieldset.legend_gap = Some(gap);
@@ -7478,16 +7481,25 @@ fn finalize_positioned_descendants(
         ],
         container: &b.props,
     });
-    for child in &mut b.children {
+    let fieldset_positioning = b.fieldset.as_ref().filter(|fieldset| {
+        b.props.position != Position::Static && fieldset.legend_alignment.is_some()
+    }).map(|fieldset| {
+        let [top, right, bottom, left] = fieldset.legend_reserve;
+        (cb.0 + left, cb.1 + top, (cb.2 - left - right).max(0.0), (cb.3 - top - bottom).max(0.0))
+    });
+    for (index, child) in b.children.iter_mut().enumerate() {
+        // The fieldset content box excludes the legend's reserved space.
+        // The rendered legend is a separate child of the outer fieldset.
+        let child_cb = if index == 0 { cb } else { fieldset_positioning.unwrap_or(cb) };
         if matches!(child.props.position, Position::Absolute | Position::Fixed)
             && !matches!(
                 child.dialog_box,
                 Some(DialogBox::Modal | DialogBox::Popover | DialogBox::SelectPicker | DialogBox::Backdrop)
             )
         {
-            layout_absolute(child, cb, &child_context, &mut Vec::new(), flex_static, containing_mode);
+            layout_absolute(child, child_cb, &child_context, &mut Vec::new(), flex_static, containing_mode);
         }
-        finalize_positioned_descendants(child, cb, containing_mode, &child_context);
+        finalize_positioned_descendants(child, child_cb, containing_mode, &child_context);
     }
 }
 

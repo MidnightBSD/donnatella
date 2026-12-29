@@ -1537,6 +1537,8 @@ pub struct FieldsetLayout {
     pub legend_gap: Option<[f64; 4]>,
     /// The first child is the rendered legend when this is present.
     pub(crate) legend_alignment: Option<LegendAlignment>,
+    /// Space the legend reserves inside the outer fieldset's border edges.
+    pub(crate) legend_reserve: [f64; 4],
     pub(crate) min_content: bool,
 }
 
@@ -4691,6 +4693,7 @@ fn build_children_with(
                             }
                         }),
                         legend_gap: None,
+                        legend_reserve: [0.0; 4],
                         legend_alignment: legend.as_ref().map(|(node, legend)| {
                             let style = styles.get(node).and_then(|style| style.get("justify-self"));
                             legend_alignment(style, doc.get_attribute(*node, "align"), &b.props, &legend.props)

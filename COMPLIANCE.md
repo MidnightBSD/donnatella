@@ -134,6 +134,8 @@ or test-run logs; git history and commit messages hold those.
 - `datalist`, `optgroup` (with `legend`), `option`.
 - `fieldset`/`legend`: border gap, `align`, `justify-self`. The rendered legend uses blockified layout while keeping its computed `display` and its outer border box in CSSOM, including for `display: ruby`. The three pinned legend display fixtures pass 105/105 assertions with an extended debug harness timeout. The legend display reftest improved from 79,421 to 26,543 differing pixels, with a 960-pixel allowance. Ruby legend rows still differ. HTML4 and XHTML Transitional/Frameset support bottom and side-border legends. Side legends remain unrotated and reserve available fieldset content width; exceptionally wide legends can overflow. Flex fieldsets use their specified flex base before min/max constraints and redistribute free space after min/max clamping. Wrapping and automatic-height columns use the constrained hypothetical item size. The pinned horizontal XHTML fieldset reftest improved from AE 535 to 369 (threshold 328), with differences confined to the text-plus-fieldset and fractional-growth rows; its vertical counterpart improved from AE 362 to 82. Other gaps include vertical writing, advanced overflow, and positioned legend descendants (28/36 pinned WPT static reftests). A grid fieldset accepts `grid-template` on its content and stretches automatic rows within a definite height. The pinned grid-template propagation reference matches pixel for pixel.
 
+- In positioned block fieldsets, absolute descendants in the content use the padding edges after allowing for the rendered legend. Absolute descendants inside the legend itself use the outer fieldset's padding edges unless another ancestor establishes their containing block. The pinned `legend-abspos-containing-block.tentative.html` passes 4/5 assertions. Scrolling the fieldset still moves its legend.
+
 ### Canvas
 
 - 2D: rects, paths, clipping, transforms, state, opacity, text (Pango), linear/radial/conic gradients, `drawImage` (canvas and images), `ImageData` (sRGB 8-bit), `toDataURL`/`toBlob` (PNG, JPEG), origin tainting.
@@ -678,6 +680,8 @@ The legacy `basefont` computed-style change kept median CPU time within 1.1% acr
 Adding per-run formatting to vertical and sideways table cells kept median CPU time within 1.6% of the preceding sideways-table build across the three headless workloads. Peak resident memory medians matched within 0.1 MiB.
 
 Relative to `2442795`, cascading `line-height` from `font` kept median CPU and elapsed time within 1% across the three headless workloads in seven runs. Peak resident memory medians differed by at most 0.1 MiB.
+
+Against `aa97f3e`, the vertical table cell limits and fieldset positioning builds each kept median CPU and elapsed time within 1% across the three headless workloads in five runs. Peak resident memory medians differed by at most 0.3 MiB.
 
 After the HTML tag audit work is complete, repeat the performance comparison with release builds and check browser startup, live page load, and interaction. Review the audited tag paths for security issues, including parsing, form submission, navigation, and embedded document boundaries.
 
