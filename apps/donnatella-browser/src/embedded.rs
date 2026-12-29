@@ -101,6 +101,11 @@ impl LiveHop {
         hop.matches(doc).then_some(hop)
     }
 
+    pub(crate) fn same_path(old: &[Self], new: &[Self]) -> bool {
+        old.len() == new.len() && old.iter().zip(new)
+            .all(|(old, new)| old.node == new.node && Arc::ptr_eq(&old.token, &new.token))
+    }
+
     pub(crate) fn matches(&self, doc: &Document) -> bool {
         self.source.matches(doc, self.node)
             && doc.dialog_allows_interaction(self.node)
@@ -113,6 +118,13 @@ pub(crate) struct LiveHit<'a> {
     pub document: &'a EmbeddedDocument,
     pub node: NodeId,
     pub point: [f64; 2],
+}
+
+impl LiveHit<'_> {
+    pub(crate) fn static_link(&self) -> Option<NestedStaticLink> {
+        let leaf = self.document;
+        EmbeddedDocument::static_link_at(&leaf.document, &leaf.tree, &leaf.nested, self.node, self.point)
+    }
 }
 
 /// Enter the exact live bitmap under the hit, preserving every viewport transform.
@@ -358,7 +370,7 @@ impl EmbeddedDocument {
         Some((fragment.path, fragment.url))
     }
 
-    pub(crate) fn set_nested_pointer_active(
+    fn set_nested_pointer_active(
         &mut self, path: &[NodeId], hit: Option<NodeId>, metrics: &PangoMetrics,
     ) -> bool {
         if let Some((&node, rest)) = path.split_first() {
@@ -377,6 +389,37 @@ impl EmbeddedDocument {
         }
         let Some(image) = self.paint.render(&self.tree, self.offset, metrics) else { return false };
         self.image = image;
+        true
+    }
+
+    /// Repaint a static preview through the captured live hosts, checking
+    /// each host's identity before changing a descendant's active state.
+    pub(crate) fn repaint_static_link(
+        document: &Document, nested: &mut HashMap<NodeId, EmbeddedDocument>, paint: &mut ChildPaint,
+        live_path: &[LiveHop], link: &NestedStaticLink, active: bool, metrics: &PangoMetrics,
+    ) -> bool {
+        let (node, child) = if let Some((hop, rest)) = live_path.split_first() {
+            let Some(child) = nested.get_mut(&hop.node) else { return false };
+            if LiveHop::from_presented(document, hop.node, child)
+                .is_none_or(|current| !Arc::ptr_eq(&hop.token, &current.token))
+                || !Self::repaint_static_link(&child.document, &mut child.nested, &mut child.paint,
+                    rest, link, active, metrics)
+            {
+                return false;
+            }
+            let Some(image) = child.paint.render(&child.tree, child.offset, metrics) else { return false };
+            child.image = image;
+            (hop.node, child)
+        } else {
+            if !Self::static_link_is_current(document, nested, link) {
+                return false;
+            }
+            let Some((&node, rest)) = link.path.split_first() else { return false };
+            let Some(child) = nested.get_mut(&node) else { return false };
+            if !child.set_nested_pointer_active(rest, active.then_some(link.hit), metrics) { return false; }
+            (node, child)
+        };
+        paint.set_image(node, child.image.clone());
         true
     }
 
@@ -410,14 +453,25 @@ impl EmbeddedDocument {
         true
     }
 
+    #[cfg(test)]
     pub(crate) fn static_fragment_at(
         document: &Document, tree: &BoxTree, nested: &HashMap<NodeId, EmbeddedDocument>,
         hit: NodeId, point: [f64; 2],
     ) -> Option<crate::frames::NestedFragment> {
         let link = Self::static_link_at(document, tree, nested, hit, point)?;
-        let leaf = Self::static_preview(document, nested, &link.path)?.0;
+        Self::static_fragment_for_link(document, nested, link)
+    }
+
+    pub(crate) fn static_fragment_for_link(
+        document: &Document, nested: &HashMap<NodeId, EmbeddedDocument>, link: NestedStaticLink,
+    ) -> Option<crate::frames::NestedFragment> {
+        let (leaf, sources, preview_ids) = Self::static_preview(document, nested, &link.path)?;
+        if preview_ids != link.preview_ids {
+            return None;
+        }
         let url = leaf.fragment_for_link(link.link)?;
-        Self::capture_nested_fragment(document, nested, link.path, url)
+        let activates_declaration = crate::fragment::declared_object(&leaf.document, &url).is_some();
+        Some(crate::frames::NestedFragment { path: link.path, url, sources, preview_ids, activates_declaration })
     }
 
     pub(crate) fn static_link_at(
@@ -432,7 +486,7 @@ impl EmbeddedDocument {
         Some(NestedStaticLink { path, preview_ids, link, hit })
     }
 
-    pub(crate) fn static_link_is_current(
+    fn static_link_is_current(
         document: &Document, nested: &HashMap<NodeId, EmbeddedDocument>, link: &NestedStaticLink,
     ) -> bool {
         Self::static_preview(document, nested, &link.path)
@@ -3195,21 +3249,39 @@ mod tests {
         assert!(frame.nested_static_link_at([5.0, 25.0]).is_some());
         assert!(frame.nested_fragment_at(5.0, 25.0).is_none());
         let metrics = PangoMetrics::new();
-        assert!(frame.set_nested_pointer_active(&first, true, &metrics));
+        assert!(frame.set_nested_pointer_active(&[], &first, true, &metrics));
         assert_ne!(frame.image.rgba, initially);
         assert!(frame.nested[&middle].nested[&inner].document.is_pointer_active(first.link));
-        assert!(frame.set_nested_pointer_active(&first, false, &metrics));
+        assert!(frame.set_nested_pointer_active(&[], &first, false, &metrics));
         assert_eq!(frame.image.rgba, initially);
         let preview = frame.nested.get_mut(&middle).unwrap().nested.get_mut(&inner).unwrap();
         preview.static_iframe_id = preview.static_iframe_id.map(|id| id + 1);
-        assert!(!frame.set_nested_pointer_active(&first, true, &metrics));
+        assert!(!frame.set_nested_pointer_active(&[], &first, true, &metrics));
         let replacement = frame.nested_static_link_at([5.0, 5.0]).unwrap();
         assert!(!first.same_link(&replacement));
         frame.nested.get_mut(&middle).unwrap().runtime = Some(crate::child_events::Snapshot {
             forms: Default::default(), revision: 0,
         });
         assert!(frame.nested_static_link_at([5.0, 5.0]).is_none());
-        assert!(!frame.set_nested_pointer_active(&replacement, true, &metrics));
+        assert!(!frame.set_nested_pointer_active(&[], &replacement, true, &metrics));
+
+        // The same preview can sit under a live child realm. Painting walks
+        // through that child but still leaves its own DOM active state alone.
+        frame.nested.get_mut(&middle).unwrap().owner_resource = LiveSource::of(&frame.document, middle);
+        let hit = frame.live_hit_at(5.0, 5.0).expect("live intermediate frame");
+        let link = hit.static_link().expect("nested static anchor");
+        let path = hit.path;
+        assert_eq!(link.path, [inner]);
+        assert!(frame.set_nested_pointer_active(&path, &link, true, &metrics));
+        assert_ne!(frame.image.rgba, initially);
+        assert!(frame.nested[&middle].nested[&inner].document.is_pointer_active(link.link));
+        assert!(frame.set_nested_pointer_active(&path, &link, false, &metrics));
+        assert_eq!(frame.image.rgba, initially);
+
+        frame.nested.get_mut(&middle).unwrap().document_token = Arc::new(());
+        let current = frame.live_hit_at(5.0, 5.0).unwrap();
+        assert!(!LiveHop::same_path(&path, &current.path));
+        assert!(!frame.set_nested_pointer_active(&path, &link, true, &metrics));
     }
 
     #[test]

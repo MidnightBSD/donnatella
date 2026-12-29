@@ -1317,6 +1317,7 @@ impl FrameState {
         frame.nested_map_preview(x, y)
     }
 
+    #[cfg(test)]
     pub(crate) fn nested_fragment_at(&self, hit: NodeId, x: f64, y: f64) -> Option<(NestedFragment, Arc<()>)> {
         if self.presented != self.generation { return None; }
         let frame = self.child(hit)?;
@@ -1585,6 +1586,7 @@ impl FrameContent {
             .unwrap_or(PhysicalSide::Left)
     }
 
+    #[cfg(test)]
     pub(crate) fn nested_fragment_at(&self, x: f64, y: f64) -> Option<NestedFragment> {
         let point = self.child_position(x, y)?;
         let hit = donnatella_layout::hit_test_visible_overflow(&self.tree.root, point[0], point[1])?;
@@ -1602,16 +1604,14 @@ impl FrameContent {
     }
 
     pub(crate) fn set_nested_pointer_active(
-        &mut self, link: &crate::embedded::NestedStaticLink, active: bool,
-        metrics: &donnatella_render::PangoMetrics,
+        &mut self, live_path: &[crate::embedded::LiveHop], link: &crate::embedded::NestedStaticLink,
+        active: bool, metrics: &donnatella_render::PangoMetrics,
     ) -> bool {
-        if !crate::embedded::EmbeddedDocument::static_link_is_current(&self.document, &self.nested, link) {
+        if !crate::embedded::EmbeddedDocument::repaint_static_link(
+            &self.document, &mut self.nested, &mut self.paint, live_path, link, active, metrics,
+        ) {
             return false;
         }
-        let Some((&node, rest)) = link.path.split_first() else { return false };
-        let Some(child) = self.nested.get_mut(&node) else { return false };
-        if !child.set_nested_pointer_active(rest, active.then_some(link.hit), metrics) { return false; }
-        self.paint.set_image(node, child.image.clone());
         let Some(image) = self.paint.render(&self.tree, self.offset, metrics) else { return false };
         self.image = image;
         true

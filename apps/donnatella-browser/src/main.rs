@@ -1515,13 +1515,11 @@ fn build_ui(app: &Application) {
                             }
                             let nested_press = tab.page.borrow().range_pointer.as_ref()
                                 .and_then(|pointer| match &pointer.active_child {
-                                    Some(ActiveChildPointer::NestedStatic { source, token, link }) => {
-                                        Some((*source, token.clone(), link.clone()))
-                                    }
+                                    Some(ActiveChildPointer::NestedStatic(press)) => Some(press.clone()),
                                     _ => None,
                                 });
-                            if let Some((source, token, link)) = nested_press {
-                                repaint_nested_static_link(&tab.page, &tab.webview, source, &token, &link, true);
+                            if let Some(press) = nested_press {
+                                repaint_nested_static_link(&tab.page, &tab.webview, &press, true);
                             }
                             refresh_accessible_child_gauges(&tab.webview, &tab.page);
                             present_child_fragments(&tab);
@@ -5307,7 +5305,15 @@ enum ActiveChildPointer {
     Direct(child_events::Target),
     Nested(child_events::NestedTarget),
     Static { source: frames::Focus, token: Arc<()>, link: NodeId },
-    NestedStatic { source: frames::Focus, token: Arc<()>, link: embedded::NestedStaticLink },
+    NestedStatic(NestedStaticPress),
+}
+
+#[derive(Clone)]
+struct NestedStaticPress {
+    source: frames::Focus,
+    token: Arc<()>,
+    link: embedded::NestedStaticLink,
+    host: Option<child_events::NestedTarget>,
 }
 
 #[derive(Clone, Copy)]
@@ -6852,11 +6858,8 @@ fn offer_nested_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f
             })
         });
         let is_map = map.is_some() || server_map.is_some();
-        let action = map.or(server_map).unwrap_or_else(|| {
-            let nested_fragment = embedded::EmbeddedDocument::static_fragment_at(
-                doc, &leaf.tree, &leaf.nested, hit.node, hit.point,
-            );
-            child_events::Action::Click { hit: hit.node, focus, coordinates, range, nested_fragment, caret, input }
+        let action = map.or(server_map).unwrap_or(child_events::Action::Click {
+            hit: hit.node, focus, coordinates, range, nested_fragment: None, caret, input,
         });
         (child_events::NestedTarget {
             outer: child_events::Target { source, host, token: frame.document_token.clone() },
@@ -6918,11 +6921,9 @@ fn offer_child_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f6
         } else {
             None
         };
-        let nested_fragment = state.nested_fragment_at(source.node(), x, y)
-            .map(|(fragment, _)| fragment);
         let caret = control.and_then(|(node, _)| frame.caret_at(node, [x, y]).map(|offset| (node, offset)));
         Some(child_events::Action::PointerPress(Box::new(child_events::Action::Click {
-            hit, focus, coordinates, range, nested_fragment, caret, input,
+            hit, focus, coordinates, range, nested_fragment: None, caret, input,
         })))
     });
     if let Some(target) = offered {
@@ -7604,9 +7605,7 @@ fn child_pointer_hit(
         .filter(|frame| Arc::ptr_eq(&frame.document_token, &target.token))?;
     let (doc, tree, node, point, viewport_offset) = if let Some(path) = path {
         let hit = frame.live_hit_at(x, y)?;
-        if path.len() != hit.path.len() || !path.iter().zip(&hit.path)
-            .all(|(pressed, released)| pressed.node == released.node && Arc::ptr_eq(&pressed.token, &released.token))
-        {
+        if !embedded::LiveHop::same_path(path, &hit.path) {
             return None;
         }
         (&hit.document.document, &hit.document.tree, hit.node, hit.point, hit.document.viewport_offset())
@@ -7663,18 +7662,19 @@ fn finish_static_child_link(
 }
 
 fn repaint_nested_static_link(
-    page: &Rc<RefCell<PageState>>, widget: &WebView, source: frames::Focus, token: &Arc<()>,
-    link: &embedded::NestedStaticLink, active: bool,
+    page: &Rc<RefCell<PageState>>, widget: &WebView, press: &NestedStaticPress, active: bool,
 ) {
     let surfaces = {
         let page = page.borrow();
-        let mut frames = page.child_frames(source).lock().unwrap();
-        if !frames.child_document_is_current(source.node(), token) {
+        let mut frames = page.child_frames(press.source).lock().unwrap();
+        let node = press.source.node();
+        if !frames.child_document_is_current(node, &press.token) {
             return;
         }
         let metrics = donnatella_render::PangoMetrics::new();
-        let Some(frame) = frames.child_mut(source.node()) else { return };
-        if !frame.set_nested_pointer_active(link, active, &metrics) {
+        let Some(frame) = frames.child_mut(node) else { return };
+        let live_path = press.host.as_ref().map_or(&[][..], |host| host.path.as_slice());
+        if !frame.set_nested_pointer_active(live_path, &press.link, active, &metrics) {
             return;
         }
         let Some(scene) = &frames.scene else { return };
@@ -7690,35 +7690,60 @@ fn repaint_nested_static_link(
 }
 
 fn begin_nested_static_link(
-    page: &Rc<RefCell<PageState>>, widget: &WebView, source: frames::Focus, point: [f64; 2],
+    page: &Rc<RefCell<PageState>>, widget: &WebView, source: frames::Focus, [x, y]: [f64; 2],
 ) -> bool {
     if let frames::Focus::Inline(node) = source {
         if !with_document(page, |doc| form_state::disclosure_visible(doc, node)).unwrap_or(false) {
             return false;
         }
     }
-    let (link, token) = {
+    let (link, token, path) = {
         let page = page.borrow();
         let frames = page.child_frames(source).lock().unwrap();
+        if frames.presented != frames.generation {
+            return false;
+        }
         let Some(frame) = frames.child(source.node()).filter(|frame| frames.child_was_presented(frame))
             else { return false };
-        let Some(link) = frame.nested_static_link_at(point) else { return false };
-        (link, frame.document_token.clone())
+        let token = frame.document_token.clone();
+        if let Some(hit) = frame.live_hit_at(x, y) {
+            let Some(link) = hit.static_link() else { return false };
+            (link, token, Some(hit.path))
+        } else {
+            let Some(link) = frame.nested_static_link_at([x, y]) else { return false };
+            (link, token, None)
+        }
     };
+    let host = if let Some(path) = path {
+        let target = with_document(page, |doc| {
+            let node = source.node();
+            let host = frames::InlineTarget::from_document(doc, node)?;
+            let outer_resource = embedded::EmbeddedKind::of(doc, node).map(|kind| kind.revision(doc, node));
+            Some(child_events::NestedTarget {
+                outer: child_events::Target { source, host, token: token.clone() }, outer_resource, path,
+            })
+        }).flatten();
+        let Some(target) = target else { return false };
+        Some(target)
+    } else {
+        None
+    };
+    let press = NestedStaticPress { source, token, link, host };
     clear_nested_focus(page);
-    repaint_nested_static_link(page, widget, source, &token, &link, true);
+    repaint_nested_static_link(page, widget, &press, true);
     if let Some(pointer) = page.borrow_mut().range_pointer.as_mut() {
-        pointer.active_child = Some(ActiveChildPointer::NestedStatic { source, token, link });
+        pointer.active_child = Some(ActiveChildPointer::NestedStatic(press));
     }
     true
 }
 
 fn finish_nested_static_link(
-    page: &Rc<RefCell<PageState>>, widget: &WebView, source: frames::Focus, token: &Arc<()>,
-    link: &embedded::NestedStaticLink, release: Option<[f64; 2]>, input: PointerClick,
+    page: &Rc<RefCell<PageState>>, widget: &WebView, press: NestedStaticPress,
+    release: Option<[f64; 2]>, input: PointerClick,
 ) {
+    let NestedStaticPress { source, token, link, host } = &press;
     let action = release.and_then(|[x, y]| {
-        if let frames::Focus::Inline(node) = source {
+        if let frames::Focus::Inline(node) = *source {
             if page_hit(page, x, y) != Some(node) || !with_document(page, |doc| {
                 doc.dialog_allows_interaction(node) && form_state::disclosure_visible(doc, node)
             }).unwrap_or(false) {
@@ -7726,30 +7751,44 @@ fn finish_nested_static_link(
             }
         }
         let page = page.borrow();
-        let frames = page.child_frames(source).lock().unwrap();
+        let frames = page.child_frames(*source).lock().unwrap();
         if !frames.child_document_is_current(source.node(), token) {
             return None;
         }
         let frame = frames.child(source.node())?;
-        let released = frame.nested_static_link_at([x, y])?;
+        let (released, doc, nested, point, offset) = if let Some(host) = host {
+            let hit = frame.live_hit_at(x, y)?;
+            if !embedded::LiveHop::same_path(&host.path, &hit.path) {
+                return None;
+            }
+            let leaf = hit.document;
+            (hit.static_link()?, &leaf.document, &leaf.nested, hit.point, leaf.viewport_offset())
+        } else {
+            (frame.nested_static_link_at([x, y])?, &frame.document, &frame.nested,
+                frame.child_position(x, y)?, frame.offset)
+        };
         if !link.same_link(&released) {
             return None;
         }
-        let fragment = frame.nested_fragment_at(x, y)?;
-        let point = frame.child_position(x, y)?;
-        Some((fragment, frame.scripted, input.at([point[0] - frame.offset[0], point[1] - frame.offset[1]])))
+        let fragment = embedded::EmbeddedDocument::static_fragment_for_link(doc, nested, released)?;
+        Some((fragment, frame.scripted, input.at([point[0] - offset[0], point[1] - offset[1]])))
     });
-    repaint_nested_static_link(page, widget, source, token, link, false);
+    repaint_nested_static_link(page, widget, &press, false);
     if let Some((fragment, scripted, input)) = action {
-        if scripted {
-            offer_child_input(page, source, |_, frame| {
-                Arc::ptr_eq(&frame.document_token, token).then(|| child_events::Action::Click {
-                    hit: fragment.path[0], focus: None, coordinates: (0, 0),
-                    range: None, nested_fragment: Some(fragment), caret: None, input,
-                })
-            });
+        if host.is_some() || scripted {
+            let action = child_events::Action::Click {
+                hit: fragment.path[0], focus: None, coordinates: (0, 0),
+                range: None, nested_fragment: Some(fragment), caret: None, input,
+            };
+            if let Some(target) = press.host {
+                send_nested_input(page, target, action, None);
+            } else {
+                offer_child_input(page, *source, |_, frame| {
+                    Arc::ptr_eq(&frame.document_token, token).then_some(action)
+                });
+            }
         } else {
-            activate_nested_fragment_target(page, widget, source, token, &fragment);
+            activate_nested_fragment_target(page, widget, *source, token, &fragment);
         }
     }
 }
@@ -7787,8 +7826,8 @@ fn clear_active_pointer(
             child_link = finish_static_child_link(page, widget, source, &token, link, release)
                 .map(|link| (source, link));
         }
-        Some(ActiveChildPointer::NestedStatic { source, token, link }) => {
-            finish_nested_static_link(page, widget, source, &token, &link, release, input);
+        Some(ActiveChildPointer::NestedStatic(press)) => {
+            finish_nested_static_link(page, widget, press, release, input);
         }
         None => {}
     }
