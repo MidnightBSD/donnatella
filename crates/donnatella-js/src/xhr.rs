@@ -10,6 +10,7 @@ use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use boa_engine::object::builtins::{AlignedVec, JsArrayBuffer, JsUint8Array};
 use boa_engine::object::ObjectInitializer;
 use boa_engine::property::Attribute;
 use boa_engine::{js_string, Context, JsObject, JsResult, JsString, JsValue, NativeFunction, Source};
@@ -275,7 +276,7 @@ fn send(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult
         method: text(&argument(0), ctx)?,
         url: text(&argument(1), ctx)?,
         headers,
-        body: if body.is_null_or_undefined() { Vec::new() } else { text(&body, ctx)?.into_bytes() },
+        body: body_bytes(&body, ctx)?,
         page: document_url.clone(),
         opaque_origin: cap.host.opaque_origin.get(),
         credentials: match text(&argument(4), ctx)?.as_str() {
@@ -310,19 +311,34 @@ fn send(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult
     Ok(true.into())
 }
 
+/// A request body: the bytes of a `Uint8Array`, or a string's UTF-8.
+fn body_bytes(body: &JsValue, ctx: &mut Context) -> JsResult<Vec<u8>> {
+    if body.is_null_or_undefined() {
+        return Ok(Vec::new());
+    }
+    if let Some(view) = body.as_object().and_then(|object| JsUint8Array::from_object(object).ok()) {
+        let length = view.length(ctx)?;
+        return (0..length).map(|index| view.get(index, ctx)?.to_uint8(ctx)).collect();
+    }
+    Ok(text(body, ctx)?.into_bytes())
+}
+
 fn response_object(response: &ScriptResponse, ctx: &mut Context) -> JsValue {
     let headers: String = response.headers.iter()
         // script must not see cookies, HttpOnly ones included
         .filter(|(name, _)| !name.to_ascii_lowercase().starts_with("set-cookie"))
         .map(|(name, value)| format!("{}: {value}\r\n", name.to_ascii_lowercase()))
         .collect();
-    let body = String::from_utf8_lossy(&response.body);
+    let data = AlignedVec::from_iter(0, response.body.iter().copied());
+    let bytes = JsArrayBuffer::from_byte_block(data, ctx)
+        .and_then(|buffer| JsUint8Array::from_array_buffer(buffer, ctx))
+        .map_or_else(|_| JsValue::null(), JsValue::from);
     ObjectInitializer::new(ctx)
         .property(js_string!("url"), JsString::from(response.url.as_str()), Attribute::all())
         .property(js_string!("status"), response.status, Attribute::all())
         .property(js_string!("statusText"), JsString::from(response.status_text.as_str()), Attribute::all())
         .property(js_string!("headers"), JsString::from(headers.as_str()), Attribute::all())
-        .property(js_string!("body"), JsString::from(body.as_ref()), Attribute::all())
+        .property(js_string!("bytes"), bytes, Attribute::all())
         .build()
         .into()
 }
@@ -346,6 +362,7 @@ const PRELUDE: &str = r#"(function (global, send) {
     this._sync = arguments.length > 2 && !async;
     this._method = String(method); this._url = String(url); this._headers = [];
     this._pending = null; this.status = 0; this.responseText = this.response = '';
+    this._bytes = null;
     this._change(1);
   };
   proto.setRequestHeader = function (name, value) {
@@ -361,7 +378,34 @@ const PRELUDE: &str = r#"(function (global, send) {
     }
     this._headers.push(name, value);
   };
-  proto.overrideMimeType = function () {};
+  // the response as a document, parsed when first asked for
+  var documentOf = function (xhr) {
+    if (xhr._xml === undefined) {
+      var essence = xhr._mime.split(';')[0].trim().toLowerCase();
+      var type = essence === '' || /^(text|application)\/xml$|\+xml$/.test(essence) ? 'application/xml'
+        : essence === 'text/html' && xhr.responseType === 'document' ? 'text/html' : null;
+      var parsed = type ? new global.DOMParser().parseFromString(xhr.responseText, type) : null;
+      xhr._xml = parsed && !parsed.getElementsByTagName('parsererror').length ? parsed : null;
+    }
+    return xhr._xml;
+  };
+  Object.defineProperty(proto, 'responseXML', {
+    get: function () {
+      if (this.responseType !== '' && this.responseType !== 'document') {
+        throw new global.DOMException('The response is not a document', 'InvalidStateError');
+      }
+      return this.readyState === 4 && this._bytes ? documentOf(this) : null;
+    },
+    enumerable: true, configurable: true
+  });
+  proto.overrideMimeType = function (mime) {
+    if (this.readyState === 3 || this.readyState === 4) {
+      throw new global.DOMException('The response is already arriving', 'InvalidStateError');
+    }
+    mime = String(mime);
+    this._override = /^\s*[!#$%&'*+\-.^_`|~0-9A-Za-z]+\/[!#$%&'*+\-.^_`|~0-9A-Za-z]+\s*(;|$)/.test(mime)
+      ? mime.trim() : 'application/octet-stream';
+  };
   proto.addEventListener = function (type, listener) {
     (this._listeners[type] = this._listeners[type] || []).push(listener);
   };
@@ -385,14 +429,34 @@ const PRELUDE: &str = r#"(function (global, send) {
   proto.send = function (body) {
     var xhr = this, token = {}, active = function () { return xhr._pending === token; };
     xhr._pending = token;
+    var hasType = function () {
+      return xhr._headers.some(function (h, i) { return i % 2 === 0 && h.toLowerCase() === 'content-type'; });
+    };
     var run = function () {
       if (!active()) { return; }
       var headers = xhr._headers;
-      if (body !== undefined && body !== null &&
-          !headers.some(function (h, i) { return i % 2 === 0 && h.toLowerCase() === 'content-type'; })) {
-        headers = headers.concat(['Content-Type', global.URLSearchParams && body instanceof global.URLSearchParams
-          ? 'application/x-www-form-urlencoded;charset=UTF-8' : 'text/plain;charset=UTF-8']);
+      var type = null;
+      if (body !== undefined && body !== null) {
+        // bytes go as they are, named only by a Blob that has a type
+        if (body instanceof ArrayBuffer) { body = new Uint8Array(body.slice(0)); }
+        else if (ArrayBuffer.isView(body)) {
+          body = new Uint8Array(body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength));
+        } else if (global.Blob && body instanceof global.Blob) {
+          type = body.type || null;
+          if (!xhr._sync) {
+            var blob = body;
+            blob.arrayBuffer().then(function (buffer) {
+              if (active()) { body = new Uint8Array(buffer); run(); }
+            });
+            if (type && !hasType()) { xhr._headers = headers.concat(['Content-Type', type]); }
+            return;
+          }
+        } else if (!(body instanceof Uint8Array)) {
+          type = global.URLSearchParams && body instanceof global.URLSearchParams
+            ? 'application/x-www-form-urlencoded;charset=UTF-8' : 'text/plain;charset=UTF-8';
+        }
       }
+      if (type && !hasType()) { headers = headers.concat(['Content-Type', type]); }
       var fail = function (type) {
         if (!xhr._sync) { xhr._fail(type); return; }
         xhr._pending = null;
@@ -402,15 +466,36 @@ const PRELUDE: &str = r#"(function (global, send) {
       var done = function (result) {
         if (!active()) { return; }
         if (result === null) { fail('error'); return; }
-        xhr._pending = null;
         xhr.status = result.status; xhr.statusText = result.statusText;
         xhr.responseURL = result.url; xhr._response = result.headers;
-        xhr.responseText = result.body;
-        xhr.response = result.body;
-        if (xhr.responseType === 'json') {
-          try { xhr.response = JSON.parse(result.body); } catch (error) { xhr.response = null; }
+        if (!xhr._sync) {
+          xhr._change(2);
+          // the handler may have given up on this request
+          if (xhr.readyState !== 2 || !active()) { return; }
         }
-        if (!xhr._sync) { xhr._change(2); }
+        xhr._pending = null;
+        var mime = /(^|\n)content-type:([^\r\n]*)/.exec(result.headers);
+        mime = mime ? mime[2].trim() : '';
+        var label = /;\s*charset="?([^";\s]+)/i;
+        var charset = (xhr._override && label.exec(xhr._override)) || label.exec(mime);
+        mime = xhr._override || mime;
+        var decoded;
+        try { decoded = new TextDecoder(charset ? charset[1] : 'utf-8').decode(result.bytes); }
+        catch (error) { decoded = new TextDecoder().decode(result.bytes); }
+        xhr._bytes = result.bytes;
+        xhr._mime = mime;
+        xhr._xml = undefined;
+        xhr.responseText = decoded;
+        xhr.response = decoded;
+        if (xhr.responseType === 'json') {
+          try { xhr.response = JSON.parse(new TextDecoder().decode(result.bytes)); } catch (error) { xhr.response = null; }
+        } else if (xhr.responseType === 'arraybuffer') {
+          xhr.response = result.bytes.slice().buffer;
+        } else if (xhr.responseType === 'blob') {
+          xhr.response = new global.Blob([result.bytes], { type: (mime || 'text/xml').toLowerCase() });
+        } else if (xhr.responseType === 'document') {
+          xhr.response = documentOf(xhr);
+        }
         xhr._change(4); xhr._fire('load'); xhr._fire('loadend');
       };
       var credentials = xhr._credentials || (xhr.withCredentials ? 'include' : 'same-origin');

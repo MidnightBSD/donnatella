@@ -330,6 +330,41 @@ fn slow_requests_hold_up_neither_timers_nor_each_other() {
 }
 
 #[test]
+fn request_and_response_bytes_are_not_read_as_text() {
+    use std::sync::Arc;
+    let mut doc = donnatella_html::parse("<p></p>");
+    doc.url = Some("https://example.test/".into());
+    let mut engine = JsEngine::new(doc).unwrap();
+    // the reply is what was sent, so both directions are covered
+    engine.set_requester(Arc::new(|request| Some(donnatella_js::ScriptResponse {
+        url: request.url.clone(), status: 200, status_text: "OK".into(), headers: Vec::new(), body: request.body.clone(),
+    })));
+    engine.eval(r#"
+        var log = [];
+        const bytes = new Uint8Array([0, 255, 128, 13, 10]);
+        const post = (name, body) => fetch('/echo', { method: 'POST', body })
+            .then((r) => r.arrayBuffer()).then((b) => log.push(name + ' ' + new Uint8Array(b).join()));
+        post('view', bytes);
+        post('blob', new Blob([bytes]));
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', '/echo');
+        xhr.responseType = 'arraybuffer';
+        xhr.onload = () => log.push('xhr ' + new Uint8Array(xhr.response).join());
+        xhr.send(bytes.buffer);
+    "#).unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        engine.pump_timers().unwrap();
+        let log = engine.eval("log.sort().join(';')").unwrap().to_string(&mut engine.ctx).unwrap().to_std_string_lossy();
+        if log.matches(';').count() == 2 || std::time::Instant::now() > end {
+            assert_eq!(log, "blob 0,255,128,13,10;view 0,255,128,13,10;xhr 0,255,128,13,10");
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
 fn observers_look_native_to_scripts_that_would_replace_them() {
     let mut engine = JsEngine::new(donnatella_html::parse("<p id=p>text</p>")).unwrap();
     engine.eval(r#"

@@ -1296,6 +1296,12 @@
     }
     get bodyUsed() { return this.#used; }
     get _text() { return this.#bytes ? new TextDecoder().decode(this.#bytes) : this.#text; }
+    // what is sent over the network: nothing, text, bytes, or a promise of bytes
+    _payload() {
+      if (this.#none) return null;
+      if (this.#source) return this.#take((bytes) => bytes);
+      return this.#bytes ? this.#bytes.slice() : this.#text;
+    }
     // what a copy of this body is made from
     _fork() {
       if (this.#used || (this.#stream && this.#stream.locked)) throw new TypeError('Body already read');
@@ -1476,7 +1482,7 @@
         const headers = xhr.getAllResponseHeaders().split('\r\n').filter(Boolean)
           .map((line) => [line.slice(0, line.indexOf(':')), line.slice(line.indexOf(':') + 1).trim()]);
         const empty = request.method === 'HEAD' || NULL_BODY.includes(xhr.status);
-        const response = new Response(empty ? null : xhr.responseText, { headers });
+        const response = new Response(empty ? null : xhr._bytes, { headers });
         // no type is made up for a response the server sent without one
         if (!headers.some(([name]) => name.toLowerCase() === 'content-type')) response.headers.delete('content-type');
         // the server's status is taken as it is, whatever scripts may construct
@@ -1490,7 +1496,10 @@
         resolve(response);
       };
       xhr.onerror = () => reject(new TypeError('NetworkError when attempting to fetch resource'));
-      xhr.send(request.method === 'GET' || request.method === 'HEAD' ? null : request._text);
+      const payload = request.method === 'GET' || request.method === 'HEAD' ? null : request._payload();
+      // a Blob or stream body has to be read before it can be sent
+      if (payload instanceof Promise) payload.then((bytes) => xhr.send(bytes), reject);
+      else xhr.send(payload);
     }));
   }
 })

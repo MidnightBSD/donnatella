@@ -343,7 +343,7 @@ The browser keeps each page's script engine and live document until navigation. 
 | Built-ins | ECMAScript via boa with legacy built-ins and `Intl`; `atob`/`btoa`, `structuredClone`, `crypto.getRandomValues`/`randomUUID`, `requestIdleCallback`, `reportError` | `TextEncoder` is UTF-8 only; a link query is written in the page's character set, a form submission always in UTF-8 |
 | DOM | Interface prototype chain, attribute reflection (ARIA strings and enumerations included; ARIA element references are not), `setHTML`, `setHTMLUnsafe` and the positional and streaming `…HTML` methods with a `sanitizer` dictionary (no `Sanitizer` objects; streaming parses the text received so far again on each write), processing instruction attributes (the HTML parser still makes comments of `<?…>`), `innerText`/`outerText` from computed styles (no `::first-line` or locale casing), `elementFromPoint` (`elementsFromPoint` lists only the hit element and its ancestors), `dataset`, `classList`, `append`/`before`/`replaceWith`/`insertAdjacent*`, `MutationObserver`, `attachShadow` | Many per-tag `HTML*Element`/`SVGElement` interfaces only answer `instanceof` |
 | Observers | `IntersectionObserver` and `ResizeObserver` with their entry interfaces, `matchMedia` | `IntersectionObserver` root bounds ignore scrolling; `ResizeObserver` reports the border box for content and padding boxes too |
-| Network | `XMLHttpRequest` (`timeout`, `withCredentials`), `fetch` with `Headers`/`Request`/`Response` in top-level and live embedded HTTP(S) documents; cross-origin requests follow CORS (preflight, exposed headers, credentials modes, no `https` to `http`) | No `mode: 'no-cors'` responses; cookies go only to and from the page's own site, so no `SameSite=None` cookies elsewhere; script networking from non-HTTP(S) documents remains unsupported; the network carries text: request and response bodies over it are decoded as UTF-8, though a `Request` or `Response` made by a script keeps bytes, Blobs and streams, and `formData()` reads urlencoded and multipart bodies |
+| Network | `XMLHttpRequest` (`timeout`, `withCredentials`), `fetch` with `Headers`/`Request`/`Response` (redirect modes, referrer options) in top-level and live embedded HTTP(S) documents; bodies are sent and received as bytes (`arraybuffer`, `blob`, `document`, `json` and `text` response types, `overrideMimeType`, `responseXML`); cross-origin requests follow CORS (preflight, exposed headers, credentials modes, no `https` to `http`) | No `mode: 'no-cors'` responses; cookies go only to and from the page's own site, so no `SameSite=None` cookies elsewhere; script networking from non-HTTP(S) documents remains unsupported; a response arrives whole, not as a stream; `XMLHttpRequest` with `sync` cannot send a `Blob`; `formData()` reads only urlencoded and multipart bodies |
 | URL | `URL`, `URLSearchParams` | No IDNA or IPv4 normalization; one percent-encoding set for path, query and fragment; no `createObjectURL` |
 | Messaging | `MessageChannel`, `MessagePort`, `window.postMessage` to the same window and between live parent and child windows | Cross-window messages support primitive values, arrays, ordinary objects, dates, and array buffers. Cross-window transfers support `ArrayBuffer`. Further object data types and transferables are unsupported. No `BroadcastChannel`, `WebSocket`, `EventSource` or `Worker` |
 | Animation and matrices | `Element.animate`, `DOMMatrix` | Animations finish at once; `DOMMatrix` arithmetic is approximate |
@@ -703,7 +703,7 @@ The fixed-viewport static runner (800×600, per-test fuzz tolerances, includes m
 
 ### Script tests (testharness.js)
 
-`tools/wpt/run_testharness.py` runs testharness.js tests through `donnatella-dump`. With `tools/` checked out it serves them with WPT's own server, so Python handlers and `.sub.` helpers work; tests needing HTTPS, extra host names or workers are skipped or fail, and `testdriver` input actions are not implemented. Subtests passing in the last run (1099741/1113408 in all; 2393 of 5561 files pass completely), at WPT commit 632168c8:
+`tools/wpt/run_testharness.py` runs testharness.js tests through `donnatella-dump`. With `tools/` checked out it serves them with WPT's own server, so Python handlers and `.sub.` helpers work; tests needing HTTPS, extra host names or workers are skipped or fail, and `testdriver` input actions are not implemented. Subtests passing in the last run (1099858/1113408 in all; 2415 of 5561 files pass completely), at WPT commit 632168c8:
 
 | WPT directory | Subtests passing |
 |---|---:|
@@ -715,12 +715,12 @@ The fixed-viewport static runner (800×600, per-test fuzz tolerances, includes m
 | `encoding` | 923077/923679 |
 | `selection` | 33678/34140 |
 | `custom-elements` | 3577/5003 |
-| `fetch/api` | 1664/2202 |
+| `fetch/api` | 1683/2202 |
 | `shadow-dom` | 532/1121 |
 | `FileAPI` | 497/701 |
 | `domparsing` | 2131/2896 |
 | `webidl` | 215/339 |
-| `xhr` | 717/1246 |
+| `xhr` | 815/1246 |
 | `js` | 112/142 |
 | `webstorage` | 1224/1292 |
 | `streams` | 1143/1302 |
