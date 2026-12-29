@@ -168,6 +168,7 @@ fn module_fetch_and_cache_follow_the_referrer_realm() {
                 body: format!("export const value = '{value}';").into_bytes(),
                 content_type: None,
                 final_url: None,
+                crossed_origin: false,
             })
         })
     }

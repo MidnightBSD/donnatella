@@ -49,6 +49,8 @@ pub struct ScriptResource {
     pub body: Vec<u8>,
     pub content_type: Option<String>,
     pub final_url: Option<String>,
+    /// The response followed at least one redirect across HTTP origins.
+    pub crossed_origin: bool,
 }
 
 impl From<donnatella_net::FetchResponse> for ScriptResource {
@@ -56,6 +58,7 @@ impl From<donnatella_net::FetchResponse> for ScriptResource {
         Self {
             content_type: response.header("content-type").map(str::to_owned),
             final_url: Some(response.final_url.to_string()),
+            crossed_origin: response.crossed_origin,
             body: response.body,
         }
     }
@@ -499,6 +502,7 @@ impl DomHost {
                     body,
                     content_type: None,
                     final_url: None,
+                    crossed_origin: false,
                 })
             })
         });

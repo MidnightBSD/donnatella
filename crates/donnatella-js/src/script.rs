@@ -12,7 +12,7 @@ use donnatella_net::Url;
 use encoding_rs::{Encoding, UTF_8};
 
 use crate::events::{self, EventDetail, UiEvent};
-use crate::host::DomHost;
+use crate::host::{DomHost, ScriptResource};
 use crate::module_loader;
 use crate::report_error;
 
@@ -323,6 +323,23 @@ fn notify(host: &Rc<DomHost>, node: NodeId, kind: &'static str, ctx: &mut Contex
     Ok(())
 }
 
+/// Use response bases only when the request stayed within the document's
+/// origin. The classic script loader does not yet classify CORS responses.
+fn classic_response_base<'a>(
+    host: &DomHost, request: &str, resource: &'a ScriptResource,
+) -> Option<&'a str> {
+    if resource.crossed_origin {
+        return None;
+    }
+    let response = resource.final_url.as_deref()?;
+    let realm = crate::bindings::document_realm(host)?;
+    let data = realm.host_defined();
+    let origin = data.get::<crate::Origin>()?;
+    let request_origin = crate::Origin::for_url(Some(request), false);
+    let response_origin = crate::Origin::for_url(Some(response), false);
+    (origin.same_origin(&request_origin) && origin.same_origin(&response_origin)).then_some(response)
+}
+
 fn execute(host: &Rc<DomHost>, script: PreparedScript, ctx: &mut Context) -> JsResult<()> {
     let node = script.node;
     if !host.doc.borrow().is_live_node(node) {
@@ -343,7 +360,8 @@ fn execute(host: &Rc<DomHost>, script: PreparedScript, ctx: &mut Context) -> JsR
                 .and_then(|content_type| donnatella_html::content_type_charset_parameter(content_type.as_bytes()))
                 .and_then(|charset| Encoding::for_label(&charset))
                 .unwrap_or(encoding);
-            (Some(encoding.decode(&resource.body).0.into_owned()), url)
+            let base = classic_response_base(host, &url, &resource).map(str::to_owned).unwrap_or(url);
+            (Some(encoding.decode(&resource.body).0.into_owned()), base)
         }
     };
     let expose_current = {

@@ -19,6 +19,7 @@ fn classic_script_bom_overrides_the_response_and_element_encodings() {
             body,
             content_type: Some("text/javascript; charset=utf-8".into()),
             final_url: None,
+            crossed_origin: false,
         })
     }));
     engine.run_document_scripts().unwrap();
@@ -65,12 +66,67 @@ fn redirected_modules_use_response_bases_and_share_records_by_request_url() {
             body: body.as_bytes().to_vec(),
             content_type: Some("text/javascript".into()),
             final_url: Some(format!("https://example.test{final_path}")),
+            crossed_origin: false,
         })
     }));
     engine.run_document_scripts().unwrap();
     assert!(engine.eval("globalThis.result").unwrap().to_boolean(), "{:?}", engine.host.take_console());
     assert_eq!(requests.borrow().as_slice(), [
         "/requested/alias.js", "/entry/child-alias.js", "/dependency/leaf.js", "/requested/other-alias.js",
+    ]);
+}
+
+#[test]
+fn classic_dynamic_import_uses_the_response_base_only_for_same_origin_requests() {
+    let mut doc = donnatella_html::parse(r#"
+        <script src=/requested/same.js></script>
+        <script src=/requested/round-trip.js></script>
+        <script src=https://other.test/requested/foreign.js></script>
+    "#);
+    doc.set_url(Some("https://example.test/index.html".into()));
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    let seen = requests.clone();
+    let mut engine = JsEngine::new(doc).unwrap();
+    engine.set_script_resource_loader(Rc::new(move |url| {
+        seen.borrow_mut().push(url.to_owned());
+        let (body, final_url, crossed_origin) = match url {
+            "https://example.test/requested/same.js" => (r#"
+                globalThis.scriptSrc = document.currentScript.src;
+                import('./child.js').then(module => { globalThis.importUrl = module.url; });
+            "#, "https://example.test/final/same.js", false),
+            "https://example.test/final/child.js" => (
+                "export const url = import.meta.url;", url, false,
+            ),
+            "https://example.test/requested/round-trip.js" => (
+                "import('./round-trip-child.js').catch(() => {});",
+                "https://example.test/final/round-trip.js", true,
+            ),
+            "https://other.test/requested/foreign.js" => (
+                "import('./foreign-child.js').catch(() => {});",
+                "https://other.test/final/foreign.js", false,
+            ),
+            _ => return None,
+        };
+        Some(ScriptResource {
+            body: body.as_bytes().to_vec(),
+            content_type: Some("text/javascript".into()),
+            final_url: Some(final_url.to_owned()),
+            crossed_origin,
+        })
+    }));
+    engine.run_document_scripts().unwrap();
+    engine.pump_jobs().unwrap();
+    assert!(engine.eval(r#"
+        globalThis.scriptSrc === 'https://example.test/requested/same.js' &&
+        globalThis.importUrl === 'https://example.test/final/child.js'
+    "#).unwrap().to_boolean(), "{:?}", engine.host.take_console());
+    assert_eq!(requests.borrow().as_slice(), [
+        "https://example.test/requested/same.js",
+        "https://example.test/final/child.js",
+        "https://example.test/requested/round-trip.js",
+        "https://example.test/requested/round-trip-child.js",
+        "https://other.test/requested/foreign.js",
+        "https://other.test/requested/foreign-child.js",
     ]);
 }
 
