@@ -739,3 +739,73 @@ fn offscreen_placeholder_publishes_frames_without_following_canvas_content_attri
     engine.pump_jobs().unwrap();
     assert_eq!(engine.eval("captured").unwrap().as_boolean(), Some(true));
 }
+
+#[test]
+fn structured_clone_transfers_offscreen_placeholder_identity_and_pending_size() {
+    let mut engine = engine();
+    let moved = engine.eval(r#"
+        const placeholder = document.getElementById('source');
+        const original = placeholder.transferControlToOffscreen();
+        const destination = document.getElementById('dest').getContext('2d');
+        destination.drawImage(original, 0, 0);
+        original.width = 5;
+        original.height = 7;
+
+        const data = new Uint8Array([4, 2]);
+        const envelope = {a: original, b: original, data};
+        envelope.self = envelope;
+        const clone = structuredClone(envelope, {transfer: [data.buffer, original]});
+        const failure = (name, call) => {try {call(); return false;} catch(e) {return e.name === name;}};
+        const detached = original.width === 0 && original.height === 0 &&
+            failure('InvalidStateError', () => original.getContext('2d')) &&
+            failure('InvalidStateError', () => original.transferToImageBitmap()) &&
+            failure('DataCloneError', () => structuredClone(original, {transfer: [original]}));
+        const recipient = clone.a;
+        detached && recipient instanceof OffscreenCanvas && recipient.width === 5 &&
+            recipient.height === 7 && clone.b === recipient && clone.self === clone &&
+            String(clone.data) === '4,2' && data.buffer.byteLength === 0 &&
+            placeholder.clientWidth === 6 && placeholder.clientHeight === 4;
+    "#).unwrap();
+    assert_eq!(moved.as_boolean(), Some(true));
+    engine.pump_animation_frame().unwrap();
+    let shape = engine.eval(r#"
+        const ctx = recipient.getContext('2d');
+        ctx.fillStyle = '#0f0';
+        ctx.fillRect(0, 0, 5, 7);
+        placeholder.clientWidth === 5 && placeholder.clientHeight === 7;
+    "#).unwrap();
+    assert_eq!(shape.as_boolean(), Some(true));
+    engine.pump_animation_frame().unwrap();
+    let pixels = engine.eval(r#"
+        destination.drawImage(placeholder, 0, 0);
+        String(destination.getImageData(0, 0, 1, 1).data) === '0,255,0,255';
+    "#).unwrap();
+    assert_eq!(pixels.as_boolean(), Some(true));
+}
+
+#[test]
+fn structured_clone_executes_transfers_in_order_after_serialization() {
+    let result = engine().eval(r#"
+        const first = new OffscreenCanvas(2, 3);
+        const second = new OffscreenCanvas(4, 5);
+        const buffer = new ArrayBuffer(3);
+        const newName = (call) => {try {call(); return '';} catch(e) {return e.name;}};
+        const missing = newName(() => structuredClone(first));
+        const duplicate = newName(() => structuredClone(first, {transfer: [first, first]}));
+        const badPayload = newName(() => structuredClone({ bad() {} }, {transfer: [buffer, first]}));
+        const retained = buffer.byteLength === 3 && first.width === 2 && second.width === 4;
+        const lateContext = newName(() => structuredClone({
+            get data() { second.getContext('2d'); return first; }
+        }, {transfer: [buffer, first, second]}));
+        const committedEarlier = buffer.byteLength === 0 && first.width === 0 && second.width === 4;
+        const third = new OffscreenCanvas(3, 1);
+        Object.setPrototypeOf(third, null);
+        const branded = newName(() => structuredClone(third));
+        const value = structuredClone('discarded', {transfer: [third]});
+        const detachedWidth = Object.getOwnPropertyDescriptor(OffscreenCanvas.prototype, 'width').get.call(third);
+        missing === 'DataCloneError' && duplicate === 'DataCloneError' && badPayload === 'DataCloneError' &&
+            lateContext === 'InvalidStateError' && retained && committedEarlier && branded === 'DataCloneError' &&
+            value === 'discarded' && detachedWidth === 0;
+    "#).unwrap();
+    assert_eq!(result.as_boolean(), Some(true));
+}

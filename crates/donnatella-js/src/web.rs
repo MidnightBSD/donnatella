@@ -5,6 +5,8 @@ use boa_engine::object::FunctionObjectBuilder;
 use boa_engine::{Context, JsNativeError, JsResult, JsString, JsValue, NativeFunction, Source};
 use std::io::Read;
 
+mod clone;
+
 fn random(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let length = args.first().unwrap_or(&JsValue::undefined()).to_length(ctx)?.min(65_536);
     let mut bytes = vec![0; usize::try_from(length).unwrap_or(0)];
@@ -45,9 +47,15 @@ pub(crate) fn install(host: &std::rc::Rc<crate::host::DomHost>, ctx: &mut Contex
     let define = ctx.eval(Source::from_bytes(include_str!("web.js")))?;
     if let Some(define) = define.as_callable() {
         let pi_attributes = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(parse_pi_attributes)).build();
+        let is_canvas = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(clone::is_canvas)).build();
+        let stage_transfer = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(clone::stage)).build();
+        let commit_transfers = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(clone::commit)).build();
         define.call(
             &JsValue::undefined(),
-            &[random.into(), supports.into(), mutations.clone(), decoder.into(), pi_attributes.into()],
+            &[
+                random.into(), supports.into(), mutations.clone(), decoder.into(), pi_attributes.into(),
+                is_canvas.into(), stage_transfer.into(), commit_transfers.into(),
+            ],
             ctx,
         )?;
     }

@@ -14,7 +14,8 @@ use boa_engine::{js_string, Context, JsData, JsNativeError, JsResult, JsValue};
 use super::{
     bitmap::{self, Snapshot},
     export::{BlobTask, Format},
-    install_context_methods, BackingBudget, Canvas, CanvasBitmap, CanvasTarget, ContextBinding,
+    install_context_methods, BackingBudget, BackingLease, Canvas, CanvasBitmap, CanvasTarget,
+    ContextBinding,
 };
 use crate::bindings::ElCap;
 use crate::dom_exception::new_error;
@@ -37,8 +38,17 @@ pub(crate) struct Placeholder {
     pending: Option<Backing>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Live,
+    TransferTarget,
+    Detached,
+}
+
 #[derive(Trace, Finalize)]
 pub(super) struct State {
+    #[unsafe_ignore_trace]
+    mode: Mode,
     #[unsafe_ignore_trace]
     owner: Weak<DomHost>,
     #[unsafe_ignore_trace]
@@ -65,6 +75,9 @@ impl State {
     }
 
     pub(super) fn ensure(&mut self) -> bool {
+        if self.mode != Mode::Live {
+            return false;
+        }
         if self.canvas.is_none() {
             let (w, h) = self.dimensions;
             if let (Ok(w), Ok(h)) = (u32::try_from(w), u32::try_from(h)) {
@@ -85,6 +98,7 @@ impl OffscreenCanvas {
         placeholder: Weak<PlaceholderLink>,
     ) -> Self {
         Self(Gc::new(GcRefCell::new(State {
+            mode: Mode::Live,
             owner: Rc::downgrade(owner),
             budget: owner.canvas_budget.clone(),
             placeholder,
@@ -272,6 +286,7 @@ fn set_dimension(
 ) -> JsResult<JsValue> {
     let backing = receiver(this)?;
     let value = dimension(&args.first().cloned().unwrap_or_default(), ctx)?;
+    require_live(&backing, ctx)?;
     let mut state = backing.borrow_mut();
     if width {
         state.dimensions.0 = value;
@@ -294,6 +309,7 @@ fn get_context(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<
         .unwrap_or_default()
         .to_string(ctx)?
         .to_std_string_escaped();
+    require_live(&backing, ctx)?;
     match kind.as_str() {
         "2d" => {}
         "bitmaprenderer" | "webgl" | "webgl2" | "webgpu" => return Ok(JsValue::null()),
@@ -313,6 +329,7 @@ fn get_context(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<
         true
     };
     {
+        require_live(&backing, ctx)?;
         let mut state = backing.borrow_mut();
         // An option getter can already have selected this context.
         if let Some(context) = state.context.clone() {
@@ -342,6 +359,7 @@ pub(super) fn image_source(
     freeze: bool,
     ctx: &mut Context,
 ) -> JsResult<Option<Snapshot>> {
+    require_live(backing, ctx)?;
     let mut state = backing.borrow_mut();
     if state.dimensions.0 == 0 || state.dimensions.1 == 0 {
         drop(state);
@@ -372,6 +390,7 @@ pub(super) fn image_source(
 
 fn transfer_to_image_bitmap(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let backing = receiver(this)?;
+    require_live(&backing, ctx)?;
     let snapshot = {
         let mut state = backing.borrow_mut();
         if state.context.is_none() {
@@ -440,6 +459,7 @@ fn convert_to_blob(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRes
     let input = (|| {
         let backing = receiver(this)?;
         let format = Format::from_options(args.first(), ctx)?;
+        require_live(&backing, ctx)?;
         let state = backing.borrow();
         let owner = state.owner();
         let security_error = state
@@ -629,4 +649,177 @@ pub(crate) fn publish_pending(host: &Rc<DomHost>) {
         }
     }
     host.mark_dirty();
+}
+
+fn require_live(backing: &Backing, ctx: &mut Context) -> JsResult<()> {
+    if backing.borrow().mode != Mode::Live {
+        return Err(new_error(
+            "InvalidStateError",
+            "OffscreenCanvas is detached",
+            ctx,
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn is_offscreen(value: &JsValue) -> bool {
+    backing(value).is_some()
+}
+
+fn transfer_owner(source: &Backing, ctx: &mut Context) -> JsResult<Rc<DomHost>> {
+    let state = source.borrow();
+    if state.mode != Mode::Live {
+        return Err(new_error(
+            "DataCloneError",
+            "OffscreenCanvas is detached",
+            ctx,
+        ));
+    }
+    state.owner().ok_or_else(|| {
+        new_error(
+            "DataCloneError",
+            "OffscreenCanvas has no owning document",
+            ctx,
+        )
+    })
+}
+
+pub(crate) fn stage_transfer(ctx: &mut Context) -> JsResult<JsValue> {
+    let owner = ctx
+        .realm()
+        .host_defined()
+        .get::<RealmHost>()
+        .and_then(|host| host.0.upgrade());
+    let owner = owner.ok_or_else(|| {
+        new_error(
+            "DataCloneError",
+            "OffscreenCanvas has no receiving document",
+            ctx,
+        )
+    })?;
+    let staged = OffscreenCanvas::new(&owner, (0, 0), Weak::new());
+    staged.0.borrow_mut().mode = Mode::TransferTarget;
+    Ok(OffscreenCanvas::from_data(staged, ctx)?.into())
+}
+
+pub(crate) struct PreparedTransfer {
+    source: Backing,
+    destination: Backing,
+    new_lease: Option<BackingLease>,
+    origin_clean: bool,
+}
+
+impl PreparedTransfer {
+    pub(crate) fn validate(
+        source: &JsValue,
+        target: &JsValue,
+        ctx: &mut Context,
+    ) -> JsResult<Self> {
+        let source = receiver(source)?;
+        let source_owner = transfer_owner(&source, ctx)?;
+        if source.borrow().context.is_some() {
+            return Err(new_error(
+                "InvalidStateError",
+                "OffscreenCanvas already has a context",
+                ctx,
+            ));
+        }
+
+        let destination = receiver(target)?;
+        let target_owner = destination.borrow().owner().ok_or_else(|| {
+            new_error(
+                "DataCloneError",
+                "OffscreenCanvas has no receiving document",
+                ctx,
+            )
+        })?;
+        let agent = |host: &DomHost| {
+            host.realm_agent
+                .borrow()
+                .as_ref()
+                .and_then(|(agent, _)| agent.upgrade())
+        };
+        if destination.borrow().mode != Mode::TransferTarget
+            || !agent(&source_owner)
+                .zip(agent(&target_owner))
+                .is_some_and(|(a, b)| Rc::ptr_eq(&a, &b))
+        {
+            return Err(new_error(
+                "DataCloneError",
+                "Invalid OffscreenCanvas transfer target",
+                ctx,
+            ));
+        }
+        let origin = |host: &DomHost| {
+            host.realm_agent
+                .borrow()
+                .as_ref()
+                .map(|(_, origin)| origin.clone())
+        };
+        let origin_clean = origin(&source_owner)
+            .zip(origin(&target_owner))
+            .is_some_and(|(a, b)| a.same_origin(&b));
+        let new_lease = {
+            let original = source.borrow();
+            let recipient = destination.borrow();
+            if let Some(canvas) = original
+                .canvas()
+                .filter(|canvas| !Rc::ptr_eq(&canvas.lease.budget.0, &recipient.budget.0))
+            {
+                Some(recipient.budget.reserve(canvas.size).ok_or_else(|| {
+                    new_error(
+                        "DataCloneError",
+                        "OffscreenCanvas exceeds the receiving backing budget",
+                        ctx,
+                    )
+                })?)
+            } else {
+                None
+            }
+        };
+        Ok(Self {
+            source,
+            destination,
+            new_lease,
+            origin_clean,
+        })
+    }
+
+    pub(crate) fn commit(mut self) {
+        let mut source = self.source.borrow_mut();
+        let mut destination = self.destination.borrow_mut();
+        destination.dimensions = std::mem::take(&mut source.dimensions);
+        destination.alpha = source.alpha;
+        destination.canvas = source.canvas.take();
+        destination.placeholder = std::mem::take(&mut source.placeholder);
+        if let Some(canvas) = destination.canvas_mut() {
+            if let Some(lease) = self.new_lease.take() {
+                canvas.lease = lease;
+            }
+            canvas
+                .origin_clean
+                .set(canvas.origin_clean.get() && self.origin_clean);
+        }
+        source.mode = Mode::Detached;
+        destination.mode = Mode::Live;
+        let link = destination.placeholder.upgrade();
+        drop(destination);
+        drop(source);
+        let Some(link) = link else { return };
+        let target = link.target.borrow();
+        let Some(host) = target.0.upgrade() else {
+            return;
+        };
+        let mut placeholders = host.canvas_placeholders.borrow_mut();
+        if let Some(placeholder) = placeholders.get_mut(&target.1) {
+            // A resize queued before the transfer belongs to the same placeholder.
+            if placeholder
+                .pending
+                .as_ref()
+                .is_some_and(|state| Gc::ptr_eq(state, &self.source))
+            {
+                placeholder.pending = Some(self.destination.clone());
+            }
+        }
+    }
 }

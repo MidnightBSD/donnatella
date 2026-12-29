@@ -2,7 +2,7 @@
 // bindings already installed. `random(n)` returns n random bytes; `supports` is
 // `CSS.supports`; `mutations` is the log of DOM changes (see mutation.rs);
 // `decoder` makes the decoder behind a `TextDecoder` (see text_decoder.rs).
-(function (random, supports, mutations, decoder, parsePiAttributes) {
+(function (random, supports, mutations, decoder, parsePiAttributes, isOffscreenCanvas, stageTransfer, commitTransfers) {
   'use strict';
   const global = globalThis;
   const define = (target, name, value) => {
@@ -112,23 +112,28 @@
   const bufferLength = slot(ArrayBuffer, 'byteLength');
   const errorTypes = { Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError };
   const unclonable = ['WeakMap', 'WeakSet', 'WeakRef', 'Promise', 'FinalizationRegistry'];
+  const arrayFrom = Array.from.bind(Array);
+  const arrayMap = Function.prototype.call.bind(Array.prototype.map);
+  const CloneMap = Map;
+  const seenHas = Function.prototype.call.bind(Map.prototype.has);
+  const seenGet = Function.prototype.call.bind(Map.prototype.get);
+  const seenSet = Function.prototype.call.bind(Map.prototype.set);
   define(global, 'structuredClone', (value, options) => {
-    const seen = new Map();
-    const transfer = Array.from((options && options.transfer) || []);
-    for (const buffer of transfer) {
-      if (!(buffer instanceof ArrayBuffer) || buffer.detached || seen.has(buffer)) {
-        throw cloneError('The value cannot be transferred');
-      }
-      seen.set(buffer, null);
+    const seen = new CloneMap();
+    const transfer = arrayFrom((options && options.transfer) || []);
+    for (const entry of transfer) {
+      if (seenHas(seen, entry)) throw cloneError('The transfer list contains a duplicate');
+      seenSet(seen, entry, stageTransfer(entry));
     }
     const clone = (v) => {
       if (typeof v === 'function' || typeof v === 'symbol') throw cloneError();
       if (v === null || typeof v !== 'object') return v;
-      if (seen.has(v)) {
-        if (seen.get(v) === null) seen.set(v, v.slice(0));
-        return seen.get(v);
+      if (seenHas(seen, v)) {
+        if (seenGet(seen, v) === null) seenSet(seen, v, stageTransfer(v, true));
+        return seenGet(seen, v);
       }
-      const keep = (out) => { seen.set(v, out); return out; };
+      if (isOffscreenCanvas(v)) throw cloneError('OffscreenCanvas must be transferred');
+      const keep = (out) => { seenSet(seen, v, out); return out; };
       const properties = (out) => {
         for (const k of Object.keys(v)) {
           // a getter run for an earlier property may have removed this one
@@ -195,8 +200,7 @@
       return properties(keep({}));
     };
     const out = clone(value);
-    // the sender loses what it transfers
-    for (const buffer of transfer) buffer.transfer();
+    if (transfer.length) commitTransfers(transfer, arrayMap(transfer, entry => seenGet(seen, entry)));
     return out;
   });
 
