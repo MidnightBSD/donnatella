@@ -4403,7 +4403,11 @@ fn layout_table_f(
         }
         let grid_y = cursor_y;
         let edge_height = border[0] + border[2] + padding[0] + padding[2];
-        let grid_height = edge_height + (table_min_height - edge_height).max(0.0);
+        let grid_height = if props.box_sizing == BoxSizing::ContentBox && !collapse {
+            table_min_height + edge_height
+        } else {
+            table_min_height.max(edge_height)
+        };
         let (side, side_end) = layout_side_captions(side_captions, b.x, grid_x, grid_width, grid_y, containing_width, l, cb);
         cursor_y = (cursor_y + grid_height).max(side_end);
         for cap in &mut bottom {
@@ -4949,8 +4953,15 @@ fn layout_table_f(
         cell_baselines[row][cell].map_or(0.0, |baseline| (row_baselines[row] - baseline).max(0.0))
     };
 
-    let grid_edges = vs * (nrows + 1) as f64 + border[0] + border[2] + padding[0] + padding[2];
-    let row_budget = (table_min_height - grid_edges).max(0.0);
+    // Spacing occupies the content box. Padding and resolved outer borders
+    // reduce the row budget only when the table height sizes the border box.
+    let grid_spacing = vs * (nrows + 1) as f64;
+    let border_box_edges = if props.box_sizing == BoxSizing::BorderBox {
+        border[0] + border[2] + padding[0] + padding[2]
+    } else {
+        0.0
+    };
+    let row_budget = (table_min_height - grid_spacing - border_box_edges).max(0.0);
     let definite_height = resolve_table_height(props.height).map(|_| row_budget);
     let measure_rows = |percentage_base| {
         let mut heights: Vec<_> = rows.iter().map(|row| {

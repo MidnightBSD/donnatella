@@ -141,6 +141,38 @@ fn table_minimum_height_is_distributed_to_auto_rows() {
 }
 
 #[test]
+fn table_content_box_height_excludes_outer_borders_and_padding_from_row_budget() {
+    let html = "<!doctype html><div id=table><div id=row><div id=cell><div id=child></div></div></div></div>";
+    for (sizing, collapse, table_height, row_height, child_height) in [
+        ("content-box", "separate", 120.0, 88.0, 88.0),
+        ("border-box", "separate", 100.0, 68.0, 68.0),
+        ("content-box", "collapse", 105.0, 100.0, 95.0),
+        ("border-box", "collapse", 100.0, 95.0, 90.0),
+    ] {
+        let css = format!("#table {{ display:table; height:100px; box-sizing:{sizing};
+                                    border-collapse:{collapse}; border-spacing:4px 6px;
+                                    border:5px solid; padding:8px 0 2px }}
+            #row {{ display:table-row }} #cell {{ display:table-cell }}
+            #child {{ width:100px; height:100% }}");
+        let doc = donnatella_html::parse(html);
+        let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+        let height = |id| element_box(&tree.root, &doc, id).height;
+        assert_eq!(height("table"), table_height, "{sizing}, {collapse}");
+        assert_eq!(height("row"), row_height, "{sizing}, {collapse}");
+        assert_eq!(height("cell"), row_height, "{sizing}, {collapse}");
+        assert_eq!(height("child"), child_height, "{sizing}, {collapse}");
+    }
+}
+
+#[test]
+fn empty_separate_table_height_respects_box_sizing() {
+    let html = "<!doctype html><div id=table></div>";
+    let css = "#table { display:table; height:100px; border:5px solid; padding:8px 0 2px; border-spacing:4px 6px }";
+    assert_eq!(geometry(html, css, "table").1, 120.0);
+    assert_eq!(geometry(html, &format!("{css} #table {{ box-sizing:border-box }}"), "table").1, 100.0);
+}
+
+#[test]
 fn row_and_cell_percentages_use_the_definite_table_height() {
     let html = "<table id=table><tr id=row-height><td></td></tr>
                 <tr id=cell-height><td></td></tr><tr id=auto><td></td></tr></table>";
