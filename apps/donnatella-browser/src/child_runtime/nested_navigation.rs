@@ -808,6 +808,7 @@ mod tests {
     fn reload_skips_post_resubmission_and_rejects_non_http_redirects() {
         let url = "https://example.test/document";
         let make_response = |url: &str| EmbeddedResponse {
+            status: 200,
             url: url.to_owned(),
             content_type: "text/html".into(),
             body: b"<p>Loaded</p>".to_vec(),

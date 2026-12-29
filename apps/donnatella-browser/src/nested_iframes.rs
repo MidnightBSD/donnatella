@@ -392,6 +392,7 @@ mod tests {
         let due = frames.take_refresh(None, 1, changed.id).unwrap();
         assert_eq!(due.url, "https://example.test/header");
         let new = frames.commit_refresh(None, 1, changed.id, Some(EmbeddedResponse {
+            status: 200,
             url: due.url, content_type: "text/html".into(), body: b"<p>new</p>".to_vec(),
             refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(),
         })).unwrap();

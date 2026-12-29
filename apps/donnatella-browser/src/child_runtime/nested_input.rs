@@ -668,6 +668,7 @@ mod tests {
                     _ => panic!("unexpected document request {url}"),
                 };
                 Some(embedded::EmbeddedResponse {
+                    status: 200,
                     url: url.to_owned(),
                     content_type: mime.into(),
                     body: html.into_bytes(),
@@ -865,6 +866,7 @@ mod tests {
                 _ => panic!("unexpected fixture request: {url}"),
             };
             Some(embedded::EmbeddedResponse {
+                status: 200,
                 url: url.into(),
                 content_type: "text/html".into(),
                 body: html.as_bytes().into(),

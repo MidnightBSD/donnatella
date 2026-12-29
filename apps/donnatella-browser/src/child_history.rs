@@ -166,6 +166,16 @@ impl Histories {
     ) -> Option<Commit> {
         if let Some(timeline) = self.slots.get_mut(&node) {
             timeline.host = host;
+            let current = &timeline.entries[timeline.current];
+            if timeline.pending.is_some() && entry.url == current.url
+                && Arc::ptr_eq(&entry.response, &current.response)
+                && timeline.restored.is_none()
+            {
+                // The worker retained the active document after the request was canceled.
+                timeline.pending = None;
+                timeline.refresh_referrer = None;
+                return None;
+            }
             let update = timeline.pending.take().or_else(|| {
                 // The placeholder of a deferred frame shares its host with
                 // the eventual authored document but is replaced on commit.

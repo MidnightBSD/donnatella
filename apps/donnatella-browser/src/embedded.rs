@@ -599,6 +599,7 @@ impl NestedStaticLink {
 /// retained for the child document's base URL.
 #[derive(Clone)]
 pub(crate) struct EmbeddedResponse {
+    pub(crate) status: u16,
     pub(crate) url: String,
     pub(crate) content_type: String,
     pub(crate) body: Vec<u8>,
@@ -611,6 +612,7 @@ pub(crate) struct EmbeddedResponse {
 impl EmbeddedResponse {
     pub(crate) fn from_fetch(response: donnatella_net::FetchResponse, default_type: &str) -> Self {
         Self {
+            status: response.status,
             url: response.final_url.to_string(),
             content_type: response.header("content-type").unwrap_or(default_type).into(),
             refresh_header: response.header("refresh").map(str::to_owned),
@@ -619,6 +621,10 @@ impl EmbeddedResponse {
             image_preloads: donnatella_render::ResponseImagePreloads::from_response(&response),
             body: response.body,
         }
+    }
+
+    pub(crate) fn cancels_navigation(&self) -> bool {
+        matches!(self.status, 204 | 205)
     }
 
     pub(crate) fn from_blob_url(loader: &donnatella_js::BlobUrlLoader, url: &str) -> Option<Self> {
@@ -793,6 +799,7 @@ pub(crate) fn render_embedded_document_with_frame_margins(
 ) -> Option<EmbeddedDocument> {
     let fetch = |url: &str| {
         load(url).map(|body| EmbeddedResponse {
+            status: 200,
             refresh_header: None,
             default_style: None, referrer_policy: None, image_preloads: Default::default(),
             url: url.to_owned(),
@@ -1878,8 +1885,8 @@ pub(crate) fn render_iframe(
             settings(sandbox.as_deref()), viewport, margins, fetch, load, agent.as_deref_mut(), budget,
         );
         loads.observe_child(node, navigation, child.as_ref());
-        if child.is_some() {
-            return child;
+        if let Ok(child) = child {
+            return Some(child);
         }
     }
     children.render_frame_fallback_with_budget(
@@ -2137,7 +2144,7 @@ impl ObjectDocument {
             children.render_with_budget(
                 node, epoch, None, source, parent_url, None,
                 scripts, viewport.into(), (None, None), fetch, load, agent, budget,
-            )
+            ).ok()
         })
     }
 
@@ -2342,7 +2349,7 @@ fn fetch_object(
     let response = if let Some(response) = posted {
         response
     } else if is_about_blank(url) {
-        fetched = EmbeddedResponse { url: url.to_owned(), content_type: "text/html".into(), body: Vec::new(), refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default() };
+        fetched = EmbeddedResponse { status: 200, url: url.to_owned(), content_type: "text/html".into(), body: Vec::new(), refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default() };
         &fetched
     } else {
         fetched = match fetch(request.kind, url) {
@@ -2465,7 +2472,7 @@ pub(crate) fn load_nested_navigation(
         epoch: 0, revision: 0, posted: false, scripting,
     };
     let CachedObject::Document(source) = fetch_object(
-        parent, parent_security_url, &request, None, true, |_, url| ObjectFetch::Complete(fetch(url)), &mut 0,
+        parent, parent_security_url, &request, None, true, |_, url| ObjectFetch::Complete(fetch(url).filter(|response| !response.cancels_navigation())), &mut 0,
     ) else { return None };
     let url = source.document.url.clone()?;
     let response = Arc::new(child_history::Response {
@@ -2653,6 +2660,7 @@ mod tests {
         assert!(malformed.get_element_by_id("xml-error").is_some());
         assert!(malformed.get_elements_by_tag_name("script").is_empty());
         let response = EmbeddedResponse {
+            status: 200,
             url: url.to_owned(), content_type: "image/svg+xml".into(), body: source.as_bytes().to_vec(),
             refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(),
         };
@@ -2799,6 +2807,7 @@ mod tests {
                     "<!doctype html><body marginwidth=20 marginheight=20>support</body>"
                 };
                 Some(EmbeddedResponse {
+                    status: 200,
                     refresh_header: None,
                     default_style: None, referrer_policy: None, image_preloads: Default::default(),
                     url: url.to_owned(),
@@ -2829,6 +2838,7 @@ mod tests {
         parent.set_url(Some("https://example.test/index".into()));
         let frames = load_iframe_fixture(
             &parent, &|_| Some([96, 40]), &|url| Some(EmbeddedResponse {
+                status: 200,
                 refresh_header: None,
                 default_style: None, referrer_policy: None, image_preloads: Default::default(),
                 url: url.to_owned(),
@@ -2853,6 +2863,7 @@ mod tests {
         let mut parent = donnatella_html::parse("<iframe></iframe>");
         parent.set_url(Some("https://example.test/container".into()));
         let response = EmbeddedResponse {
+            status: 200,
             url: "https://example.test/result".into(), content_type: "text/html".into(),
             body: b"<!doctype html><p>posted response</p>".to_vec(),
             refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(),
@@ -2917,6 +2928,7 @@ mod tests {
         let iframe = parent.get_elements_by_tag_name("iframe")[0];
         let object = parent.get_elements_by_tag_name("object")[0];
         let framed = EmbeddedResponse {
+            status: 200,
             refresh_header: None,
             default_style: None, referrer_policy: None, image_preloads: Default::default(),
             url: "https://another.test/redirected/iframe".into(),
@@ -2924,6 +2936,7 @@ mod tests {
             body: b"<style>body { margin: 0 } div { background: #f00; height: 50px }</style><div></div>".to_vec(),
         };
         let object_document = EmbeddedResponse {
+            status: 200,
             refresh_header: None,
             default_style: None, referrer_policy: None, image_preloads: Default::default(),
             url: "https://example.test/redirected/object".into(),
@@ -2969,7 +2982,7 @@ mod tests {
                 "https://example.test/leaf" => "<style>html,body{margin:0}img{display:block;border:5px solid black}</style><div style='height:20px'></div><map name=m><area id=a shape=rect coords='0,0,20,20' href='next'><area id=b tabindex=2 shape=rect coords='30,0,45,20' href='other'></map><img id=i width=60 height=40 usemap='#m'><input id=field tabindex=1><input id=disabled disabled tabindex=1><a id=hidden style='display:none' href='/hidden'>hidden</a><div inert><a id=inert href='/inert'>inert</a></div>",
                 _ => panic!("unexpected request {url}"),
             };
-            Some(EmbeddedResponse { url: url.into(), content_type: "text/html".into(), body: body.as_bytes().into(), refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default() })
+            Some(EmbeddedResponse { status: 200, url: url.into(), content_type: "text/html".into(), body: body.as_bytes().into(), refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default() })
         };
         let mut children = crate::child_runtime::ChildDocuments::default();
         let mut outer = children.render(1, 0, crate::child_runtime::Source::Url("https://example.test/outer"),
@@ -3046,6 +3059,7 @@ mod tests {
         let fetch = |url: &str| {
             assert_eq!(url, "https://parent.test/assets/preview.html?%DF");
             Some(EmbeddedResponse {
+                status: 200,
                 refresh_header: None, default_style: None, referrer_policy: None,
                 image_preloads: Default::default(), url: redirected.to_owned(),
                 content_type: "text/html; charset=utf-8".to_owned(), body: b"<p>Preview</p>".to_vec(),
@@ -3071,6 +3085,7 @@ mod tests {
         let fetch = |url: &str| {
             assert_eq!(url, inner_url);
             Some(EmbeddedResponse {
+                status: 200,
                 url: url.into(),
                 content_type: "text/html".into(),
                 body: inner.to_vec(),
@@ -3128,7 +3143,7 @@ mod tests {
                 "https://example.test/blue.svg" => ("image/svg+xml", br##"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30"><rect width="30" height="30" fill="#1122ee"/></svg>"##),
                 _ => panic!("unexpected or blocked request: {url}"),
             };
-            Some(EmbeddedResponse { url: url.to_owned(), content_type: mime.into(), body: body.to_vec(), refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default() })
+            Some(EmbeddedResponse { status: 200, url: url.to_owned(), content_type: mime.into(), body: body.to_vec(), refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default() })
         };
         let doc = parse_embedded_document(
             "<style>html,body{margin:0}iframe{display:block;border:0}</style><iframe src='/inner' width='60' height='70'></iframe>",
@@ -3293,7 +3308,7 @@ mod tests {
             } else {
                 ("file:///tmp/private.html".to_owned(), b"<p>private</p>".to_vec())
             };
-            Some(EmbeddedResponse { url: response_url, content_type: "text/html".into(), body, refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default() })
+            Some(EmbeddedResponse { status: 200, url: response_url, content_type: "text/html".into(), body, refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default() })
         };
         let frame = render_embedded_document_with_base(
             "<iframe src='/inner'></iframe>", "https://example.test/outer", "https://example.test/outer",
@@ -3352,6 +3367,7 @@ mod tests {
         let object = doc.get_element_by_id("o").unwrap();
         let fallback = doc.get_element_by_id("fallback").unwrap();
         let fetch = |url: &str| Some(EmbeddedResponse {
+            status: 200,
             url: url.to_owned(), content_type: "text/html".into(), body: b"<p>loaded</p>".to_vec(),
             refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(),
         });
@@ -3386,7 +3402,7 @@ mod tests {
             "https://example.test/outer", "https://example.test/outer", "text/html", false, (None,None),
         );
         let object = doc.get_element_by_id("o").unwrap();
-        let fetch = |url: &str| Some(EmbeddedResponse { url: url.to_owned(), content_type: "image/png".into(),
+        let fetch = |url: &str| Some(EmbeddedResponse { status: 200, url: url.to_owned(), content_type: "image/png".into(),
             body: PNG.to_vec(), refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default() });
         let mut responses = NestedResponseCache::default();
         let mut iframes = crate::nested_iframes::NestedIframes::default();
@@ -3609,6 +3625,7 @@ mod tests {
         let _documents = load_iframe_fixture(&parent, &|_| None, &|url| {
             requested.borrow_mut().push(url.to_owned());
             Some(EmbeddedResponse {
+                status: 200,
                 refresh_header: None,
                 default_style: None, referrer_policy: None, image_preloads: Default::default(),
                 url: url.to_owned(),
@@ -3800,7 +3817,7 @@ mod object_tests {
                 "https://example.test/bad" => ("image/png", b"invalid PNG".as_slice()),
                 _ => panic!("object should not be fetched: {url}"),
             };
-            Some(EmbeddedResponse { url: url.into(), content_type: content_type.into(), body: body.into(), refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default() })
+            Some(EmbeddedResponse { status: 200, url: url.into(), content_type: content_type.into(), body: body.into(), refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default() })
         };
         let load = |doc: &Document, cache: &mut ObjectResourceCache| {
             let styles = donnatella_layout::style_page(doc, "", Some(800.0), None);
@@ -3870,6 +3887,7 @@ mod object_tests {
         assert_eq!(load(&doc, &mut cache).standby, pending.standby);
         assert!(first_send.send(None).is_err(), "replaced request still owns its receiver");
         second_send.send(Some(EmbeddedResponse {
+            status: 200,
             url: "https://example.test/second".into(),
             body: b"<!doctype html><p>Replacement".to_vec(),
             content_type: "text/html".into(),
@@ -3901,6 +3919,7 @@ mod object_tests {
             assert_eq!(url, "https://example.test/child");
             fetches.set(fetches.get() + 1);
             Some(EmbeddedResponse {
+                status: 200,
                 refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(), url: url.into(), content_type: "text/html".into(),
                 body: br#"<p id=status>initial</p><script>
                     let visits = 0;
@@ -3944,6 +3963,7 @@ mod object_tests {
         let fetch = |url: &str| {
             fetches.set(fetches.get() + 1);
             Some(EmbeddedResponse {
+                status: 200,
                 refresh_header: None,
                 default_style: None, referrer_policy: None, image_preloads: Default::default(),
                 url: url.into(),
@@ -3983,6 +4003,7 @@ mod object_tests {
                 _ => panic!("unexpected object URL: {url}"),
             };
             Some(EmbeddedResponse {
+                status: 200,
                 url: url.into(), content_type: "text/plain".into(), body,
                 refresh_header: None, default_style: None, referrer_policy: None,
                 image_preloads: Default::default(),
@@ -4013,6 +4034,7 @@ mod object_tests {
             &parent,
             frame,
             EmbeddedResponse {
+                status: 200,
                 url: "https://example.test/readme.xhtml".into(),
                 content_type: "Text/Plain; charset=windows-1252".into(),
                 body: b"\n<p>caf\xe9</p>\rsecond line".to_vec(),
@@ -4037,6 +4059,7 @@ mod object_tests {
         let page = donnatella_html::parse("<object data='/start'></object>");
         let text = "<script>unexpected()</script>\ncafé";
         let response = EmbeddedResponse {
+            status: 200,
             url: url.into(),
             content_type: "text/plain; charset=utf-8".into(),
             body: text.as_bytes().to_vec(),
@@ -4065,7 +4088,7 @@ mod object_tests {
             let body = if url.ends_with("child.html") { b"<style>body{background:red}</style>child".to_vec() }
                 else if url.ends_with("image.svg") { b"<svg xmlns='http://www.w3.org/2000/svg' width='7' height='5'><rect width='7' height='5' fill='red'/></svg>".to_vec() }
                 else { b"not valid content".to_vec() };
-            Some(EmbeddedResponse { refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(), url: url.into(), content_type: "application/octet-stream".into(), body })
+            Some(EmbeddedResponse { status: 200, refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(), url: url.into(), content_type: "application/octet-stream".into(), body })
         }, &HashMap::new(), &HashMap::new());
         assert_eq!(resources.documents[&doc.get_element_by_id("html").unwrap()].natural_size, (96, 48));
         let svg = &resources.documents[&doc.get_element_by_id("image").unwrap()];
@@ -4092,6 +4115,7 @@ mod object_tests {
         let node = document.get_elements_by_tag_name("object")[0];
         for mime in ["image/svg+xml", "text/xml", "application/xml"] {
             let mut loaded = load_object_fixture(&document, &|url| Some(EmbeddedResponse {
+                status: 200,
                 url: url.to_owned(),
                 content_type: format!("{mime}; charset=utf-8"),
                 body: SVG.as_bytes().to_vec(),
@@ -4113,6 +4137,7 @@ mod object_tests {
         let mut doc = donnatella_html::parse("<object id='inferred' data='child.html'></object><object id='redirect' type='text/html' data='remote'></object>");
         doc.url = Some("https://example.test/page.html".into());
         let resources = load_object_fixture(&doc, &|url| Some(EmbeddedResponse {
+            status: 200,
             refresh_header: None,
             default_style: None, referrer_policy: None, image_preloads: Default::default(),
             url: if url.ends_with("remote") { "file:///tmp/private".into() } else { url.into() },
@@ -4133,6 +4158,7 @@ mod object_tests {
         doc.url = Some("https://example.test/page.html".into());
         let child = doc.get_element_by_id("child").unwrap();
         let fetch = |url: &str| Some(EmbeddedResponse {
+            status: 200,
             refresh_header: None,
             default_style: None, referrer_policy: None, image_preloads: Default::default(),
             url: url.into(),
@@ -4240,6 +4266,7 @@ mod object_tests {
                 assert!(url.ends_with("/fallback.html") || url.ends_with("/poem.html"), "unexpected request {url}");
                 fetched.borrow_mut().push(url.to_owned());
                 Some(EmbeddedResponse {
+                    status: 200,
                     url: url.to_owned(), content_type: "text/html".into(), body: b"<p>Loaded</p>".to_vec(),
                     refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(),
                 })
@@ -4300,6 +4327,7 @@ mod object_tests {
             let fetch = |url: &str| {
                 requests.borrow_mut().push(url.to_owned());
                 Some(EmbeddedResponse {
+                    status: 200,
                     url: url.to_owned(),
                     content_type: "text/html".into(),
                     body: b"<!doctype html><p>Resource</p>".to_vec(),
@@ -4398,7 +4426,7 @@ mod object_tests {
                 "unsupported" => ("application/x-unsupported", b"plugin".as_slice()),
                 _ => panic!("inactive embed should not fetch: {url}"),
             };
-            Some(EmbeddedResponse { url: url.into(), content_type: mime.into(), body: body.into(), refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default() })
+            Some(EmbeddedResponse { status: 200, url: url.into(), content_type: mime.into(), body: body.into(), refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default() })
         };
         let mut cache = ObjectResourceCache::default();
         let resources = load_object_resources(&parent, Some(&styles), &fetch, &HashMap::new(), &HashMap::new(),
@@ -4426,6 +4454,7 @@ mod object_tests {
         let mut doc = donnatella_html::parse("<object id='x' type='application/xhtml+xml' data='child.xhtml' width='50' height='30'>fallback</object>");
         doc.url = Some("https://example.test/page".into());
         let resources = load_object_fixture(&doc, &|url| Some(EmbeddedResponse {
+            status: 200,
             refresh_header: None,
             default_style: None, referrer_policy: None, image_preloads: Default::default(),
             url: url.into(), content_type: "application/xhtml+xml".into(),
@@ -4445,6 +4474,7 @@ mod object_tests {
         );
         parent.set_url(Some("https://example.test/page".into()));
         let objects = load_object_fixture(&parent, &|url| Some(EmbeddedResponse {
+            status: 200,
             refresh_header: None,
             default_style: None, referrer_policy: None, image_preloads: Default::default(),
             url: url.to_owned(), content_type: "text/html".into(),
@@ -4456,7 +4486,7 @@ mod object_tests {
             object, "https://example.test/page", [80, 50],
             &|url| {
                 assert_eq!(url, "https://example.test/nested.html");
-                Some(EmbeddedResponse { refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(), url: url.to_owned(), content_type: "text/html".into(), body: b"<style>html,body{margin:0;background:#0000ff}</style>".to_vec() })
+                Some(EmbeddedResponse { status: 200, refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(), url: url.to_owned(), content_type: "text/html".into(), body: b"<style>html,body{margin:0;background:#0000ff}</style>".to_vec() })
             },
             &|_| None, &mut Default::default(), None,
         ).expect("object document renders");

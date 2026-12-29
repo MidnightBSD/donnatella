@@ -2078,6 +2078,7 @@ mod navigation_tests {
         state.inline_posts.update_targets(&host, std::slice::from_ref(&slot));
         let (ticket, _) = state.inline_posts.start(node).unwrap();
         assert!(state.inline_posts.finish(node, ticket, Some(EmbeddedResponse {
+            status: 200,
             refresh_header: None,
             default_style: None, referrer_policy: None, image_preloads: Default::default(),
             url: url.into(), content_type: "text/html".into(), body: source.as_bytes().to_vec(),
@@ -2088,6 +2089,7 @@ mod navigation_tests {
         let (pending_post, _) = state.inline_posts.start(node).unwrap();
         assert!(state.queue_fragment(node, target_url, crate::child_history::Update::Push));
         assert!(!state.inline_posts.finish(node, pending_post, Some(EmbeddedResponse {
+            status: 200,
             refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(), url: "https://example.test/late".into(),
             content_type: "text/html".into(), body: Vec::new(),
         })));
@@ -2477,6 +2479,7 @@ mod inline_post_tests {
         let (old, _) = state.inline_posts.start(node).unwrap();
         let (latest, _) = state.inline_posts.start(node).unwrap();
         let response = || EmbeddedResponse {
+            status: 200,
             refresh_header: None,
             default_style: None, referrer_policy: None, image_preloads: Default::default(),
             url: "https://example.test/thanks".into(),
@@ -2522,6 +2525,7 @@ mod inline_post_tests {
         state.inline_posts.update_targets(&doc, &slots);
         let (ticket, _) = state.inline_posts.start(node).unwrap();
         state.inline_posts.finish(node, ticket, Some(EmbeddedResponse {
+            status: 200,
             refresh_header: None,
             default_style: None, referrer_policy: None, image_preloads: Default::default(),
             url: "https://example.test/thanks".into(),
@@ -2539,6 +2543,7 @@ mod inline_post_tests {
 
         let (ticket, _) = state.inline_posts.start(node).unwrap();
         state.inline_posts.finish(node, ticket, Some(EmbeddedResponse {
+            status: 200,
             refresh_header: None,
             default_style: None, referrer_policy: None, image_preloads: Default::default(),
             url: "https://example.test/another-receipt".into(),

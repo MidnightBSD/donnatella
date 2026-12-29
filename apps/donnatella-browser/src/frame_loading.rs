@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use donnatella_dom::{Document, NodeId};
 use donnatella_js::{JsEngine, NavigationInitiator, NavigationRequest};
 
-use crate::frames::InlineSource;
+use crate::{child_runtime::ChildLoadError, frames::InlineSource};
 
 #[derive(Default)]
 pub(crate) struct FrameLoads {
@@ -52,6 +52,13 @@ pub(crate) enum Load {
         sandbox: Option<String>,
         initiator: Option<NavigationInitiator>,
     },
+}
+
+enum Outcome {
+    Pending,
+    Loaded,
+    Failed,
+    Canceled,
 }
 
 impl FrameLoads {
@@ -161,27 +168,30 @@ impl FrameLoads {
     }
 
     pub(crate) fn observe_child(
-        &mut self, node: NodeId, id: u64, child: Option<&crate::embedded::EmbeddedDocument>,
+        &mut self, node: NodeId, id: u64, child: Result<&crate::embedded::EmbeddedDocument, &ChildLoadError>,
     ) {
         let outcome = match child {
-            Some(child) if child.load_pending => None,
-            Some(_) => Some(true),
-            None => Some(false),
+            Ok(child) if child.load_pending => Outcome::Pending,
+            Ok(_) => Outcome::Loaded,
+            Err(ChildLoadError::Failed) => Outcome::Failed,
+            Err(ChildLoadError::Canceled) => Outcome::Canceled,
         };
         self.note_result(node, id, outcome);
     }
 
     // A paintable child can still be loading. Capture start-time settings
     // immediately, but queue its element's event only when the same request settles.
-    fn note_result(&mut self, node: NodeId, id: u64, outcome: Option<bool>) {
+    fn note_result(&mut self, node: NodeId, id: u64, outcome: Outcome) {
         if let Some(slot) = self.requests.get_mut(&node).filter(|slot| slot.id == id && !slot.completed) {
             slot.started = true;
-            if let Some(success) = outcome {
+            if matches!(outcome, Outcome::Pending) {
+                self.child_load_pending |= slot.delays_parent_load;
+            } else {
                 slot.completed = true;
-                slot.failed = !success;
-                self.completed.push((node, id));
-            } else if slot.delays_parent_load {
-                self.child_load_pending = true;
+                slot.failed = !matches!(outcome, Outcome::Loaded);
+                if !matches!(outcome, Outcome::Canceled) {
+                    self.completed.push((node, id));
+                }
             }
         }
     }
@@ -252,6 +262,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn canceled_navigation_releases_parent_without_a_frame_load_event() {
+        let mut doc = donnatella_html::parse("<iframe src='empty'></iframe>");
+        let node = doc.get_elements_by_tag_name("iframe")[0];
+        let base = "https://example.test/";
+        let mut loads = FrameLoads::default();
+        let Load::Start { navigation, .. } = loads.select(&doc, node, base, base, None, false, 0, false) else {
+            panic!("eager iframe should start");
+        };
+        loads.note_result(node, navigation, Outcome::Pending);
+        assert!(loads.child_load_pending);
+        loads.begin_pass(&doc, HashMap::new());
+        loads.observe_child(node, navigation, Err(&ChildLoadError::Canceled));
+        assert!(!loads.child_load_pending);
+        assert!(loads.take_completed().is_empty());
+        assert!(matches!(loads.select(&doc, node, base, base, None, false, 0, false), Load::Failed));
+
+        doc.set_attribute(node, "src", "next");
+        let Load::Start { navigation: next, .. } = loads.select(&doc, node, base, base, None, false, 0, false) else {
+            panic!("replacement should start");
+        };
+        assert_ne!(navigation, next);
+        loads.note_result(node, next, Outcome::Loaded);
+        assert_eq!(loads.take_completed(), vec![(node, next)]);
+    }
+
+    #[test]
     fn a_painted_child_delays_load_and_only_the_current_navigation_completes() {
         let mut doc = donnatella_html::parse("<iframe src='slow.html' sandbox='allow-scripts'></iframe>");
         let node = doc.get_elements_by_tag_name("iframe")[0];
@@ -264,25 +300,25 @@ mod tests {
             (navigation, sandbox)
         };
         let (old, _) = navigation(&mut loads, &doc);
-        loads.note_result(node, old, None);
+        loads.note_result(node, old, Outcome::Pending);
         assert!(loads.child_load_pending);
         assert!(loads.take_completed().is_empty());
 
         doc.set_attribute(node, "sandbox", "allow-same-origin");
         loads.begin_pass(&doc, HashMap::new());
         assert_eq!(navigation(&mut loads, &doc), (old, Some("allow-scripts".into())));
-        loads.note_result(node, old, None);
+        loads.note_result(node, old, Outcome::Pending);
         assert!(loads.child_load_pending);
 
         doc.set_attribute(node, "src", "replacement.html");
         loads.begin_pass(&doc, HashMap::new());
         let (replacement, _) = navigation(&mut loads, &doc);
         assert_ne!(old, replacement);
-        loads.note_result(node, old, Some(true));
-        loads.note_result(node, replacement, Some(true));
+        loads.note_result(node, old, Outcome::Loaded);
+        loads.note_result(node, replacement, Outcome::Loaded);
         assert!(!loads.child_load_pending);
         assert_eq!(loads.take_completed(), [(node, replacement)]);
-        loads.note_result(node, replacement, Some(true));
+        loads.note_result(node, replacement, Outcome::Loaded);
         assert!(loads.take_completed().is_empty());
     }
 
@@ -297,14 +333,14 @@ mod tests {
         loads.begin_pass(&doc, HashMap::from([(node, lazy)]));
         assert!(matches!(loads.select(&doc, node, parent, parent, None, false, 0, false),
             Load::Start { navigation, .. } if navigation == lazy));
-        loads.note_result(node, lazy, None);
+        loads.note_result(node, lazy, Outcome::Pending);
         assert!(!loads.child_load_pending);
         assert!(loads.take_completed().is_empty());
 
         loads.begin_pass(&doc, HashMap::new());
         assert!(matches!(loads.select(&doc, node, parent, parent, None, false, 0, false),
             Load::Start { navigation, .. } if navigation == lazy));
-        loads.note_result(node, lazy, Some(true));
+        loads.note_result(node, lazy, Outcome::Loaded);
         assert_eq!(loads.take_completed(), [(node, lazy)]);
     }
 
@@ -320,7 +356,7 @@ mod tests {
         loads.begin_pass(&doc, HashMap::from([(node, first)]));
         assert!(matches!(loads.select(&doc, node, parent, parent, None, false, 0, false),
             Load::Start { navigation, .. } if navigation == first));
-        loads.note_result(node, first, Some(true));
+        loads.note_result(node, first, Outcome::Loaded);
         assert_eq!(loads.take_completed(), [(node, first)]);
         loads.begin_pass(&doc, HashMap::new());
         let Load::Start { navigation: reload, .. } =
@@ -330,7 +366,7 @@ mod tests {
         };
         assert_ne!(reload, first);
         assert!(!loads.is_current(&doc, node, first));
-        loads.note_result(node, reload, Some(true));
+        loads.note_result(node, reload, Outcome::Loaded);
         assert_eq!(loads.take_completed(), [(node, reload)]);
     }
 
@@ -374,14 +410,14 @@ mod tests {
             url.as_deref(),
             Some("https://example.test/updated/second.html?%DF#%C3%9F")
         );
-        loads.note_result(node, navigation, Some(true));
+        loads.note_result(node, navigation, Outcome::Loaded);
         assert_eq!(loads.take_completed(), vec![(node, new)]);
         loads.begin_pass(&doc, HashMap::new());
         assert!(matches!(
             loads.select(&doc, node, updated, updated, None, false, 0, false),
             Load::Start { .. }
         ));
-        loads.note_result(node, new, Some(true));
+        loads.note_result(node, new, Outcome::Loaded);
         assert!(loads.take_completed().is_empty());
     }
 

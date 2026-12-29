@@ -4390,12 +4390,13 @@ fn render_frameset(
                 } else {
                     Source::Blank { url: "about:blank", inherited_base: &base, initiator: None }
                 };
-                let child = children.render_with_agent(
+                let child = children.render_with_budget(
                     node, epoch, Some(connection), source, &parent_url, Some(doc.character_encoding),
-                    scripts, viewport, margins, &fetch, &load, Some(engine),
+                    scripts, viewport.into(), margins, &fetch, &load, Some(engine),
+                    &mut child_runtime::LiveEmbedBudget::default(),
                 );
                 frame_loads.observe_child(node, navigation, child.as_ref());
-                child
+                child.ok()
             }
             Load::Failed | Load::Deferred => None,
         }.or_else(|| children.render_frame_fallback(

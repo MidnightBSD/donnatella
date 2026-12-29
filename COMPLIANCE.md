@@ -220,6 +220,7 @@ Gaps:
 ### Iframes
 
 - HTML and XHTML child documents via `src` or `srcdoc`, with `contentWindow`, `contentDocument`, `getSVGDocument()`, origin checks, stable window proxies, `parent`/`top`/`frameElement`, and load events. Synchronous initial `about:blank` documents start in quirks mode with an `html` root containing `head` and `body`. Plain-text responses display as literal, preformatted document text. Authored `frame` and `iframe` `src` URLs use the embedding document's character encoding for query parameters, including in the reflected property.
+- HTTP 204 and 205 GET responses cancel live iframe and legacy frame navigation. The existing document or initial blank remains active and the canceled navigation does not fire a frame load event.
 - Images assigned by script to an iframe's initial document can load before its `srcdoc` navigation commits. Their handlers can remove or retarget the iframe.
 - Scripts run in a separate global per frame, kept across resize and repaint. `sandbox` controls scripts, origin, forms, popups, downloads and top navigation. Network documents cannot load local files.
 - Child interaction: links, targets, form controls and submission, file, select, datalist and picker popups, focus, keyboard and wheel scrolling, overlay scrollbars (`scrolling`), `:target` and fragments.
