@@ -20,6 +20,7 @@
 
 use cairo::{Context, Format, ImageSurface};
 use donnatella_css::{Color, FontSpec};
+use donnatella_layout::Layer;
 use donnatella_layout::box_tree::{BackgroundClip, Outline, OutlineOffset, WritingMode};
 use donnatella_layout::{
     BorderStyle, BoxKind, BoxNode, BoxTree, FontMetrics, ResolvedProps, Visibility,
@@ -529,9 +530,9 @@ fn paint_root(
 ) {
     let root = &tree.root;
     if let Some(color) = filtered_canvas_color(tree) {
-        paint_box_content(cr, root, root.width, images, metrics, Some(color));
+        paint_box_content(cr, root, root.width, images, metrics, Some(color), Layer::Root);
     } else {
-        paint_box(cr, root, root.width, images, metrics);
+        paint_box(cr, root, root.width, images, metrics, Layer::Root);
     }
 }
 
@@ -544,6 +545,7 @@ fn paint_box(
     containing: f64,
     images: &ImageResources<'_>,
     metrics: Option<&PangoMetrics>,
+    layer: Layer,
 ) {
     if b.table_cell_fully_collapsed {
         return;
@@ -553,10 +555,10 @@ fn paint_box(
             cr.save().unwrap();
             cr.rectangle(x, y, width, height);
             cr.clip();
-            paint_box_content(cr, b, containing, images, metrics, None);
+            paint_box_content(cr, b, containing, images, metrics, None, layer);
             cr.restore().unwrap();
         }
-        None => paint_box_content(cr, b, containing, images, metrics, None),
+        None => paint_box_content(cr, b, containing, images, metrics, None, layer),
     });
 }
 
@@ -586,7 +588,18 @@ fn paint_box_content(
     images: &ImageResources<'_>,
     metrics: Option<&PangoMetrics>,
     canvas_color: Option<Color>,
+    layer: Layer,
 ) {
+    if matches!(layer, Layer::Level(_)) {
+        let axes = b.overflow_clip_axes();
+        let fieldset_viewport = b.fieldset_content_viewport();
+        let clip = fieldset_viewport.is_none() && clip_overflow(cr, b);
+        paint_children(cr, b, images, metrics, layer, true, fieldset_viewport, axes);
+        if clip {
+            cr.restore().unwrap();
+        }
+        return;
+    }
     let invert = b.props.filter_invert.filter(|amount| *amount > 0.0);
     let visible = b.props.visibility == Visibility::Visible;
     let grouped = invert.is_some() || (visible && b.props.opacity < 1.0);
@@ -610,7 +623,7 @@ fn paint_box_content(
         }
     }
     if visible {
-        paint_box_inner(cr, b, containing, images, metrics, canvas_color.is_none());
+        paint_box_inner(cr, b, containing, images, metrics, canvas_color.is_none(), layer);
         paint_outlines(cr, b);
     } else {
         if b.table_cell_clip {
@@ -618,8 +631,8 @@ fn paint_box_content(
             cr.rectangle(b.x, b.y, b.width, b.height);
             cr.clip();
         }
-        for child in &b.children {
-            paint_box(cr, child, b.width, images, metrics);
+        for (child, below) in donnatella_layout::paint_order(b, layer) {
+            paint_box(cr, child, b.width, images, metrics, below);
         }
         if b.table_cell_clip {
             cr.restore().unwrap();
@@ -1461,9 +1474,10 @@ fn paint_box_inner(
     images: &ImageResources<'_>,
     metrics: Option<&PangoMetrics>,
     decorate: bool,
+    layer: Layer,
 ) {
     if let Some(marker) = &b.outside_marker {
-        paint_box(cr, marker, b.width, images, metrics);
+        paint_box(cr, marker, b.width, images, metrics, Layer::Normal);
     }
     let make_layout = |cr: &Context, text: &str, font: &FontSpec, letter: f64, word: f64| -> pango::Layout {
         let layout = match metrics {
@@ -1715,17 +1729,35 @@ fn paint_box_inner(
     let paint_containment_clip = b.paint_containment_rect().is_some_and(|rect| {
         clip_overflow_rect(cr, [true; 2], rect)
     });
-    let order = donnatella_layout::paint_order(b);
+    paint_children(cr, b, images, metrics, layer, decorate, fieldset_viewport, axes);
+    if paint_containment_clip { cr.restore().unwrap(); }
+    if clip {
+        cr.restore().unwrap();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_children(
+    cr: &Context,
+    b: &BoxNode,
+    images: &ImageResources<'_>,
+    metrics: Option<&PangoMetrics>,
+    layer: Layer,
+    decorate: bool,
+    fieldset_viewport: Option<[f64; 4]>,
+    axes: [bool; 2],
+) {
+    let order = donnatella_layout::paint_order(b, layer);
     let collapsed = !b.collapsed_borders.is_empty();
-    if collapsed {
-        for &child in &order {
+    if collapsed && !matches!(layer, Layer::Level(_)) {
+        for &(child, _) in &order {
             if table_border::is_background_child(b, child) {
                 table_border::paint_part_backgrounds(cr, child, b.width, images);
             }
         }
         table_border::paint(cr, b);
     }
-    for &child in &order {
+    for &(child, below) in &order {
         let fieldset_clip = fieldset_viewport.is_some_and(|rect| {
             !child.paints_with_fieldset_legend() && clip_overflow_rect(cr, axes, rect)
         });
@@ -1733,19 +1765,15 @@ fn paint_box_inner(
         let prepainted = (collapsed || !decorate) && table_border::is_background_child(b, child);
         if prepainted {
             paint_transformed(cr, child, || {
-                paint_box_inner(cr, child, b.width, images, metrics, false);
+                paint_box_inner(cr, child, b.width, images, metrics, false, below);
                 paint_outlines(cr, child);
             });
         } else {
             let containing = child.legend_paint_parent_width.unwrap_or(b.width);
-            paint_box(cr, child, containing, images, metrics);
+            paint_box(cr, child, containing, images, metrics, below);
         }
         if grid_clip { cr.restore().unwrap(); }
         if fieldset_clip { cr.restore().unwrap(); }
-    }
-    if paint_containment_clip { cr.restore().unwrap(); }
-    if clip {
-        cr.restore().unwrap();
     }
 }
 

@@ -509,18 +509,30 @@ pub fn build_and_layout_with_images_vh(
 /// point is outside the root box. Used by the front end for link clicks,
 /// form submits and devtools hover highlight.
 pub fn hit_test(b: &BoxNode, x: f64, y: f64) -> Option<NodeId> {
-    hit_test_box(b, x, y, false)
+    hit_test_box(b, x, y, false, Layer::Root)
 }
 
 /// Hit test within a known viewport clip, including overflowing content that
 /// is visible outside any unclipped ancestor's box.
 pub fn hit_test_visible_overflow(b: &BoxNode, x: f64, y: f64) -> Option<NodeId> {
-    hit_test_box(b, x, y, true)
+    hit_test_box(b, x, y, true, Layer::Root)
 }
 
-/// The children of a box from bottom to top.
-pub fn paint_order(b: &BoxNode) -> Vec<&BoxNode> {
-    let mut order: Vec<&BoxNode> = b.children.iter()
+/// Which part of a box's subtree is being painted. A box that does not
+/// establish a stacking context is painted in its place without its
+/// descendants of other stack levels; the context it belongs to then visits
+/// it once for each of those levels, painting only the way down to them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Layer {
+    /// The root of the tree, which is a stacking context.
+    Root,
+    Normal,
+    Level(i32),
+}
+
+/// The children of a box from bottom to top, with what to paint of each.
+pub fn paint_order(b: &BoxNode, layer: Layer) -> Vec<(&BoxNode, Layer)> {
+    let mut children: Vec<&BoxNode> = b.children.iter()
         .filter(|child| child.legend_paint_parent_width.is_none())
         .collect();
     if let Some(legend) = rendered_legend(b) {
@@ -536,28 +548,97 @@ pub fn paint_order(b: &BoxNode) -> Vec<&BoxNode> {
                 }
             }
         }
-        collect(legend, &mut order);
+        collect(legend, &mut children);
     }
     let item_container = flex_or_grid_container(b);
-    order.sort_by_cached_key(|child| {
-        if matches!(child.dialog_box, Some(
+    let context = match layer {
+        Layer::Root => true,
+        Layer::Normal => context_level(b, false).is_some(),
+        Layer::Level(_) => false,
+    };
+    let mut order = Vec::with_capacity(children.len());
+    for child in children {
+        let top_layer = matches!(child.dialog_box, Some(
             box_tree::DialogBox::Modal | box_tree::DialogBox::Popover
                 | box_tree::DialogBox::SelectPicker | box_tree::DialogBox::Backdrop,
-        )) {
-            // The top layer is already in entry order, including backdrops.
-            return (true, 0, false, 0, 0);
-        }
+        ));
         let item = participates_in_item_order(child, item_container);
         let positioned = child.props.position != Position::Static || child.props.layout_containment
             || child.props.filter_invert.is_some()
             || (item && child.props.z_index.is_some());
-        let order = if item { child.props.order } else { 0 };
+        let css_order = if item { child.props.order } else { 0 };
         // Layout appends out-of-flow children after laying out the in-flow
         // children. Use their source indexes within each stacking band.
         let source_index = if positioned { child.measure_id } else { 0 };
-        (false, stack_level(child, item), positioned, order, source_index)
-    });
-    order
+        // the top layer is already in entry order, including backdrops
+        let key = |level: i32| if top_layer {
+            (true, 0, false, 0, 0)
+        } else if level != 0 {
+            (false, level, true, css_order, child.measure_id)
+        } else {
+            (false, 0, positioned, css_order, source_index)
+        };
+        match (context_level(child, item), layer) {
+            (Some(level), Layer::Level(wanted)) => {
+                if level == wanted {
+                    order.push((key(0), child, Layer::Normal));
+                }
+            }
+            (Some(level), _) => {
+                if context || level == 0 || top_layer {
+                    order.push((key(level), child, Layer::Normal));
+                }
+            }
+            (None, Layer::Level(wanted)) => {
+                if levels_within(child).contains(&wanted) {
+                    order.push((key(0), child, Layer::Level(wanted)));
+                }
+            }
+            (None, _) => {
+                order.push((key(0), child, Layer::Normal));
+                if context {
+                    for level in levels_within(child) {
+                        order.push((key(level), child, Layer::Level(level)));
+                    }
+                }
+            }
+        }
+    }
+    order.sort_by_key(|(key, ..)| *key);
+    order.into_iter().map(|(_, child, layer)| (child, layer)).collect()
+}
+
+/// The stack level of a box that establishes a stacking context, which
+/// holds the levels of its descendants.
+fn context_level(b: &BoxNode, item: bool) -> Option<i32> {
+    match b.props.z_index {
+        Some(z) if item || b.props.position != Position::Static => Some(z),
+        _ => (b.props.position == Position::Fixed
+            || b.props.layout_containment
+            || b.props.filter_invert.is_some()
+            || b.props.opacity < 1.0
+            || !b.props.transform.is_empty()
+            || b.props.clip_inset.is_some()
+            || b.dialog_box.is_some())
+        .then_some(0),
+    }
+}
+
+/// The non-zero stack levels below a box that belong to an outer context.
+fn levels_within(b: &BoxNode) -> std::collections::BTreeSet<i32> {
+    fn collect(b: &BoxNode, levels: &mut std::collections::BTreeSet<i32>) {
+        let item_container = flex_or_grid_container(b);
+        for child in &b.children {
+            match context_level(child, participates_in_item_order(child, item_container)) {
+                Some(0) => {}
+                Some(level) => { levels.insert(level); }
+                None => collect(child, levels),
+            }
+        }
+    }
+    let mut levels = std::collections::BTreeSet::new();
+    collect(b, &mut levels);
+    levels
 }
 
 fn flex_or_grid_container(b: &BoxNode) -> bool {
@@ -568,22 +649,6 @@ fn flex_or_grid_container(b: &BoxNode) -> bool {
 
 fn participates_in_item_order(b: &BoxNode, item_container: bool) -> bool {
     item_container && !matches!(b.props.position, Position::Absolute | Position::Fixed)
-}
-
-/// An explicit stack level on a positioned box or flex/grid item also
-/// contains its descendants' levels. Other boxes rise with their highest
-/// descendant until those descendants can be painted independently.
-fn stack_level(b: &BoxNode, item: bool) -> i32 {
-    match b.props.z_index {
-        Some(z) if item || b.props.position != Position::Static => z,
-        _ if b.props.layout_containment || b.props.filter_invert.is_some() => 0,
-        _ => {
-            let item_container = flex_or_grid_container(b);
-            b.children.iter()
-                .map(|child| stack_level(child, participates_in_item_order(child, item_container)))
-                .fold(0, i32::max)
-        }
-    }
 }
 
 fn rendered_legend(b: &BoxNode) -> Option<&BoxNode> {
@@ -617,7 +682,7 @@ pub(crate) fn defer_legend_positioned_descendants(fieldset: &mut BoxNode) {
         for child in &mut b.children {
             let position = child.props.position;
             let positioned_here = position == Position::Absolute || (contains_fixed && position == Position::Fixed);
-            if positioned_here && child.dialog_box.is_none() && stack_level(child, false) == 0 {
+            if positioned_here && child.dialog_box.is_none() && context_level(child, false).unwrap_or(0) == 0 && levels_within(child).is_empty() {
                 child.legend_paint_parent_width = Some(b.width);
             } else if position == Position::Static {
                 defer(child, contains_fixed);
@@ -634,7 +699,7 @@ pub(crate) fn defer_legend_positioned_descendants(fieldset: &mut BoxNode) {
     }
 }
 
-fn hit_test_box(b: &BoxNode, x: f64, y: f64, visible_overflow: bool) -> Option<NodeId> {
+fn hit_test_box(b: &BoxNode, x: f64, y: f64, visible_overflow: bool, layer: Layer) -> Option<NodeId> {
     let in_x = x >= b.x && x <= b.x + b.width;
     let in_y = y >= b.y && y <= b.y + b.height;
     let contained = in_x && in_y;
@@ -673,7 +738,7 @@ fn hit_test_box(b: &BoxNode, x: f64, y: f64, visible_overflow: bool) -> Option<N
     });
     // later children paint on top, so the last matching descendant wins
     let mut found = None;
-    for c in paint_order(b) {
+    for (c, below) in paint_order(b, layer) {
         if outside_paint_containment || !c.paints_with_fieldset_legend() && outside_fieldset_viewport {
             continue;
         }
@@ -684,11 +749,11 @@ fn hit_test_box(b: &BoxNode, x: f64, y: f64, visible_overflow: bool) -> Option<N
                 if (grid_clip_x && outside_x) || (grid_clip_y && outside_y) { continue; }
             }
         }
-        if let Some(n) = hit_test_box(c, x, y, visible_overflow) {
+        if let Some(n) = hit_test_box(c, x, y, visible_overflow, below) {
             found = Some(n);
         }
     }
-    if !contained || b.props.visibility != Visibility::Visible {
+    if matches!(layer, Layer::Level(_)) || !contained || b.props.visibility != Visibility::Visible {
         return found;
     }
     found.or(b.element).or_else(|| b.select_picker_owner())
