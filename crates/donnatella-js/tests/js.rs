@@ -5727,6 +5727,57 @@ fn image_map_area_can_focus_through_a_rendered_image_without_a_css_box() {
 }
 
 #[test]
+fn image_map_legacy_block_content_excludes_ordinary_areas_from_focus() {
+    use donnatella_html::{ParserMode, parse_with_mode};
+
+    let markup = r##"
+        <head><title>Map focus</title><style>body { margin: 0 }</style></head><body>
+          <img id="image" width="40" height="30" alt="" usemap="#regions"
+               src="data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw=="/>
+          <map name="regions" id="regions">
+            <area id="unlinked" nohref="nohref" tabindex="0" alt="Empty" shape="rect" coords="20,0,40,30"/>
+            <area id="region" href="#destination" alt="Target" shape="default"/>
+            <p id="block"><a id="shaped" href="#destination" shape="default">Navigate</a></p>
+          </map>
+        </body>
+    "##;
+    let html = format!("<!doctype html><html>{markup}</html>");
+    let xhtml = format!(r#"<html xmlns="http://www.w3.org/1999/xhtml">{markup}</html>"#);
+    for (legacy, doc) in [
+        (true, parse_with_mode(&html, ParserMode::Html4)),
+        (true, donnatella_xml::parse(&xhtml).unwrap()),
+        (false, donnatella_html::parse(&html)),
+    ] {
+        let mut engine = JsEngine::new(doc).unwrap();
+        engine.eval(&format!(r#"
+            const legacy = {legacy};
+            const region = document.getElementById('region');
+            const unlinked = document.getElementById('unlinked');
+            const shaped = document.getElementById('shaped');
+            const block = document.getElementById('block');
+            const map = document.getElementById('regions');
+            function check(target, expected) {{
+                target.focus();
+                if ((document.activeElement === target) !== expected) throw Error(`incorrect focus for ${{target.id}}`);
+                target.blur();
+            }}
+            if (document.elementFromPoint(5, 5) !== (legacy ? shaped : region)) throw Error('incorrect mixed-map hit');
+            check(region, !legacy);
+            check(unlinked, !legacy);
+            check(shaped, true);
+            block.remove();
+            if (document.elementFromPoint(5, 5) !== region) throw Error('area omitted from area-only map');
+            check(region, true);
+            check(unlinked, true);
+            unlinked.removeAttribute('tabindex');
+            check(unlinked, false);
+            map.appendChild(block);
+            check(region, !legacy);
+        "#)).unwrap();
+    }
+}
+
+#[test]
 fn image_map_legacy_uri_references_require_the_current_document() {
     use donnatella_html::{ParserMode, parse_with_mode};
 

@@ -92,9 +92,16 @@ fn map_regions(doc: &Document, map: NodeId) -> impl Iterator<Item = NodeId> + '_
     let tag = region_tag(doc, map);
     doc.get_elements_by_tag_name_in_tree(map, tag)
         .into_iter()
-        .filter(move |&area| {
-            doc.is_html_element(area, tag) && containing_map(doc, area) == Some(map)
-        })
+        .filter(move |&area| matches_map_region(doc, map, area, tag))
+}
+
+/// Whether the area or shaped anchor participates in this map's geometry.
+pub fn is_map_region(doc: &Document, map: NodeId, area: NodeId) -> bool {
+    matches_map_region(doc, map, area, region_tag(doc, map))
+}
+
+fn matches_map_region(doc: &Document, map: NodeId, area: NodeId, tag: &str) -> bool {
+    doc.is_html_element(area, tag) && containing_map(doc, area) == Some(map)
 }
 
 pub fn region_href(doc: &Document, area: NodeId) -> Option<&str> {
@@ -113,7 +120,7 @@ pub fn links(doc: &Document, image: NodeId) -> impl Iterator<Item = NodeId> + '_
 
 pub fn area_href(doc: &Document, image: NodeId, area: NodeId) -> Option<&str> {
     let map = map_for_image(doc, image)?;
-    if doc.is_html_element(area, region_tag(doc, map)) && containing_map(doc, area) == Some(map) {
+    if is_map_region(doc, map, area) {
         region_href(doc, area)
     } else {
         None
