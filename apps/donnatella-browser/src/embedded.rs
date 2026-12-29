@@ -306,34 +306,78 @@ impl EmbeddedDocument {
         ])
     }
 
-    pub(crate) fn nested_fragment_at(&self, x: f64, y: f64) -> Option<(Vec<NodeId>, String)> {
-        if x < 0.0 || y < 0.0 || x >= f64::from(self.image.width) || y >= f64::from(self.image.height) {
+    fn nested_link_at(&self, point: [f64; 2]) -> Option<(Vec<NodeId>, NodeId, NodeId)> {
+        let [x, y] = [point[0] - self.offset[0], point[1] - self.offset[1]];
+        if !(0.0..f64::from(self.image.width)).contains(&x)
+            || !(0.0..f64::from(self.image.height)).contains(&y)
+        {
             return None;
         }
-        let point = [x + self.offset[0], y + self.offset[1]];
         let hit = donnatella_layout::hit_test_visible_overflow(&self.tree.root, point[0], point[1])?;
         if !self.document.dialog_allows_interaction(hit)
             || !crate::form_state::disclosure_visible(&self.document, hit)
         {
             return None;
         }
-        if let Some(child) = self.nested.get(&hit) {
-            let bounds = nested_iframe_bounds(&self.tree.root, hit)?;
-            if bounds[2] <= 0.0 || bounds[3] <= 0.0 { return None; }
-            let child_x = (point[0] - bounds[0]) * f64::from(child.image.width) / bounds[2];
-            let child_y = (point[1] - bounds[1]) * f64::from(child.image.height) / bounds[3];
-            let (mut path, url) = child.nested_fragment_at(child_x, child_y)?;
-            path.insert(0, hit);
-            return Some((path, url));
+        if self.nested.contains_key(&hit) {
+            return Self::static_link_path_at(&self.tree, &self.nested, hit, point);
         }
-        let (url, target) = link_for_hit(&self.document, hit)?;
+        let link = crate::pressed_anchor(&self.document, hit)?;
+        self.document.is_html_element(link, "a").then_some((Vec::new(), link, hit))
+    }
+
+    fn static_link_path_at(
+        tree: &BoxTree, nested: &HashMap<NodeId, EmbeddedDocument>, hit: NodeId, point: [f64; 2],
+    ) -> Option<(Vec<NodeId>, NodeId, NodeId)> {
+        let child = nested.get(&hit)?;
+        if child.runtime.is_some() || child.static_iframe_id.is_none() {
+            return None;
+        }
+        let point = child.point_from_parent(tree, hit, point)?;
+        let (mut path, link, leaf_hit) = child.nested_link_at(point)?;
+        path.insert(0, hit);
+        Some((path, link, leaf_hit))
+    }
+
+    fn fragment_for_link(&self, link: NodeId) -> Option<String> {
+        let (url, target) = link_for_hit(&self.document, link)?;
         if target.is_some_and(|target| !target.is_empty() && !target.eq_ignore_ascii_case("_self"))
             || !url.contains('#')
             || !crate::fragment::same_document(&self.url, &url)
         {
             return None;
         }
-        Some((Vec::new(), url))
+        Some(url)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn nested_fragment_at(&self, x: f64, y: f64) -> Option<(Vec<NodeId>, String)> {
+        let point = [x + self.offset[0], y + self.offset[1]];
+        let hit = donnatella_layout::hit_test_visible_overflow(&self.tree.root, point[0], point[1])?;
+        let fragment = Self::static_fragment_at(&self.document, &self.tree, &self.nested, hit, point)?;
+        Some((fragment.path, fragment.url))
+    }
+
+    pub(crate) fn set_nested_pointer_active(
+        &mut self, path: &[NodeId], hit: Option<NodeId>, metrics: &PangoMetrics,
+    ) -> bool {
+        if let Some((&node, rest)) = path.split_first() {
+            let Some(child) = self.nested.get_mut(&node) else { return false };
+            if !child.set_nested_pointer_active(rest, hit, metrics) { return false; }
+            self.paint.set_image(node, child.image.clone());
+        } else if self.document.set_pointer_active(hit) {
+            let (tree, positions) = self.paint.layout(&self.document, None, metrics);
+            let extent = ChildPaint::extent(&tree);
+            self.offset = self.paint.constrain_to(self.offset, extent);
+            self.paint.set_extent(extent);
+            self.paint.element_scroll = positions;
+            self.tree = tree;
+        } else {
+            return false;
+        }
+        let Some(image) = self.paint.render(&self.tree, self.offset, metrics) else { return false };
+        self.image = image;
+        true
     }
 
     pub(crate) fn activate_nested_fragment(
@@ -370,31 +414,57 @@ impl EmbeddedDocument {
         document: &Document, tree: &BoxTree, nested: &HashMap<NodeId, EmbeddedDocument>,
         hit: NodeId, point: [f64; 2],
     ) -> Option<crate::frames::NestedFragment> {
+        let link = Self::static_link_at(document, tree, nested, hit, point)?;
+        let leaf = Self::static_preview(document, nested, &link.path)?.0;
+        let url = leaf.fragment_for_link(link.link)?;
+        Self::capture_nested_fragment(document, nested, link.path, url)
+    }
+
+    pub(crate) fn static_link_at(
+        document: &Document, tree: &BoxTree, nested: &HashMap<NodeId, EmbeddedDocument>,
+        hit: NodeId, point: [f64; 2],
+    ) -> Option<NestedStaticLink> {
         if !document.dialog_allows_interaction(hit) || !crate::form_state::disclosure_visible(document, hit) {
             return None;
         }
-        let child = nested.get(&hit)?;
-        let point = child.point_from_parent(tree, hit, point)?;
-        let (mut path, url) = child.nested_fragment_at(point[0] - child.offset[0], point[1] - child.offset[1])?;
-        path.insert(0, hit);
-        Self::capture_nested_fragment(document, nested, path, url)
+        let (path, link, hit) = Self::static_link_path_at(tree, nested, hit, point)?;
+        let (_, _, preview_ids) = Self::static_preview(document, nested, &path)?;
+        Some(NestedStaticLink { path, preview_ids, link, hit })
+    }
+
+    pub(crate) fn static_link_is_current(
+        document: &Document, nested: &HashMap<NodeId, EmbeddedDocument>, link: &NestedStaticLink,
+    ) -> bool {
+        Self::static_preview(document, nested, &link.path)
+            .is_some_and(|(leaf, _, ids)| ids == link.preview_ids && leaf.document.is_connected(link.link))
     }
 
     pub(crate) fn capture_nested_fragment(
         document: &Document, nested: &HashMap<NodeId, EmbeddedDocument>, path: Vec<NodeId>, url: String,
     ) -> Option<crate::frames::NestedFragment> {
+        let (leaf, sources, preview_ids) = Self::static_preview(document, nested, &path)?;
+        if !crate::fragment::same_document(&leaf.url, &url) {
+            return None;
+        }
+        let activates_declaration = crate::fragment::declared_object(&leaf.document, &url).is_some();
+        Some(crate::frames::NestedFragment { path, url, sources, preview_ids, activates_declaration })
+    }
+
+    fn static_preview<'a>(
+        document: &Document, nested: &'a HashMap<NodeId, EmbeddedDocument>, path: &[NodeId],
+    ) -> Option<(&'a EmbeddedDocument, Vec<NestedSource>, Vec<u64>)> {
         let mut sources = Vec::with_capacity(path.len());
         let mut preview_ids = Vec::with_capacity(path.len());
         let mut children = nested;
         let mut parent = document;
         let mut leaf = None;
-        for &node in &path {
+        for &node in path {
             if !parent.is_live_node(node) || !parent.is_connected(node) || !parent.is_html_element(node, "iframe") {
                 return None;
             }
             let child = children.get(&node)?;
             let source = NestedSource::for_element(parent, node, &document_base_url(parent));
-            if child.embedding_source.as_ref() != Some(&source) {
+            if child.runtime.is_some() || child.embedding_source.as_ref() != Some(&source) {
                 return None;
             }
             sources.push(source);
@@ -403,12 +473,7 @@ impl EmbeddedDocument {
             children = &child.nested;
             leaf = Some(child);
         }
-        let leaf = leaf?;
-        if !crate::fragment::same_document(&leaf.url, &url) {
-            return None;
-        }
-        let activates_declaration = crate::fragment::declared_object(&leaf.document, &url).is_some();
-        Some(crate::frames::NestedFragment { path, url, sources, preview_ids, activates_declaration })
+        Some((leaf?, sources, preview_ids))
     }
 
     pub(crate) fn into_frame(self, slot: crate::frames::FrameSlot) -> crate::frames::FrameContent {
@@ -438,6 +503,21 @@ impl EmbeddedDocument {
             scrolling: true,
             scrollbars_always: false,
         }
+    }
+}
+
+/// The exact hyperlink and sequence of static previews pressed by the pointer.
+#[derive(Clone)]
+pub(crate) struct NestedStaticLink {
+    pub(crate) path: Vec<NodeId>,
+    preview_ids: Vec<u64>,
+    link: NodeId,
+    pub(crate) hit: NodeId,
+}
+
+impl NestedStaticLink {
+    pub(crate) fn same_link(&self, other: &Self) -> bool {
+        self.link == other.link && self.path == other.path && self.preview_ids == other.preview_ids
     }
 }
 
@@ -3086,6 +3166,50 @@ mod tests {
         assert_eq!(parent.nested[&iframe].url, url);
         assert!(parent.nested[&iframe].offset[1] > 0.0);
         assert!(parent.nested[&iframe].image.rgba.chunks_exact(4).any(|pixel| pixel[1] > 220));
+    }
+
+    #[test]
+    fn nested_static_link_paints_and_tracks_the_pressed_preview_and_anchor() {
+        let parent = render_embedded_document(
+            "<style>html,body{margin:0}iframe{display:block;border:0}</style>\
+             <iframe src='/middle' width='70' height='40'></iframe>",
+            "https://example.test/outer", "text/html", 80, 50,
+            &|url| match url.rsplit('/').next() {
+                Some("middle") => Some(b"<style>html,body{margin:0}iframe{display:block;border:0}</style>\
+                    <iframe src='/inner' width='60' height='40'></iframe>".to_vec()),
+                Some("inner") => Some(b"<style>html,body{margin:0}a{background:blue;display:block;height:10px}\
+                    a:active{background:lime}</style><a href='#end'>One</a><a href='#end'>Two</a>\
+                    <a href='/unsupported'>Other document</a><div id='end' style='height:100px'></div>".to_vec()),
+                _ => None,
+            },
+        ).expect("static previews render");
+        let middle = parent.document.get_elements_by_tag_name("iframe")[0];
+        let inner = parent.nested[&middle].document.get_elements_by_tag_name("iframe")[0];
+        let mut frame = parent.into_frame(crate::frames::FrameSlot {
+            node: 9, name: None, src: None, bounds: [0.0, 0.0, 80.0, 50.0],
+        });
+        let initially = frame.image.rgba.clone();
+        let first = frame.nested_static_link_at([5.0, 5.0]).expect("first link");
+        assert_eq!(first.path, [middle, inner]);
+        assert!(!first.same_link(&frame.nested_static_link_at([5.0, 15.0]).expect("different link")));
+        assert!(frame.nested_static_link_at([5.0, 25.0]).is_some());
+        assert!(frame.nested_fragment_at(5.0, 25.0).is_none());
+        let metrics = PangoMetrics::new();
+        assert!(frame.set_nested_pointer_active(&first, true, &metrics));
+        assert_ne!(frame.image.rgba, initially);
+        assert!(frame.nested[&middle].nested[&inner].document.is_pointer_active(first.link));
+        assert!(frame.set_nested_pointer_active(&first, false, &metrics));
+        assert_eq!(frame.image.rgba, initially);
+        let preview = frame.nested.get_mut(&middle).unwrap().nested.get_mut(&inner).unwrap();
+        preview.static_iframe_id = preview.static_iframe_id.map(|id| id + 1);
+        assert!(!frame.set_nested_pointer_active(&first, true, &metrics));
+        let replacement = frame.nested_static_link_at([5.0, 5.0]).unwrap();
+        assert!(!first.same_link(&replacement));
+        frame.nested.get_mut(&middle).unwrap().runtime = Some(crate::child_events::Snapshot {
+            forms: Default::default(), revision: 0,
+        });
+        assert!(frame.nested_static_link_at([5.0, 5.0]).is_none());
+        assert!(!frame.set_nested_pointer_active(&replacement, true, &metrics));
     }
 
     #[test]

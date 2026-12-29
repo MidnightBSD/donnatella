@@ -1353,7 +1353,12 @@ impl FrameState {
         if self.presented != self.generation || !self.child_document_is_current(node, token) {
             return false;
         }
-        self.child_mut(node).is_some_and(|frame| frame.activate_nested_fragment(fragment, metrics))
+        self.child_mut(node).is_some_and(|frame| {
+            let current = crate::embedded::EmbeddedDocument::capture_nested_fragment(
+                &frame.document, &frame.nested, fragment.path.clone(), fragment.url.clone(),
+            );
+            current.as_ref() == Some(fragment) && frame.activate_nested_fragment(fragment, metrics)
+        })
     }
 }
 
@@ -1586,6 +1591,30 @@ impl FrameContent {
         crate::embedded::EmbeddedDocument::static_fragment_at(
             &self.document, &self.tree, &self.nested, hit, point,
         )
+    }
+
+    pub(crate) fn nested_static_link_at(&self, [x, y]: [f64; 2]) -> Option<crate::embedded::NestedStaticLink> {
+        let point = self.child_position(x, y)?;
+        let hit = self.hit_at(x, y)?;
+        crate::embedded::EmbeddedDocument::static_link_at(
+            &self.document, &self.tree, &self.nested, hit, point,
+        )
+    }
+
+    pub(crate) fn set_nested_pointer_active(
+        &mut self, link: &crate::embedded::NestedStaticLink, active: bool,
+        metrics: &donnatella_render::PangoMetrics,
+    ) -> bool {
+        if !crate::embedded::EmbeddedDocument::static_link_is_current(&self.document, &self.nested, link) {
+            return false;
+        }
+        let Some((&node, rest)) = link.path.split_first() else { return false };
+        let Some(child) = self.nested.get_mut(&node) else { return false };
+        if !child.set_nested_pointer_active(rest, active.then_some(link.hit), metrics) { return false; }
+        self.paint.set_image(node, child.image.clone());
+        let Some(image) = self.paint.render(&self.tree, self.offset, metrics) else { return false };
+        self.image = image;
+        true
     }
 
     pub(crate) fn activate_nested_fragment(

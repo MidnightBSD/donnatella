@@ -1513,6 +1513,16 @@ fn build_ui(app: &Application) {
                                 page.frames.lock().unwrap().present(seq);
                                 page.iframe_frames.lock().unwrap().present(seq);
                             }
+                            let nested_press = tab.page.borrow().range_pointer.as_ref()
+                                .and_then(|pointer| match &pointer.active_child {
+                                    Some(ActiveChildPointer::NestedStatic { source, token, link }) => {
+                                        Some((*source, token.clone(), link.clone()))
+                                    }
+                                    _ => None,
+                                });
+                            if let Some((source, token, link)) = nested_press {
+                                repaint_nested_static_link(&tab.page, &tab.webview, source, &token, &link, true);
+                            }
                             refresh_accessible_child_gauges(&tab.webview, &tab.page);
                             present_child_fragments(&tab);
                             let current_url = tab.page.borrow().url.clone();
@@ -5284,6 +5294,7 @@ enum ActiveChildPointer {
     Direct(child_events::Target),
     Nested(child_events::NestedTarget),
     Static { source: frames::Focus, token: Arc<()>, link: NodeId },
+    NestedStatic { source: frames::Focus, token: Arc<()>, link: embedded::NestedStaticLink },
 }
 
 #[derive(Clone, Copy)]
@@ -5873,22 +5884,6 @@ fn inline_child_link(
     with_document(page, |doc| doc.dialog_allows_interaction(hit))
         .unwrap_or(false)
         .then_some(action)
-}
-
-fn activate_nested_fragment(
-    page: &Rc<RefCell<PageState>>,
-    widget: &WebView,
-    source: frames::Focus,
-    x: f64,
-    y: f64,
-) -> bool {
-    let target = {
-        let page = page.borrow();
-        let state = page.child_frames(source).lock().unwrap();
-        state.nested_fragment_at(source.node(), x, y)
-    };
-    let Some((fragment, token)) = target else { return false };
-    activate_nested_fragment_target(page, widget, source, &token, &fragment)
 }
 
 fn activate_nested_fragment_target(
@@ -7654,6 +7649,98 @@ fn finish_static_child_link(
     action
 }
 
+fn repaint_nested_static_link(
+    page: &Rc<RefCell<PageState>>, widget: &WebView, source: frames::Focus, token: &Arc<()>,
+    link: &embedded::NestedStaticLink, active: bool,
+) {
+    let surfaces = {
+        let page = page.borrow();
+        let mut frames = page.child_frames(source).lock().unwrap();
+        if !frames.child_document_is_current(source.node(), token) {
+            return;
+        }
+        let metrics = donnatella_render::PangoMetrics::new();
+        let Some(frame) = frames.child_mut(source.node()) else { return };
+        if !frame.set_nested_pointer_active(link, active, &metrics) {
+            return;
+        }
+        let Some(scene) = &frames.scene else { return };
+        match scene.render(&frames.content, &metrics) {
+            Ok(surfaces) => Some(surfaces),
+            Err(error) => {
+                eprintln!("[donnatella] nested static link paint error: {error}");
+                return;
+            }
+        }
+    };
+    show_frame_repaint(widget, surfaces);
+}
+
+fn begin_nested_static_link(
+    page: &Rc<RefCell<PageState>>, widget: &WebView, source: frames::Focus, point: [f64; 2],
+) -> bool {
+    if let frames::Focus::Inline(node) = source {
+        if !with_document(page, |doc| form_state::disclosure_visible(doc, node)).unwrap_or(false) {
+            return false;
+        }
+    }
+    let (link, token) = {
+        let page = page.borrow();
+        let frames = page.child_frames(source).lock().unwrap();
+        let Some(frame) = frames.child(source.node()).filter(|frame| frames.child_was_presented(frame))
+            else { return false };
+        let Some(link) = frame.nested_static_link_at(point) else { return false };
+        (link, frame.document_token.clone())
+    };
+    clear_nested_focus(page);
+    repaint_nested_static_link(page, widget, source, &token, &link, true);
+    if let Some(pointer) = page.borrow_mut().range_pointer.as_mut() {
+        pointer.active_child = Some(ActiveChildPointer::NestedStatic { source, token, link });
+    }
+    true
+}
+
+fn finish_nested_static_link(
+    page: &Rc<RefCell<PageState>>, widget: &WebView, source: frames::Focus, token: &Arc<()>,
+    link: &embedded::NestedStaticLink, release: Option<[f64; 2]>, input: PointerClick,
+) {
+    let action = release.and_then(|[x, y]| {
+        if let frames::Focus::Inline(node) = source {
+            if page_hit(page, x, y) != Some(node) || !with_document(page, |doc| {
+                doc.dialog_allows_interaction(node) && form_state::disclosure_visible(doc, node)
+            }).unwrap_or(false) {
+                return None;
+            }
+        }
+        let page = page.borrow();
+        let frames = page.child_frames(source).lock().unwrap();
+        if !frames.child_document_is_current(source.node(), token) {
+            return None;
+        }
+        let frame = frames.child(source.node())?;
+        let released = frame.nested_static_link_at([x, y])?;
+        if !link.same_link(&released) {
+            return None;
+        }
+        let fragment = frame.nested_fragment_at(x, y)?;
+        let point = frame.child_position(x, y)?;
+        Some((fragment, frame.scripted, input.at([point[0] - frame.offset[0], point[1] - frame.offset[1]])))
+    });
+    repaint_nested_static_link(page, widget, source, token, link, false);
+    if let Some((fragment, scripted, input)) = action {
+        if scripted {
+            offer_child_input(page, source, |_, frame| {
+                Arc::ptr_eq(&frame.document_token, token).then(|| child_events::Action::Click {
+                    hit: fragment.path[0], focus: None, coordinates: (0, 0),
+                    range: None, nested_fragment: Some(fragment), caret: None, input,
+                })
+            });
+        } else {
+            activate_nested_fragment_target(page, widget, source, token, &fragment);
+        }
+    }
+}
+
 fn clear_active_pointer(
     page: &Rc<RefCell<PageState>>, widget: &WebView, release: Option<[f64; 2]>,
 ) -> (Option<LinkPress>, Option<(frames::Focus, frames::FrameLink)>) {
@@ -7686,6 +7773,9 @@ fn clear_active_pointer(
         Some(ActiveChildPointer::Static { source, token, link }) => {
             child_link = finish_static_child_link(page, widget, source, &token, link, release)
                 .map(|link| (source, link));
+        }
+        Some(ActiveChildPointer::NestedStatic { source, token, link }) => {
+            finish_nested_static_link(page, widget, source, &token, &link, release, input);
         }
         None => {}
     }
@@ -7820,13 +7910,13 @@ fn handle_click(
     if let Some((focus, action)) = frame_action {
         set_frame_focus(page, widget, focus);
         if let Some(source) = focus {
-            if offer_child_click(page, source, x, y, pointer, input) {
+            if begin_nested_static_link(page, widget, source, [x, y])
+                || offer_child_click(page, source, x, y, pointer, input)
+            {
                 return;
             }
             if let Some(control) = child_control_at(page, source, x, y, pointer) {
                 perform_child_control_action(control, page, widget, source, url_entry, status);
-            } else if activate_nested_fragment(page, widget, source, x, y) {
-                return;
             } else if action.is_some() {
                 begin_static_child_link(page, widget, source, [x, y]);
             }
@@ -7840,14 +7930,12 @@ fn handle_click(
     if let Some(action) = inline_child_link(page, hit, x, y, true) {
         let source = frames::Focus::Inline(hit);
         let blurred_form = set_frame_focus(page, widget, Some(source));
-        let navigating = if offer_child_click(page, source, x, y, pointer, input) {
+        let navigating = if begin_nested_static_link(page, widget, source, [x, y])
+            || offer_child_click(page, source, x, y, pointer, input)
+        {
             false
         } else if let Some(control) = child_control_at(page, source, x, y, pointer) {
             perform_child_control_action(control, page, widget, source, url_entry, status)
-        } else if with_document(page, |doc| {
-            doc.dialog_allows_interaction(hit) && form_state::disclosure_visible(doc, hit)
-        }).unwrap_or(false) && activate_nested_fragment(page, widget, source, x, y) {
-            true
         } else {
             if action.is_some() {
                 begin_static_child_link(page, widget, source, [x, y]);
