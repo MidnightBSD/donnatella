@@ -1,7 +1,6 @@
 //! Form ownership, control state, and serialization for browser navigation.
 
 use donnatella_dom::{Document, Namespace, NodeId, NodeKind};
-use donnatella_net::Url;
 use encoding_rs::Encoding;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -27,7 +26,7 @@ impl Submission {
 }
 
 pub(crate) use donnatella_js::form_entries::{Submitter, form_controls};
-use donnatella_js::form_entries::{FormEntry as Entry, EntryValue, SubmissionData, collect_entries, submission_encoding};
+use donnatella_js::form_entries::{FormEntry as Entry, EntryValue, SubmissionData, action_url, collect_entries, submission_encoding};
 
 pub(crate) use donnatella_dom::{FormFile as UploadedFile, SelectOption};
 
@@ -217,15 +216,6 @@ fn multipart_bytes(entries: &[Entry], boundary: &str, encoding: &'static Encodin
     }
     body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
     body
-}
-
-fn action_url(doc: &Document, action: &str) -> Option<Url> {
-    let document_url = doc.url.as_deref().and_then(|url| Url::parse(url).ok());
-    if action.is_empty() {
-        return document_url;
-    }
-    let base = donnatella_render::resolve_document_base(doc, document_url.as_ref());
-    Url::parse_with_base(action, base.as_ref()).ok()
 }
 
 pub(crate) fn dialog_submission(
@@ -759,6 +749,25 @@ mod tests {
                     url: format!("https://example.test/map?region=sea{suffix}")
                 })
             );
+        }
+    }
+
+    #[test]
+    fn post_action_queries_use_document_encoding_independent_of_the_body() {
+        let (mut doc, form) = document(r#"
+            <base href="/forms/">
+            <form action="café?keep=ß#café" method=post accept-charset=utf-8>
+              <input name=entry value=ß>
+              <button id=override formaction="over?keep=ß#café">Submit</button>
+            </form>
+        "#);
+        doc.character_encoding = "windows-1252";
+        for (submitter, path) in [(None, "caf%C3%A9"), (Some(submitter(&doc, "override")), "over")] {
+            assert_eq!(build_submission(&doc, form, submitter), Some(Submission::Post {
+                url: format!("https://example.test/forms/{path}?keep=%DF#caf%C3%A9"),
+                content_type: "application/x-www-form-urlencoded".into(),
+                body: b"entry=%C3%9F".to_vec(),
+            }));
         }
     }
 

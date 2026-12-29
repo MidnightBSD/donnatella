@@ -1,6 +1,7 @@
 //! Successful form controls shared by FormData and browser submission.
 
 use donnatella_dom::{Document, FormFile as UploadedFile, Namespace, NodeId, NodeKind};
+use donnatella_net::Url;
 use encoding_rs::{Encoding, UTF_8};
 use std::collections::HashMap;
 
@@ -56,6 +57,16 @@ pub enum EntryValue {
 pub struct SubmissionData {
     pub entries: Vec<FormEntry>,
     pub encoding: &'static Encoding,
+}
+
+/// Resolve a navigation action using the document encoding for its URL query.
+pub fn action_url(doc: &Document, action: &str) -> Option<Url> {
+    let document_url = doc.url.as_deref().and_then(|url| Url::parse(url).ok());
+    if action.is_empty() {
+        return document_url;
+    }
+    let base = donnatella_render::resolve_document_base(doc, document_url.as_ref());
+    Url::parse_with_base_and_encoding(action, base.as_ref(), doc.character_encoding).ok()
 }
 
 pub fn submission_encoding(doc: &Document, form: NodeId) -> &'static Encoding {

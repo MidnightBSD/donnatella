@@ -283,9 +283,7 @@ impl Frames {
             let get = attribute("method", "formmethod").is_none_or(|method| !method.eq_ignore_ascii_case("post"));
             let (Some(target), true) = (target, get) else { return };
             let action = attribute("action", "formaction").unwrap_or_default();
-            let Some(mut url) = doc.url.as_deref()
-                .and_then(|base| donnatella_net::Url::parse(base).ok())
-                .and_then(|base| base.join(action).ok()) else { return };
+            let Some(mut url) = donnatella_js::form_entries::action_url(doc, action) else { return };
             url.query = Some(donnatella_js::form_entries::urlencoded(doc, form, &entries.entries));
             url.fragment = None;
             submitted.borrow_mut().push((target.to_string(), url.to_string()));

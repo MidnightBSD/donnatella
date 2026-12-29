@@ -2432,10 +2432,15 @@ pub(crate) fn reflect_url(host: &Rc<DomHost>, doc: &Document, node: NodeId, attr
     } else {
         donnatella_render::resolve_document_base(doc, fallback_url.as_ref())
     };
-    let legacy_encoding = is_base || (attribute == "href" && doc.is_html_element(node, "link"))
-        || (attribute == "data" && doc.is_html_element(node, "object"))
-        || (attribute == "src" && (doc.is_frame_element(node)
-            || ["embed", "img", "input", "script"].into_iter().any(|tag| doc.is_html_element(node, tag))));
+    let legacy_encoding = match attribute {
+        "href" => is_base || doc.is_html_element(node, "link"),
+        "data" => doc.is_html_element(node, "object"),
+        "src" => doc.is_frame_element(node)
+            || ["embed", "img", "input", "script"].into_iter().any(|tag| doc.is_html_element(node, tag)),
+        "action" => doc.is_html_element(node, "form"),
+        "formaction" => doc.is_html_element(node, "input") || doc.is_html_element(node, "button"),
+        _ => false,
+    };
     let parsed = if legacy_encoding {
         donnatella_net::Url::parse_with_base_and_encoding(value, base.as_ref(), doc.character_encoding)
     } else {
