@@ -105,6 +105,7 @@ impl FrameLoads {
                 epoch,
                 parent_url,
                 base,
+                parent.character_encoding,
                 self.next_request,
             )
         });
@@ -122,6 +123,7 @@ impl FrameLoads {
                 epoch,
                 parent_url,
                 base,
+                parent.character_encoding,
                 self.next_request,
             );
         }
@@ -214,13 +216,14 @@ impl Navigation {
         epoch: u64,
         parent_url: &str,
         base: &str,
+        character_encoding: &str,
         id: u64,
     ) -> Self {
         let url = override_url.map(str::to_owned).or_else(|| match &source {
             InlineSource::FrameUrl(Some(src), _) | InlineSource::IframeUrl(Some(src), _)
                 if !src.trim().is_empty() => Some(
                 donnatella_net::Url::parse(base)
-                    .and_then(|base| base.join(src))
+                    .and_then(|base| donnatella_net::Url::parse_with_base_and_encoding(src, Some(&base), character_encoding))
                     .map(|url| url.to_string())
                     .unwrap_or_else(|_| src.clone()),
             ),
@@ -335,6 +338,7 @@ mod tests {
     fn a_stale_visibility_update_cannot_release_a_replacement_navigation() {
         let mut doc =
             donnatella_html::parse("<iframe id=target src=first.html loading=lazy></iframe>");
+        doc.character_encoding = "windows-1252";
         let node = doc.get_element_by_id("target").unwrap();
         let original = "https://example.test/original/";
         let updated = "https://example.test/updated/";
@@ -348,7 +352,7 @@ mod tests {
         ));
         let old = loads.deferred()[&node];
 
-        doc.set_attribute(node, "src", "second.html");
+        doc.set_attribute(node, "src", "second.html?ß#ß");
         loads.begin_pass(&doc, HashMap::from([(node, old)]));
         assert!(matches!(
             loads.select(&doc, node, updated, updated, None, false, 0, false),
@@ -368,7 +372,7 @@ mod tests {
         assert_eq!(navigation, new);
         assert_eq!(
             url.as_deref(),
-            Some("https://example.test/updated/second.html")
+            Some("https://example.test/updated/second.html?%DF#%C3%9F")
         );
         loads.note_result(node, navigation, Some(true));
         assert_eq!(loads.take_completed(), vec![(node, new)]);
@@ -380,4 +384,26 @@ mod tests {
         loads.note_result(node, new, Some(true));
         assert!(loads.take_completed().is_empty());
     }
+
+    #[test]
+    fn legacy_frame_query_encoding_does_not_change_navigation_overrides() {
+        let mut doc = donnatella_html::parse_with_mode(
+            "<frameset><frame id=target src='child.html?ß'></frameset>",
+            donnatella_html::ParserMode::Html4,
+        );
+        doc.character_encoding = "windows-1252";
+        let node = doc.get_element_by_id("target").unwrap();
+        let parent = "https://example.test/";
+        let mut loads = FrameLoads::default();
+        assert!(matches!(
+            loads.select(&doc, node, parent, parent, None, false, 0, false),
+            Load::Start { url: Some(url), .. } if url == "https://example.test/child.html?%DF"
+        ));
+        let resolved = "https://example.test/replacement?%C3%9F";
+        assert!(matches!(
+            loads.select(&doc, node, parent, parent, Some(resolved), false, 1, false),
+            Load::Start { url: Some(url), .. } if url == resolved
+        ));
+    }
+
 }

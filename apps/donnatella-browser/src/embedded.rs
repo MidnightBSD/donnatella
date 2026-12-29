@@ -1404,7 +1404,8 @@ fn load_nested_iframes(
                 } else {
                     let src = source_identity.src.as_deref()?;
                     let resolved = donnatella_net::Url::parse(&source_identity.base_url)
-                        .and_then(|base| base.join(src)).map_or_else(|_| src.to_owned(), |url| url.to_string());
+                        .and_then(|base| donnatella_net::Url::parse_with_base_and_encoding(src, Some(&base), parent.character_encoding))
+                        .map_or_else(|_| src.to_owned(), |url| url.to_string());
                     if !allowed_from(security_url, &resolved) { return None; }
                     if let Some(response) = nested_paint.responses.get(&resolved) {
                         response
@@ -2811,6 +2812,30 @@ mod tests {
         assert_eq!(calls.get(), 1);
         let pixel = (10 * frame.image.width as usize + 10) * 4;
         assert_eq!(&frame.image.rgba[pixel..pixel + 4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn static_iframe_src_uses_document_encoding_and_preserves_redirect_url() {
+        let url = "https://parent.test/outer";
+        let source = "<base href='/assets/'><iframe src='preview.html?ß'></iframe>";
+        let mut doc = parse_embedded_document(source, url, url, "text/html", false, (None, None));
+        doc.character_encoding = "windows-1252";
+        let iframe = doc.get_elements_by_tag_name("iframe")[0];
+        let redirected = "https://parent.test/redirected?%C3%9F";
+        let fetch = |url: &str| {
+            assert_eq!(url, "https://parent.test/assets/preview.html?%DF");
+            Some(EmbeddedResponse {
+                refresh_header: None, default_style: None, referrer_policy: None,
+                image_preloads: Default::default(), url: redirected.to_owned(),
+                content_type: "text/html; charset=utf-8".to_owned(), body: b"<p>Preview</p>".to_vec(),
+            })
+        };
+        let frame = paint_embedded_document(
+            doc, Arc::from(source), [400, 200], 1.0, url, url, None, None, Default::default(),
+            &fetch, &|_| None, &|_, _| None, None,
+            &mut Default::default(), &mut Default::default(), false, None, None, Default::default(),
+        ).unwrap();
+        assert_eq!(frame.nested[&iframe].url, redirected);
     }
 
     #[test]

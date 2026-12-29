@@ -2261,7 +2261,9 @@ fn reflect_url(doc: &Document, node: NodeId, attribute: &str) -> JsResult2<JsVal
     } else {
         donnatella_render::resolve_document_base(doc, fallback_url.as_ref())
     };
-    let parsed = if is_base || (attribute == "href" && doc.is_html_element(node, "link")) {
+    let legacy_encoding = is_base || (attribute == "href" && doc.is_html_element(node, "link"))
+        || (attribute == "src" && doc.is_frame_element(node));
+    let parsed = if legacy_encoding {
         donnatella_net::Url::parse_with_base_and_encoding(value, base.as_ref(), doc.character_encoding)
     } else {
         donnatella_net::Url::parse_with_base(value, base.as_ref())
