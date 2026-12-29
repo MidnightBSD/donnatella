@@ -242,6 +242,7 @@ Gaps:
 ### Child navigation, history and window access
 
 - Children support `location` assignment, `assign`, `replace`, `hash`, `hashchange`, `popstate`, per-context session history (including POST receipts without resubmission), `pushState`/`replaceState` with structured state.
+- Scripted form submissions in direct live children can navigate the top and multiple new tabs in one event handler or timer callback. The browser checks the source document again after input handlers run. A sandboxed direct frame that allows forms can submit within its own frame.
 - Live child history restores viewport and in-page CSS scroll region positions on traversal and reload for direct iframe, frame, object, and embed documents and nested live iframe, object, and embed documents. Each entry's `history.scrollRestoration` mode selects automatic or manual restoration. Live scroll regions keep element identity. Recreated documents resolve regions by verified ID or DOM path and clamp offsets to their new scroll ranges.
 - `window[index]` and `frames[index]` expose the live child windows in connection order. `window.length` counts child browsing contexts in the document tree, excluding shadow-tree frames and fallback-only objects. Numeric indices participate in property reflection and stay stable across navigation of the same child.
 - Cross-origin parents can navigate a child, read its `closed` and frame count, and reach its indexed child proxies. The child documents and unrelated window properties remain protected by the origin checks.

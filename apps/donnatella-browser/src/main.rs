@@ -1293,7 +1293,11 @@ fn build_ui(app: &Application) {
                                         frame.install_validation_snapshot(revision, document, &stamp)
                                     })
                                 } else { true };
-                                if current { perform_child_control_action(action, &tab.page, &tab.webview, target.source, &url_entry, &status); }
+                                if current {
+                                    perform_child_action_batch(action, output.additional_actions, &tab,
+                                        target.source, &url_entry, &status,
+                                        &|request, name| open_tab_target(tab.context_group, request, name));
+                                }
                                 }
                             }
                         }
@@ -1341,10 +1345,7 @@ fn build_ui(app: &Application) {
                             }
                             if let ControlAction::Navigate { request, target, .. } = action {
                                 let destination = form_destination(&tab.page, target.as_deref());
-                                if destination != frames::Target::New(None) {
-                                    requests.retain(|(target, _)| target != &destination);
-                                }
-                                requests.push((destination, request));
+                                queue_form_request(&mut requests, destination, request);
                             } else {
                                 perform_control_action(action, &tab.page, &tab.webview, 0.0, 0.0, &url_entry, &status);
                             }
@@ -1376,7 +1377,8 @@ fn build_ui(app: &Application) {
                             tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
                         }).cloned();
                         if let Some(tab) = tab {
-                            finish_child_interaction(&tab, target, result, output, &url_entry, &status);
+                            finish_child_interaction(&tab, target, result, output, &url_entry, &status,
+                                &|request, name| open_tab_target(tab.context_group, request, name));
                         }
                     }
                     InboxMsg::NestedFocus { tab_id, navigation, pointer, target, focus } => {
@@ -4119,6 +4121,10 @@ fn dispatch_child_interaction(
         return;
     }
     if let Some((mut result, mut output)) = children.interact(node, &target.token, action, input_time, Some(engine)) {
+        // A handler can replace or detach its own frame through the parent DOM.
+        if target.host.resolve(&engine.host.doc.borrow()) != Some(node) {
+            return;
+        }
         let mut messages = inbox().lock().unwrap();
         if let Some((motion, resolved)) = result.cursor.take() {
             messages.push(InboxMsg::ImageMapCursor { tab_id, navigation, motion, resolved });
@@ -4263,7 +4269,15 @@ fn report_child_navigations(
         return;
     }
     let mut inbox = inbox().lock().unwrap();
-    for mut child in pending {
+    let mut pending = pending.into_iter().peekable();
+    while let Some(mut child) = pending.next() {
+        // Only the first output for a source contains history or a Location
+        // request. Its remaining planned actions share the same source token.
+        while pending.peek().is_some_and(|next| next.node == child.node && Arc::ptr_eq(&next.token, &child.token)) {
+            if let Some(action) = pending.next().and_then(|next| next.output.action) {
+                child.output.additional_actions.push(action);
+            }
+        }
         let Some(host) = state.inline_posts.target(child.node).cloned() else { continue };
         let target = child_events::Target { source: source(child.node), host, token: child.token };
         if child.output.request.is_none() {
@@ -7747,6 +7761,61 @@ fn move_child_range_pointer(
     }
 }
 
+fn queue_form_request(
+    requests: &mut Vec<(frames::Target, Submission)>, destination: frames::Target, request: Submission,
+) {
+    if destination != frames::Target::New(None) {
+        requests.retain(|(target, _)| target != &destination);
+    }
+    requests.push((destination, request));
+}
+
+fn perform_child_action_batch(
+    first: ControlAction,
+    additional: Vec<ControlAction>,
+    tab: &Tab,
+    source: frames::Focus,
+    entry: &Entry,
+    status: &Label,
+    open_auxiliary: &dyn Fn(Submission, Option<String>),
+) -> bool {
+    if additional.is_empty() {
+        return perform_child_control_action(first, &tab.page, &tab.webview, source, entry, status);
+    }
+    let navigation = tab.page.borrow().navigation_seq;
+    let mut requests = Vec::new();
+    let mut navigating = false;
+    for action in std::iter::once(first).chain(additional) {
+        if let ControlAction::Navigate { request, target, .. } = action {
+            if let Some(destination) = child_form_destination(&tab.page, source, target.as_deref(), status) {
+                queue_form_request(&mut requests, destination, request);
+            }
+        } else {
+            navigating |= perform_child_control_action(action, &tab.page, &tab.webview, source, entry, status);
+            if tab.page.borrow().navigation_seq != navigation {
+                return navigating;
+            }
+        }
+    }
+    let mut top_request = None;
+    let mut auxiliary_requests = Vec::new();
+    for (target, request) in requests {
+        match target {
+            frames::Target::Top => top_request = Some(request),
+            frames::Target::New(name) => auxiliary_requests.push((request, name)),
+            target => navigating |= navigate_child_target(&tab.page, source, target, request, entry, status),
+        }
+    }
+    if let Some(request) = top_request {
+        load_request(tab.id, &tab.page, request, entry, status);
+        navigating = true;
+    }
+    for (request, name) in auxiliary_requests {
+        open_auxiliary(request, name);
+    }
+    navigating
+}
+
 fn finish_child_interaction(
     tab: &Tab,
     target: child_events::Target,
@@ -7754,6 +7823,7 @@ fn finish_child_interaction(
     output: child_runtime::HistoryOutput,
     entry: &Entry,
     status: &Label,
+    open_auxiliary: &dyn Fn(Submission, Option<String>),
 ) {
     use child_events::Effect;
     let source = target.source;
@@ -7816,7 +7886,8 @@ fn finish_child_interaction(
     }
     let effect = if validation_stale { Effect::None } else { output.action.map_or(result.effect, Effect::Control) };
     let navigating = match effect {
-        Effect::Control(action) => perform_child_control_action(action, &tab.page, &tab.webview, source, entry, status),
+        Effect::Control(action) => perform_child_action_batch(action, output.additional_actions, tab,
+            source, entry, status, open_auxiliary),
         Effect::Link(_) | Effect::ServerMap { .. } => link.is_some_and(|link| follow_child_link(&tab.page, source, link, entry, status)),
         Effect::NestedFragment(fragment) => {
             activate_nested_fragment_target(&tab.page, &tab.webview, source, &target.token, &fragment);
@@ -8036,6 +8107,28 @@ fn choose_child_files(
 }
 
 /// Returns whether this action already requested an enclosing render or navigation.
+fn child_form_destination(
+    page: &Rc<RefCell<PageState>>, source: frames::Focus, name: Option<&str>, status: &Label,
+) -> Option<frames::Target> {
+    let sandbox = match source {
+        frames::Focus::Frameset(_) => None,
+        frames::Focus::Inline(node) => with_document(page, |doc| doc.get_attribute(node, "sandbox").map(str::to_owned))?,
+    };
+    let destination = {
+        let page = page.borrow();
+        let state = page.child_frames(source).lock().unwrap();
+        frames::target(&state.slots, source.node(), name)
+    };
+    if let Some(sandbox) = sandbox {
+        let allows_forms = sandbox.split_ascii_whitespace().any(|value| value.eq_ignore_ascii_case("allow-forms"));
+        if !allows_forms || destination != frames::Target::Frame(source.node()) {
+            status.set_label("Sandboxed frame blocked the form submission");
+            return None;
+        }
+    }
+    Some(destination)
+}
+
 fn perform_child_control_action(
     action: ControlAction,
     page: &Rc<RefCell<PageState>>,
@@ -8108,28 +8201,9 @@ fn perform_child_control_action(
             return navigate_child_link(page, source, destination, link.url, entry, status);
         }
         ControlAction::Navigate { request, target, .. } => {
-            let sandbox = match source {
-                frames::Focus::Frameset(_) => None,
-                frames::Focus::Inline(node) => {
-                    let Some(sandbox) = with_document(page, |doc| {
-                        doc.get_attribute(node, "sandbox").map(str::to_owned)
-                    }) else { return false };
-                    sandbox
-                }
-            };
-            let destination = {
-                let page = page.borrow();
-                let state = page.child_frames(source).lock().unwrap();
-                frames::target(&state.slots, source.node(), target.as_deref())
-            };
-            if let Some(sandbox) = sandbox {
-                let allows_forms = sandbox.split_ascii_whitespace().any(|value| value.eq_ignore_ascii_case("allow-forms"));
-                if !allows_forms || destination != frames::Target::Frame(source.node()) {
-                    status.set_label("Sandboxed frame blocked the form submission");
-                    return false;
-                }
-            }
-            return navigate_child_target(page, source, destination, request, entry, status);
+            return child_form_destination(page, source, target.as_deref(), status).is_some_and(|destination| {
+                navigate_child_target(page, source, destination, request, entry, status)
+            });
         }
         ControlAction::Select { node, choices, multiple, .. } => {
             let Some(host) = with_document(page, |doc| {

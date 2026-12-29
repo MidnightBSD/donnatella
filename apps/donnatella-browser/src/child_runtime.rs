@@ -238,6 +238,7 @@ pub(crate) struct HistoryOutput {
     pub(crate) request: Option<NavigationRequest>,
     pub(crate) refresh_referrer: Option<RefreshReferrer>,
     pub(crate) action: Option<crate::ControlAction>,
+    pub(crate) additional_actions: Vec<crate::ControlAction>,
     pub(crate) nested_external: Vec<child_events::RoutedExternalNavigation>,
     pub(crate) validation_snapshot: Option<(u64, Document, donnatella_js::ValidationStamp)>,
     pub(crate) parent_post: Option<ParentPost>,
@@ -720,7 +721,11 @@ impl Child {
             NavigationRequest::Load { url, .. } => embedded::allowed_from(&self.security_url, url),
             NavigationRequest::Traverse(_) | NavigationRequest::Reload => true,
         });
-        HistoryOutput { edits, scroll_updates, request, refresh_referrer, action: self.events.script_actions.take().or(picker), nested_external, validation_snapshot, parent_post }
+        HistoryOutput {
+            edits, scroll_updates, request, refresh_referrer,
+            action: self.events.script_actions.take().or(picker), additional_actions: Vec::new(),
+            nested_external, validation_snapshot, parent_post,
+        }
     }
 
     fn history_regions(&mut self, agent: Option<&mut JsEngine>) -> Option<Arc<crate::history_regions::ScrollRegions>> {
@@ -1173,7 +1178,12 @@ impl ChildDocuments {
         let result = child.document.with_engine(agent.as_deref_mut(), |engine| {
             child.events.interact_at(engine, action, input_time)
         })?;
-        Some((result, child.take_history_output(agent)))
+        let mut output = child.take_history_output(agent);
+        let actions = child.events.script_actions.take_all();
+        if output.request.is_none() {
+            output.additional_actions = actions.collect();
+        }
+        Some((result, output))
     }
 
     pub(crate) fn parent_post_source_is_current(
