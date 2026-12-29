@@ -104,6 +104,16 @@ fn interact_in_child(
                 return Some(result);
             }
 
+            let viewport_changed = match &action {
+                Action::TextDrag { id, viewport: Some(offset), .. } => {
+                    if !route_current() || !crate::scrolling_enabled(&host.doc.borrow(), hop.node) {
+                        return None;
+                    }
+                    move_child_viewport(leaf, *offset, engine, Some(*id))?
+                }
+                _ => false,
+            };
+
             // Capture a native default in the leaf realm after its listeners. The
             // containing resource may have changed while those listeners ran.
             let datalist_key = match &action {
@@ -266,7 +276,7 @@ fn interact_in_child(
                 .is_some_and(|child| Arc::ptr_eq(&child.token, &hop.token));
             Some(InputResult {
                 focus: result.focus,
-                dirty: result.dirty || changed || revealed || fragment_changed,
+                dirty: result.dirty || changed || revealed || fragment_changed || viewport_changed,
                 picker: picker.filter(|picker| picker.control().is_current(&result.document)),
                 cursor: result.cursor.filter(|_| current),
                 link: link.filter(|_| current),
@@ -308,15 +318,28 @@ fn external_link(
 }
 
 fn apply_reveal(child: &mut Child, offset: Option<[f64; 2]>, agent: &mut JsEngine) -> bool {
-    let Some(offset) = offset else { return false };
-    if child.viewport_offset == Some(offset) { return false; }
-    let applied = child.document.with_engine(Some(agent), |engine| {
-        if engine.requested_viewport_scroll().is_some() { return false; }
-        engine.sync_viewport_scroll(offset, None);
-        true
-    }).unwrap_or(false);
-    if applied { child.viewport_offset = Some(offset); }
-    applied
+    offset.and_then(|offset| move_child_viewport(child, offset, agent, None)).unwrap_or(false)
+}
+
+/// The worker retains a nested viewport offset so the next render restores
+/// it. Validate the original capture again before accepting an offset that
+/// was calculated on the main thread from the presented geometry.
+fn move_child_viewport(
+    child: &mut Child, offset: [f64; 2], agent: &mut JsEngine, drag: Option<u64>,
+) -> Option<bool> {
+    let changed = child.viewport_offset != Some(offset);
+    if !changed && drag.is_none() { return Some(false); }
+    child.document.with_engine(Some(agent), |engine| {
+        if engine.requested_viewport_scroll().is_some()
+            || drag.is_some_and(|id| !child.events.text_drag_is_current(engine, id))
+        {
+            return None;
+        }
+        if changed { engine.sync_viewport_scroll(offset, None); }
+        Some(())
+    }).flatten()?;
+    if changed { child.viewport_offset = Some(offset); }
+    Some(changed)
 }
 
 fn take_picker(effect: &mut Effect) -> Option<NestedPicker> {

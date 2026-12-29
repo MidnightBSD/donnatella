@@ -1645,7 +1645,7 @@ fn build_ui(app: &Application) {
             for tab in tabs.borrow().iter() {
                 tab.webview.update_blink(now);
                 if tab.webview.is_mapped() {
-                    tick_text_autoscroll(&tab.page, now);
+                    tick_text_autoscroll(&tab.page, &tab.webview, now);
                 }
             }
             if now >= animation_due {
@@ -5628,12 +5628,13 @@ struct TextPointer {
     target: TextPointerTarget,
     focus: NativeFocus,
     last: Option<TextDragUpdate>,
+    last_child_viewport: Option<(u64, [f64; 2])>,
     next_scroll: Option<Instant>,
 }
 
 impl TextPointer {
     fn new(target: TextPointerTarget, focus: NativeFocus) -> Box<Self> {
-        Box::new(Self { target, focus, last: None, next_scroll: None })
+        Box::new(Self { target, focus, last: None, last_child_viewport: None, next_scroll: None })
     }
 
     fn is_current(&self, page: &Rc<RefCell<PageState>>) -> bool {
@@ -5799,7 +5800,7 @@ fn move_range_pointer(page: &Rc<RefCell<PageState>>, widget: &WebView, point: [f
     };
     if let Some(text) = text.filter(|_| moved) {
         let point = clamp_selection_point(page, point);
-        move_text_pointer(page, *text, id, point, Instant::now(), false);
+        move_text_pointer(page, *text, id, point, Instant::now(), false, None);
     }
     if let Some(child) = child {
         let point = moved.then_some(point);
@@ -5851,7 +5852,7 @@ fn clamp_selection_point(page: &Rc<RefCell<PageState>>, point: [f64; 2]) -> [f64
     [clamp(point[0], viewport.hadjustment()), clamp(point[1], viewport.vadjustment())]
 }
 
-fn tick_text_autoscroll(page: &Rc<RefCell<PageState>>, now: Instant) {
+fn tick_text_autoscroll(page: &Rc<RefCell<PageState>>, widget: &WebView, now: Instant) {
     let (capture, id, point, viewport_due, viewport) = {
         let state = page.borrow();
         if state.loading_document || state.live.is_none() { return; }
@@ -5859,35 +5860,123 @@ fn tick_text_autoscroll(page: &Rc<RefCell<PageState>>, now: Instant) {
         let Some(text) = pointer.text.as_deref() else { return };
         (text.clone(), pointer.id, pointer.viewport_point, pointer.next_viewport_scroll, state.viewport.upgrade())
     };
+    // A timed hit must use the same frame generation the pointer can see.
+    // Let the prior drag repaint finish before queuing another text edit.
+    let source = match &capture.target {
+        TextPointerTarget::Direct { target, .. } => Some(target.source),
+        TextPointerTarget::Nested { target, .. } => Some(target.outer.source),
+        TextPointerTarget::Local { .. } => None,
+    };
+    if source.is_some_and(|source| {
+        let state = page.borrow();
+        let frames = state.child_frames(source).lock().unwrap();
+        frames.presented != frames.generation
+    }) {
+        return;
+    }
     let Some(viewport) = viewport else { return };
     let axes = [viewport.hadjustment(), viewport.vadjustment()];
     let old = axes.each_ref().map(|axis| axis.value());
-    let next = std::array::from_fn(|i| {
-        let axis = &axes[i];
-        let step = viewport_edge_step(point[i], axis.page_size());
-        (old[i] + step).clamp(axis.lower(), (axis.upper() - axis.page_size()).max(axis.lower()))
-    });
-    let scroll_page = next != old && viewport_due.is_none_or(|due| now >= due)
-        && capture.is_current(page);
-    let advance_text = capture.next_scroll.is_some_and(|due| now >= due);
-    if !scroll_page && !advance_text { return; }
-    if scroll_page {
-        for (axis, target) in axes.iter().zip(next) {
-            axis.set_value(target);
+    let steps = std::array::from_fn::<_, 2, _>(|i| viewport_edge_step(point[i], axes[i].page_size()));
+    let outside_page = steps != [0.0; 2];
+    let document_point = std::array::from_fn(|i| old[i] + point[i]);
+    let viewport_ready = viewport_due.is_none_or(|due| now >= due);
+    let mut viewport_changed = false;
+    let mut nested_scroll = None;
+    if viewport_ready && outside_page {
+        let next = std::array::from_fn::<_, 2, _>(|i| {
+            let axis = &axes[i];
+            (old[i] + steps[i]).clamp(axis.lower(), (axis.upper() - axis.page_size()).max(axis.lower()))
+        });
+        if next != old && capture.is_current(page) {
+            for (axis, target) in axes.iter().zip(next) {
+                axis.set_value(target);
+            }
+            viewport_changed = true;
         }
+    } else if viewport_ready {
+        match &capture.target {
+            TextPointerTarget::Direct { target, .. } if capture.is_current(page) => {
+                viewport_changed = scroll_direct_text_frame(page, widget, target, document_point);
+            }
+            TextPointerTarget::Nested { target, .. } if capture.is_current(page) => {
+                nested_scroll = nested_text_frame_destination(page, target, document_point)
+                    .filter(|offset| Some(*offset) != capture.last_child_viewport);
+            }
+            _ => {}
+        }
+    }
+    let advance_text = capture.next_scroll.is_some_and(|due| now >= due);
+    if !viewport_changed && !advance_text && nested_scroll.is_none() { return; }
+    if viewport_changed || nested_scroll.is_some() {
         if let Some(pointer) = page.borrow_mut().range_pointer.as_mut().filter(|p| p.id == id && p.pressed) {
             pointer.next_viewport_scroll = Some(now + TEXT_AUTOSCROLL_INTERVAL);
         }
     }
     let point = std::array::from_fn(|i| axes[i].value() + point[i]);
-    move_text_pointer(page, capture, id, clamp_selection_point(page, point), now, advance_text);
+    move_text_pointer(page, capture, id, clamp_selection_point(page, point), now, advance_text, nested_scroll);
+}
+
+/// The child point is expressed in its document coordinates, including the
+/// presented viewport's scroll offset.
+fn text_frame_scroll_step(raw: [f64; 2], origin: [f64; 2], size: [f64; 2]) -> [f64; 2] {
+    std::array::from_fn(|axis| viewport_edge_step(raw[axis] - origin[axis], size[axis]))
+}
+
+fn text_frame_edge_point(raw: [f64; 2], origin: [f64; 2], size: [f64; 2]) -> [f64; 2] {
+    std::array::from_fn(|axis| raw[axis].clamp(origin[axis], origin[axis] + (size[axis] - 0.25).max(0.0)))
+}
+
+fn scroll_direct_text_frame(
+    page: &Rc<RefCell<PageState>>, widget: &WebView, target: &child_events::Target, point: [f64; 2],
+) -> bool {
+    let node = target.source.node();
+    if !with_document(page, |doc| scrolling_enabled(doc, node)).unwrap_or(false) {
+        return false;
+    }
+    let surfaces = (|| {
+        let page = page.borrow();
+        let mut frames = page.child_frames(target.source).lock().unwrap();
+        let frame = frames.child(node).filter(|frame| frames.child_was_presented(frame)
+            && Arc::ptr_eq(&frame.document_token, &target.token))?;
+        let step = text_frame_scroll_step(
+            frame.child_point(point)?, frame.offset, [frame.image.width, frame.image.height].map(f64::from),
+        );
+        let destination = std::array::from_fn(|axis| frame.offset[axis] + step[axis]);
+        frame_scroll::repaint(&mut frames, node, frame_scroll::Motion::To(destination))
+    })();
+    show_frame_repaint(widget, surfaces)
+}
+
+fn nested_text_frame_destination(
+    page: &Rc<RefCell<PageState>>, target: &child_events::NestedTarget, point: [f64; 2],
+) -> Option<(u64, [f64; 2])> {
+    let state = page.borrow();
+    let source = target.outer.source;
+    let frames = state.child_frames(source).lock().unwrap();
+    if frames.presented != frames.generation { return None; }
+    let frame = frames.child(source.node()).filter(|frame| frames.child_was_presented(frame)
+        && Arc::ptr_eq(&frame.document_token, &target.outer.token))?;
+    let (leaf, point) = frame.live_leaf_at(&target.path, Some(point))?;
+    let (hop, ancestors) = target.path.split_last()?;
+    let parent = if ancestors.is_empty() {
+        &frame.document
+    } else {
+        &frame.live_leaf_at(ancestors, None)?.0.document
+    };
+    if !scrolling_enabled(parent, hop.node) { return None; }
+    let origin = leaf.viewport_offset();
+    let step = text_frame_scroll_step(point?, origin, [leaf.image.width, leaf.image.height].map(f64::from));
+    let destination = leaf.paint.constrain(std::array::from_fn(|axis| origin[axis] + step[axis]));
+    (destination != origin).then_some((frames.presented, destination))
 }
 
 fn move_text_pointer(
     page: &Rc<RefCell<PageState>>, capture: TextPointer, id: u64, point: [f64; 2],
-    now: Instant, advance: bool,
+    now: Instant, advance: bool, nested_scroll: Option<(u64, [f64; 2])>,
 ) {
     let mut sample = None;
+    let mut sent_viewport = None;
     match capture.target {
         TextPointerTarget::Local { node, anchor } => {
             sample = with_document(page, |doc| {
@@ -5907,9 +5996,11 @@ fn move_text_pointer(
                     return None;
                 }
                 let control = control_box(&frame.tree.root, node)?;
-                sample = text_drag_at(&frame.document, node, control, frame.child_point(point)?, advance);
+                let point = text_frame_edge_point(frame.child_point(point)?, frame.offset,
+                    [frame.image.width, frame.image.height].map(f64::from));
+                sample = text_drag_at(&frame.document, node, control, point, advance);
                 let (update, _) = sample.filter(|(update, _)| Some(*update) != capture.last)?;
-                Some(child_events::Action::TextDrag { id, offset: update.offset, scroll: update.scroll })
+                Some(child_events::Action::TextDrag { id, offset: update.offset, scroll: update.scroll, viewport: None })
             });
         }
         TextPointerTarget::Nested { target, node } => {
@@ -5921,11 +6012,19 @@ fn move_text_pointer(
                 let frame = frames.child(source.node())?;
                 let (leaf, point) = frame.live_leaf_at(&target.path, Some(point))?;
                 let control = control_box(&leaf.tree.root, node)?;
-                text_drag_at(&leaf.document, node, control, point?, advance)
+                let old = leaf.viewport_offset();
+                let viewport = nested_scroll.map_or(old, |(_, offset)| offset);
+                let point = point?;
+                let point = std::array::from_fn(|axis| point[axis] - old[axis] + viewport[axis]);
+                let point = text_frame_edge_point(point, viewport, [leaf.image.width, leaf.image.height].map(f64::from));
+                text_drag_at(&leaf.document, node, control, point, advance)
             })();
-            if let Some((update, _)) = sample.filter(|(update, _)| Some(*update) != capture.last) {
-                send_nested_input(page, target,
-                    child_events::Action::TextDrag { id, offset: update.offset, scroll: update.scroll }, None);
+            if let Some((update, _)) = sample.filter(|(update, _)| Some(*update) != capture.last || nested_scroll.is_some()) {
+                if send_nested_input(page, target, child_events::Action::TextDrag {
+                    id, offset: update.offset, scroll: update.scroll, viewport: nested_scroll.map(|(_, offset)| offset),
+                }, None) {
+                    sent_viewport = nested_scroll;
+                }
             }
         }
     }
@@ -5934,6 +6033,9 @@ fn move_text_pointer(
     {
         if advance {
             text.next_scroll = None;
+        }
+        if sent_viewport.is_some() {
+            text.last_child_viewport = sent_viewport;
         }
         text.update(sample, now);
     }
