@@ -112,6 +112,9 @@ impl RgbColor {
     }
 }
 
+mod mix;
+mod perceptual;
+
 pub(crate) fn to_byte(value: f64) -> u8 {
     (value.clamp(0.0, 1.0) * 255.0).round() as u8
 }
@@ -125,6 +128,9 @@ pub(crate) fn parse_function(tokens: &[Token]) -> Option<RgbColor> {
         .filter(|token| **token != Token::WhiteSpace)
         .collect();
     let name = name.to_ascii_lowercase();
+    if name == "color-mix" {
+        return mix::parse(&tokens[1..tokens.len() - 1]);
+    }
     if matches!(name.as_str(), "rgb" | "rgba")
         && matches!(args.first(), Some(Token::Ident(keyword)) if keyword.eq_ignore_ascii_case("from"))
     {
@@ -134,6 +140,9 @@ pub(crate) fn parse_function(tokens: &[Token]) -> Option<RgbColor> {
 }
 
 fn absolute_function(name: &str, args: &[&Token]) -> Option<RgbColor> {
+    if matches!(name, "oklab" | "oklch" | "lab" | "lch" | "hwb") {
+        return perceptual::parse(name, args);
+    }
     let (space, args) = if name == "color" {
         let (Token::Ident(profile), args) = args.split_first()? else {
             return None;
