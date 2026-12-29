@@ -11,6 +11,7 @@ use donnatella_layout::box_tree::Display;
 
 mod computed;
 mod grid_template;
+mod insets;
 pub(crate) use computed::computed;
 
 #[derive(Trace, Finalize, JsData)]
@@ -111,10 +112,17 @@ fn attribute(cap: &ElCap) -> String {
     cap.host.doc.borrow().get_attribute(cap.node, "style").unwrap_or("").to_string()
 }
 
+fn inset_quirks(cap: &ElCap) -> bool {
+    cap.host.doc.borrow().quirks_mode == donnatella_dom::QuirksMode::Quirks
+}
+
 fn value_of(cap: &ElCap, name: &str) -> String {
     let style = attribute(cap);
     if grid_template::handles(name) {
         return grid_template::read(&style, name).map(|(value, _)| value).unwrap_or_default();
+    }
+    if donnatella_css::inset::properties(name).is_some() {
+        return insets::read(&style, name, inset_quirks(cap)).map(|(value, _)| value).unwrap_or_default();
     }
     declarations(&style)
         .into_iter()
@@ -142,6 +150,14 @@ fn write(cap: &ElCap, name: &str, value: &str, important: bool) {
     if grid_template::handles(name) {
         let old = attribute(cap);
         if let Some(style) = grid_template::write(&old, name, value, important).filter(|style| style != &old) {
+            cap.host.doc.borrow_mut().set_attribute(cap.node, "style", &style);
+            cap.host.mark_dirty();
+        }
+        return;
+    }
+    if donnatella_css::inset::properties(name).is_some() {
+        let old = attribute(cap);
+        if let Some(style) = insets::write(&old, name, value, important, inset_quirks(cap)).filter(|style| style != &old) {
             cap.host.doc.borrow_mut().set_attribute(cap.node, "style", &style);
             cap.host.mark_dirty();
         }
@@ -190,7 +206,11 @@ fn text(value: &JsValue, ctx: &mut Context) -> JsResult<String> {
 fn set_property(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult<JsValue> {
     let name = text(args.get_or_undefined(0), ctx)?.to_ascii_lowercase();
     let value = text(args.get_or_undefined(1), ctx)?;
-    let priority = if grid_template::handles(&name) { text(args.get_or_undefined(2), ctx)? } else { String::new() };
+    let priority = if grid_template::handles(&name) || donnatella_css::inset::properties(&name).is_some() {
+        text(args.get_or_undefined(2), ctx)?
+    } else {
+        String::new()
+    };
     let important = priority.eq_ignore_ascii_case("important");
     if value.trim().is_empty() || priority.is_empty() || important {
         write(cap, &name, &value, important);
@@ -208,6 +228,8 @@ fn get_property_priority(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut C
     let style = attribute(cap);
     let important = if grid_template::handles(&name) {
         grid_template::read(&style, &name).is_some_and(|(_, important)| important)
+    } else if donnatella_css::inset::properties(&name).is_some() {
+        insets::read(&style, &name, inset_quirks(cap)).is_some_and(|(_, important)| important)
     } else {
         donnatella_css::parser::parse_declarations(&style).iter()
             .any(|declaration| declaration.name == name && declaration.important)
@@ -247,6 +269,24 @@ fn get_trap(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
 }
 
 fn computed_value(cap: &ElCap, name: &str) -> String {
+    if let Some(properties) = donnatella_css::inset::properties(name) {
+        use donnatella_css::{inset, parse_length_raw, Tokenizer};
+        cap.host.element_boxes();
+        let root = cap.host.doc.borrow().document_element();
+        let geometry = cap.host.geometry.borrow();
+        let style = geometry.styles.get(&cap.node);
+        let font = |style: Option<&donnatella_css::ComputedStyle>| style.and_then(|style| style.get("font-size"))
+            .and_then(|size| parse_length_raw(&Tokenizer::tokenize(size)))
+            .map_or(16.0, |size| size.to_px(16.0, 16.0, None));
+        let em = font(style);
+        let rem = font(root.and_then(|node| geometry.styles.get(&node)));
+        let values: Vec<_> = properties.iter().map(|property| {
+            let value = style.and_then(|style| style.get(property)).unwrap_or("auto");
+            inset::computed(&Tokenizer::tokenize(value), em, rem)
+        }).collect();
+        let values: Vec<_> = values.iter().map(String::as_str).collect();
+        return inset::serialize(&values).unwrap_or_default();
+    }
     if matches!(name, "overflow" | "overflow-x" | "overflow-y") {
         cap.host.element_boxes();
         let geometry = cap.host.geometry.borrow();

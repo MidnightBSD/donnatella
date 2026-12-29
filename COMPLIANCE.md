@@ -422,6 +422,7 @@ Supported: block and inline flow, `inline-block` (shrink-to-fit), `list-item`, `
 ### Positioning, stacking and transforms
 
 - `relative`, `absolute` and `fixed` with offsets. Absolute boxes use the padding box of the nearest positioned block, including flex, grid, table and cell ancestors; `auto` margins center between offsets; opposite offsets stretch an `auto` size.
+- Physical `inset` and logical `inset-block` and `inset-inline` expand to their longhands in the cascade and CSSOM. Logical edges follow the element's writing mode and direction. The four physical longhands accept unitless offsets in quirks-mode style declarations. Quirks-mode `@supports` conditions still apply standards-mode inset syntax. The CSS Tables reftests at WPT revision `078ddfbdf` pass 142/192, including the absolute-table inset reference. Legacy prefixed `horizontal-bt` mapping and percentage `calc()` on relatively positioned boxes with an auto-height containing block remain open.
 - `position: sticky` is unsupported.
 - Positioned inline elements do not form containing blocks.
 - Block-level absolute and fixed boxes in horizontal block flow use their normal-flow cursor and the parent's inline-start edge for auto insets. Explicit insets still resolve against the positioned containing block or viewport. Inline, grid, and vertical block-flow static placement remain limited.

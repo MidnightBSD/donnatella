@@ -686,6 +686,7 @@ impl StyleEngine {
         let mut custom_properties = CustomPropertyCache::default();
         let mut pseudo_out: BTreeMap<(NodeId, selector::PseudoElement), ComputedStyle> = BTreeMap::new();
         let body_link_colors = crate::presentational::BodyLinkColors::new(doc);
+        let inset_quirks = doc.quirks_mode == donnatella_dom::QuirksMode::Quirks;
         let shadow_dom = doc.has_shadow_roots();
         let shadow_rules = if shadow_dom {
             self.shadow_rules(doc, &doc.shadow_including_elements())
@@ -839,6 +840,9 @@ impl StyleEngine {
                     }
                     let encapsulation_depth = root.map(|root| doc.shadow_depth(root)).or(scoped_cascade.then_some(0));
                     for d in &rule.declarations {
+                        if !inset_quirks && crate::inset::requires_quirks(d) {
+                            continue;
+                        }
                         let m = MatchedDeclaration {
                             decl: Cow::Borrowed(d),
                             specificity,
@@ -867,6 +871,7 @@ impl StyleEngine {
                 for (i, d) in parser::parse_declarations(style)
                     .into_iter()
                     .flat_map(cascade_declarations)
+                    .filter(|declaration| inset_quirks || !crate::inset::requires_quirks(declaration))
                     .enumerate() {
                     matched.push(MatchedDeclaration {
                         important: d.important,
@@ -966,7 +971,7 @@ impl StyleEngine {
             if resolve_ruby_display(&mut cs, parent_display, inlinify, doc.document_element() == Some(el)) {
                 ruby_inline_flows.insert(el);
             }
-            apply_logical_box_properties(&mut cs, &matched, parent_style);
+            apply_logical_box_properties(&mut cs, &matched, parent_style, inset_quirks);
             body_link_colors.resolve(&mut cs);
             self.resolve_viewport_lengths(&mut cs);
             // `rem` on the root element itself refers to the initial size.
@@ -1049,7 +1054,7 @@ impl StyleEngine {
                     apply_background_clip(&mut pcs, &ms, None);
                     resolve_inherited_keywords(&mut pcs, None);
                     resolve_text_align(&mut pcs, None);
-                    apply_logical_box_properties(&mut pcs, &ms, None);
+                    apply_logical_box_properties(&mut pcs, &ms, None, inset_quirks);
                     body_link_colors.resolve(&mut pcs);
                     self.resolve_viewport_lengths(&mut pcs);
                     compute_font_size(&mut pcs, None, root_px);
@@ -1074,7 +1079,7 @@ impl StyleEngine {
                     parent_display.and_then(ruby_display).is_some() || ruby_inline_flows.contains(&el),
                     false,
                 );
-                apply_logical_box_properties(&mut pcs, &ms, element_style);
+                apply_logical_box_properties(&mut pcs, &ms, element_style, inset_quirks);
                 body_link_colors.resolve(&mut pcs);
                 self.resolve_viewport_lengths(&mut pcs);
                 compute_font_size(&mut pcs, element_style, root_px);
@@ -1348,7 +1353,14 @@ fn resolve_variables(style: &mut ComputedStyle, parent: Option<&ComputedStyle>, 
 fn resolve_winners(matched: &[MatchedDeclaration]) -> BTreeMap<String, String> {
     winning_declarations(matched, None).into_iter().filter_map(|(name, winner)| {
         match winner {
-            Some(winner) => Some((name.into(), tokens_to_string(&winner.decl.value))),
+            Some(winner) => {
+                let value = if crate::inset::requires_quirks(&winner.decl) {
+                    crate::inset::specified(&winner.decl.value)
+                } else {
+                    tokens_to_string(&winner.decl.value)
+                };
+                Some((name.into(), value))
+            }
             None => borders::initial(name).or_else(|| borders::outline_initial(name))
                 .or_else(|| crate::counters::CounterProperty::from_name(name).map(|_| "none"))
                 .map(|value| (name.into(), value.into())),
@@ -1513,6 +1525,7 @@ fn apply_logical_box_properties(
     style: &mut ComputedStyle,
     matched: &[MatchedDeclaration],
     parent: Option<&ComputedStyle>,
+    inset_quirks: bool,
 ) {
     let has_border_expansion = matched.iter().any(|m| {
         borders::logical_longhand(&m.decl.name).is_some() || borders::is_logical_shorthand(&m.decl.name)
@@ -1521,7 +1534,8 @@ fn apply_logical_box_properties(
     });
     if !has_border_expansion && !matched.iter().any(|m| {
         logical::is_box_property(&m.decl.name) || is_logical_edge_shorthand(&m.decl.name)
-            || matches!(m.decl.name.as_str(), "padding" | "overscroll-behavior") && m.decl.value.iter()
+            || (matches!(m.decl.name.as_str(), "padding" | "overscroll-behavior")
+                || crate::inset::properties(&m.decl.name).is_some()) && m.decl.value.iter()
                 .any(|token| matches!(token, Token::Function(name) if name.eq_ignore_ascii_case("var")))
     }) {
         return;
@@ -1530,6 +1544,7 @@ fn apply_logical_box_properties(
     // Expand shorthands after substitution and preserve declaration rank.
     let mut expanded = None;
     for (index, m) in matched.iter().enumerate().filter(|(_, m)| matches!(m.decl.name.as_str(), "padding" | "overscroll-behavior")
+        || crate::inset::properties(&m.decl.name).is_some()
         || is_logical_edge_shorthand(&m.decl.name)
         || has_border_expansion && (borders::is_shorthand(&m.decl.name)
             || borders::initial(&m.decl.name).is_some()
@@ -1542,14 +1557,18 @@ fn apply_logical_box_properties(
         let value = substitute_vars(&raw, &mut lookup).unwrap_or_else(|| "unset".into());
         let mut declaration = m.decl.as_ref().clone();
         declaration.value = Tokenizer::tokenize(&value);
-        let expand = if m.decl.name == "padding" {
-            box_declarations
-        } else if m.decl.name == "overscroll-behavior" {
-            cascade_declarations
-        } else if is_logical_edge_shorthand(&m.decl.name) {
-            logical_edge_declarations
-        } else {
-            borders::cascade_declarations
+        let expand = |declaration| {
+            if crate::inset::properties(&m.decl.name).is_some() {
+                crate::inset::expand(&declaration, inset_quirks).unwrap_or_default()
+            } else if m.decl.name == "padding" {
+                box_declarations(declaration)
+            } else if m.decl.name == "overscroll-behavior" {
+                cascade_declarations(declaration)
+            } else if is_logical_edge_shorthand(&m.decl.name) {
+                logical_edge_declarations(declaration)
+            } else {
+                borders::cascade_declarations(declaration)
+            }
         };
         let mut longhands = expand(declaration.clone());
         if longhands.is_empty() {
@@ -1571,6 +1590,9 @@ fn apply_logical_box_properties(
         .map(|(name, winner)| {
             let initial = borders::initial(name).unwrap_or_else(|| logical::initial(name));
             let value = winner.map_or_else(|| initial.into(), |winner| {
+                if crate::inset::requires_quirks(&winner.decl) {
+                    return crate::inset::specified(&winner.decl.value);
+                }
                 let raw = tokens_to_string(&winner.decl.value);
                 let value = substitute_vars(&raw, &mut lookup).unwrap_or_else(|| "unset".into());
                 match value.trim().to_ascii_lowercase().as_str() {
@@ -1664,7 +1686,8 @@ fn has_origin_rank(name: &str) -> bool {
     matches!(name, "display" | "color" | "font-family" | "font-size" | "empty-cells" | "visibility" | "width" | "min-width"
         | "contain" | "contain-intrinsic-size" | "border-collapse" | "border-spacing" | "vertical-align" | "text-align" | "white-space"
         | "content-visibility" | "object-fit" | "object-position" | "overflow-x" | "overflow-y" | "box-shadow" | "quotes"
-        | "line-height" | "overscroll-behavior-x" | "overscroll-behavior-y")
+        | "line-height" | "overscroll-behavior-x" | "overscroll-behavior-y"
+        | "top" | "right" | "bottom" | "left")
         // any author `* { margin: 0 }` beats a more specific built-in rule
         || name.starts_with("margin")
         || name.starts_with("padding")
@@ -1713,6 +1736,10 @@ fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
     }) {
         return vec![declaration];
     }
+    if crate::inset::properties(&declaration.name).is_some() {
+        // This rule may be shared across documents with different quirks modes.
+        return crate::inset::expand(&declaration, true).unwrap_or_default();
+    }
     if declaration.name == "box-shadow" && !crate::shadows::valid_box_shadow(&declaration.value) {
         return Vec::new();
     }
@@ -1733,6 +1760,7 @@ fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
             ("box-shadow", Token::Ident("none".into())),
             ("background-clip", Token::Ident("initial".into())),
             ("overscroll-behavior", Token::Ident("initial".into())),
+            ("inset", Token::Ident("initial".into())),
             ("min-width", Token::Ident("auto".into())),
             ("object-fit", Token::Ident("initial".into())),
             ("object-position", Token::Ident("initial".into())),
@@ -2234,6 +2262,7 @@ fn resolve_inherited_keywords(style: &mut ComputedStyle, parent: Option<&Compute
         ("object-position", "50% 50%"),
         ("overscroll-behavior-x", "auto"),
         ("overscroll-behavior-y", "auto"),
+        ("top", "auto"), ("right", "auto"), ("bottom", "auto"), ("left", "auto"),
         ("box-shadow", "none"),
         ("grid-template-rows", "none"),
         ("grid-template-columns", "none"),

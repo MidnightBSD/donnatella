@@ -20,6 +20,7 @@ pub mod counters;
 mod borders;
 mod lists;
 pub mod logical;
+pub mod inset;
 mod condition;
 pub use condition::supports_condition;
 pub mod cursor;

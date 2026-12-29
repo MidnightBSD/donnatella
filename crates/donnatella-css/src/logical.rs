@@ -64,6 +64,10 @@ impl Axes {
         }
         let horizontal = !self.vertical;
         Some(match name {
+            "inset-block-start" => crate::inset::PHYSICAL[self.block[0] as usize],
+            "inset-block-end" => crate::inset::PHYSICAL[self.block[1] as usize],
+            "inset-inline-start" => crate::inset::PHYSICAL[self.inline[0] as usize],
+            "inset-inline-end" => crate::inset::PHYSICAL[self.inline[1] as usize],
             "margin-block-start" => self.block[0].margin(),
             "margin-block-end" => self.block[1].margin(),
             "margin-inline-start" => self.inline[0].margin(),
@@ -93,11 +97,12 @@ impl Axes {
     }
 }
 
-pub(crate) const PHYSICAL_BOX_PROPERTIES: [&str; 16] = [
+pub(crate) const PHYSICAL_BOX_PROPERTIES: [&str; 20] = [
     "width", "height", "min-width", "min-height", "max-width", "max-height",
     "margin-top", "margin-right", "margin-bottom", "margin-left",
     "padding-top", "padding-right", "padding-bottom", "padding-left",
     "overscroll-behavior-x", "overscroll-behavior-y",
+    "top", "right", "bottom", "left",
 ];
 
 pub(crate) fn initial(name: &str) -> &'static str {

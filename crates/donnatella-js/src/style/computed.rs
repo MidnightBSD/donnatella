@@ -147,7 +147,9 @@ fn has_trap(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
         .clone();
     let name = text(key, ctx)?;
     if matches!(name.as_str(), "length" | "cssText")
-        || matches!(name.as_str(), "overscroll-behavior" | "overscrollBehavior") && !matches!(view.query, Query::Invalid)
+        || (matches!(name.as_str(), "overscroll-behavior" | "overscrollBehavior")
+            || donnatella_css::inset::properties(&css_name(&name)).is_some())
+            && !matches!(view.query, Query::Invalid)
     {
         return Ok(true.into());
     }
@@ -197,6 +199,14 @@ const INITIAL: &[(&str, &str)] = &[
     ("overscroll-behavior-inline", "auto"),
     ("overscroll-behavior-block", "auto"),
     ("position", "static"),
+    ("top", "auto"),
+    ("right", "auto"),
+    ("bottom", "auto"),
+    ("left", "auto"),
+    ("inset-block-start", "auto"),
+    ("inset-block-end", "auto"),
+    ("inset-inline-start", "auto"),
+    ("inset-inline-end", "auto"),
     ("text-align", "start"),
     ("transform", "none"),
     ("visibility", "visible"),

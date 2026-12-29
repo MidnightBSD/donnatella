@@ -137,6 +137,14 @@ pub(crate) fn supports(prelude: &[Token]) -> bool {
 /// Features that pages test for and that would change what they do.
 fn known_unsupported(property: &str, value: &[Token]) -> bool {
     let property = property.to_ascii_lowercase();
+    if crate::inset::properties(&property).is_some() {
+        return value.iter().position(|token| *token == Token::Delim(':')).is_none_or(|colon| {
+            let value = &value[colon + 1..];
+            !crate::inset::pending(value) && crate::inset::expand(&crate::values::Declaration {
+                name: property.clone(), value: value.to_vec(), important: false,
+            }, false).is_none()
+        });
+    }
     if crate::is_overscroll_behavior(&property) {
         return value.iter().position(|token| *token == Token::Delim(':')).is_none_or(|colon| {
             let text = crate::values::tokens_to_string(&value[colon + 1..]);

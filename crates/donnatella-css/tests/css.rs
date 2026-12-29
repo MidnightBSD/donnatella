@@ -1180,6 +1180,39 @@ fn logical_box_properties_follow_axes_and_cascade_with_physical_properties() {
 }
 
 #[test]
+fn physical_insets_accept_unitless_lengths_only_in_full_quirks_mode() {
+    let mut engine = donnatella_css::StyleEngine::new();
+    engine.add_stylesheet_text("
+        #target {
+            inset: 4px;
+            inset: 99;
+            inset-block-start: 99;
+            inset-inline: 99;
+            top: 12;
+            bottom: var(--bottom);
+        }
+        #target::before { left: 11; }
+    ");
+    for (doctype, top, bottom, left, pseudo_left) in [
+        ("", "12px", "9px", "18px", Some("11px")),
+        ("<!doctype html>", "4px", "auto", "4px", None),
+    ] {
+        let doc = donnatella_html::parse(&format!(
+            "{doctype}<div id=target style='--bottom:9; left:18'></div>"
+        ));
+        let target = doc.get_element_by_id("target").unwrap();
+        let (styles, pseudos) = engine.compute_all_pseudo(&doc);
+        let style = &styles[&target];
+        assert_eq!(style.get("top"), Some(top));
+        assert_eq!(style.get("right"), Some("4px"));
+        assert_eq!(style.get("bottom"), Some(bottom));
+        assert_eq!(style.get("left"), Some(left));
+        let before = pseudos.get(&(target, donnatella_css::PseudoElement::Before));
+        assert_eq!(before.and_then(|style| style.get("left")), pseudo_left);
+    }
+}
+
+#[test]
 fn viewport_variants_resolve_inside_math_and_recompute_on_resize() {
     let doc = donnatella_html::parse(
         "<div id=target style='height:calc(100dvh - 200px);width:25dvw;
