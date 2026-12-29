@@ -4730,8 +4730,6 @@ fn layout_table_f(
             *minimum = column_minimum;
         }
         let mut pref = minw.clone();
-        let intrinsic_sizing = specified.is_none()
-            && (intrinsic_width.is_some() || props.table_layout == TableLayout::Fixed);
         let mut constrained = vec![false; ncols];
         let mut auto_tracks = vec![AutoTableTrack::default(); ncols];
         for ((constrained, track), &width) in constrained.iter_mut().zip(&mut auto_tracks).zip(&column_widths) {
@@ -4749,25 +4747,18 @@ fn layout_table_f(
                     spanning_cells.push((span, col, cell));
                     continue;
                 }
-                let mut maximum = max_content_width(cell, l);
+                let maximum = max_content_width(cell, l);
                 let definite = fixed_width(&cell.props).is_some();
                 constrained[col] |= definite;
                 auto_tracks[col].percentage = auto_tracks[col].percentage
                     .max(table_percentage_hint(cell.props.width, cell.props.max_width));
-                let content_box_hint = definite && cell.props.box_sizing != BoxSizing::BorderBox;
-                let outer_hint = if content_box_hint {
+                // A definite content width contributes the cell's outer width,
+                // including padding and any resolved border edges.
+                let maximum = if definite && cell.props.box_sizing == BoxSizing::ContentBox {
                     maximum + inline_padding_and_border(&cell.props, l)
                 } else {
                     maximum
                 };
-                if definite {
-                    auto_tracks[col].length_preferred = auto_tracks[col].length_preferred.max(outer_hint);
-                }
-                if content_box_hint && (intrinsic_sizing || collapse) {
-                    // The preferred track includes cell padding and the
-                    // winning half borders after collapsed border resolution.
-                    maximum = outer_hint;
-                }
                 // A small definite width contributes at least the cell's
                 // own min-content width, even if the other tracks are auto.
                 let minimum = min_content_width(cell, l);

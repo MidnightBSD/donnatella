@@ -462,6 +462,21 @@ fn auto_table_assigns_definite_cell_width_before_auto_column() {
 }
 
 #[test]
+fn automatic_table_includes_cell_edges_in_definite_content_width() {
+    let html = "<!doctype html><table id=table><tr><td id=cell></td></tr></table>";
+    for (sizing, width) in [("content-box", 138.0), ("border-box", 120.0)] {
+        let css = format!("table {{ border-spacing:0 }} td {{ box-sizing:{sizing};
+            width:120px; height:37.4px; padding:0 8px; border:1px solid blue }}");
+        let (cell_width, cell_height) = geometry(html, &css, "cell");
+        let (table_width, table_height) = geometry(html, &css, "table");
+        assert_eq!((table_width, cell_width), (width, width), "{sizing}");
+        let height = if sizing == "content-box" { 39.4 } else { 37.4 };
+        assert!((table_height - height).abs() < 0.001, "{sizing}: {table_height}");
+        assert!((cell_height - height).abs() < 0.001, "{sizing}: {cell_height}");
+    }
+}
+
+#[test]
 fn auto_table_cell_hints_account_for_edges_and_column_precedence() {
     let html = "<!doctype html><table><col style='width:80px'><col><col><tr><td id=a style='width:120px'>a</td><td id=b style='width:100px'>b</td><td id=c>c</td></tr></table>";
     let css = "table { width:400px; border-spacing:0 } td { padding: 0 10px; border: 5px solid }";
