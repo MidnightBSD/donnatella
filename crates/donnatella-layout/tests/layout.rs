@@ -4376,6 +4376,61 @@ fn ruby_inter_character_annotation_attaches_inline_and_is_vertical() {
 }
 
 #[test]
+fn ruby_inter_character_intrinsic_width_uses_vertical_annotation_content() {
+    let tree = layout(
+        "<p>before <ruby><rb>漢</rb><rt><span>ㄏ<em>ㄢ</em></span></rt><rb>字</rb><rt>ㄗ</rt></ruby> after</p>",
+        "body { margin:0 } p { margin:0; font:20px/1 sans-serif } ruby { ruby-position:inter-character } rt { font-size:10px; line-height:1 }",
+        300.0,
+    );
+    let text = |value| {
+        let mut found = Vec::new();
+        find_all(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == value, &mut found);
+        found
+    };
+    let base = text("漢")[0];
+    let first_annotation = text("ㄏ")[0];
+    let nested_annotation = text("ㄢ")[0];
+    let next_base = text("字")[0];
+    let last_annotation = text("ㄗ")[0];
+    let after = text("after")[0];
+
+    assert!(
+        first_annotation.vertical_text && nested_annotation.vertical_text && last_annotation.vertical_text,
+        "vertical flags: {:?} {:?} {:?}",
+        first_annotation.vertical_text,
+        nested_annotation.vertical_text,
+        last_annotation.vertical_text
+    );
+    assert_eq!(base.x, 70.0, "annotation width must not center its base away from the text run");
+    assert_eq!(first_annotation.x, base.x + base.width);
+    assert_eq!(nested_annotation.x, first_annotation.x);
+    assert!(nested_annotation.y > first_annotation.y);
+    assert_eq!(next_base.x, nested_annotation.x + nested_annotation.width);
+    assert_eq!(last_annotation.x, next_base.x + next_base.width);
+    assert!(after.x >= last_annotation.x + last_annotation.width);
+}
+
+#[test]
+fn ruby_inter_character_multichar_annotation_does_not_center_its_base() {
+    let tree = layout(
+        "<p>before <ruby><rb>A</rb><rt>abcd</rt><rb>B</rb><rt>c</rt></ruby> after</p>",
+        "body { margin:0 } p { margin:0; font:20px/1 sans-serif } ruby { ruby-position:inter-character } rt { font-size:10px; line-height:1 }",
+        300.0,
+    );
+    let text = |value| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == value).unwrap();
+    let base = text("A");
+    let annotation = text("abcd");
+    let next_base = text("B");
+    let after = text("after");
+
+    assert_eq!(base.x, 70.0, "the base stays at the inline start after preceding text");
+    assert!(annotation.vertical_text);
+    assert_eq!(annotation.x, base.x + base.width);
+    assert_eq!(next_base.x, annotation.x + annotation.width);
+    assert!(after.x >= next_base.x + next_base.width);
+}
+
+#[test]
 fn ruby_inter_character_falls_back_to_over_in_vertical_writing() {
     for mode in ["vertical-rl", "vertical-lr"] {
         let render = |position: &str| layout(

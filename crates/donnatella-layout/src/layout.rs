@@ -3732,6 +3732,9 @@ fn side_caption_intrinsic_width(table: &BoxNode, l: &Layout, minimum: bool) -> f
 
 /// Minimum content width: the widest unbreakable word (plus padding/border).
 fn min_content_width(b: &BoxNode, l: &Layout) -> f64 {
+    if let Some(width) = inter_character_intrinsic_width(b, l) {
+        return width;
+    }
     // A marquee can clip all of its moving contents. Its text sets a
     // preferred size for shrink-to-fit ancestors, but no minimum size.
     if b.props.marquee_viewport {
@@ -8046,6 +8049,9 @@ fn max_content_width(b: &BoxNode, l: &Layout) -> f64 {
 }
 
 fn max_content_width_using_preferred_size(b: &BoxNode, l: &Layout, use_preferred_size: bool) -> f64 {
+    if let Some(width) = inter_character_intrinsic_width(b, l) {
+        return width;
+    }
     if let Some((_, width)) = ruby_segment_widths(b, l) {
         return width;
     }
@@ -8093,6 +8099,19 @@ fn max_content_width_using_preferred_size(b: &BoxNode, l: &Layout, use_preferred
         }
     };
     inner + inline_padding_and_border(&b.props, l)
+}
+
+/// Inter-character annotations have vertical text flow even when their ruby
+/// container is horizontal. Use the vertical atom's physical block extent for
+/// the enclosing ruby's intrinsic width, rather than measuring its text runs
+/// horizontally before the final vertical layout pass.
+fn inter_character_intrinsic_width(b: &BoxNode, l: &Layout) -> Option<f64> {
+    if !b.ruby_inter_character {
+        return None;
+    }
+    let mut atom = b.clone();
+    vertical_ruby_layout(&mut atom, l, (0.0, 0.0, 0.0, 0.0))
+        .map(|[block, _]| block + inline_padding_and_border(&b.props, l))
 }
 
 fn has_only_inline_children(b: &BoxNode) -> bool {
