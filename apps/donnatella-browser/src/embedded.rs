@@ -840,21 +840,16 @@ pub(crate) fn parse_embedded_document(
 ) -> Document {
     let parse_html = || donnatella_html::parse_document_with_scripting(source, scripting);
     let mime = object_mime(content_type);
+    let try_xml = mime.contains("xml") || document_url.ends_with(".xhtml")
+        || source.trim_start().starts_with("<?xml");
     let doc = if mime == "text/plain" {
         plain_text_document(source, scripting)
-    } else if mime.contains("xml")
-        || document_url.ends_with(".xhtml")
-        || source.trim_start().starts_with("<?xml")
-    {
-        donnatella_xml::parse(source).map_or_else(|_| parse_html(), |mut doc| {
-            if let Some(content_type) = object_xml_type(&mime) {
-                doc.content_type = Some(content_type);
-            }
-            doc
-        })
+    } else if let Some(doc) = crate::xml_document::parse(source, document_url, content_type, try_xml) {
+        doc
     } else {
         parse_html()
     };
+    let scripting = scripting && doc.scripting_enabled;
     finish_embedded_document(doc, document_url, inherited_base, scripting, (margin_width, margin_height))
 }
 
@@ -2627,6 +2622,39 @@ fn load_object_fixture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directly_embedded_explicit_xml_error_stays_an_inert_xml_document() {
+        let source = r#"<html xmlns="http://www.w3.org/1999/xhtml">
+            <body><script>window.ran = true;</script><b></body></html>"#;
+        let url = "https://example.test/frame";
+        let malformed = parse_embedded_document(source, url, url, "application/xhtml+xml", true, (Some("7"), None));
+        assert_eq!(malformed.url.as_deref(), Some(url));
+        assert_eq!(malformed.container_frame_margin_width.as_deref(), Some("7"));
+        assert!(malformed.is_xml && !malformed.scripting_enabled);
+        assert!(malformed.get_element_by_id("xml-error").is_some());
+        assert!(malformed.get_elements_by_tag_name("script").is_empty());
+        let response = EmbeddedResponse {
+            url: url.to_owned(), content_type: "image/svg+xml".into(), body: source.as_bytes().to_vec(),
+            refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(),
+        };
+        let parent = donnatella_html::parse("<iframe src='/frame'></iframe>");
+        let frame = parent.get_elements_by_tag_name("iframe")[0];
+        let entry = frame_history_response(
+            &parent, frame, response, crate::child_runtime::ScriptSettings::for_frame(true, None), true,
+        );
+        assert_eq!(entry.response.document.content_type, Some("application/xml"));
+        assert!(entry.response.document.is_xml && !entry.response.document.scripting_enabled);
+        assert!(entry.response.document.get_element_by_id("xml-error").is_some());
+
+        let well_formed = source.replace("<b></body>", "<b /></body>");
+        let good = parse_embedded_document(&well_formed, url, url, "application/xhtml+xml", true, (None, None));
+        assert!(good.is_xml && good.scripting_enabled);
+        assert_eq!(good.get_elements_by_tag_name("script").len(), 1);
+        let html = parse_embedded_document(source, url, url, "text/html", true, (None, None));
+        assert!(!html.is_xml && html.scripting_enabled);
+        assert_eq!(html.get_elements_by_tag_name("script").len(), 1);
+    }
 
     #[test]
     fn retained_static_preview_marquee_moves_pixels_and_hit_geometry_until_replacement() {

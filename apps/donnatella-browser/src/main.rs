@@ -38,6 +38,7 @@ mod dialog_input;
 mod forms;
 mod fragment;
 mod live_html;
+mod xml_document;
 mod frames;
 mod frame_scroll;
 mod frame_loading;
@@ -2618,21 +2619,12 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             donnatella_net::Url::parse(u).is_ok_and(|p| matches!(p.scheme(), "http" | "https"))
         }));
         eprintln!("[donnatella] render tab={} phase=parse bytes={}", tab_id, html.len());
-        let mut is_xml = ctype.to_ascii_lowercase().contains("xml")
+        let try_xml = ctype.to_ascii_lowercase().contains("xml")
             || resource_is_xhtml
             || html.trim_start().starts_with("<?xml");
-        let mut doc = if is_xml {
-            match donnatella_xml::parse(&html) {
-                Ok(d) => d,
-                Err(e) => {
-                    eprintln!("[donnatella] xml parse error: {}", e);
-                    is_xml = false;
-                    donnatella_html::parse_document(&html)
-                }
-            }
-        } else {
-            donnatella_html::parse_document(&html)
-        };
+        let mut doc = xml_document::parse(&html, &url, &ctype, try_xml)
+            .unwrap_or_else(|| donnatella_html::parse_document(&html));
+        let is_xml = doc.is_xml;
         doc.character_encoding = character_encoding;
         doc.initialize_preferred_stylesheet_set(default_style);
         doc.set_referrer_metadata(referrer_policy, None);
