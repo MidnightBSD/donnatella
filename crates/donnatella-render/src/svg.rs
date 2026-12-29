@@ -383,6 +383,9 @@ fn draw_children(cr: &Context, doc: &Document, el: NodeId, parent: &Paint, viewp
                 continue;
             }
             match name {
+                // only drawn where something refers to them
+                "defs" | "clipPath" | "mask" | "pattern" | "symbol" | "marker" | "filter"
+                | "linearGradient" | "radialGradient" | "title" | "desc" | "metadata" | "style" | "script" => {}
                 "g" | "svg" | "a" => {
                     cr.save().ok();
                     if doc.get_attribute(c, "transform").is_none_or(|t| apply_transform(cr, t)) {
