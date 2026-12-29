@@ -4136,7 +4136,7 @@ fn dispatch_child_interaction(
     state: &Mutex<frames::FrameState>,
     children: &mut child_runtime::ChildDocuments,
     target: child_events::Target,
-    mut action: child_events::Action,
+    action: child_events::Action,
     input_time: Instant,
 ) {
     let node = target.source.node();
@@ -4147,9 +4147,6 @@ fn dispatch_child_interaction(
     };
     if !accepts_interaction || !state.lock().unwrap().has_child_document(node, &target.token) {
         return;
-    }
-    if let child_events::Action::CssWheel { viewport, .. } = &mut action {
-        *viewport &= scrolling_enabled(&engine.host.doc.borrow(), node);
     }
     if let Some((mut result, mut output)) = children.interact(node, &target.token, action, input_time, Some(engine)) {
         // A handler can replace or detach its own frame through the parent DOM.
@@ -6770,7 +6767,8 @@ fn offer_child_css_wheel(page: &Rc<RefCell<PageState>>, x: f64, y: f64, delta: [
     } else {
         let Some(hit) = frame.hit_at(x, y).filter(|&hit| frame.scripted && frame.paint.accepts_wheel(&frame.document, hit, delta))
         else { return false };
-        let action = child_events::Action::CssWheel { hit, point, delta, viewport: frame.scrolling };
+        // The direct viewport is owned by the GTK retained paint path.
+        let action = child_events::Action::CssWheel { hit, point, delta, viewport: false };
         PageCmd::ChildInteraction(target, action, time)
     };
     live.sender.send(command).is_ok()
@@ -6781,6 +6779,46 @@ fn finish_css_wheel(widget: &WebView, remainder: child_events::WheelRemainder) {
     let delta = remainder.delta;
     if !scroll_element(widget, x, y, delta) {
         scroll_outer(widget, frame_scroll::Motion::By(delta));
+    }
+}
+
+fn finish_direct_css_wheel(
+    widget: &WebView, target: child_events::Target, remainder: child_events::WheelRemainder,
+) {
+    let weak = widget.downgrade();
+    let Some(navigation) = widget.page().map(|page| page.borrow().navigation_seq) else { return };
+    let attempt = move || {
+        let Some(widget) = weak.upgrade() else { return glib::ControlFlow::Break };
+        let Some(page) = widget.page() else { return glib::ControlFlow::Break };
+        let node = target.source.node();
+        if !with_document(&page, |doc| {
+            target.host.resolve(doc) == Some(node) && doc.dialog_allows_interaction(node)
+                && disclosure_visible(doc, node)
+        }).unwrap_or(false) {
+            return glib::ControlFlow::Break;
+        }
+        let surfaces = {
+            let state = page.borrow();
+            if state.navigation_seq != navigation || state.loading_document || state.live.is_none() {
+                return glib::ControlFlow::Break;
+            }
+            let mut frames = state.child_frames(target.source).lock().unwrap();
+            if !frames.has_child_document(node, &target.token) {
+                return glib::ControlFlow::Break;
+            }
+            if frames.presented != frames.generation {
+                return glib::ControlFlow::Continue;
+            }
+            frame_scroll::repaint(&mut frames, node, frame_scroll::Motion::By(remainder.delta))
+        };
+        if !show_frame_repaint(&widget, surfaces) {
+            finish_css_wheel(&widget, remainder);
+        }
+        glib::ControlFlow::Break
+    };
+    if attempt() == glib::ControlFlow::Continue {
+        // The new scene and the displayed offsets must come from one paint.
+        glib::timeout_add_local(Duration::from_millis(16), attempt);
     }
 }
 
@@ -7980,7 +8018,7 @@ fn finish_child_interaction(
         }
         Effect::CssWheel(remainder) => {
             if let Some(remainder) = remainder {
-                finish_css_wheel(&tab.webview, remainder);
+                finish_direct_css_wheel(&tab.webview, target, remainder);
             }
             false
         }

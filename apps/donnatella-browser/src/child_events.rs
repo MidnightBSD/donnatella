@@ -214,6 +214,7 @@ pub(crate) struct RangePress {
     pub thumb_radius: f64,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct WheelRemainder {
     pub(crate) point: [f64; 2],
     pub(crate) delta: [f64; 2],
