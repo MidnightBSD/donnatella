@@ -156,6 +156,52 @@ fn grid_fieldset_stretches_automatic_template_rows() {
 }
 
 #[test]
+fn flex_and_grid_fieldset_content_starts_below_the_rendered_legend() {
+    for display in ["flex", "inline-flex", "grid", "inline-grid"] {
+        let boxes = rects(&format!(
+            "<fieldset id=a style='display:{display};width:160px;height:100px;border:4px solid;\
+                                    padding:7px;margin:0;gap:10px;grid-template-columns:20px 40px'>\
+               <legend id=b style='width:50px;height:40px;padding:0'></legend>\
+               <div id=c style='width:20px'></div><div id=d style='width:40px'></div></fieldset>"
+        ));
+        assert_eq!(boxes, [
+            [0.0, 0.0, 182.0, 122.0],
+            [11.0, 0.0, 50.0, 40.0],
+            [11.0, 47.0, 20.0, 64.0],
+            [41.0, 47.0, 40.0, 64.0],
+        ], "{display}");
+    }
+}
+
+#[test]
+fn formatted_fieldset_minimum_includes_the_content_tracks_and_gap() {
+    for display in ["flex", "inline-flex", "grid", "inline-grid"] {
+        let boxes = rects(&format!(
+            "<fieldset id=a style='display:{display};width:60px;border:4px solid;padding:7px;\
+                                    margin:0;gap:10px;grid-template-columns:20px 40px'>\
+               <legend style='width:50px;height:2px;padding:0'></legend>\
+               <div id=b style='width:20px;height:24px'></div>\
+               <div id=c style='width:40px;height:24px'></div></fieldset>"
+        ));
+        assert_eq!(boxes, [[0.0, 0.0, 92.0, 46.0], [11.0, 11.0, 20.0, 24.0], [41.0, 11.0, 40.0, 24.0]], "{display}");
+    }
+}
+
+#[test]
+fn auto_inline_fieldset_width_is_the_wider_of_legend_and_content() {
+    for display in ["inline-flex", "inline-grid"] {
+        let boxes = rects(&format!(
+            "<fieldset id=a style='display:{display};border:4px solid;padding:7px;margin:0;\
+                                    gap:10px;grid-template-columns:20px 40px'>\
+               <legend style='width:50px;height:2px;padding:0'></legend>\
+               <div style='width:20px;height:24px'></div>\
+               <div style='width:40px;height:24px'></div></fieldset>"
+        ));
+        assert_eq!(boxes, [[0.0, 0.0, 92.0, 46.0]], "{display}");
+    }
+}
+
+#[test]
 fn stretched_table_grid_items_size_their_cells_within_content_box_limits() {
     let style = "display:grid;width:75px;height:75px";
     let border = "box-sizing:content-box;border:3px solid;padding:5px;border-spacing:0";

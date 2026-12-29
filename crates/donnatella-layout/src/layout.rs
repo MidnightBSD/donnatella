@@ -660,6 +660,7 @@ fn has_own_floats(b: &BoxNode) -> bool {
 
 fn aligns_block_contents(b: &BoxNode) -> bool {
     matches!(b.kind, BoxKind::Block | BoxKind::InlineBlock)
+        && !matches!(b.props.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid)
         && !b.props.writing_mode.is_vertical()
         && b.props.align_content != AlignContent::Normal
 }
@@ -762,10 +763,10 @@ fn layout_block_with_child_height_context(
     if matches!(props.display, Display::Table | Display::InlineTable) {
         return layout_table_f(b, x, y, containing_width, l, floats, cb);
     }
-    if matches!(props.display, Display::Flex | Display::InlineFlex) {
+    if b.fieldset.is_none() && matches!(props.display, Display::Flex | Display::InlineFlex) {
         return layout_flex_f(b, x, y, containing_width, l, floats, cb);
     }
-    if matches!(props.display, Display::Grid | Display::InlineGrid) {
+    if b.fieldset.is_none() && matches!(props.display, Display::Grid | Display::InlineGrid) {
         return layout_grid_f(b, x, y, containing_width, l, floats, cb, subgrid, None);
     }
     let geometry = block_geometry(b, containing_width, l);
@@ -2172,6 +2173,7 @@ fn spread_spanning_items(
 
 fn grid_container(b: &BoxNode) -> bool {
     matches!(b.props.display, Display::Grid | Display::InlineGrid)
+        && b.fieldset.is_none()
         && matches!(b.kind, BoxKind::Block | BoxKind::InlineBlock)
 }
 
@@ -3435,7 +3437,8 @@ fn area_size(sizes: &[f64], offsets: &[f64], start: usize, span: usize, gap: f64
 }
 
 fn flex_row_container(b: &BoxNode) -> bool {
-    !b.props.writing_mode.is_vertical()
+    b.fieldset.is_none()
+        && !b.props.writing_mode.is_vertical()
         && matches!(b.props.display, Display::Flex | Display::InlineFlex)
         && matches!(b.props.flex_direction, FlexDirection::Row | FlexDirection::RowReverse)
 }
@@ -3443,23 +3446,28 @@ fn flex_row_container(b: &BoxNode) -> bool {
 /// Intrinsic main-axis width of a row flex container. Absolutely positioned
 /// children are out of flow and contribute neither an item nor a gap.
 fn flex_intrinsic_width(b: &BoxNode, l: &Layout, minimum: bool) -> f64 {
+    let wrapping_minimum = minimum && b.props.flex_wrap != FlexWrap::Nowrap;
     let gap = l.resolve_len(&b.props.gap[1], &b.props, None).max(0.0);
-    let mut total = 0.0;
+    let mut total: f64 = 0.0;
     let mut count = 0usize;
     for child in &b.children {
         if matches!(child.props.position, Position::Absolute | Position::Fixed) {
             continue;
         }
         let width = if minimum {
-            min_content_width(child, l) + horizontal_margins(child, l)
+            outer_min_content_width(child, l)
         } else {
             outer_max_content_width(child, l)
         };
-        if count > 0 {
-            total += gap;
+        if wrapping_minimum {
+            total = total.max(width);
+        } else {
+            if count > 0 {
+                total += gap;
+            }
+            total += width;
+            count += 1;
         }
-        total += width;
-        count += 1;
     }
     total
 }
@@ -7347,7 +7355,7 @@ fn has_only_inline_children(b: &BoxNode) -> bool {
 /// Widest line of block-level children. Adjacent floats share a line, as do
 /// the items of a flex row.
 fn block_max_content_width(b: &BoxNode, l: &Layout) -> f64 {
-    let flex_row = matches!(b.props.display, Display::Flex | Display::InlineFlex)
+    let flex_row = b.fieldset.is_none() && matches!(b.props.display, Display::Flex | Display::InlineFlex)
         && matches!(
             b.props.flex_direction,
             crate::box_tree::FlexDirection::Row | crate::box_tree::FlexDirection::RowReverse

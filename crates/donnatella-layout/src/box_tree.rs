@@ -4156,7 +4156,7 @@ fn build_children_with(
     let picker_open = parent_dropdown && doc.open_select_picker() == Some(node)
         && pseudo.get(&(node, PseudoElement::SelectPicker)).is_some_and(base_select_appearance);
     let trigger = parent_dropdown.then(|| doc.select_button(node)).flatten();
-    let fieldset_parent = doc.is_html_element(node, "fieldset") && uses_fieldset_layout(parent.display);
+    let fieldset_parent = doc.is_html_element(node, "fieldset") && uses_fieldset_layout(parent);
     let mut found_legend = false;
     for child in children {
         if parent_dropdown && !picker_open && trigger != Some(child) {
@@ -4679,7 +4679,7 @@ fn build_children_with(
                 if let Some(marker) = inside_marker {
                     b.children.insert(0, marker);
                 }
-                let fieldset = fieldset && uses_fieldset_layout(b.props.display);
+                let fieldset = fieldset && uses_fieldset_layout(&b.props);
                 let mut legend = None;
                 if skips_until_found_content(doc, child, Some(&style), &b.props) {
                     b.children.clear();
@@ -4692,7 +4692,8 @@ fn build_children_with(
                         b.children = ruby::fixup(doc, child, b.children, &b.props, styles);
                     }
                 }
-                if fieldset {
+                let formatted_fieldset = fieldset_content_display(&b.props);
+                if fieldset && (legend.is_some() || formatted_fieldset.is_none()) {
                     b.fieldset = Some(FieldsetLayout {
                         border_offset: 0.0,
                         border_bottom_offset: 0.0,
@@ -4722,6 +4723,10 @@ fn build_children_with(
                     });
                     b.children = fixup_children(b.children, b.props.display, &b.props);
                     if let Some((_, legend)) = legend {
+                        if let Some(display) = formatted_fieldset {
+                            let content = fieldset_formatted_content(std::mem::take(&mut b.children), &b.props, display);
+                            b.children.push(content);
+                        }
                         b.children.insert(0, legend);
                     }
                 } else {
@@ -5014,8 +5019,50 @@ fn has_author_font_size_ancestor(doc: &Document, node: NodeId, styles: &BTreeMap
     false
 }
 
-fn uses_fieldset_layout(display: Display) -> bool {
-    matches!(display, Display::Block | Display::InlineBlock | Display::ListItem)
+fn uses_fieldset_layout(props: &ResolvedProps) -> bool {
+    matches!(props.display, Display::Block | Display::InlineBlock | Display::ListItem)
+        || fieldset_content_display(props).is_some()
+}
+
+fn fieldset_content_display(props: &ResolvedProps) -> Option<Display> {
+    if props.writing_mode.is_vertical() {
+        return None;
+    }
+    match props.display {
+        Display::Flex | Display::InlineFlex => Some(Display::Flex),
+        Display::Grid | Display::InlineGrid => Some(Display::Grid),
+        _ => None,
+    }
+}
+
+fn fieldset_formatted_content(children: Vec<BoxNode>, fieldset: &ResolvedProps, display: Display) -> BoxNode {
+    let mut content = make_anonymous_block(children, fieldset);
+    content.kind = BoxKind::Block;
+    let props = &mut content.props;
+    props.display = display;
+    props.height = Some(Length::Percent(100.0));
+    props.font = fieldset.font.clone();
+    props.color = fieldset.color;
+    props.line_height = fieldset.line_height;
+    props.direction_rtl = fieldset.direction_rtl;
+    props.flex_direction = fieldset.flex_direction;
+    props.flex_wrap = fieldset.flex_wrap;
+    props.justify_content = fieldset.justify_content;
+    props.static_justify_content = fieldset.static_justify_content;
+    props.align_content = fieldset.align_content;
+    props.align_content_overflow = fieldset.align_content_overflow;
+    props.align_items = fieldset.align_items;
+    props.static_align_items = fieldset.static_align_items;
+    props.justify_items = fieldset.justify_items;
+    props.grid_template_columns = fieldset.grid_template_columns.clone();
+    props.grid_template_rows = fieldset.grid_template_rows.clone();
+    props.grid_template_areas = fieldset.grid_template_areas.clone();
+    props.grid_auto_columns = fieldset.grid_auto_columns.clone();
+    props.grid_auto_rows = fieldset.grid_auto_rows.clone();
+    props.grid_auto_flow = fieldset.grid_auto_flow;
+    props.gap = fieldset.gap;
+    props.gap_normal = fieldset.gap_normal;
+    content
 }
 
 fn is_fieldset_legend(doc: &Document, fieldset: NodeId, node: NodeId, props: &ResolvedProps) -> bool {
