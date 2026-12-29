@@ -265,7 +265,7 @@ Gaps:
 - No plugins (other than the audio/video path below).
 - Standalone previews rendered without a live browser worker lack standby text. `param` attributes reflect in the DOM. Runtime object references require an implementation that consumes them.
 - Nested content: no POST resubmission on reload. Some navigation targets and resource types, including PDF, audio and video documents, are unsupported.
-- Blob URL consumers include live frame, object, and embed resources and top-level image-map cursors within the creating page’s same-origin contexts. Top-level blob navigation and general resource fetching remain open.
+- Blob URL consumers include live frame, object, and embed resources and image-map cursors in live documents within the creating page’s same-origin contexts. Top-level blob navigation and general resource fetching remain open.
 
 ### Applets
 
@@ -276,7 +276,7 @@ Gaps:
 - Image, frame, and iframe `longDesc` reflect the description URL. GTK opens these descriptions in a fresh tab from the right-click menu, the browser’s Page descriptions menu, or the page’s Menu key / Shift+F10 shortcut. Descriptions resolve in the declaring document, including in presented child frames.
 - Client-side `usemap` on images (rect, circle, poly, default), hover preview, click, Tab/Enter; clicks dispatch to the matched `area` (also without `href`) and cancellation is honored; server-side `ismap` (in child documents too). HTML 4 / XHTML also support `usemap` on image objects, with shaped links in block content. HTML5 ignores `usemap` on `object`.
 - `document.elementFromPoint()` resolves matching image-map regions using the displayed image and the current map attributes. Areas continue to have empty CSSOM rectangles. Pinned WPT (`078ddfbdf`) now passes all 66 assertions in the coordinate, shape, processing and offset fixtures, up from 24.
-- Native mouse motion in the top-level document sends trusted mouse boundary and move events to the hit region, including regions without a link. Image-map cursors honor the region’s keyword or ordered image URLs with optional hotspots. The region inherits its default cursor from the displayed image. The pinned image-cursor WPT passes. Cursor `image-set()` and embedded hotspot metadata remain unsupported.
+- Native mouse motion sends trusted boundary and move events to the hit region in the top-level document and live child documents, including regions without a link. Image-map cursors honor the region’s keyword or ordered image URLs with optional hotspots. The region inherits its default cursor from the displayed image. The pinned image-cursor WPT passes. Cursor `image-set()` and embedded hotspot metadata remain unsupported.
 - Maps work in iframes, frames, objects and retained nested object/embed documents. Live nested hover previews use the leaf document's viewport, base URL and navigation restrictions. Tab and Shift+Tab reach nested map regions, with Enter dispatched to the focused region. Keyboard focus outlines follow the region's shape and are clipped to its displayed image and embedded viewports.
 
 ## Audio and video
@@ -322,7 +322,7 @@ Supported: classic scripts (including HTML4 `language` and `for`/`event` rules, 
 
 The browser keeps each page's script engine and live document until navigation. Clicks, form submits, `input`/`change`, focus events and `load` reach listeners and handler attributes; events propagate through capture and bubble phases and can be canceled. Timers keep running in the order they are due (script changes repaint at most four times a second, less often on pages that are slow to paint).
 
-- Native pointer input dispatches `click`; top-level content also receives `mousemove`, `mouseover`, `mouseout`, `mouseenter` and `mouseleave`. Native `mousedown`, `mouseup`, `dblclick` and `contextmenu` remain open.
+- Native pointer input dispatches `click`; top-level and live child content also receive `mousemove`, `mouseover`, `mouseout`, `mouseenter` and `mouseleave`. Native `mousedown`, `mouseup`, `dblclick` and `contextmenu` remain open.
 - `keydown`/`keyup` reach scripts only from a focused control, for keys that edit text or have a default action. There is no `keypress` or `code`, and `altKey`/`metaKey` are always false.
 - Enter in a `<textarea>` with `enterkeyhint="search"` or `type="search"` submits its form (deviation from HTML); Shift+Enter adds a line.
 - `alert()` writes to the console, `confirm()` always returns `true`, and `prompt()` returns an empty string; no dialog is shown.

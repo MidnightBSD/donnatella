@@ -16,6 +16,7 @@ pub(crate) struct InputResult {
     pub(crate) focus: Option<Option<NodeId>>,
     pub(crate) dirty: bool,
     pub(crate) picker: Option<NestedPicker>,
+    pub(crate) cursor: Option<(u64, Option<crate::cursor::ResolvedCursor>)>,
 }
 
 impl ChildDocuments {
@@ -142,6 +143,7 @@ fn interact_in_child(
                     focus: Some(None),
                     dirty: true,
                     picker: None,
+                    cursor: None,
                 });
             }
 
@@ -251,6 +253,10 @@ fn interact_in_child(
                 focus: result.focus,
                 dirty: result.dirty || changed || revealed || fragment_changed,
                 picker: picker.filter(|picker| picker.control().is_current(&result.document)),
+                cursor: result.cursor.filter(|_| {
+                    route_current() && children.slots.get(&hop.node)
+                        .is_some_and(|current| Arc::ptr_eq(&current.token, &hop.token))
+                }),
             })
         })
         .flatten()

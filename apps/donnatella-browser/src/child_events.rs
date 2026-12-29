@@ -99,6 +99,7 @@ impl PickerControl {
 }
 
 pub(crate) enum Action {
+    MouseMotion(Option<crate::mouse_motion::Motion>, Option<u64>),
     Focus(Option<NodeId>),
     AccessKey(char),
     PointerPress(Box<Action>),
@@ -229,6 +230,8 @@ pub(crate) struct Result {
     pub effect: Effect,
     pub dirty: bool,
     pub suggest: bool,
+    pub cursor: Option<(u64, Option<crate::cursor::ResolvedCursor>)>,
+    pub mouse_motion: bool,
     pub focus: Option<Option<NodeId>>,
 }
 
@@ -240,6 +243,7 @@ pub(crate) struct State {
     listbox_keys: crate::listbox_input::Keys,
     range_drag: Option<(u64, RangeDrag)>,
     pressed_link: Option<NodeId>,
+    mouse: crate::mouse_motion::State,
     pub(crate) script_actions: Rc<ScriptActions>,
 }
 
@@ -255,6 +259,8 @@ impl State {
         let mut datalist_changed = false;
         let mut pointer_changed = false;
         let mut focus_update = None;
+        let mut cursor = None;
+        let mouse_motion = matches!(&action, Action::MouseMotion(..));
         let releasing = matches!(&action, Action::PointerRelease(_));
         let action = match action {
             Action::PointerPress(action) => {
@@ -282,6 +288,15 @@ impl State {
         };
         let effect = match action {
             Action::FocusReveal { .. } | Action::PointerRelease(_) | Action::PointerPress(_) => Effect::None,
+            Action::MouseMotion(motion, sequence) => {
+                self.mouse.dispatch(engine, motion.as_ref());
+                let page = engine.host.doc.borrow().url.clone().unwrap_or_default();
+                let resolved = self.mouse.cursor(engine, motion.as_ref(), |url| {
+                    crate::fetch_for_page(&page, url).map(|response| response.body)
+                });
+                cursor = sequence.map(|sequence| (sequence, resolved));
+                Effect::None
+            }
             Action::Focus(node) => {
                 self.focus(engine, node);
                 Effect::None
@@ -480,6 +495,8 @@ impl State {
             effect,
             dirty: engine.take_dirty() || datalist_changed || pointer_changed,
             suggest,
+            cursor,
+            mouse_motion,
             focus: focus_update,
         }
     }

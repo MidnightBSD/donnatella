@@ -86,6 +86,7 @@ pub struct PageState {
     pub(crate) link_press: Option<crate::LinkPress>,
     pub(crate) pointer_sequence: u64,
     pub(crate) motion_sequence: u64,
+    pub(crate) mouse_child: Option<crate::child_events::NestedTarget>,
     pub(crate) dialog_pointer_down: Option<crate::dialog_input::PointerDown>,
     pub(crate) popover_pointer_down: Option<crate::dialog_input::PopoverPointerDown>,
 

@@ -41,6 +41,7 @@ mod frames;
 mod frame_scroll;
 mod frame_loading;
 mod nested_iframes;
+mod mouse_motion;
 mod image_map;
 mod lazy_images;
 mod link_focus;
@@ -1749,6 +1750,7 @@ fn make_tab(
         link_press: None,
         pointer_sequence: 0,
         motion_sequence: 0,
+        mouse_child: None,
         dialog_pointer_down: None,
         popover_pointer_down: None,
         forms: FormState::default(),
@@ -2447,12 +2449,6 @@ impl RenderRequest {
     }
 }
 
-struct MouseMotion {
-    hit: NodeId,
-    map: Option<page_runtime::MapClick>,
-    input: MousePosition,
-}
-
 enum PageCmd {
     Render(RenderRequest),
     SelectStylesheetSet(Option<String>),
@@ -2485,7 +2481,7 @@ enum PageCmd {
     ChildViewportScroll(frame_scroll::Offsets),
     /// Run the page's handlers, then let the UI do what was not canceled.
     Activate(FormState, Activation, Instant),
-    MouseMotion(u64, Option<MouseMotion>),
+    MouseMotion(u64, Option<mouse_motion::Motion>),
     AccessKey(FormState, char, Instant),
     SelectKey(NodeId, gtk4::gdk::Key, bool, bool, Instant),
     PlaceCaret(FormState, NodeId, u32),
@@ -3003,9 +2999,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let mut frame_due = Instant::now() + FRAME_INTERVAL;
         let mut shown = seq;
         let mut load_repaints = 0;
-        let mut mouse_target = None;
-        let mut mouse_position = MousePosition::default();
-        let mut map_cursor = None;
+        let mut mouse = mouse_motion::State::default();
         let mut passes_began = Instant::now();
         // a script changed the page and a repaint has not been asked for yet
         let mut repaint = false;
@@ -3193,19 +3187,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         continue;
                     }
                     Ok(PageCmd::MouseMotion(sequence, motion)) => {
-                        let requested_map = motion.as_ref().is_some_and(|motion| motion.map.is_some());
-                        let (target, region) = motion.map_or((None, None), |MouseMotion { hit, map, input }| {
-                            mouse_position = input;
-                            let doc = engine.host.doc.borrow();
-                            let region = map.filter(|map| map.is_current(&doc));
-                            let target = region.map_or(hit, |map| map.area);
-                            let eligible = doc.is_connected(target) && doc.dialog_allows_interaction(target)
-                                && form_state::disclosure_visible(&doc, target);
-                            (eligible.then_some(target), region.filter(|_| eligible))
-                        });
-                        if target.is_some() || mouse_target.is_some() {
-                            let previous = std::mem::replace(&mut mouse_target, target);
-                            let _ = engine.dispatch_native_mouse_motion(previous, target, mouse_position);
+                        if mouse.dispatch(&mut engine, motion.as_ref()) {
                             if engine.take_dirty() {
                                 *dom_slot.lock().unwrap() = (shown, Some(engine.host.doc.borrow().clone()));
                                 repaint = true;
@@ -3213,29 +3195,10 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                             report(&mut engine, tab_id, navigation);
                             report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
                         }
-                        let region = region.filter(|region| region.is_current(&engine.host.doc.borrow()));
-                        if let Some(region) = region {
-                            let (base, is_link) = {
-                                let doc = engine.host.doc.borrow();
-                                let address = doc.url.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok());
-                                let base = donnatella_render::resolve_document_base(&doc, address.as_ref())
-                                    .map_or_else(String::new, |url| url.to_string());
-                                let is_link = image_map::area_href(&doc, region.image, region.area).is_some();
-                                (base, is_link)
-                            };
-                            let value = engine.image_map_cursor(region.image, region.area);
-                            let key = (base, is_link, value);
-                            if map_cursor.as_ref().is_none_or(|(last, _)| last != &key) {
-                                let cursor = resolve_map_cursor(&engine, &key, &resource);
-                                map_cursor = Some((key, cursor));
-                            }
-                        } else {
-                            map_cursor = None;
-                        }
-                        if requested_map {
+                        let resolved = mouse.cursor(&engine, motion.as_ref(), &resource);
+                        if motion.is_some_and(|motion| motion.map.is_some()) {
                             inbox().lock().unwrap().push(InboxMsg::ImageMapCursor {
-                                tab_id, navigation, motion: sequence,
-                                resolved: map_cursor.as_ref().map(|(_, resolved)| resolved.clone()),
+                                tab_id, navigation, motion: sequence, resolved,
                             });
                         }
                         continue;
@@ -3923,8 +3886,12 @@ fn dispatch_child_interaction(
     if !accepts_interaction || !state.lock().unwrap().has_child_document(node, &target.token) {
         return;
     }
-    if let Some((result, output)) = children.interact(node, &target.token, action, input_time, Some(engine)) {
-        inbox().lock().unwrap().push(InboxMsg::ChildInteraction { tab_id, navigation, target, result, output });
+    if let Some((mut result, output)) = children.interact(node, &target.token, action, input_time, Some(engine)) {
+        let mut messages = inbox().lock().unwrap();
+        if let Some((motion, resolved)) = result.cursor.take() {
+            messages.push(InboxMsg::ImageMapCursor { tab_id, navigation, motion, resolved });
+        }
+        messages.push(InboxMsg::ChildInteraction { tab_id, navigation, target, result, output });
     }
 }
 
@@ -3939,6 +3906,9 @@ fn dispatch_nested_interaction(
     let Some(result) = children.interact_nested(&target, action, time, engine) else {
         return false;
     };
+    if let Some((motion, resolved)) = result.cursor {
+        inbox().lock().unwrap().push(InboxMsg::ImageMapCursor { tab_id, navigation, motion, resolved });
+    }
     if let (Some(pointer), Some(focus)) = (pointer, result.focus) {
         inbox().lock().unwrap().push(InboxMsg::NestedFocus { tab_id, navigation, pointer, target: target.clone(), focus });
     }
@@ -7240,7 +7210,9 @@ fn finish_child_interaction(
             false
         }
         Effect::None => {
-            repaint_child_controls(&tab.page, &tab.webview, source);
+            if !result.mouse_motion {
+                repaint_child_controls(&tab.page, &tab.webview, source);
+            }
             false
         }
     };
@@ -8307,25 +8279,85 @@ fn click_default(
     perform_control_action(action, page, widget, x, y, url_entry, status);
 }
 
-fn resolve_map_cursor(
-    engine: &JsEngine, (base, is_link, value): &(String, bool, Option<String>),
-    resource: &impl Fn(&str) -> Option<Vec<u8>>,
-) -> cursor::ResolvedCursor {
-    let blobs = engine.blob_url_loader();
-    cursor::resolve(value.as_deref(), base, engine.allows_local_files(), *is_link, |url| {
-        if embedded::is_blob_url(url) {
-            blobs.fetch(url).map(|response| response.body)
-        } else {
-            resource(url)
+struct ChildMouseMotion {
+    target: child_events::NestedTarget,
+    motion: mouse_motion::Motion,
+}
+
+fn child_mouse_motion(
+    page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f64, y: f64, mut input: MousePosition,
+) -> Option<ChildMouseMotion> {
+    let outer = source.node();
+    let (host, outer_resource) = with_document(page, |doc| {
+        if !doc.dialog_allows_interaction(outer) || !disclosure_visible(doc, outer) {
+            return None;
         }
+        Some((frames::InlineTarget::from_document(doc, outer)?,
+            embedded::EmbeddedKind::of(doc, outer).map(|kind| kind.revision(doc, outer))))
+    }).flatten()?;
+    let page = page.borrow();
+    let frames = page.child_frames(source).lock().unwrap();
+    let frame = frames.child(outer).filter(|frame| frames.child_was_presented(frame))?;
+    let (path, doc, tree, hit, point, offset) = if let Some(leaf) = frame.live_hit_at(x, y) {
+        (leaf.path, &leaf.document.document, &leaf.document.tree, leaf.node, leaf.point, leaf.document.viewport_offset())
+    } else {
+        if !frame.scripted {
+            return None;
+        }
+        (Vec::new(), &frame.document, &frame.tree, frame.hit_at(x, y)?, frame.child_position(x, y)?, frame.offset)
+    };
+    let map = image_map::image_box(doc, &tree.root, hit).and_then(|image_box| {
+        let rect = image_rect(image_box);
+        let point = (point[0], point[1]);
+        let area = image_map::area_at(doc, hit, point, rect)?;
+        Some(page_runtime::MapClick { image: hit, area, point, rect })
+    });
+    input.client = [(point[0] - offset[0]).floor() as i32, (point[1] - offset[1]).floor() as i32];
+    Some(ChildMouseMotion {
+        target: child_events::NestedTarget {
+            outer: child_events::Target { source, host, token: frame.document_token.clone() },
+            outer_resource,
+            path,
+        },
+        motion: mouse_motion::Motion { hit, map, input },
     })
 }
 
-fn offer_mouse_motion(page: &Rc<RefCell<PageState>>, motion: Option<MouseMotion>) {
+fn offer_mouse_motion(page: &Rc<RefCell<PageState>>, motion: Option<mouse_motion::Motion>) {
+    offer_pointer_motion(page, motion, None);
+}
+
+fn offer_pointer_motion(
+    page: &Rc<RefCell<PageState>>, motion: Option<mouse_motion::Motion>, child: Option<ChildMouseMotion>,
+) {
     let mut state = page.borrow_mut();
     state.motion_sequence = state.motion_sequence.wrapping_add(1);
-    if let Some(live) = state.live.as_ref().filter(|live| live.navigation == state.navigation_seq) {
-        let _ = live.sender.send(PageCmd::MouseMotion(state.motion_sequence, motion));
+    let sequence = state.motion_sequence;
+    let next = child.as_ref().map(|child| child.target.clone());
+    let previous = std::mem::replace(&mut state.mouse_child, next);
+    let Some(live) = state.live.as_ref().filter(|live| live.navigation == state.navigation_seq) else {
+        return;
+    };
+    let send = |target: child_events::NestedTarget, action| {
+        let time = Instant::now();
+        let command = if target.path.is_empty() {
+            PageCmd::ChildInteraction(target.outer, action, time)
+        } else {
+            PageCmd::NestedInteraction(target, action, time, None)
+        };
+        let _ = live.sender.send(command);
+    };
+    if let Some(previous) = previous.filter(|previous| child.as_ref().is_none_or(|child| {
+        child.target.outer.source != previous.outer.source
+            || !Arc::ptr_eq(&child.target.outer.token, &previous.outer.token)
+            || !embedded::LiveHop::same_path(&child.target.path, &previous.path)
+    })) {
+        send(previous, child_events::Action::MouseMotion(None, None));
+    }
+    let _ = live.sender.send(PageCmd::MouseMotion(sequence, motion));
+    if let Some(child) = child {
+        let cursor = child.motion.map.is_some().then_some(sequence);
+        send(child.target, child_events::Action::MouseMotion(Some(child.motion), cursor));
     }
 }
 
@@ -8365,42 +8397,38 @@ fn handle_motion(
         }));
         return;
     }
-    let nested_preview = {
+    let frameset_hover = {
         let frames = page.borrow().frames.clone();
         let state = frames.lock().unwrap();
-        state.content.iter().find(|frame| frame.contains(x, y))
-            .and_then(|frame| state.nested_map_preview(frame.slot.node, x, y))
+        (!state.slots.is_empty()).then(|| {
+            let source = state.content.iter().find(|frame| frame.contains(x, y))
+                .map(|frame| frame.slot.node);
+            let preview = source.and_then(|node| state.nested_map_preview(node, x, y))
+                .unwrap_or_else(|| frames::link_at(&state.slots, &state.content, x, y).map(|link| link.url));
+            (source, preview)
+        })
     };
-    if let Some(preview) = nested_preview {
-        offer_mouse_motion(page, None);
-        widget.set_cursor_from_name(None);
+    if let Some((source, preview)) = frameset_hover {
+        let child = source.and_then(|source| child_mouse_motion(page, frames::Focus::Frameset(source), x, y, input));
+        if child.as_ref().is_none_or(|child| child.motion.map.is_none()) {
+            widget.set_cursor_from_name(None);
+        }
+        offer_pointer_motion(page, None, child);
         status.set_label(&preview.map_or_else(String::new, |url| format!("→ {url}")));
-        return;
-    }
-    let frame_action = {
-        let state = page.borrow().frames.clone();
-        let state = state.lock().unwrap();
-        if state.slots.is_empty() { None }
-        else { Some(frames::link_at(&state.slots, &state.content, x, y)) }
-    };
-    if let Some(action) = frame_action {
-        offer_mouse_motion(page, None);
-        widget.set_cursor_from_name(None);
-        if let Some(link) = action { status.set_label(&format!("→ {}", link.url)); }
         return;
     }
     let Some(hit) = page_hit(page, x, y) else {
         offer_mouse_motion(page, None);
         widget.set_cursor_from_name(None);
-        offer_mouse_motion(page, None);
         return;
     };
+    let child = child_mouse_motion(page, frames::Focus::Inline(hit), x, y, input);
     input.client = viewport_point(page, x, y).map(|value| value.floor() as i32);
     let map = map_click_at(page, hit, (x, y));
-    if map.is_none() {
+    if map.is_none() && child.as_ref().is_none_or(|child| child.motion.map.is_none()) {
         widget.set_cursor_from_name(None);
     }
-    offer_mouse_motion(page, Some(MouseMotion { hit, map, input }));
+    offer_pointer_motion(page, Some(mouse_motion::Motion { hit, map, input }), child);
     let nested_preview = {
         let frames = page.borrow().iframe_frames.clone();
         let preview = frames.lock().unwrap().nested_map_preview(hit, x, y);
