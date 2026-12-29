@@ -198,6 +198,68 @@ fn custom_classic_loader_accepts_same_origin_crossorigin_scripts() {
 }
 
 #[test]
+fn string_timers_execute_classic_scripts_with_the_prepared_base() {
+    let mut doc = donnatella_html::parse(r#"
+        <!doctype html>
+        <base href="/initial/">
+        <script src="/requested/entry.js"></script>
+    "#);
+    doc.set_url(Some("https://example.test/app/index.html".into()));
+    let mut engine = JsEngine::new(doc).unwrap();
+    engine.set_script_resource_loader(Rc::new(|url| {
+        let (body, final_url) = match url {
+            "https://example.test/requested/entry.js" => (r#"
+                globalThis.events = [];
+                globalThis.intervalRuns = 0;
+                window.onerror = () => events.push('error');
+                let id = setInterval(
+                  'if (++intervalRuns === 2) clearTimeout(String(id))',
+                  1
+                );
+                clearInterval(String(setTimeout("events.push('uncleared')", 0)));
+                setTimeout({ toString() {
+                  setTimeout("events.push('coercion')", 0);
+                  return "events.push('timer')";
+                } }, 0);
+                setTimeout("var timerGlobal = '雪'; setTimeout(() => events.push('function'), 0)", 0);
+                setTimeout("throw new Error('timer error')", 0);
+                setTimeout("import('./child.js').then(m => globalThis.importUrl = m.url)", 0);
+            "#, "https://example.test/final/entry.js"),
+            "https://example.test/final/child.js" | "https://example.test/changed/live.js" => (
+                "export const url = import.meta.url;", url,
+            ),
+            _ => panic!("unexpected script request: {url}"),
+        };
+        Some(ScriptResource {
+            body: body.as_bytes().to_vec(),
+            content_type: Some("text/javascript".into()),
+            final_url: Some(final_url.to_owned()),
+            crossed_origin: false,
+        })
+    }));
+    engine.run_document_scripts().unwrap();
+    let timeout = engine.eval("setTimeout").unwrap();
+    timeout.as_callable().unwrap().call(
+        &boa_engine::JsValue::undefined(),
+        &[boa_engine::js_string!("import('./live.js').then(m => globalThis.liveBase = m.url)").into()],
+        &mut engine.ctx,
+    ).unwrap();
+    engine.eval("document.querySelector('base').href = '/changed/'").unwrap();
+    assert!(engine.eval("events.length === 0 && intervalRuns === 0")
+        .unwrap().to_boolean());
+    for _ in 0..4 {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        engine.pump_timers().unwrap();
+    }
+    assert!(engine.eval(r#"
+        events.join(',') === 'coercion,timer,error,function' &&
+        intervalRuns === 2 && window.timerGlobal === '雪' &&
+        importUrl === 'https://example.test/final/child.js' &&
+        liveBase === 'https://example.test/changed/live.js'
+    "#).unwrap().to_boolean(), "{:?}", engine.host.take_console());
+}
+
+#[test]
 fn inline_import_maps_resolve_scopes_and_preserve_earlier_resolutions() {
     let (parser, mut doc) = donnatella_html::ScriptedParser::new(r#"
         <!doctype html><base href=/mapped/>

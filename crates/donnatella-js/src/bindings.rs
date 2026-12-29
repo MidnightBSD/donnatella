@@ -39,7 +39,8 @@ type ElementGetter = fn(&JsValue, &[JsValue], &ElCap, &mut Context) -> JsResult2
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::path::PathBuf;
+use std::rc::{Rc, Weak};
 
 use boa_engine::gc::{Finalize, Trace};
 use boa_engine::job::PromiseJob;
@@ -4164,19 +4165,84 @@ fn console_with_level(
 }
 
 fn set_timeout(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let f = args.get(0).cloned().unwrap_or_default();
-    let ms = args
-        .get(1)
-        .and_then(|v| v.to_number(ctx).ok())
-        .unwrap_or(0.0)
-        .max(0.0) as u64;
-    let id = cap.host.schedule_timer(ms, f);
+    schedule_window_timer(args, &cap.host, false, ctx)
+}
+
+fn set_interval(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    schedule_window_timer(args, &cap.host, true, ctx)
+}
+
+fn schedule_window_timer(
+    args: &[JsValue], host: &Rc<DomHost>, repeating: bool, ctx: &mut Context,
+) -> JsResult2<JsValue> {
+    let handler = args.first().ok_or_else(|| JsNativeError::typ().with_message("Missing timer handler"))?;
+    let source = if handler.is_callable() { None } else { Some(handler.to_string(ctx)?) };
+    let delay = args.get_or_undefined(1).to_i32(ctx)?.max(0) as u64;
+    let callback = if let Some(source) = source {
+        let Some(callback) = timer_script_callback(host, source, ctx) else {
+            return Ok(JsValue::from(0));
+        };
+        callback
+    } else {
+        handler.clone()
+    };
+    // A zero-delay interval is due immediately, then yields between ticks.
+    let id = host.schedule_timer_repeat(delay, callback, repeating.then(|| delay.max(1)));
     Ok(JsValue::from(id as i64))
 }
 
-fn clear_timeout(_t: &JsValue, args: &[JsValue], cap: &Cap, _ctx: &mut Context) -> JsResult2<JsValue> {
-    if let Some(n) = args.get(0).and_then(|v| v.as_number()) {
-        cap.host.cancel_timer(n as u64);
+#[derive(Trace, Finalize)]
+struct TimerScript {
+    #[unsafe_ignore_trace]
+    host: Weak<DomHost>,
+    source: JsString,
+    #[unsafe_ignore_trace]
+    base: Option<PathBuf>,
+}
+
+fn timer_script_callback(host: &Rc<DomHost>, source: JsString, ctx: &mut Context) -> Option<JsValue> {
+    let realm = document_realm(host)?;
+    ctx.host_hooks().ensure_can_compile_strings(realm, &[], &source, false, ctx).ok()?;
+    let base = ctx.get_active_script_or_module()
+        .map(boa_engine::module::Referrer::from)
+        .and_then(|referrer| referrer.path().map(PathBuf::from))
+        .filter(|path| !path.as_os_str().is_empty());
+    let script = TimerScript { host: Rc::downgrade(host), source, base };
+    Some(in_document_realm(host, ctx, |ctx| {
+        nf(NativeFunction::from_copy_closure_with_captures(
+            |_, _, script, ctx| {
+                let Some(host) = script.host.upgrade() else { return Ok(JsValue::undefined()) };
+                if host.retired.get() || !host.doc.borrow().scripting_enabled {
+                    return Ok(JsValue::undefined());
+                }
+                let units = script.source.as_str().to_vec();
+                let source = boa_engine::Source::from_utf16(&units);
+                if let Some(base) = &script.base {
+                    ctx.eval(source.with_path(base))
+                } else {
+                    // A timer with no initiating script uses its document's
+                    // API base at execution time.
+                    let base = {
+                        let doc = host.doc.borrow();
+                        let fallback = doc.url.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok());
+                        donnatella_render::resolve_document_base(&doc, fallback.as_ref())
+                            .map(|url| PathBuf::from(url.to_string()))
+                    };
+                    match base.as_deref() {
+                        Some(base) => ctx.eval(source.with_path(base)),
+                        None => ctx.eval(source),
+                    }
+                }
+            },
+            script,
+        ), ctx)
+    }))
+}
+
+fn clear_timeout(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let id = args.get_or_undefined(0).to_i32(ctx)?;
+    if id > 0 {
+        cap.host.cancel_timer(id as u64);
     }
     Ok(JsValue::undefined())
 }
@@ -5465,18 +5531,6 @@ fn loc_get_origin(_t: &JsValue, _a: &[JsValue], cap: &Cap, _ctx: &mut Context) -
         _ => "null".to_string(),
     });
     Ok(JsValue::from(JsString::from(o)))
-}
-
-fn set_interval(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let f = args.get(0).cloned().unwrap_or_default();
-    let ms = args
-        .get(1)
-        .and_then(|v| v.to_number(ctx).ok())
-        .unwrap_or(0.0)
-        .max(0.0) as u64;
-    // due at once like setTimeout(0), then at least 1 ms apart
-    let id = cap.host.schedule_timer_repeat(ms, f, Some(ms.max(1)));
-    Ok(JsValue::from(id as i64))
 }
 
 /// A snapshot of the element's attributes as an array of name/value objects.

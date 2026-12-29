@@ -356,6 +356,7 @@ Supported: classic scripts (including HTML4 `language` and `for`/`event` rules, 
 - Script fetch-policy attributes, full module-graph scheduling, JSON/CSS module attributes and top-level await across the load boundary are not supported.
 - A script that never returns stops its page responding.
 - After `DOMContentLoaded` the browser runs timers, inserted scripts and async scripts in slices of about 100 ms and paints in between.
+- String handlers passed to `setTimeout()` and `setInterval()` run as classic scripts in the timer window, with the initiating script’s base URL. They share the cancellation queue with function timers, and delays and cancellation IDs use Web IDL signed-long conversion. Timer string compilation uses the JS host policy hook. CSP and Trusted Types enforcement, credential inheritance for timer dynamic imports, and full timer error events remain open.
 - Scripts may nest 5,000 calls.
 - `donnatella-dump --run-scripts` also answers requests, for up to 5 s, before it renders.
 
