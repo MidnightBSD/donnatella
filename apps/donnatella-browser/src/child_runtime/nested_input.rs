@@ -6,7 +6,7 @@ use std::time::Instant;
 use donnatella_dom::NodeId;
 use donnatella_js::{DomHost, JsEngine, NavigationInitiator, NavigationRequest};
 
-use crate::child_events::{Action, Effect, NestedLink, NestedPicker, NestedTarget};
+use crate::child_events::{Action, Effect, ExternalNavigation, NestedPicker, NestedTarget};
 use crate::embedded::{self, LiveHop};
 use crate::{ControlAction, Submission};
 
@@ -17,7 +17,7 @@ pub(crate) struct InputResult {
     pub(crate) dirty: bool,
     pub(crate) picker: Option<NestedPicker>,
     pub(crate) cursor: Option<(u64, Option<crate::cursor::ResolvedCursor>)>,
-    pub(crate) link: Option<NestedLink>,
+    pub(crate) external: Option<ExternalNavigation>,
 }
 
 impl ChildDocuments {
@@ -99,7 +99,7 @@ fn interact_in_child(
                 if route_current() && Arc::ptr_eq(&leaf.token, &hop.token) {
                     result.dirty |= apply_reveal(leaf, offsets.and_then(|offsets| offsets.first()).copied(), engine);
                 } else {
-                    result.link = None;
+                    result.external = None;
                 }
                 return Some(result);
             }
@@ -154,7 +154,7 @@ fn interact_in_child(
                             name.eq_ignore_ascii_case("_parent")
                                 || super::nested_targets::is_other_context_name(name, context_name.as_deref())
                         })?;
-                        Some(ControlAction::Navigate { request: Submission::Get { url }, target: Some(target) })
+                        Some(ControlAction::Navigate { request: Submission::Get { url }, target: Some(target), user_activation: false })
                     }).flatten();
                     (result, request, targeted_get, native_link, leaf_engine.focused_node(), leaf_engine.host.validation_stamp())
                 })?;
@@ -165,7 +165,7 @@ fn interact_in_child(
                     dirty: true,
                     picker: None,
                     cursor: None,
-                    link: None,
+                    external: None,
                 });
             }
 
@@ -173,7 +173,7 @@ fn interact_in_child(
             // An explicit Location write or scripted action takes precedence.
             let mut picker = None;
             let mut fragment_changed = false;
-            let mut link = None;
+            let mut external = None;
             if output.request.is_none() {
                 let scripted = output.action.is_some();
                 let mut effect = output.action.take().map_or_else(
@@ -184,7 +184,7 @@ fn interact_in_child(
                     Effect::Control(ControlAction::FollowLink(ref scripted_link))
                         if external_destination(scripted_link.target.as_deref()).is_some() =>
                     {
-                        link = scripted_external_link(
+                        external = scripted_external_link(
                             scripted_link, hop.node, &leaf.security_url, leaf.scripts.link_policy,
                         );
                     }
@@ -193,12 +193,15 @@ fn interact_in_child(
                     {
                         output.action = Some(action);
                     }
-                    Effect::Control(
-                        action @ ControlAction::Navigate {
-                            request: Submission::Post { .. },
-                            ..
-                        },
-                    ) => output.action = Some(action),
+                    Effect::Control(action @ ControlAction::Navigate { request: Submission::Post { .. }, .. }) => {
+                        output.action = Some(action);
+                    }
+                    Effect::Control(action @ ControlAction::Navigate { .. })
+                        if matches!(&action, ControlAction::Navigate { target, .. }
+                            if external_destination(target.as_deref()).is_some()) =>
+                    {
+                        output.action = Some(action);
+                    }
                     Effect::NestedFragment(fragment) => {
                         fragment_changed = leaf.navigate_static_fragment(&fragment, Some(engine));
                     }
@@ -243,7 +246,7 @@ fn interact_in_child(
                         });
                         if !scripted {
                             output.action = targeted_get;
-                            link = native_link;
+                            external = native_link;
                             output.request = request;
                         }
                     }
@@ -279,7 +282,7 @@ fn interact_in_child(
                 dirty: result.dirty || changed || revealed || fragment_changed || viewport_changed,
                 picker: picker.filter(|picker| picker.control().is_current(&result.document)),
                 cursor: result.cursor.filter(|_| current),
-                link: link.filter(|_| current),
+                external: external.filter(|_| current),
             })
         })
         .flatten()
@@ -300,7 +303,7 @@ pub(super) fn external_destination(target: Option<&str>) -> Option<crate::frames
 pub(super) fn scripted_external_link(
     link: &crate::page_runtime::ScriptedLink, source: NodeId, security_url: &str,
     policy: crate::page_runtime::LinkPolicy,
-) -> Option<NestedLink> {
+) -> Option<ExternalNavigation> {
     external_link(
         &link.url, link.target.as_deref(), source, security_url,
         policy.intersect(link.policy), link.user_activation,
@@ -310,11 +313,29 @@ pub(super) fn scripted_external_link(
 fn external_link(
     url: &str, target: Option<&str>, source: NodeId, security_url: &str,
     policy: crate::page_runtime::LinkPolicy, user_activation: bool,
-) -> Option<NestedLink> {
+) -> Option<ExternalNavigation> {
+    let destination = permitted_external_destination(url, target, source, security_url, policy, user_activation)?;
+    Some(ExternalNavigation { request: Submission::Get { url: url.to_owned() }, destination })
+}
+
+pub(super) fn external_form(
+    request: Submission, target: Option<&str>, source: NodeId, security_url: &str,
+    scripts: super::ScriptSettings, user_activation: bool,
+) -> Option<ExternalNavigation> {
+    if !scripts.forms_allowed { return None; }
+    let destination = permitted_external_destination(
+        request.url(), target, source, security_url, scripts.link_policy, user_activation,
+    )?;
+    Some(ExternalNavigation { request, destination })
+}
+
+fn permitted_external_destination(
+    url: &str, target: Option<&str>, source: NodeId, security_url: &str,
+    policy: crate::page_runtime::LinkPolicy, user_activation: bool,
+) -> Option<crate::frames::Target> {
     let destination = external_destination(target)?;
     (policy.permits(source, &destination, user_activation)
-        && embedded::allowed_from(security_url, url))
-        .then(|| NestedLink { url: url.to_owned(), destination })
+        && embedded::allowed_from(security_url, url)).then_some(destination)
 }
 
 fn apply_reveal(child: &mut Child, offset: Option<[f64; 2]>, agent: &mut JsEngine) -> bool {
@@ -437,6 +458,7 @@ fn navigation_destination(effect: &Effect, host: &DomHost, forms_allowed: bool) 
         Effect::Control(ControlAction::Navigate {
             request: Submission::Get { url },
             target,
+            ..
         }) if forms_allowed => (url.clone(), target.clone()),
         _ => return None,
     })
@@ -526,6 +548,51 @@ mod tests {
         assert_eq!(resolve("_blank", denied.intersect(popup), true), None);
         assert_eq!(resolve("_parent", unrestricted, true), None);
         assert_eq!(resolve("named", unrestricted, true), None);
+    }
+
+    #[test]
+    fn external_nested_forms_preserve_post_and_enforce_submission_policy() {
+        use crate::frames::Target;
+        use crate::page_runtime::LinkPolicy;
+
+        let security_url = "https://example.test/form";
+        let post = || Submission::Post {
+            url: "https://example.test/receiver".to_owned(),
+            content_type: "application/x-www-form-urlencoded".to_owned(),
+            body: b"kind=form".to_vec(),
+        };
+        let activation_policy = LinkPolicy::from_sandbox(Some(
+            "allow-scripts allow-forms allow-top-navigation-by-user-activation",
+        ));
+        let escaping_popup = LinkPolicy::from_sandbox(Some(
+            "allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox",
+        ));
+        let resolve = |target, forms_allowed, link_policy, user_activation| {
+            let scripts = super::super::ScriptSettings {
+                enabled: true,
+                opaque_origin: true,
+                forms_allowed,
+                meta_refresh_allowed: false,
+                link_policy,
+            };
+            external_form(post(), Some(target), donnatella_dom::DOCUMENT_NODE,
+                security_url, scripts, user_activation)
+        };
+        let top = resolve("_tOp", true, activation_policy, true).unwrap();
+        assert_eq!(top.destination, Target::Top);
+        assert_eq!(top.request, post());
+        let popup = resolve("_blank", true, escaping_popup, false).unwrap();
+        assert_eq!(popup.destination, Target::New(None));
+        assert_eq!(popup.request, post());
+
+        let denied = LinkPolicy::from_sandbox(Some("allow-scripts allow-forms"));
+        let sandboxed_popup = LinkPolicy::from_sandbox(Some("allow-scripts allow-forms allow-popups"));
+        assert!(resolve("_top", true, activation_policy, false).is_none());
+        assert!(resolve("_top", false, activation_policy, true).is_none());
+        assert!(resolve("_top", true, denied.intersect(activation_policy), true).is_none());
+        assert!(resolve("_blank", false, escaping_popup, true).is_none());
+        assert!(resolve("_blank", true, sandboxed_popup, true).is_none());
+        assert!(resolve("named", true, LinkPolicy::Unrestricted, true).is_none());
     }
 
     #[test]

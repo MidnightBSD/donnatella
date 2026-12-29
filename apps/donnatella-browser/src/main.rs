@@ -260,7 +260,7 @@ enum InboxMsg {
     ChildInteraction { tab_id: usize, navigation: u64, target: child_events::Target, result: child_events::Result, output: child_runtime::HistoryOutput },
     NestedFocus { tab_id: usize, navigation: u64, pointer: u64, target: child_events::NestedTarget, focus: Option<NodeId> },
     NestedPicker { tab_id: usize, navigation: u64, pointer: Option<u64>, target: child_events::NestedTarget, picker: child_events::NestedPicker },
-    NestedLink { tab_id: usize, navigation: u64, target: child_events::NestedTarget, link: child_events::NestedLink },
+    NestedExternalNavigation { tab_id: usize, navigation: u64, target: child_events::NestedTarget, external: child_events::ExternalNavigation },
     ChildNavigate { tab_id: usize, navigation: u64, target: child_events::Target, output: child_runtime::HistoryOutput },
     ScriptAction { tab_id: usize, navigation: u64, action: ControlAction },
     OpenTarget { tab_id: usize, navigation: u64, request: Submission, name: Option<String> },
@@ -1335,13 +1335,13 @@ fn build_ui(app: &Application) {
                             }
                         }
                     }
-                    InboxMsg::NestedLink { tab_id, navigation, target, link } => {
+                    InboxMsg::NestedExternalNavigation { tab_id, navigation, target, external } => {
                         let tab = tabs.borrow().iter().find(|tab| tab.id == tab_id
                             && tab.page.borrow().navigation_seq == navigation).cloned();
                         if let Some(tab) = tab {
                             if with_nested_document(&tab.page, navigation, &target, |_, _| ()).is_some() {
-                                navigate_child_link(&tab.page, target.outer.source, link.destination,
-                                    link.url, &url_entry, &status);
+                                navigate_child_target(&tab.page, target.outer.source, external.destination,
+                                    external.request, &url_entry, &status);
                             }
                         }
                     }
@@ -4062,8 +4062,8 @@ fn dispatch_child_interaction(
             messages.push(InboxMsg::ImageMapCursor { tab_id, navigation, motion, resolved });
         }
         if output.request.is_none() {
-            enqueue_nested_links(&mut messages, tab_id, navigation, &engine.host.doc.borrow(), &target,
-                std::mem::take(&mut output.nested_links));
+            enqueue_nested_external(&mut messages, tab_id, navigation, &engine.host.doc.borrow(), &target,
+                std::mem::take(&mut output.nested_external));
         }
         messages.push(InboxMsg::ChildInteraction { tab_id, navigation, target, result, output });
     }
@@ -4086,8 +4086,8 @@ fn dispatch_nested_interaction(
     if let (Some(pointer), Some(focus)) = (pointer, result.focus) {
         inbox().lock().unwrap().push(InboxMsg::NestedFocus { tab_id, navigation, pointer, target: target.clone(), focus });
     }
-    if let Some(link) = result.link {
-        inbox().lock().unwrap().push(InboxMsg::NestedLink { tab_id, navigation, target: target.clone(), link });
+    if let Some(external) = result.external {
+        inbox().lock().unwrap().push(InboxMsg::NestedExternalNavigation { tab_id, navigation, target: target.clone(), external });
     }
     if let Some(picker) = result.picker {
         inbox().lock().unwrap().push(InboxMsg::NestedPicker { tab_id, navigation, pointer, target, picker });
@@ -4203,26 +4203,26 @@ fn report_child_navigations(
         let Some(host) = state.inline_posts.target(child.node).cloned() else { continue };
         let target = child_events::Target { source: source(child.node), host, token: child.token };
         if child.output.request.is_none() {
-            enqueue_nested_links(&mut inbox, tab_id, navigation, &parent, &target,
-                std::mem::take(&mut child.output.nested_links));
+            enqueue_nested_external(&mut inbox, tab_id, navigation, &parent, &target,
+                std::mem::take(&mut child.output.nested_external));
         }
         inbox.push(InboxMsg::ChildNavigate { tab_id, navigation, target, output: child.output });
     }
 }
 
-fn enqueue_nested_links(
+fn enqueue_nested_external(
     messages: &mut Vec<InboxMsg>, tab_id: usize, navigation: u64, document: &Document,
-    outer: &child_events::Target, links: Vec<child_events::RoutedNestedLink>,
+    outer: &child_events::Target, pending: Vec<child_events::RoutedExternalNavigation>,
 ) {
-    if links.is_empty() {
+    if pending.is_empty() {
         return;
     }
     let owner = outer.source.node();
     let outer_resource = embedded::EmbeddedKind::of(document, owner).map(|kind| kind.revision(document, owner));
-    messages.extend(links.into_iter().map(|pending| InboxMsg::NestedLink {
+    messages.extend(pending.into_iter().map(|pending| InboxMsg::NestedExternalNavigation {
         tab_id, navigation,
         target: child_events::NestedTarget { outer: outer.clone(), outer_resource, path: pending.path },
-        link: pending.link,
+        external: pending.navigation,
     }));
 }
 
@@ -4532,7 +4532,7 @@ fn submission_navigation(
         Some(doc.selected_files(node))
     }).map_or(ControlAction::None, |request| {
         let target = forms::submission_target(doc, form, submitter);
-        navigation_action(request, target, allows_local_navigation(doc))
+        navigation_action(request, target, allows_local_navigation(doc), true)
     })
 }
 
@@ -4542,6 +4542,7 @@ fn submission_navigation_from_entries(
     submitter: Option<Submitter>,
     entries: donnatella_js::form_entries::SubmissionData,
     allow_local_files: bool,
+    user_activation: bool,
 ) -> ControlAction {
     // The original button can still override attributes after it leaves this
     // form. Its entries are independently collected from the form's controls.
@@ -4551,7 +4552,7 @@ fn submission_navigation_from_entries(
     }
     forms::build_submission_from_entries(doc, form, submitter, || entries)
         .map_or(ControlAction::None, |request| {
-            navigation_action(request, forms::submission_target(doc, form, submitter), allow_local_files)
+            navigation_action(request, forms::submission_target(doc, form, submitter), allow_local_files, user_activation)
         })
 }
 
@@ -4585,6 +4586,7 @@ fn native_submission_action(
     Some(entries.map_or(ControlAction::None, |entries| {
         submission_navigation_from_entries(
             &engine.host.doc.borrow(), form, submitter, entries, engine.allows_local_files(),
+            engine.host.has_transient_activation(),
         )
     }))
 }
@@ -5301,7 +5303,7 @@ fn image_map_hit<'a>(page: &Rc<RefCell<PageState>>, doc: &'a Document, node: Nod
 
 enum ControlAction {
     None,
-    Navigate { request: Submission, target: Option<String> },
+    Navigate { request: Submission, target: Option<String>, user_activation: bool },
     FollowLink(page_runtime::ScriptedLink),
     Download(downloads::Request),
     Refresh,
@@ -5453,7 +5455,7 @@ fn perform_control_action(
                 widget.queue_draw();
             }
         },
-        ControlAction::Navigate { request, target } => follow_target(page, request, target, entry, status, false),
+        ControlAction::Navigate { request, target, .. } => follow_target(page, request, target, entry, status, false),
         ControlAction::FollowLink(link) => {
             follow_target(page, Submission::Get { url: link.url }, link.target, entry, status, link.user_activation);
         }
@@ -6163,11 +6165,11 @@ fn allows_local_navigation(doc: &Document) -> bool {
         .is_some_and(|url| url.scheme() == "file")
 }
 
-fn navigation_action(request: Submission, target: Option<&str>, allow_local_files: bool) -> ControlAction {
+fn navigation_action(request: Submission, target: Option<&str>, allow_local_files: bool, user_activation: bool) -> ControlAction {
     if !allow_local_files && donnatella_net::Url::parse(request.url()).is_ok_and(|url| url.scheme() == "file") {
         return ControlAction::None;
     }
-    ControlAction::Navigate { request, target: target.map(str::to_owned) }
+    ControlAction::Navigate { request, target: target.map(str::to_owned), user_activation }
 }
 
 fn open_target(page: &Rc<RefCell<PageState>>, request: Submission, name: Option<String>) {
@@ -7117,6 +7119,14 @@ fn navigate_child_link(
     entry: &Entry,
     status: &Label,
 ) -> bool {
+    let url = if target == frames::Target::Top { url_with_default_scheme(url) } else { url };
+    navigate_child_target(page, source, target, Submission::Get { url }, entry, status)
+}
+
+fn navigate_child_target(
+    page: &Rc<RefCell<PageState>>, source: frames::Focus, target: frames::Target,
+    request: Submission, entry: &Entry, status: &Label,
+) -> bool {
     match target {
         frames::Target::Frame(node) => {
             let target = match source {
@@ -7124,16 +7134,17 @@ fn navigate_child_link(
                 frames::Focus::Inline(_) => frames::Focus::Inline(node),
             };
             let initiator = child_navigation_initiator(page, source);
-            navigate_child_request(page, target, Submission::Get { url }, status, initiator, None);
-            true
+            let renders = matches!(request, Submission::Get { .. });
+            navigate_child_request(page, target, request, status, initiator, None);
+            renders
         }
         frames::Target::Top => {
             let tab_id = page.borrow().tab_id;
-            load_url(tab_id, page, url, entry, status);
+            load_request(tab_id, page, request, entry, status);
             true
         }
         frames::Target::New(name) => {
-            open_link(page, url, name);
+            open_target(page, request, name);
             false
         }
     }
@@ -8031,7 +8042,7 @@ fn perform_child_control_action(
             }
             return navigate_child_link(page, source, destination, link.url, entry, status);
         }
-        ControlAction::Navigate { request, target } => {
+        ControlAction::Navigate { request, target, .. } => {
             let sandbox = match source {
                 frames::Focus::Frameset(_) => None,
                 frames::Focus::Inline(node) => {
@@ -8053,24 +8064,7 @@ fn perform_child_control_action(
                     return false;
                 }
             }
-            match destination {
-                frames::Target::Frame(node) => {
-                    let target = match source {
-                        frames::Focus::Frameset(_) => frames::Focus::Frameset(node),
-                        frames::Focus::Inline(_) => frames::Focus::Inline(node),
-                    };
-                    let renders = matches!(request, Submission::Get { .. });
-                    let initiator = child_navigation_initiator(page, source);
-                    navigate_child_request(page, target, request, status, initiator, None);
-                    return renders;
-                }
-                frames::Target::Top => {
-                    let id = page.borrow().tab_id;
-                    load_request(id, page, request, entry, status);
-                    return true;
-                }
-                frames::Target::New(name) => open_target(page, request, name),
-            }
+            return navigate_child_target(page, source, destination, request, entry, status);
         }
         ControlAction::Select { node, choices, multiple, .. } => {
             let Some(host) = with_document(page, |doc| {

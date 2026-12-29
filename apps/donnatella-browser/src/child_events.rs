@@ -221,13 +221,13 @@ pub(crate) enum Effect {
     Scroll(crate::frame_scroll::Motion),
 }
 
-pub(crate) struct RoutedNestedLink {
+pub(crate) struct RoutedExternalNavigation {
     pub(crate) path: Vec<crate::embedded::LiveHop>,
-    pub(crate) link: NestedLink,
+    pub(crate) navigation: ExternalNavigation,
 }
 
-pub(crate) struct NestedLink {
-    pub(crate) url: String,
+pub(crate) struct ExternalNavigation {
+    pub(crate) request: crate::Submission,
     pub(crate) destination: frames::Target,
 }
 

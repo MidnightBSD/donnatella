@@ -237,7 +237,7 @@ pub(crate) struct HistoryOutput {
     pub(crate) request: Option<NavigationRequest>,
     pub(crate) refresh_referrer: Option<RefreshReferrer>,
     pub(crate) action: Option<crate::ControlAction>,
-    pub(crate) nested_links: Vec<child_events::RoutedNestedLink>,
+    pub(crate) nested_external: Vec<child_events::RoutedExternalNavigation>,
     pub(crate) validation_snapshot: Option<(u64, Document, donnatella_js::ValidationStamp)>,
     pub(crate) parent_post: Option<ParentPost>,
 }
@@ -659,7 +659,7 @@ impl Child {
 
     fn take_history_output(&mut self, agent: Option<&mut JsEngine>) -> HistoryOutput {
         let mut parent_post = None;
-        let mut nested_links = Vec::new();
+        let mut nested_external = Vec::new();
         let mut validation_snapshot = None;
         let mut refresh_referrer = None;
         let (edits, scroll_updates, request, picker) = self.document.with_engine(agent, |engine| {
@@ -675,7 +675,7 @@ impl Child {
                 Some(nested_navigation::ParentPayload::Post(post)) => { parent_post = Some(post); None },
                 None => None,
             };
-            nested_links = self.nested_navigation.take_links(&engine.host.doc.borrow(), &self.embedded_objects);
+            nested_external = self.nested_navigation.take_external(&engine.host.doc.borrow(), &self.embedded_objects);
             let navigation = engine.take_navigation_request();
             if matches!(navigation, Some(NavigationRequest::Reload)) {
                 refresh_referrer = Some(RefreshReferrer::capture(&engine.host.doc.borrow(), self.scripts.opaque_origin));
@@ -719,7 +719,7 @@ impl Child {
             NavigationRequest::Load { url, .. } => embedded::allowed_from(&self.security_url, url),
             NavigationRequest::Traverse(_) | NavigationRequest::Reload => true,
         });
-        HistoryOutput { edits, scroll_updates, request, refresh_referrer, action: self.events.script_actions.take().or(picker), nested_links, validation_snapshot, parent_post }
+        HistoryOutput { edits, scroll_updates, request, refresh_referrer, action: self.events.script_actions.take().or(picker), nested_external, validation_snapshot, parent_post }
     }
 
     fn history_regions(&mut self, agent: Option<&mut JsEngine>) -> Option<Arc<crate::history_regions::ScrollRegions>> {
@@ -1195,7 +1195,7 @@ impl ChildDocuments {
                 }
                 let output = child.take_history_output(agent.as_deref_mut());
                 (output.request.is_some() || output.action.is_some() || output.parent_post.is_some()
-                    || !output.nested_links.is_empty() || !output.edits.is_empty() || !output.scroll_updates.is_empty()).then(|| Navigation {
+                    || !output.nested_external.is_empty() || !output.edits.is_empty() || !output.scroll_updates.is_empty()).then(|| Navigation {
                     node,
                     token: child.token.clone(),
                     output,

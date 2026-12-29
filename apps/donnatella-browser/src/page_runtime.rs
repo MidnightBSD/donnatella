@@ -98,8 +98,10 @@ impl ScriptActions {
     pub(crate) fn attach(self: &Rc<Self>, engine: &JsEngine, allowed: bool, link_policy: LinkPolicy) {
         let allow_local_files = engine.allows_local_files();
         let state = self.clone();
+        let host = Rc::downgrade(&engine.host);
         engine.set_form_submitter(allowed, Rc::new(move |doc, form, submitter, entries| {
-            let action = submission_navigation_from_entries(doc, form, submitter, entries, allow_local_files);
+            let user_activation = host.upgrade().is_some_and(|host| host.has_transient_activation());
+            let action = submission_navigation_from_entries(doc, form, submitter, entries, allow_local_files, user_activation);
             if !matches!(action, ControlAction::None) {
                 *state.pending.borrow_mut() = Some(action);
             }
@@ -1046,7 +1048,7 @@ mod tests {
                 assert_eq!(text(&mut page, "go.form.id"), "other");
                 let expected_entries = if event == "submit" { "q=original\r\n" } else { "q=original\r\nclicked=yes\r\n" };
                 let Some(ControlAction::Navigate {
-                    request: crate::forms::Submission::Post { url, content_type, body }, target,
+                    request: crate::forms::Submission::Post { url, content_type, body }, target, ..
                 }) = action else { panic!("expected POST from native={native}, event={event}") };
                 assert_eq!(url, "https://example.test/override");
                 assert_eq!(target.as_deref(), Some("override-frame"));

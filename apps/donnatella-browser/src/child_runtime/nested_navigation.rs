@@ -7,7 +7,7 @@ use donnatella_dom::{Document, NodeId};
 use donnatella_js::{JsEngine, NavigationRequest};
 
 use super::{Child, ChildDocuments, Navigation};
-use crate::child_events::RoutedNestedLink;
+use crate::child_events::RoutedExternalNavigation;
 use crate::child_history::{Commit, Entry, Histories, Update};
 use crate::embedded::{
     self, EmbeddedDocument, EmbeddedKind, EmbeddedResponse, LiveSource, ObjectResourceCache,
@@ -23,7 +23,7 @@ pub(super) struct NestedNavigation {
     context_names: HashMap<NodeId, Option<String>>,
     parent_request: Option<ParentRequest>,
     validation: Option<crate::child_events::NestedValidation>,
-    links: Vec<RoutedNestedLink>,
+    external: Vec<RoutedExternalNavigation>,
     posts: HashMap<NodeId, PendingPost>,
     completed_posts: Arc<Mutex<Vec<CompletedPost>>>,
     next_post: u64,
@@ -94,17 +94,17 @@ impl NestedNavigation {
     }
 
     pub(super) fn has_pending_output(&self) -> bool {
-        self.parent_request.is_some() || self.validation.is_some() || !self.links.is_empty()
+        self.parent_request.is_some() || self.validation.is_some() || !self.external.is_empty()
     }
 
-    pub(super) fn take_links(&mut self, document: &Document, children: &ChildDocuments) -> Vec<RoutedNestedLink> {
-        let mut links = std::mem::take(&mut self.links);
-        links.retain(|link| {
-            let Some(hop) = link.path.first() else { return false };
+    pub(super) fn take_external(&mut self, document: &Document, children: &ChildDocuments) -> Vec<RoutedExternalNavigation> {
+        let mut pending = std::mem::take(&mut self.external);
+        pending.retain(|entry| {
+            let Some(hop) = entry.path.first() else { return false };
             self.current(document, hop.node) && hop.matches(document)
                 && children.slots.get(&hop.node).is_some_and(|child| Arc::ptr_eq(&child.token, &hop.token))
         });
-        links
+        pending
     }
 
     pub(super) fn take_validation(&mut self, document: &Document, children: &ChildDocuments) -> Option<crate::child_events::NestedValidation> {
@@ -224,32 +224,36 @@ impl NestedNavigation {
         self.apply_outputs(children, document, security_url, containing_name, fetch, outputs, agent)
     }
 
-    fn route_external_links(&mut self, document: &Document, child: &Child, navigation: &mut Navigation) -> bool {
-        let own_link = match navigation.output.action.as_ref() {
-            Some(ControlAction::FollowLink(link))
-                if super::nested_input::external_destination(link.target.as_deref()).is_some() =>
-            {
-                let resolved = super::nested_input::scripted_external_link(
-                    link, navigation.node, &child.security_url, child.scripts.link_policy,
-                );
-                navigation.output.action = None;
-                resolved
-            }
+    fn route_external_navigation(&mut self, document: &Document, child: &Child, navigation: &mut Navigation) -> bool {
+        let target = match navigation.output.action.as_ref() {
+            Some(ControlAction::FollowLink(link)) => link.target.as_deref(),
+            Some(ControlAction::Navigate { target, .. }) => target.as_deref(),
             _ => None,
         };
-        let links = &mut navigation.output.nested_links;
-        if own_link.is_none() && links.is_empty() {
+        let own = super::nested_input::external_destination(target).and_then(|_| {
+            match navigation.output.action.take()? {
+                ControlAction::FollowLink(link) => super::nested_input::scripted_external_link(
+                    &link, navigation.node, &child.security_url, child.scripts.link_policy,
+                ),
+                ControlAction::Navigate { request, target, user_activation } => super::nested_input::external_form(
+                    request, target.as_deref(), navigation.node, &child.security_url, child.scripts, user_activation,
+                ),
+                _ => None,
+            }
+        });
+        let pending = &mut navigation.output.nested_external;
+        if own.is_none() && pending.is_empty() {
             return false;
         }
         let Some(hop) = embedded::LiveHop::from_runtime(document, navigation.node, navigation.token.clone()) else {
             return false;
         };
-        self.links.extend(links.drain(..).map(|mut pending| {
-            pending.path.insert(0, hop.clone());
-            pending
+        self.external.extend(pending.drain(..).map(|mut entry| {
+            entry.path.insert(0, hop.clone());
+            entry
         }));
-        if let Some(link) = own_link {
-            self.links.push(RoutedNestedLink { path: vec![hop], link });
+        if let Some(navigation) = own {
+            self.external.push(RoutedExternalNavigation { path: vec![hop], navigation });
         }
         true
     }
@@ -300,16 +304,16 @@ impl NestedNavigation {
             if navigation.output.request.is_none() {
                 let child = &children.slots[&node];
                 changed |= if let Some(engine) = agent.as_ref() {
-                    self.route_external_links(&engine.host.doc.borrow(), child, &mut navigation)
+                    self.route_external_navigation(&engine.host.doc.borrow(), child, &mut navigation)
                 } else {
-                    self.route_external_links(document, child, &mut navigation)
+                    self.route_external_navigation(document, child, &mut navigation)
                 };
             }
             let mut post_source = None;
             if navigation.output.request.is_none() && navigation.output.action.is_none() {
                 if let Some(post) = navigation.output.parent_post.take() {
                     post_source = Some(post.source);
-                    navigation.output.action = Some(ControlAction::Navigate { request: post.request, target: None });
+                    navigation.output.action = Some(ControlAction::Navigate { request: post.request, target: None, user_activation: false });
                 }
             }
             let sibling = navigation.output.request.is_none().then(|| {
@@ -390,6 +394,7 @@ impl NestedNavigation {
                             body,
                         },
                     target,
+                    ..
                 }) = navigation.output.action.take()
                 {
                     let allowed_target = super::nested_input::targets_current_context(
@@ -880,22 +885,25 @@ mod tests {
             ).unwrap().document_token
         };
         let first = render(&mut children, 0);
-        let queued = |document: &Document, token: Arc<()>| RoutedNestedLink {
+        let queued = |document: &Document, token: Arc<()>| RoutedExternalNavigation {
             path: vec![embedded::LiveHop::from_runtime(document, node, token).unwrap()],
-            link: crate::child_events::NestedLink { url: url.into(), destination: crate::frames::Target::Top },
+            navigation: crate::child_events::ExternalNavigation {
+                request: Submission::Get { url: url.into() },
+                destination: crate::frames::Target::Top,
+            },
         };
-        navigation.links.push(queued(&doc, first.clone()));
+        navigation.external.push(queued(&doc, first.clone()));
         assert!(navigation.has_pending_output());
-        assert_eq!(navigation.take_links(&doc, &children).len(), 1);
+        assert_eq!(navigation.take_external(&doc, &children).len(), 1);
 
-        navigation.links.push(queued(&doc, first.clone()));
+        navigation.external.push(queued(&doc, first.clone()));
         let current = render(&mut children, 1);
         assert!(!Arc::ptr_eq(&first, &current));
-        assert!(navigation.take_links(&doc, &children).is_empty());
+        assert!(navigation.take_external(&doc, &children).is_empty());
 
-        navigation.links.push(queued(&doc, current));
+        navigation.external.push(queued(&doc, current));
         doc.set_attribute(node, "sandbox", "allow-scripts");
-        assert!(navigation.take_links(&doc, &children).is_empty());
+        assert!(navigation.take_external(&doc, &children).is_empty());
         assert!(!navigation.has_pending_output());
     }
 
