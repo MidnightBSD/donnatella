@@ -5216,6 +5216,42 @@ fn vertical_flex_directions_and_wrapping_use_logical_axes() {
 }
 
 #[test]
+fn vertical_flex_fieldset_keeps_the_rendered_legend_outside_item_layout() {
+    let doc = donnatella_html::parse(
+        "<!doctype html><fieldset id=row><legend id=legend></legend><i id=first></i><i id=second></i></fieldset>
+         <fieldset id=column><legend hidden></legend><i id=hidden_first></i><i id=hidden_second></i></fieldset>
+         <fieldset id=minimum><legend></legend><i></i><i></i></fieldset>",
+    );
+    let css = "
+        body { margin: 0 }
+        fieldset { display: flex; writing-mode: vertical-rl; border: 4px solid;
+                   margin: 0; padding: 6px 8px 10px 12px; align-items: flex-start; gap: 7px 9px }
+        #row, #column { width: 120px; height: 70px; min-inline-size: 0 }
+        #column { display: inline-flex; flex-direction: column }
+        #minimum { height: 25px }
+        legend { width: 16px; height: 40px; margin: 0; padding: 0 }
+        i { display: block; flex: none; width: 22px; height: 30px }
+        i + i { width: 25px; height: 35px }
+    ";
+    let tree = build_and_layout(&doc, css, 320.0, &MockMetrics);
+    let item = |id| {
+        let element = doc.get_element_by_id(id).unwrap();
+        find(&tree.root, &|b| b.element == Some(element)).unwrap()
+    };
+    let offset = |id, fieldset| {
+        let child = item(id);
+        let origin = item(fieldset);
+        (child.x - origin.x, child.y - origin.y)
+    };
+    assert_eq!(offset("legend", "row"), (132.0, 10.0));
+    assert_eq!(offset("first", "row"), (102.0, 10.0));
+    assert_eq!(offset("second", "row"), (99.0, 49.0));
+    assert_eq!(offset("hidden_first", "column"), (114.0, 10.0));
+    assert_eq!(offset("hidden_second", "column"), (82.0, 10.0));
+    assert_eq!((item("minimum").width, item("minimum").height), (65.0, 98.0));
+}
+
+#[test]
 fn orthogonal_flex_auto_width_follows_items_and_wrapped_lines() {
     let doc = donnatella_html::parse(
         "<div id=row><i></i><i></i><i></i></div>

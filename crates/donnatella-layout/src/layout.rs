@@ -767,7 +767,7 @@ fn layout_block_with_child_height_context(
         return layout_table_f(b, x, y, containing_width, l, floats, cb);
     }
     if b.fieldset.is_none() && matches!(props.display, Display::Flex | Display::InlineFlex) {
-        return layout_flex_f(b, x, y, containing_width, l, floats, cb);
+        return layout_flex_f(b, x, y, containing_width, l, floats, cb, None);
     }
     if b.fieldset.is_none() && matches!(props.display, Display::Grid | Display::InlineGrid) {
         return layout_grid_f(b, x, y, containing_width, l, floats, cb, subgrid, None);
@@ -1340,6 +1340,7 @@ fn layout_flex_f(
     l: &Layout,
     floats: &mut Vec<FloatRect>,
     cb: Cb,
+    auto_height: Option<f64>,
 ) -> f64 {
     let props = b.props.clone();
     let BlockGeometry { margin, padding, border, width, margin_left } =
@@ -1388,6 +1389,10 @@ fn layout_flex_f(
             let edges = padding[0] + padding[2] + border[0] + border[2];
             l.clamp_content_height(h, &props, l.viewport_height.get(), edges)
         });
+
+    // An automatic fieldset inline size can give the anonymous flex box
+    // room for alignment without making cyclic percentages definite.
+    let available_content_height = specified_content_height.or(auto_height);
 
     // out-of-flow children
     let mut abs: Vec<BoxNode> = Vec::new();
@@ -1440,10 +1445,10 @@ fn layout_flex_f(
     // percentage heights of replaced items resolve against a definite height
     let item_layout = l.with_containing_height(specified_content_height);
 
-    let avail_main = if main_is_x {
-        specified_content_width
+    let (avail_main, basis_main) = if main_is_x {
+        (specified_content_width, specified_content_width)
     } else {
-        specified_content_height
+        (available_content_height, specified_content_height)
     };
     // Row gaps use the logical block size and column gaps the inline size.
     // Percentages in an indefinite axis resolve to zero for flex layout.
@@ -1527,7 +1532,7 @@ fn layout_flex_f(
             main_is_x,
             content_width,
             item_width_base,
-            avail_main,
+            basis_main,
             &item_layout,
             cb,
         );
@@ -1712,7 +1717,7 @@ fn layout_flex_f(
     }
     // The line of a single-line container fills a definite cross size.
     if props.flex_wrap == FlexWrap::Nowrap {
-        if let Some(size) = if main_is_x { specified_content_height } else { specified_content_width } {
+        if let Some(size) = if main_is_x { available_content_height } else { specified_content_width } {
             line_cross[0] = size;
         }
     }
@@ -1721,7 +1726,7 @@ fn layout_flex_f(
     let n = lines.len();
     let sum_lines = line_cross.iter().sum::<f64>() + cross_gap * n.saturating_sub(1) as f64;
     let container_cross = if main_is_x {
-        specified_content_height.unwrap_or(sum_lines)
+        available_content_height.unwrap_or(sum_lines)
     } else {
         specified_content_width.unwrap_or_else(|| clamp_content_width(sum_lines))
     };
@@ -1774,7 +1779,7 @@ fn layout_flex_f(
     let content_main_total = if main_is_x {
         specified_content_width.unwrap_or_else(|| clamp_content_width(natural_main()))
     } else {
-        specified_content_height.unwrap_or_else(natural_main)
+        available_content_height.unwrap_or_else(natural_main)
     };
     let content_width = if main_is_x { content_main_total } else { container_cross };
     if shrink_width {
@@ -1923,7 +1928,7 @@ fn layout_flex_f(
 
     let content_height = if main_is_x { container_cross.max(sum_lines.min(container_cross)) } else { content_main_total };
     let used_height = l.clamp_content_height(
-        specified_content_height.unwrap_or(content_height),
+        available_content_height.unwrap_or(content_height),
         &props,
         l.viewport_height.get(),
         padding[0] + padding[2] + border[0] + border[2],

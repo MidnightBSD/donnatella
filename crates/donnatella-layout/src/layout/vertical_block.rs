@@ -1,9 +1,9 @@
 //! Ordinary block and inline flow in vertical writing modes.
 
 use super::{
-    BoxKind, BoxNode, BoxSizing, Cb, ClearSide, Display, FloatSide, Layout, Length,
-    MarginStrut, Position, ResolvedProps, TableAxes, has_only_inline_children, layout_block_f,
-    legend_block_placement,
+    BoxKind, BoxNode, BoxSizing, Cb, ClearSide, Display, FlexAxes, FlexWrap, FloatSide, Layout, Length,
+    MarginStrut, Position, ResolvedProps, TableAxes, has_only_inline_children, is_vertical_flex,
+    layout_block_f, layout_flex_f, legend_block_placement,
     measure_inline_width_on_axis, measure_vertical_inline, place_vertical_inline_lines,
     relative_offset, supports_vertical_inline, translate, vertical_inline_children,
 };
@@ -15,10 +15,11 @@ pub(super) fn supported(b: &BoxNode, l: &Layout) -> bool {
     let legacy_legend = b.fieldset.as_ref().is_some_and(|fieldset| {
         fieldset.legend_at_bottom || fieldset.legend_side.is_some()
     });
+    let formatted_fieldset = b.fieldset.is_some() && is_vertical_flex(b);
     if !p.writing_mode.is_vertical() || l.inside_table_cell || legacy_legend
         || !(p.mixed_vertical_text || p.writing_mode.is_sideways())
         || !matches!(b.kind, BoxKind::Block | BoxKind::InlineBlock | BoxKind::AnonymousBlock)
-        || !matches!(p.display, Display::Block | Display::InlineBlock)
+        || !(matches!(p.display, Display::Block | Display::InlineBlock) || formatted_fieldset)
         || p.float != FloatSide::None || p.clear != ClearSide::None
         || p.aspect_ratio.is_some() || p.intrinsic_width.is_some()
     {
@@ -125,15 +126,26 @@ fn min_inline_content(b: &BoxNode, l: &Layout) -> f64 {
     if has_only_inline_children(b) {
         return measure_inline_width_on_axis(&b.children, l, true, true);
     }
-    b.children.iter().map(|child| {
-        let (margin, padding, border) = edges(&child.props, l, None);
-        let insets = padding[0] + padding[2] + border[0] + border[2];
-        let border_box = child.props.box_sizing == BoxSizing::BorderBox;
-        let offset = if border_box { 0.0 } else { insets };
-        let size = resolve_size(child.props.height, &child.props, l, None)
-            .map_or_else(|| min_inline_content(child, l) + insets, |height| height + offset);
-        size.max(insets) + margin[0] + margin[2]
-    }).fold(0.0, f64::max)
+    let mut sizes = b.children.iter()
+        .filter(|child| !matches!(child.props.position, Position::Absolute | Position::Fixed))
+        .map(|child| min_outer_inline_content(child, l));
+    if is_vertical_flex(b) && FlexAxes::new(&b.props).row && b.props.flex_wrap == FlexWrap::Nowrap {
+        // All in-flow items contribute to a single row's inline minimum.
+        // Gaps on that axis form part of the minimum as well.
+        let gap = l.resolve_len(&b.props.gap[1], &b.props, None).max(0.0);
+        sizes.next().map_or(0.0, |first| first + sizes.map(|size| size + gap).sum::<f64>())
+    } else {
+        sizes.fold(0.0, f64::max)
+    }
+}
+
+fn min_outer_inline_content(b: &BoxNode, l: &Layout) -> f64 {
+    let (margin, padding, border) = edges(&b.props, l, None);
+    let insets = padding[0] + padding[2] + border[0] + border[2];
+    let offset = if b.props.box_sizing == BoxSizing::BorderBox { 0.0 } else { insets };
+    let size = resolve_size(b.props.height, &b.props, l, None)
+        .map_or_else(|| min_inline_content(b, l) + insets, |height| height + offset);
+    size.max(insets) + margin[0] + margin[2]
 }
 
 fn layout_vertical_block(
@@ -155,7 +167,13 @@ fn layout_vertical_block(
         .and_then(|fieldset| fieldset.legend_alignment)
         .map(|align| (align, b.children.remove(0)));
     let minimum = if b.fieldset.as_ref().is_some_and(|fieldset| fieldset.min_content) {
-        let legend_min = legend.as_ref().map_or(0.0, |(_, legend)| min_inline_content(legend, l));
+        let legend_min = legend.as_ref().map_or(0.0, |(_, legend)| {
+            if is_vertical_flex(b) {
+                min_outer_inline_content(legend, l)
+            } else {
+                min_inline_content(legend, l)
+            }
+        });
         min_inline_content(b, l).max(legend_min)
     } else { 0.0 };
     let content_width = |preferred: f64| {
@@ -225,7 +243,24 @@ fn layout_vertical_block(
     let start_reserve = if block_start == 3 { reserve } else { 0.0 };
     let content_origin = [b.x + inset[3] + start_reserve, b.y + inset[0]];
     let axes = TableAxes::new(p.writing_mode, p.direction_rtl);
-    let block_extent = if inline_only {
+    let block_extent = if b.fieldset.is_some() && is_vertical_flex(b) {
+        let content = &mut b.children[0];
+        content.props.width = width.map(Length::Px);
+        let content_limit = |constraint| {
+            let edges = if border_box { horizontal_edges } else { 0.0 };
+            resolve_size(constraint, &p, l, containing.width)
+                .map(|size| Length::Px((size - edges - reserve).max(0.0)))
+        };
+        content.props.min_width = content_limit(p.min_width);
+        content.props.max_width = content_limit(p.max_width);
+        // The anonymous box fills the used inline size even if it is
+        // automatic. Only a definite size resolves children's percentages.
+        let mut context = child_context.with_containing_height(height.map(|_| inline));
+        context.inside_fieldset = true;
+        layout_flex_f(content, content_origin[0], content_origin[1],
+            width.unwrap_or(available_width), &context, &mut Vec::new(), cb, Some(inline));
+        content.width
+    } else if inline_only {
         let extent = measure_vertical_inline(b, &p, inline, &child_context, cb).0;
         let content_extent = width.unwrap_or_else(|| content_width(extent));
         place_vertical_inline_lines(b, p.writing_mode, content_origin, inline, content_extent);
