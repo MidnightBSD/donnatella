@@ -184,6 +184,27 @@ fn events_constructors_listeners_and_activation() {
 }
 
 #[test]
+fn computed_writing_mode_exposes_the_live_cascaded_value() {
+    holds(
+        "<style>td::before { content: 'marker' } #cell { writing-mode: unset }</style>
+         <table id=table><tr><td id=cell></td></tr></table>",
+        r#"
+        const table = document.getElementById('table'), cell = document.getElementById('cell');
+        const style = getComputedStyle(table), inherited = getComputedStyle(cell);
+        const generated = getComputedStyle(cell, '::before');
+        check('default', style.writingMode === 'horizontal-tb');
+        check('listed', [...Array(style.length).keys()].some(index => style.item(index) === 'writing-mode'));
+        check('pseudo default', generated.writingMode === 'horizontal-tb');
+        table.style.writingMode = 'VERTICAL-LR';
+        check('css spelling', style.getPropertyValue('writing-mode') === 'vertical-lr');
+        check('inheritance', inherited.writingMode === 'vertical-lr' && generated.writingMode === 'vertical-lr');
+        cell.style.writingMode = 'initial';
+        check('reset on the cell', inherited.writingMode === 'horizontal-tb' && generated.writingMode === 'horizontal-tb');
+        "#,
+    );
+}
+
+#[test]
 fn errors_cloning_and_abort_order() {
     holds(
         "<div id=t class=a>text</div>",

@@ -192,6 +192,7 @@ const INITIAL: &[(&str, &str)] = &[
     ("visibility", "visible"),
     ("white-space", "normal"),
     ("width", "auto"),
+    ("writing-mode", "horizontal-tb"),
 ];
 
 impl View {
@@ -366,7 +367,12 @@ fn pseudo_value(element: &ElCap, pseudo: &PseudoElement, name: &str) -> String {
     {
         return "0px".into();
     }
-    declared.unwrap_or(initial).to_owned()
+    let value = declared.unwrap_or(initial);
+    if name == "writing-mode" {
+        value.to_ascii_lowercase()
+    } else {
+        value.to_owned()
+    }
 }
 
 fn used_value(rect: &ElementBox, name: &str) -> Option<String> {

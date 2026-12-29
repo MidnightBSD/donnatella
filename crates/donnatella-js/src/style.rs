@@ -319,6 +319,10 @@ fn computed_value(cap: &ElCap, name: &str) -> String {
             return value;
         }
     }
+    if name == "writing-mode" {
+        return cap.host.computed_cascaded_value(cap.node, name, "horizontal-tb")
+            .map_or_else(|| "horizontal-tb".into(), |value| value.to_ascii_lowercase());
+    }
     if name == "aspect-ratio" {
         return cap.host.computed_cascaded_value(cap.node, name, "auto")
             .and_then(|value| donnatella_css::parse_aspect_ratio(&donnatella_css::Tokenizer::tokenize(&value)))
