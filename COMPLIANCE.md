@@ -491,6 +491,7 @@ WPT static suite (`tools/wpt/run_css_lists.py`, revision `078ddfbdf50e1444e3de9f
 ### Flexbox
 
 - `flex`/`inline-flex`: basis, grow and shrink, wrapping, min/max clamping, `justify-content`, `align-*`, `place-*`, `order`, reverse directions, gaps, `flex-flow`, RTL row flow, anonymous items.
+- Vertical and sideways flex containers use the logical inline axis for rows and the block axis for columns. Wrapping, reversed directions, and percentage gaps follow those axes. Orthogonal item intrinsic sizing and mixed writing-mode baselines remain incomplete.
 - Block flex containers resolve `width: min-content`, `max-content`, and `fit-content` through the shared block width calculation, including box sizing, margins and width limits.
 - Absolutely positioned direct children use the flex content box and sole-item alignment for static positions on axes with two `auto` insets. Explicit insets use the positioned containing block. Static alignment supports reversed directions and vertical writing modes.
 - Static cross-axis placement honors `safe` and `unsafe` self-alignment. Explicit safe alignment limits overflow using the positioned containing block when its writing mode is parallel to the flex container's.

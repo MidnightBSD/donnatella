@@ -1208,10 +1208,55 @@ struct FlexItemInfo {
     outer_cross: f64,
 }
 
+/// Flex directions are described in logical axes. Item dimensions, margins,
+/// and the containing block passed to child layout remain physical.
+#[derive(Clone, Copy)]
+struct FlexAxes {
+    row: bool,
+    main_is_x: bool,
+    logical_reverse_main: bool,
+    logical_reverse_cross: bool,
+    reverse_main: bool,
+    reverse_cross: bool,
+}
+
+impl FlexAxes {
+    fn new(props: &ResolvedProps) -> Self {
+        let row = matches!(props.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
+        let main_is_x = row != props.writing_mode.is_vertical();
+        let logical_reverse_main = Self::axis_reversed(props, main_is_x);
+        let logical_reverse_cross = Self::axis_reversed(props, !main_is_x);
+        Self {
+            row,
+            main_is_x,
+            logical_reverse_main,
+            logical_reverse_cross,
+            reverse_main: logical_reverse_main ^ props.flex_direction.is_reverse(),
+            reverse_cross: logical_reverse_cross ^ (props.flex_wrap == FlexWrap::WrapReverse),
+        }
+    }
+
+    fn axis_reversed(props: &ResolvedProps, x_axis: bool) -> bool {
+        if x_axis != props.writing_mode.is_vertical() {
+            props.writing_mode.inline_reversed(props.direction_rtl)
+        } else {
+            props.writing_mode.block_reversed()
+        }
+    }
+
+    fn logical_reverse(self, x_axis: bool) -> bool {
+        if x_axis == self.main_is_x {
+            self.logical_reverse_main
+        } else {
+            self.logical_reverse_cross
+        }
+    }
+}
+
 /// Flex base size expressed in border-box coordinates, before min/max constraints.
 fn flex_border_base_main(
     it: &BoxNode,
-    row: bool,
+    main_is_x: bool,
     content_width: f64,
     containing_width: f64,
     main_size: Option<f64>,
@@ -1219,7 +1264,7 @@ fn flex_border_base_main(
     cb: Cb,
 ) -> f64 {
     let p = &it.props;
-    let pb_main = if row {
+    let pb_main = if main_is_x {
         l.resolve_len(&p.padding[3], p, Some(content_width))
             + l.resolve_len(&p.padding[1], p, Some(content_width))
             + l.resolve_len(&p.border_width[3], p, None)
@@ -1239,11 +1284,11 @@ fn flex_border_base_main(
         && matches!(p.flex_basis, FlexBasis::Length(basis) if basis.has_percent());
     match p.flex_basis {
         FlexBasis::Length(len) if !indefinite_percentage => {
-            let basis = if row { content_width } else { main_size.unwrap_or(containing_width) };
+            let basis = if main_is_x { content_width } else { main_size.unwrap_or(containing_width) };
             l.resolve_len(&len, p, Some(basis)).max(inside) + pb_main - inside
         }
         _ => {
-            if row {
+            if main_is_x {
                 match p.width {
                     // The flex base uses the specified size before min/max
                     // constraints; those apply to the hypothetical and
@@ -1370,51 +1415,58 @@ fn layout_flex_f(
     // stable sort keeps DOM order within an `order` key
     items.sort_by_key(|bx| bx.props.order);
 
-    let dir = props.flex_direction;
-    let row = matches!(dir, FlexDirection::Row | FlexDirection::RowReverse);
-    let rev_main = matches!(dir, FlexDirection::RowReverse | FlexDirection::ColumnReverse)
-        ^ (row && props.direction_rtl);
-    let rev_wrap = (props.flex_wrap == FlexWrap::WrapReverse) ^ (!row && props.direction_rtl);
+    let axes = FlexAxes::new(&props);
+    let main_is_x = axes.main_is_x;
+    let rev_main = axes.reverse_main;
+    let rev_wrap = axes.reverse_cross;
+    let vertical = props.writing_mode.is_vertical();
+    let item_width_base = if vertical { content_width } else { containing_width };
+    let margin_base = if vertical { specified_content_height } else { Some(containing_width) };
 
     // percentage heights of replaced items resolve against a definite height
     let item_layout = l.with_containing_height(specified_content_height);
 
-    // available main size: definite for row (content width); for column only
-    // when the container has a definite height
-    let avail_main: Option<f64> = if row {
+    // Content width is available immediately. Physical height can be
+    // indefinite when the container is sized by its items.
+    let avail_main: Option<f64> = if main_is_x {
         Some(content_width)
     } else {
         specified_content_height
     };
-    // Gaps use the content size in their own dimension. An indefinite
-    // height leaves percentage row gaps at zero in flex layout.
-    let row_gap = l.resolve_len(&props.gap[0], &props, specified_content_height).max(0.0);
-    let column_gap = l.resolve_len(&props.gap[1], &props, Some(content_width)).max(0.0);
-    let (main_gap, cross_gap) = if row { (column_gap, row_gap) } else { (row_gap, column_gap) };
+    // Row gaps use the logical block size and column gaps the inline size.
+    // Percentages in an indefinite axis resolve to zero for flex layout.
+    let (inline_size, block_size) = if vertical {
+        (specified_content_height, Some(content_width))
+    } else {
+        (Some(content_width), specified_content_height)
+    };
+    let row_gap = l.resolve_len(&props.gap[0], &props, block_size).max(0.0);
+    let column_gap = l.resolve_len(&props.gap[1], &props, inline_size).max(0.0);
+    let (main_gap, cross_gap) = if axes.row { (column_gap, row_gap) } else { (row_gap, column_gap) };
     let main_gaps = |count: usize| main_gap * count.saturating_sub(1) as f64;
 
     let clamp_main = |target: f64, p: &ResolvedProps, m_pb: f64| {
         let outside = if p.box_sizing == BoxSizing::BorderBox { 0.0 } else { m_pb };
         let mut content = target - outside;
-        if row {
+        if main_is_x {
             if let Some(min) = p.min_width {
-                content = content.max(l.resolve_len(&min, p, Some(containing_width)));
+                content = content.max(l.resolve_len(&min, p, Some(item_width_base)));
             }
             if let Some(max) = p.max_width {
-                let max = l.resolve_len(&max, p, Some(containing_width));
+                let max = l.resolve_len(&max, p, Some(item_width_base));
                 let min = p.min_width.map_or(0.0, |min| {
-                    l.resolve_len(&min, p, Some(containing_width))
+                    l.resolve_len(&min, p, Some(item_width_base))
                 });
                 content = content.min(max.max(min));
             }
         } else {
             if let Some(min) = p.min_height {
-                content = content.max(l.resolve_len(&min, p, Some(containing_width)));
+                content = content.max(l.resolve_len(&min, p, Some(item_width_base)));
             }
             if let Some(max) = p.max_height {
-                let max = l.resolve_len(&max, p, Some(containing_width));
+                let max = l.resolve_len(&max, p, Some(item_width_base));
                 let min = p.min_height.map_or(0.0, |min| {
-                    l.resolve_len(&min, p, Some(containing_width))
+                    l.resolve_len(&min, p, Some(item_width_base))
                 });
                 content = content.min(max.max(min));
             }
@@ -1426,17 +1478,17 @@ fn layout_flex_f(
     let mut info: Vec<FlexItemInfo> = Vec::with_capacity(items.len());
     for it in &items {
         let p = &it.props;
-        let m_margin = if row {
-            l.resolve_len(&p.margin[3], p, Some(containing_width)) + l.resolve_len(&p.margin[1], p, Some(containing_width))
+        let m_margin = if main_is_x {
+            l.resolve_len(&p.margin[3], p, margin_base) + l.resolve_len(&p.margin[1], p, margin_base)
         } else {
-            l.resolve_len(&p.margin[0], p, Some(containing_width)) + l.resolve_len(&p.margin[2], p, Some(containing_width))
+            l.resolve_len(&p.margin[0], p, margin_base) + l.resolve_len(&p.margin[2], p, margin_base)
         };
-        let c_margin = if row {
-            l.resolve_len(&p.margin[0], p, Some(containing_width)) + l.resolve_len(&p.margin[2], p, Some(containing_width))
+        let c_margin = if main_is_x {
+            l.resolve_len(&p.margin[0], p, margin_base) + l.resolve_len(&p.margin[2], p, margin_base)
         } else {
-            l.resolve_len(&p.margin[3], p, Some(containing_width)) + l.resolve_len(&p.margin[1], p, Some(containing_width))
+            l.resolve_len(&p.margin[3], p, margin_base) + l.resolve_len(&p.margin[1], p, margin_base)
         };
-        let m_pb = if row {
+        let m_pb = if main_is_x {
             l.resolve_len(&p.padding[3], p, Some(content_width))
                 + l.resolve_len(&p.padding[1], p, Some(content_width))
                 + l.resolve_len(&p.border_width[3], p, None)
@@ -1447,7 +1499,7 @@ fn layout_flex_f(
                 + l.resolve_len(&p.border_width[0], p, None)
                 + l.resolve_len(&p.border_width[2], p, None)
         };
-        let c_pb = if row {
+        let c_pb = if main_is_x {
             l.resolve_len(&p.padding[0], p, Some(content_width))
                 + l.resolve_len(&p.padding[2], p, Some(content_width))
                 + l.resolve_len(&p.border_width[0], p, None)
@@ -1460,9 +1512,9 @@ fn layout_flex_f(
         };
         let border_base_main = flex_border_base_main(
             it,
-            row,
+            main_is_x,
             content_width,
-            containing_width,
+            item_width_base,
             avail_main,
             &item_layout,
             cb,
@@ -1604,13 +1656,13 @@ fn layout_flex_f(
         for &i in line {
             let it = &items[i];
             let p = &it.props;
-            let spec_cross = if row {
+            let spec_cross = if main_is_x {
                 p.height.and_then(|h| match specified_content_height {
                     Some(height) if it.kind == BoxKind::Replaced => Some(l.resolve_len(&h, &it.props, Some(height))),
                     _ => l.resolve_height(&h, &it.props, containing_width),
                 })
             } else {
-                p.width.map(|w| l.resolve_len(&w, &it.props, Some(containing_width)))
+                p.width.map(|w| l.resolve_len(&w, &it.props, Some(item_width_base)))
             };
             let border_cross = match spec_cross {
                 Some(v) if p.box_sizing == BoxSizing::BorderBox
@@ -1620,11 +1672,11 @@ fn layout_flex_f(
                 None => {
                     if it.kind == BoxKind::Replaced {
                         let (w, h) = replaced_size(it, &item_layout);
-                        (if row { h } else { w }) + info[i].c_pb
+                        (if main_is_x { h } else { w }) + info[i].c_pb
                     } else {
                         // dry-run at the resolved main size to measure content cross
                         let target = (info[i].target_main - info[i].m_pb).max(0.0);
-                        let trial = if row {
+                        let trial = if main_is_x {
                             l.measure_trial(it, target, cb, Some(TrialSize { width: Some(target), height: None }))
                         } else {
                             // An auto cross size is content-based. Do not
@@ -1637,7 +1689,7 @@ fn layout_flex_f(
                             l.measure_trial(it, width, cb, Some(size))
                         };
                         // Trial dimensions already include the item's padding and borders.
-                        if row { trial.height } else { trial.width.max(info[i].c_pb) }
+                        if main_is_x { trial.height } else { trial.width.max(info[i].c_pb) }
                     }
                 }
             };
@@ -1648,16 +1700,15 @@ fn layout_flex_f(
     }
     // The line of a single-line container fills a definite cross size.
     if props.flex_wrap == FlexWrap::Nowrap {
-        if let Some(size) = if row { specified_content_height } else { Some(content_width) } {
+        if let Some(size) = if main_is_x { specified_content_height } else { Some(content_width) } {
             line_cross[0] = size;
         }
     }
 
-    // container cross size: definite for row when height specified, else sum of
-    // lines; for column the cross is the (already fixed) content width
+    // Use the definite cross size when available, otherwise sum the lines.
     let n = lines.len();
     let sum_lines = line_cross.iter().sum::<f64>() + cross_gap * n.saturating_sub(1) as f64;
-    let container_cross = if row {
+    let container_cross = if main_is_x {
         specified_content_height.unwrap_or(sum_lines)
     } else {
         content_width
@@ -1700,15 +1751,14 @@ fn layout_flex_f(
         }
     }
 
-    // container main size (for column the height is content-driven): within
-    // one line items stack along the main axis, so a line's extent is the SUM
-    // of the items' outer main sizes
+    // An indefinite main size follows the longest line. Each line sums its
+    // items' outer main sizes and the gaps between them.
     let line_main_extent: Vec<f64> = lines
         .iter()
         .map(|line| line.iter().map(|&i| info[i].target_main + info[i].m_margin).sum::<f64>()
             + main_gaps(line.len()))
         .collect();
-    let content_main_total = if row {
+    let content_main_total = if main_is_x {
         content_width
     } else {
         specified_content_height.unwrap_or_else(|| line_main_extent.iter().copied().fold(0.0, f64::max))
@@ -1750,15 +1800,15 @@ fn layout_flex_f(
             main_pos += outer_main + main_gap + gap;
 
             let p = items[i].props.clone();
-            let align = match p.align_self {
-                AlignSelf::Auto => props.align_items,
-                AlignSelf::Items(a) => a,
+            let (align, alignment) = match p.align_self {
+                AlignSelf::Auto => (props.align_items, props.static_align_items),
+                AlignSelf::Items(a) => (a, p.static_align_self),
             };
             // Only an automatic size is stretched.
-            let cross_size = if row { p.height } else { p.width };
+            let cross_size = if main_is_x { p.height } else { p.width };
             let automatic = match cross_size {
                 None | Some(Length::Auto) => true,
-                Some(size) => row && size.has_percent() && specified_content_height.is_none() && l.percentage_height().is_none(),
+                Some(size) => main_is_x && size.has_percent() && specified_content_height.is_none() && l.percentage_height().is_none(),
             };
             let (cross_off, stretch_cross) = match align {
                 AlignItems::Stretch if !automatic => (0.0, None),
@@ -1767,7 +1817,22 @@ fn layout_flex_f(
                 AlignItems::Center => ((line_c - inf.outer_cross) / 2.0, None),
                 _ => (0.0, None), // flex-start, baseline
             };
-            let cpos = line_cp + if rev_wrap && stretch_cross.is_none() {
+            // Logical start and end do not flip with wrap-reverse. Flex
+            // start and end, including the fallback for stretch, do.
+            let cross_reversed = if vertical {
+                match alignment.position {
+                    FlexStaticAlign::Start | FlexStaticAlign::End => {
+                        axes.logical_reverse(!main_is_x)
+                    }
+                    FlexStaticAlign::SelfStart | FlexStaticAlign::SelfEnd => {
+                        FlexAxes::axis_reversed(&p, !main_is_x)
+                    }
+                    _ => rev_wrap,
+                }
+            } else {
+                rev_wrap
+            };
+            let cpos = line_cp + if cross_reversed && stretch_cross.is_none() {
                 line_c - inf.outer_cross - cross_off
             } else {
                 cross_off
@@ -1775,17 +1840,17 @@ fn layout_flex_f(
 
             // (mpos, cpos) are margin-box origins on (main, cross); convert to
             // border-box (x, y) adding the leading margins
-            let lead_m = if row {
-                l.resolve_len(&p.margin[3], &p, Some(containing_width))
+            let lead_m = if main_is_x {
+                l.resolve_len(&p.margin[3], &p, margin_base)
             } else {
-                l.resolve_len(&p.margin[0], &p, Some(containing_width))
+                l.resolve_len(&p.margin[0], &p, margin_base)
             };
-            let lead_c = if row {
-                l.resolve_len(&p.margin[0], &p, Some(containing_width))
+            let lead_c = if main_is_x {
+                l.resolve_len(&p.margin[0], &p, margin_base)
             } else {
-                l.resolve_len(&p.margin[3], &p, Some(containing_width))
+                l.resolve_len(&p.margin[3], &p, margin_base)
             };
-            let (bx, by) = if row {
+            let (bx, by) = if main_is_x {
                 (content_x + mpos + lead_m, content_y + cpos + lead_c)
             } else {
                 (content_x + cpos + lead_c, content_y + mpos + lead_m)
@@ -1800,7 +1865,7 @@ fn layout_flex_f(
             it.props.clear = ClearSide::None;
             it.props.box_sizing = BoxSizing::ContentBox;
             let content_main = (inf.target_main - inf.m_pb).max(0.0);
-            if row {
+            if main_is_x {
                 it.props.width = Some(Length::Px(content_main));
                 if let Some(ch) = stretch_cross {
                     it.props.height = Some(Length::Px(ch));
@@ -1815,13 +1880,13 @@ fn layout_flex_f(
                     it.props.width = Some(Length::Px((inf.outer_cross - inf.c_margin - inf.c_pb).max(0.0)));
                 }
             }
-            if row {
+            if main_is_x {
                 layout_block_f(it, bx, by, content_main, &item_layout, &mut Vec::new(), cb);
             } else {
                 layout_block_f(it, bx, by, content_width, &item_layout, &mut Vec::new(), cb);
             }
             if it.props.position == Position::Relative {
-                let cw = if row { content_main } else { content_width };
+                let cw = if main_is_x { content_main } else { content_width };
                 let (dx, dy) = relative_offset(&it.props, l, cw);
                 translate(it, dx, dy);
             }
@@ -1835,7 +1900,7 @@ fn layout_flex_f(
     });
     b.children.extend(abs);
 
-    let content_height = if row { container_cross.max(sum_lines.min(container_cross)) } else { content_main_total };
+    let content_height = if main_is_x { container_cross.max(sum_lines.min(container_cross)) } else { content_main_total };
     let used_height = l.clamp_content_height(
         specified_content_height.unwrap_or(content_height),
         &props,
@@ -7604,17 +7669,9 @@ impl FlexStaticPosition<'_> {
         containing_mode: WritingMode,
     ) -> f64 {
         let container = self.container;
-        let row = matches!(container.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
-        let inline = (axis == 0) != container.writing_mode.is_vertical();
-        let main = row == inline;
-        let reverse_logical = |props: &ResolvedProps| {
-            if (axis == 0) != props.writing_mode.is_vertical() {
-                props.direction_rtl ^ (props.writing_mode == WritingMode::SidewaysLr)
-            } else {
-                matches!(props.writing_mode, WritingMode::VerticalRl | WritingMode::SidewaysRl)
-            }
-        };
-        let logical_reverse = reverse_logical(container);
+        let axes = FlexAxes::new(container);
+        let main = (axis == 0) == axes.main_is_x;
+        let logical_reverse = axes.logical_reverse(axis == 0);
         let extent = self.content[axis + 2];
         let origin = self.content[axis];
         let outer = size + margins.0 + margins.1;
@@ -7624,10 +7681,7 @@ impl FlexStaticPosition<'_> {
                 JustifyContent::Center | JustifyContent::SpaceAround | JustifyContent::SpaceEvenly => 0.5,
                 JustifyContent::FlexStart | JustifyContent::SpaceBetween => 0.0,
             };
-            let reverse_direction = matches!(
-                container.flex_direction, FlexDirection::RowReverse | FlexDirection::ColumnReverse
-            );
-            (container.static_justify_content, align, logical_reverse ^ reverse_direction)
+            (container.static_justify_content, align, axes.reverse_main)
         } else {
             let (keyword, align) = match child.align_self {
                 AlignSelf::Auto => (container.static_align_items, container.align_items),
@@ -7638,13 +7692,13 @@ impl FlexStaticPosition<'_> {
                 AlignItems::Center => 0.5,
                 _ => 0.0,
             };
-            (keyword, align, logical_reverse ^ (container.flex_wrap == FlexWrap::WrapReverse))
+            (keyword, align, axes.reverse_cross)
         };
         let (align, reversed) = match keyword.position {
             FlexStaticAlign::Start => (0.0, logical_reverse),
             FlexStaticAlign::End => (1.0, logical_reverse),
-            FlexStaticAlign::SelfStart => (0.0, reverse_logical(child)),
-            FlexStaticAlign::SelfEnd => (1.0, reverse_logical(child)),
+            FlexStaticAlign::SelfStart => (0.0, FlexAxes::axis_reversed(child, axis == 0)),
+            FlexStaticAlign::SelfEnd => (1.0, FlexAxes::axis_reversed(child, axis == 0)),
             FlexStaticAlign::Left if axis == 0 => (0.0, false),
             FlexStaticAlign::Right if axis == 0 => (1.0, false),
             FlexStaticAlign::Left | FlexStaticAlign::Right => (0.0, logical_reverse),

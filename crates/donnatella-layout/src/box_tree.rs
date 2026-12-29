@@ -51,7 +51,7 @@ pub enum FlexDirection {
 }
 
 impl FlexDirection {
-    fn is_reverse(self) -> bool {
+    pub(crate) fn is_reverse(self) -> bool {
         matches!(self, FlexDirection::RowReverse | FlexDirection::ColumnReverse)
     }
 }

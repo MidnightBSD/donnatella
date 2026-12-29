@@ -5188,6 +5188,34 @@ fn flex_wrapping_uses_item_and_line_gaps_on_both_axes() {
 }
 
 #[test]
+fn vertical_flex_directions_and_wrapping_use_logical_axes() {
+    let doc = donnatella_html::parse(
+        "<div id=row><i></i><i></i><i></i></div>
+         <div id=column><i></i><i></i></div>
+         <div id=wrap><i></i><i></i><i></i></div>",
+    );
+    let css = "
+        body { margin: 0 }
+        body > div { display: flex; width: 100px; height: 80px;
+                     align-items: flex-start; gap: 10% 12.5% }
+        i { display: block; flex: none; width: 20px; height: 20px }
+        #row { writing-mode: vertical-rl; direction: rtl }
+        #column { writing-mode: sideways-lr; flex-direction: column-reverse }
+        #wrap { writing-mode: vertical-rl; flex-flow: row wrap-reverse;
+                align-content: flex-start; height: 60px; gap: 10px 5px }
+    ";
+    let tree = build_and_layout(&doc, css, 320.0, &MockMetrics);
+    let offsets = |id| {
+        let element = doc.get_element_by_id(id).unwrap();
+        let flex = find(&tree.root, &|b| b.element == Some(element)).unwrap();
+        flex.children.iter().map(|item| (item.x - flex.x, item.y - flex.y)).collect::<Vec<_>>()
+    };
+    assert_eq!(offsets("row"), [(80.0, 60.0), (80.0, 30.0), (80.0, 0.0)]);
+    assert_eq!(offsets("column"), [(80.0, 60.0), (50.0, 60.0)]);
+    assert_eq!(offsets("wrap"), [(0.0, 0.0), (0.0, 25.0), (30.0, 0.0)]);
+}
+
+#[test]
 fn oversized_flex_gap_overflows_without_negative_item_widths() {
     let tree = layout(
         "<div class=f><div></div><div></div></div>",
