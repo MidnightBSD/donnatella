@@ -16,7 +16,6 @@ use cairo::{
 
 use super::{ensure_canvas, named_error, Canvas, ElCap};
 use crate::bindings::ElementData;
-use crate::host::DomHost;
 
 #[derive(Clone, Trace, Finalize, JsData)]
 pub(crate) struct ImageData {
@@ -498,7 +497,7 @@ pub(super) fn draw_image(
             )?);
         }
         (size, None, true)
-    } else if doc.is_html_element(source_node, "img") {
+    } else if super::is_image_source(&doc, source_node) {
         let requests = source_host.image_requests.borrow();
         let Some(request) = requests.get(&source_node) else {
             return Ok(JsValue::undefined());
@@ -517,10 +516,7 @@ pub(super) fn draw_image(
             return Ok(JsValue::undefined());
         }
         (size, Some(bitmap.clone()), request.origin_clean)
-    } else if doc.is_html_element(source_node, "video")
-        || doc.element_namespace(source_node) == Some(&donnatella_dom::Namespace::Svg)
-            && doc.element_name(source_node) == Some("image")
-    {
+    } else if doc.is_html_element(source_node, "video") {
         return Ok(JsValue::undefined());
     } else {
         return Err(JsNativeError::typ()
@@ -529,18 +525,7 @@ pub(super) fn draw_image(
     };
     drop(doc);
     let same_document = Rc::ptr_eq(&source_host, &cap.host);
-    if !same_document {
-        let origin = |host: &DomHost| {
-            host.doc
-                .borrow()
-                .url
-                .as_deref()
-                .and_then(|url| donnatella_net::Url::parse(url).ok())
-        };
-        clean &= origin(&source_host)
-            .zip(origin(&cap.host))
-            .is_some_and(|(source, target)| source.same_http_origin(&target));
-    }
+    clean &= super::same_source_origin(&source_host, &cap.host);
     let Some((rect, mut matrix)) = image_rectangles(count, coordinates, size) else {
         return Ok(JsValue::undefined());
     };

@@ -355,16 +355,11 @@ impl Source {
         let (host, node) = (location.host, location.node);
         let doc = host.doc.borrow();
         let canvas = doc.is_html_element(node, "canvas");
-        let img = doc.is_html_element(node, "img");
+        let img = super::is_image_source(&doc, node);
         let size = canvas.then(|| doc.canvas_dimensions(node));
         drop(doc);
 
-        let same_origin = Rc::ptr_eq(&host, target)
-            || (!host.opaque_origin.get()
-                && !target.opaque_origin.get()
-                && document_origin(&host)
-                    .zip(document_origin(target))
-                    .is_some_and(|(a, b)| a.same_http_origin(&b)));
+        let same_origin = super::same_source_origin(&host, target);
         let source = if let Some(size) = size {
             if !valid_size(size) || !ensure_canvas(&host, node) {
                 return Err(invalid(ctx));
@@ -402,14 +397,6 @@ impl Source {
             }
         }
     }
-}
-
-fn document_origin(host: &DomHost) -> Option<donnatella_net::Url> {
-    host.doc
-        .borrow()
-        .url
-        .as_deref()
-        .and_then(|url| donnatella_net::Url::parse(url).ok())
 }
 
 fn create(args: &[JsValue], host: &Rc<DomHost>, ctx: &mut Context) -> JsResult<JsValue> {

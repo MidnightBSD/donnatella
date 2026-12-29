@@ -1,7 +1,6 @@
 //! Image snapshots used as repeating Canvas 2D paint sources.
 
 use std::cell::Cell;
-use std::rc::Rc;
 
 use boa_engine::gc::{Finalize, Trace};
 use boa_engine::native_function::NativeFunction;
@@ -13,7 +12,6 @@ use cairo::{Context as Drawing, Extend, Filter, Format, ImageSurface, Matrix, Su
 
 use crate::bindings::{ElCap, ElementData};
 use crate::dom_exception::new_error;
-use crate::host::DomHost;
 
 use super::raster::{copy_image_surface, surface_from_rgba};
 use super::{ensure_canvas, Canvas};
@@ -169,7 +167,7 @@ pub(super) fn create(
             return Ok(JsValue::null());
         };
         (copy, size)
-    } else if doc.is_html_element(node, "img") {
+    } else if super::is_image_source(&doc, node) {
         drop(doc);
         let requests = host.image_requests.borrow();
         let Some(request) = requests.get(&node) else {
@@ -200,30 +198,14 @@ pub(super) fn create(
         };
         origin_clean = request.origin_clean;
         (surface, size)
-    } else if doc.is_html_element(node, "video")
-        || doc.element_namespace(node) == Some(&donnatella_dom::Namespace::Svg)
-            && doc.element_name(node) == Some("image")
-    {
+    } else if doc.is_html_element(node, "video") {
         return Ok(JsValue::null());
     } else {
         return Err(JsNativeError::typ()
             .with_message("Expected a canvas image source")
             .into());
     };
-    if !Rc::ptr_eq(&host, &cap.host) {
-        let origin = |host: &DomHost| {
-            host.doc
-                .borrow()
-                .url
-                .as_deref()
-                .and_then(|url| donnatella_net::Url::parse(url).ok())
-        };
-        origin_clean &= !host.opaque_origin.get()
-            && !cap.host.opaque_origin.get()
-            && origin(&host)
-                .zip(origin(&cap.host))
-                .is_some_and(|(a, b)| a.same_http_origin(&b));
-    }
+    origin_clean &= super::same_source_origin(&host, &cap.host);
     let scale = Matrix::new(
         f64::from(logical_size.0) / f64::from(image.width()),
         0.0,

@@ -309,3 +309,63 @@ fn image_bitmap_snapshots_pixels_and_checks_closed_sources() {
         "true/true/true/true/true/true/RangeError/InvalidStateError/mb",
     );
 }
+
+#[test]
+fn svg_image_canvas_sources_use_loaded_resource_pixels_and_state() {
+    let mut doc = donnatella_html::parse(r#"
+        <canvas id=dest width=8 height=2></canvas>
+        <svg>
+          <image id=loaded width=0 height=10
+                 href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='4'%20height='2'%3E%3Crect%20width='4'%20height='2'%20fill='lime'/%3E%3C/svg%3E"/>
+          <image id=missing xlink:href="data:,broken-image"/>
+          <image id=zero href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='0'%20height='2'/%3E"/>
+          <image id="empty"/>
+        </svg>
+    "#);
+    doc.set_url(Some("https://example.test/".into()));
+    let mut engine = JsEngine::new(doc).unwrap();
+    let client = donnatella_net::Client::default();
+    let viewport = donnatella_render::ImageViewport {
+        width: 800.0,
+        height: None,
+        device_pixel_ratio: 1.0,
+    };
+    engine
+        .pump_image_tasks(viewport, &|url| {
+            donnatella_render::fetch_decoded_image(&client, url, false)
+        })
+        .unwrap();
+    engine.eval(r#"
+        const get = id => document.getElementById(id);
+        const loaded = get('loaded'), missing = get('missing');
+        const ctx = get('dest').getContext('2d');
+        const pixel = x => String(ctx.getImageData(x, 0, 1, 1).data);
+        const stateError = run => { try { run(); return false; }
+                                    catch (error) { return error.name === 'InvalidStateError'; } };
+
+        ctx.drawImage(loaded, 0, 0);
+        const natural = pixel(3) === '0,255,0,255' && pixel(4) === '0,0,0,0';
+        ctx.clearRect(0, 0, 8, 2);
+        const empty = [get('zero'), get('empty')].every(image => {
+            ctx.drawImage(image, 0, 0);
+            return ctx.createPattern(image, 'repeat') === null && pixel(0) === '0,0,0,0';
+        });
+        const broken = stateError(() => ctx.createPattern(missing, 'repeat')) &&
+                       stateError(() => ctx.drawImage(missing, 0, 0));
+        ctx.fillStyle = ctx.createPattern(loaded, 'repeat');
+        ctx.fillRect(0, 0, 8, 2);
+        const repeated = pixel(7) === '0,255,0,255';
+
+        var actual = false;
+        Promise.all([createImageBitmap(loaded),
+                     createImageBitmap(missing).catch(error => error.name),
+                     createImageBitmap(get('zero')).catch(error => error.name)])
+            .then(([bitmap, failed, zero]) => {
+                actual = natural && empty && broken && repeated &&
+                    bitmap.width === 4 && bitmap.height === 2 &&
+                    failed === 'InvalidStateError' && zero === 'InvalidStateError';
+            });
+    "#).unwrap();
+    engine.pump_timers_until_quiet(3).unwrap();
+    assert_eq!(engine.eval("actual").unwrap().as_boolean(), Some(true));
+}

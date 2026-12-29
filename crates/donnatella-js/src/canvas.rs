@@ -1,5 +1,6 @@
 //! Backing surfaces and bindings for HTML canvas 2D.
 use std::cell::Cell;
+use std::rc::Rc;
 
 use boa_engine::gc::{Finalize, Trace};
 use boa_engine::native_function::NativeFunction;
@@ -8,7 +9,7 @@ use boa_engine::property::PropertyDescriptor;
 use boa_engine::{js_string, Context, JsError, JsNativeError, JsResult, JsString, JsValue};
 use cairo::{Context as Drawing, Format, ImageSurface, Matrix, Operator};
 use donnatella_css::{parse_color, Color, Tokenizer};
-use donnatella_dom::NodeId;
+use donnatella_dom::{Document, Namespace, NodeId};
 
 use crate::bindings::{element_obj, ElCap, ElementCapture};
 use crate::host::DomHost;
@@ -23,6 +24,28 @@ mod text;
 pub(crate) fn install_paints(ctx: &mut Context) -> JsResult<()> {
     gradient::install(ctx)?;
     pattern::install(ctx)
+}
+
+fn is_image_source(doc: &Document, node: NodeId) -> bool {
+    doc.is_html_element(node, "img")
+        || (doc.element_namespace(node) == Some(&Namespace::Svg)
+            && doc.element_name(node) == Some("image"))
+}
+
+fn same_source_origin(source: &Rc<DomHost>, destination: &Rc<DomHost>) -> bool {
+    let origin = |host: &DomHost| {
+        host.doc
+            .borrow()
+            .url
+            .as_deref()
+            .and_then(|url| donnatella_net::Url::parse(url).ok())
+    };
+    Rc::ptr_eq(source, destination)
+        || (!source.opaque_origin.get()
+            && !destination.opaque_origin.get()
+            && origin(source)
+                .zip(origin(destination))
+                .is_some_and(|(a, b)| a.same_http_origin(&b)))
 }
 
 pub struct CanvasBitmap {
