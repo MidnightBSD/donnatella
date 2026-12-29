@@ -10,6 +10,27 @@ fn layout(html: &str, css: &str, width: f64) -> donnatella_layout::BoxTree {
 }
 
 #[test]
+fn overflowing_inline_text_aligns_to_inline_start() {
+    for direction in ["ltr", "rtl"] {
+        for align in ["left", "right", "center", "start", "end"] {
+            let html = format!("<div dir='{direction}'>abcdef</div>");
+            let css = format!(
+                "body {{ margin: 0 }} div {{ margin-left: 60px; width: 24px;
+                    white-space: nowrap; text-align: {align} }}"
+            );
+            let tree = layout(&html, &css, 200.0);
+            let text = find(&tree.root, &|b| b.kind == BoxKind::TextRun).unwrap();
+            assert!(text.width > 24.0, "{direction}, {align}");
+            if direction == "rtl" {
+                assert_eq!(text.x + text.width, 84.0, "{direction}, {align}");
+            } else {
+                assert_eq!(text.x, 60.0, "{direction}, {align}");
+            }
+        }
+    }
+}
+
+#[test]
 fn layout_includes_renderable_children_before_and_after_body() {
     use donnatella_dom::Namespace;
 

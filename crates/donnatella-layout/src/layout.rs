@@ -7687,15 +7687,21 @@ impl<'f> LineBuilder<'f> {
         };
         // Ruby distributes the available space in the already reordered line.
         if !isolated { reorder_overrides(&mut self.cur, 0, crate::box_tree::Direction::Ltr); }
+        let free = line_w - self.cur_width;
         let (offset, ruby_extra, ruby_gaps) = match align {
             TextAlign::RubyJustify { around, spacing } => {
                 distribute_ruby_line(&mut self.cur, line_w, around, spacing, l)
             }
-            TextAlign::Center => ((line_w - self.cur_width) / 2.0, 0.0, Vec::new()),
-            TextAlign::Right => (line_w - self.cur_width, 0.0, Vec::new()),
+            // Overlong lines align to the inline start and overflow at the end.
+            _ if free < 0.0 => {
+                let start = if self.direction == crate::box_tree::Direction::Rtl { free } else { 0.0 };
+                (start, 0.0, Vec::new())
+            }
+            TextAlign::Center => (free / 2.0, 0.0, Vec::new()),
+            TextAlign::Right => (free, 0.0, Vec::new()),
             _ => (0.0, 0.0, Vec::new()),
         };
-        let mut cx = line_x + offset.max(0.0);
+        let mut cx = line_x + offset;
         let mut h = h0;
         let mut placed: Vec<BoxNode> = Vec::new();
         let run_heights: Vec<f64> = self.cur.iter().map(|(item, _)| item.line_height).collect();
