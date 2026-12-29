@@ -291,6 +291,29 @@ mod identity_tests {
     }
 
     #[test]
+    fn element_style_assignment_forwards_to_the_live_declaration() {
+        let mut engine = crate::JsEngine::new(donnatella_html::parse("<input id=field>")).unwrap();
+        let result = engine.eval(r#"
+            const input = document.getElementById('field');
+            const style = input.style;
+            input.style = 'color: red';
+            const changed = input.style === style && style.color === 'red';
+            input.style = '';
+            const cleared = input.style === style && style.cssText === '' && style.color === '';
+
+            const descriptor = Object.getOwnPropertyDescriptor(input, 'style');
+            const replacement = { cssText: '' };
+            Object.defineProperty(input, 'style', {
+                get: () => replacement,
+                set: descriptor.set,
+            });
+            input.style = 'color: blue';
+            changed && cleared && replacement.cssText === 'color: blue' && style.color === '';
+        "#).unwrap();
+        assert_eq!(result.as_boolean(), Some(true));
+    }
+
+    #[test]
     fn retained_receivers_resolve_the_identity_location_at_use_time() {
         // Redirect isolated test identities between pre-existing nodes to
         // exercise retained receivers independently of arena transfer.
@@ -877,7 +900,7 @@ fn build_element_object(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsObject> {
         accessor("ownerDocument", el_get_owner_document, None)?;
         accessor("baseURI", el_get_base_uri, None)?;
         accessor("classList", el_get_class_list, None)?;
-        accessor("style", el_get_style, None)?;
+        accessor("style", el_get_style, Some(el_set_style))?;
         if !is_textarea && !matches!(metadata, Some(metadata::Interface::Data | metadata::Interface::Param
             | metadata::Interface::ListItem | metadata::Interface::Button | metadata::Interface::Output
             | metadata::Interface::Progress | metadata::Interface::Meter | metadata::Interface::Option)) {
@@ -1604,8 +1627,17 @@ fn el_get_first_child(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Conte
 }
 
 /// `el.style`, backed by the `style` attribute.
-fn el_get_style(_t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    crate::style::object(cap.clone(), ctx)
+fn el_get_style(t: &JsValue, _a: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let element = t.as_object().ok_or_else(|| JsNativeError::typ().with_message("Invalid style receiver"))?;
+    crate::style::object(&element, cap, ctx)
+}
+
+fn el_set_style(t: &JsValue, args: &[JsValue], _cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let element = t.as_object().ok_or_else(|| JsNativeError::typ().with_message("Invalid style receiver"))?;
+    let style = element.get(js_string!("style"), ctx)?.as_object()
+        .ok_or_else(|| JsNativeError::typ().with_message("Element style is not an object"))?;
+    style.set(js_string!("cssText"), args.get_or_undefined(0).clone(), false, ctx)?;
+    Ok(JsValue::undefined())
 }
 
 // ---- extended element surface ----------------------------------------------

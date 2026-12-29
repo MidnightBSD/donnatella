@@ -2,17 +2,30 @@
 //! assigning any CSS property (`style.width`, `style['margin-left']`) works.
 
 use crate::bindings::{ElCap, ElementData};
-use boa_engine::object::builtins::JsProxyBuilder;
+use boa_engine::gc::{Finalize, Trace};
+use boa_engine::object::builtins::{JsProxyBuilder, JsWeakMap};
 use boa_engine::object::{FunctionObjectBuilder, JsObject};
 use boa_engine::property::PropertyDescriptor;
-use boa_engine::{Context, JsArgs, JsResult, JsString, JsSymbol, JsValue, js_string};
+use boa_engine::{Context, JsArgs, JsData, JsResult, JsString, JsSymbol, JsValue, js_string};
 use donnatella_layout::box_tree::Display;
 
 mod computed;
 pub(crate) use computed::computed;
 
-/// Build the style object for one element.
-pub fn object(cap: ElCap, ctx: &mut Context) -> JsResult<JsValue> {
+#[derive(Trace, Finalize, JsData)]
+struct InlineStyleObjects(JsWeakMap);
+
+/// Keep the style declaration stable while the element wrapper is live.
+pub(crate) fn object(element: &JsObject, cap: &ElCap, ctx: &mut Context) -> JsResult<JsValue> {
+    if !ctx.has_data::<InlineStyleObjects>() {
+        let styles = JsWeakMap::new(ctx);
+        ctx.insert_data(InlineStyleObjects(styles));
+    }
+    let styles = ctx.get_data::<InlineStyleObjects>().expect("inline style cache").0.clone();
+    let cached = styles.get(element, ctx)?;
+    if !cached.is_undefined() {
+        return Ok(cached);
+    }
     let target = JsObject::from_proto_and_data(
         Some(ctx.intrinsics().constructors().object().prototype()),
         ElementData {
@@ -29,12 +42,14 @@ pub fn object(cap: ElCap, ctx: &mut Context) -> JsResult<JsValue> {
         ("getPropertyValue", get_property),
         ("removeProperty", remove_property),
     ] {
-        let function = crate::bindings::element_native(method, &cap);
+        let function = crate::bindings::element_native(method, cap);
         let function = FunctionObjectBuilder::new(ctx.realm(), function).build();
         target.create_data_property_or_throw(JsString::from(name), function, ctx)?;
     }
     let proxy = JsProxyBuilder::new(target).get(get_trap).set(set_trap).build(ctx)?;
-    Ok(JsValue::from(JsObject::from(proxy)))
+    let style = JsValue::from(JsObject::from(proxy));
+    styles.set(element, style.clone(), ctx)?;
+    Ok(style)
 }
 
 type Method = fn(&JsValue, &[JsValue], &ElCap, &mut Context) -> JsResult<JsValue>;
