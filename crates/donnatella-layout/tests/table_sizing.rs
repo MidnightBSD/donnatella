@@ -270,6 +270,20 @@ fn definite_spanning_cell_width_includes_internal_gutters() {
 }
 
 #[test]
+fn cellspacing_participates_in_the_cascade_and_inheritance() {
+    let html = "<!doctype html><table id=table cellspacing=' 10.5px'><tr><td id=cell></td></tr></table>";
+    let css = "td { width:30px; height:20px; padding:0; font-size:30px }";
+    let doc = donnatella_html::parse(html);
+    let cell = doc.get_element_by_id("cell").unwrap();
+    assert_eq!(geometry(html, css, "table"), (50.0, 40.0));
+    assert_eq!(donnatella_layout::style_document(&doc, css)[&cell].get("border-spacing"), Some("10px"));
+
+    let authored = format!("{css} table {{ border-spacing: .5em 3px; font-size:20px }}");
+    assert_eq!(geometry(html, &authored, "table"), (50.0, 26.0));
+    assert_eq!(donnatella_layout::style_document(&doc, &authored)[&cell].get("border-spacing"), Some("10px 3px"));
+}
+
+#[test]
 fn collapsed_row_group_keeps_intrinsic_width_and_removes_its_row_gutters() {
     let html = "<table id=table><tbody class=closed><tr id=removed><td class=wide></td></tr></tbody>
                 <tbody><tr id=kept><td></td></tr></tbody></table>";

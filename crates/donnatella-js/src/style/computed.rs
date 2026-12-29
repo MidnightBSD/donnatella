@@ -159,6 +159,7 @@ fn has_trap(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
 
 const INITIAL: &[(&str, &str)] = &[
     ("background-color", "transparent"),
+    ("border-spacing", "0px"),
     ("box-sizing", "content-box"),
     ("color", "black"),
     ("content", "normal"),

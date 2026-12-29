@@ -269,6 +269,7 @@ fn computed_value(cap: &ElCap, name: &str) -> String {
     }
     let initial_keyword = match name {
         "appearance" => Some("none"),
+        "border-spacing" => Some("0px"),
         "ruby-align" => Some("space-around"),
         "float" => Some("none"),
         "counter-increment" | "counter-reset" | "counter-set" => Some("none"),

@@ -36,6 +36,13 @@ pub(crate) fn for_element(
         Some("table") => {
             let mut hints = table_border_hints(doc, node);
             hints.extend(table_dimension_hints(doc, node, true, false));
+            if let Some(spacing) = doc.content_attribute(node, "cellspacing").and_then(nonnegative_integer) {
+                hints.push(Declaration {
+                    name: "border-spacing".into(),
+                    value: vec![Token::Dimension(spacing, "px".into())],
+                    important: false,
+                });
+            }
             return hints;
         }
         Some("col") => return table_dimension_hints(doc, node, false, true),

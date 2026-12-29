@@ -4700,14 +4700,6 @@ fn build_children_with(
                     } else {
                         None
                     };
-                    // HTML presentational attrs (CSS wins when present)
-                    if style.get("border-spacing").is_none() {
-                        if let Some(sp) = doc.get_attribute(child, "cellspacing") {
-                            if let Ok(px) = sp.trim().trim_end_matches("px").parse::<f64>() {
-                                b.props.border_spacing = [Length::Px(px), Length::Px(px)];
-                            }
-                        }
-                    }
                     let rules = doc.get_attribute(child, "rules").map(|value| value.to_ascii_lowercase());
                     b.table_rules = match rules.as_deref() {
                         Some("groups") => TableRules::Groups,

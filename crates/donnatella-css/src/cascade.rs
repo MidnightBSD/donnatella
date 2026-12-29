@@ -898,6 +898,7 @@ impl StyleEngine {
             // `rem` on the root element itself refers to the initial size.
             let root_px = font_size_px(doc.document_element().and_then(|root| out.get(&root)));
             compute_font_size(&mut cs, parent_style, root_px);
+            compute_border_spacing(&mut cs, parent_style, root_px);
             resolve_text_align(&mut cs, parent_style);
             if cs.get("text-align").is_none() && doc.is_html_element(el, "th")
                 && parent_style.and_then(|parent| parent.get("text-align")).is_none_or(|value| value == "start")
@@ -973,6 +974,7 @@ impl StyleEngine {
                     body_link_colors.resolve(&mut pcs);
                     self.resolve_viewport_lengths(&mut pcs);
                     compute_font_size(&mut pcs, None, root_px);
+                    compute_border_spacing(&mut pcs, None, root_px);
                     pseudo_out.insert((el, pe), pcs);
                     continue;
                 }
@@ -995,6 +997,7 @@ impl StyleEngine {
                 body_link_colors.resolve(&mut pcs);
                 self.resolve_viewport_lengths(&mut pcs);
                 compute_font_size(&mut pcs, element_style, root_px);
+                compute_border_spacing(&mut pcs, element_style, root_px);
                 if let Some(el_cs) = element_style {
                     for (k, v) in &el_cs.props {
                         if is_inherited_property(k) {
@@ -1899,6 +1902,38 @@ fn compute_line_height(style: &mut ComputedStyle, root_px: f64) {
     }
 }
 
+/// Resolve border spacing where it is declared, so cells inherit absolute lengths.
+fn compute_border_spacing(style: &mut ComputedStyle, parent: Option<&ComputedStyle>, root_px: f64) {
+    let Some(value) = style.get("border-spacing") else { return };
+    let font_px = font_size_px(Some(&*style).filter(|style| style.get("font-size").is_some()).or(parent));
+    let parts = split_shorthand(&Tokenizer::tokenize(value));
+    let resolve = |part: &[Token]| {
+        if matches!(part, [Token::Number(value) | Token::Dimension(value, _)] if *value < 0.0)
+            || matches!(part, [Token::Number(value)] if *value != 0.0)
+        {
+            return None;
+        }
+        let length = crate::parse::parse_length_raw(part)?;
+        if length == crate::parse::Length::Auto || length.has_percent() {
+            return None;
+        }
+        let px = length.to_px(font_px, root_px, None);
+        px.is_finite().then_some(px.max(0.0))
+    };
+    let spacing = match parts.as_slice() {
+        [part] => resolve(part).map(|px| format!("{px}px")),
+        [first, second] => resolve(first).zip(resolve(second)).map(|(first, second)| {
+            if first == second { format!("{first}px") } else { format!("{first}px {second}px") }
+        }),
+        _ => None,
+    };
+    if let Some(spacing) = spacing {
+        style.props.insert("border-spacing".into(), spacing);
+    } else {
+        style.props.remove("border-spacing");
+    }
+}
+
 /// The pixel value of an already computed `font-size`.
 fn font_size_px(style: Option<&ComputedStyle>) -> f64 {
     style
@@ -1944,7 +1979,7 @@ fn resolve_inherited_keywords(style: &mut ComputedStyle, parent: Option<&Compute
     for (name, initial) in LONGHANDS.into_iter().chain([
         ("quotes", "auto"), ("direction", "ltr"), ("writing-mode", "horizontal-tb"),
         ("ruby-align", "space-around"), ("text-align", "start"), ("text-justify", "auto"),
-        ("empty-cells", "show"), ("visibility", "visible"), ("cursor", "auto"),
+        ("empty-cells", "show"), ("visibility", "visible"), ("cursor", "auto"), ("border-spacing", "0px"),
         ("flex-direction", "row"), ("flex-wrap", "nowrap"), ("row-gap", "normal"), ("column-gap", "normal"),
     ]) {
         let resolved = match style.get(name).map(str::to_ascii_lowercase).as_deref() {
