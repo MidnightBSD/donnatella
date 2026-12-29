@@ -4102,24 +4102,26 @@ fn character_line_marker(line: &BoxNode, character: char, rtl: bool, l: &Layout)
     fallback
 }
 
+fn character_cell_insets(cell: &BoxNode, width: Option<f64>, rtl: bool, l: &Layout) -> [f64; 2] {
+    let inset = |side| l.resolve_len(&cell.props.padding[side], &cell.props, width)
+        + l.resolve_len(&cell.props.border_width[side], &cell.props, None);
+    if rtl { [inset(1), inset(3)] } else { [inset(3), inset(1)] }
+}
+
 fn align_table_characters(rows: &mut [BoxNode], placements: &[Vec<(usize, usize, usize)>],
     ncols: usize, table_rtl: bool, l: &Layout) {
     let mut axes = vec![0.0_f64; ncols];
-    let content_edges = |cell: &BoxNode| {
-        let edge = |side| l.resolve_len(&cell.props.padding[side], &cell.props, Some(cell.width))
-            + l.resolve_len(&cell.props.border_width[side], &cell.props, None);
-        (cell.x + edge(3), cell.x + cell.width - edge(1))
-    };
+    let inline_start = |cell: &BoxNode, rtl: bool| if rtl { cell.x + cell.width } else { cell.x };
     for (row, placement) in rows.iter().zip(placements) {
         for (cell, &(col, span, _)) in row.children.iter().zip(placement) {
             if cell.table_cell_fully_collapsed { continue; }
             let Some(alignment) = cell.props.table_char_alignment.filter(|alignment| alignment.offset.is_none()) else { continue };
             let column = if table_rtl { col + span - 1 } else { col };
-            let (left, right) = content_edges(cell);
+            let start = inline_start(cell, table_rtl);
             for child in &cell.children {
                 character_lines(child, &mut |line| {
                     if let Some(marker) = character_line_marker(line, alignment.character, cell.props.direction_rtl, l) {
-                        let distance = if cell.props.direction_rtl { right - marker } else { marker - left };
+                        let distance = if table_rtl { start - marker } else { marker - start };
                         axes[column] = axes[column].max(distance);
                     }
                 });
@@ -4131,12 +4133,18 @@ fn align_table_characters(rows: &mut [BoxNode], placements: &[Vec<(usize, usize,
             if cell.table_cell_fully_collapsed { continue; }
             let Some(alignment) = cell.props.table_char_alignment else { continue };
             let column = if table_rtl { col + span - 1 } else { col };
-            let (left, right) = content_edges(cell);
-            let distance = alignment.offset.map_or(axes[column], |offset| {
-                l.resolve_len(&offset, &cell.props, Some((right - left).max(0.0)))
-            });
             let rtl = cell.props.direction_rtl;
-            let target = if rtl { right - distance } else { left + distance };
+            let (axis_rtl, distance) = if let Some(offset) = alignment.offset {
+                let [before, after] = character_cell_insets(cell, Some(cell.width), rtl, l);
+                let content_width = (cell.width - before - after).max(0.0);
+                (rtl, before + l.resolve_len(&offset, &cell.props, Some(content_width)))
+            } else {
+                // The implicit axis is shared by the whole column and
+                // therefore starts at the grid edge, independent of padding.
+                (table_rtl, axes[column])
+            };
+            let start = inline_start(cell, axis_rtl);
+            let target = if axis_rtl { start - distance } else { start + distance };
             for child in &mut cell.children {
                 character_lines_mut(child, &mut |line| {
                     if let Some(marker) = character_line_marker(line, alignment.character, rtl, l) {
@@ -5123,12 +5131,11 @@ fn layout_table_f(
         // at max-content width using the same shaping as final layout.
         let mut char_before = vec![0.0_f64; ncols];
         let mut char_after = vec![0.0_f64; ncols];
-        let mut char_edges = vec![0.0_f64; ncols];
         let mut char_offset_width = vec![0.0_f64; ncols];
         let mut char_unbreakable = vec![true; ncols];
         // Each span imposes a minimum on the sum of its tracks, rather than
         // forcing the entire suffix into its first track.
-        let mut char_spans: Vec<(usize, usize, f64, f64, Option<f64>, bool)> = Vec::new();
+        let mut char_spans: Vec<(usize, usize, f64, Option<f64>, bool)> = Vec::new();
         for (row, placement) in rows.iter().zip(&placements) {
             if row.props.visibility == Visibility::Collapse || row.table_row_group_style.as_ref()
                 .is_some_and(|style| style.props.visibility == Visibility::Collapse) { continue; }
@@ -5139,13 +5146,16 @@ fn layout_table_f(
                 let max = max_content_width(cell, l).max(1.0);
                 let unbreakable = min_content_width(cell, l) + 0.01 >= max;
                 char_unbreakable[col] &= unbreakable;
-                let edges = horizontal_edges(cell, None, l);
-                if span == 1 { char_edges[col] = char_edges[col].max(edges); }
                 let mut probe = cell.clone();
                 let mut context = l.with_containing_height(None);
                 context.inside_table_cell = true;
                 layout_cell_content(&mut probe, 0.0, 0.0, max, &context, cb);
                 let rtl = cell.props.direction_rtl;
+                let axis_rtl = if alignment.offset.is_some() { rtl } else { props.direction_rtl };
+                let [start_inset, end_inset] = character_cell_insets(cell, None, axis_rtl, l);
+                let offset = alignment.offset.map(|offset| {
+                    start_inset + l.resolve_len(&offset, &cell.props, None).max(0.0)
+                });
                 for child in &probe.children {
                     character_lines(child, &mut |line| {
                         let Some(marker) = character_line_marker(line, alignment.character, rtl, l) else { return };
@@ -5158,18 +5168,19 @@ fn layout_table_f(
                             }
                         }
                         if left.is_finite() && right.is_finite() {
-                            let (before, after) = if rtl { (right - marker, marker - left) }
+                            let (before, after) = if axis_rtl { (right - marker, marker - left) }
                                 else { (marker - left, right - marker) };
-                            let offset = alignment.offset.map(|offset| l.resolve_len(&offset, &cell.props, None).max(0.0));
+                            let before = before.max(0.0) + start_inset;
+                            let after = after.max(0.0) + end_inset;
                             if offset.is_none() {
-                                char_before[col] = char_before[col].max(before.max(0.0));
+                                char_before[col] = char_before[col].max(before);
                             }
                             if span > 1 {
-                                char_spans.push((col, span, after.max(0.0), edges, offset, unbreakable));
+                                char_spans.push((col, span, after, offset, unbreakable));
                             } else if let Some(offset) = offset {
-                                char_offset_width[col] = char_offset_width[col].max(offset + after.max(0.0) + edges);
+                                char_offset_width[col] = char_offset_width[col].max(offset + after);
                             } else {
-                                char_after[col] = char_after[col].max(after.max(0.0));
+                                char_after[col] = char_after[col].max(after);
                             }
                         }
                     });
@@ -5177,17 +5188,17 @@ fn layout_table_f(
             }
         }
         for col in 0..ncols {
-            let required = (char_before[col] + char_after[col] + char_edges[col]).max(char_offset_width[col]);
+            let required = (char_before[col] + char_after[col]).max(char_offset_width[col]);
             pref[col] = pref[col].max(required);
             if char_unbreakable[col] { minw[col] = minw[col].max(required); }
         }
         // Satisfy shorter spans first. Their constraints may also satisfy a
         // longer span, so only distribute the remaining deficit to its tracks.
         let has_char_spans = !char_spans.is_empty();
-        char_spans.sort_by_key(|&(_, span, _, _, _, _)| span);
-        for (col, span, after, edges, offset, unbreakable) in char_spans {
+        char_spans.sort_by_key(|&(_, span, _, _, _)| span);
+        for (col, span, after, offset, unbreakable) in char_spans {
             let before = offset.unwrap_or(char_before[col]);
-            let required = (before + after + edges - (span - 1) as f64 * hs).max(0.0);
+            let required = (before + after - (span - 1) as f64 * hs).max(0.0);
             let tracks = &mut pref[col..col + span];
             let extra = (required - tracks.iter().sum::<f64>()).max(0.0) / span as f64;
             for width in tracks { *width += extra; }

@@ -5900,6 +5900,39 @@ fn html4_character_alignment_reserves_combined_intrinsic_width() {
 }
 
 #[test]
+fn legacy_character_axis_uses_each_cells_padding_and_borders() {
+    for rtl in [false, true] {
+        let direction = if rtl { "rtl" } else { "ltr" };
+        let markup = format!("<table dir='{direction}'><col align='char' char='.' />
+            <tbody><tr><td id='a'>1234.5</td></tr><tr><td id='b'>1.1234</td></tr></tbody></table>");
+        let documents = [
+            donnatella_html::parse_with_mode(&markup, donnatella_html::ParserMode::Html4),
+            donnatella_xml::parse(&format!(
+                "<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Transitional//EN' 'http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd'>
+                 <html xmlns='http://www.w3.org/1999/xhtml'><body>{markup}</body></html>"
+            )).unwrap(),
+        ];
+        let (start, end) = if rtl { ("right", "left") } else { ("left", "right") };
+        let css = format!("body {{margin:0}}
+            table {{width:max-content;border-spacing:0}}
+            td {{padding:0}}
+            #a {{padding-{start}:4px;padding-{end}:52px;border-{end}:2px solid}}
+            #b {{padding-{start}:38px;padding-{end}:4px;border-{start}:2px solid}}");
+        for doc in documents {
+            let tree = build_and_layout(&doc, &css, 300.0, &MockMetrics);
+            let table = find(&tree.root, &|b| b.kind == BoxKind::Table).unwrap();
+            assert_eq!(table.width, 118.0, "{direction}");
+            let axis = table.x + if rtl { table.width - 48.0 } else { 48.0 };
+            for (text, prefix) in [("1234.5", 32.0), ("1.1234", 8.0)] {
+                let run = find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == text).unwrap();
+                let marker = run.x + if rtl { run.width - prefix } else { prefix };
+                assert!((marker - axis).abs() < 0.01, "{direction} {text}: {marker} vs {axis}");
+            }
+        }
+    }
+}
+
+#[test]
 fn html4_character_fixed_offset_contributes_to_intrinsic_width() {
     let doc = donnatella_html::parse_with_mode("<table align=char charoff=64><tr><td>1.12345</td></tr></table>", donnatella_html::ParserMode::Html4);
     let tree = build_and_layout(&doc, "body {margin:0} table {width:max-content;border-spacing:0} td {padding:0}", 300.0, &MockMetrics);
