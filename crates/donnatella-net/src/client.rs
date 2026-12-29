@@ -75,6 +75,8 @@ impl ReferrerPolicy {
 #[derive(Debug, Clone)]
 pub struct Client {
     pub max_redirects: usize,
+    /// For script requests: return a redirect response rather than follow it.
+    pub manual_redirect: bool,
     /// Optional cap on both transferred and decoded response body bytes.
     pub max_response_bytes: Option<usize>,
     pub user_agent: String,
@@ -112,6 +114,7 @@ impl Default for Client {
     fn default() -> Self {
         Client {
             max_redirects: 10,
+            manual_redirect: false,
             max_response_bytes: None,
             user_agent: crate::user_agent(),
             timeout: Some(Duration::from_secs(30)),

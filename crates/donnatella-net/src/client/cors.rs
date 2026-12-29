@@ -200,7 +200,8 @@ pub fn request_for_script(client: &Client, request: &PageRequest<'_>) -> Result<
         if cors_response && !cors_allows(&response, origin, include) {
             return Err(Error::Http("CORS response refused".into()));
         }
-        if let Some(location) = response.header("location").filter(|_| response.is_redirect()) {
+        let follow = response.is_redirect() && !client.manual_redirect;
+        if let Some(location) = response.header("location").filter(|_| follow) {
             let next = current.join(location)?;
             let changes_origin = !current.same_http_origin(&next);
             crossed_origin |= changes_origin;

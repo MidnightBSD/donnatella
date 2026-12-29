@@ -1126,16 +1126,25 @@
   };
   let nextHeadersAreForRequest = false;
   let nextHeadersAreForResponse = false;
+  let nextRequestIsNoCors = false;
+  // what another origin may be sent without being asked first
+  const safelisted = (name, value) => value.length <= 128 && (
+    name === 'accept' ? !/[\0-\x08\x0a-\x1f"():<>?@[\\\]{}\x7f]/.test(value)
+      : name === 'accept-language' || name === 'content-language' ? /^[0-9A-Za-z *,\-.;=]*$/.test(value)
+        : name === 'content-type' && !/[\0-\x08\x0a-\x1f"():<>?@[\\\]{}\x7f]/.test(value)
+          && /^(application\/x-www-form-urlencoded|multipart\/form-data|text\/plain)\s*(;|$)/i.test(value));
   class Headers {
     #map = new Map();
     #request = nextHeadersAreForRequest;
     // scripts neither see nor set a response's cookies
     #response = nextHeadersAreForResponse;
+    #noCors = nextRequestIsNoCors;
     // `Set-Cookie` values stay separate, as commas occur inside them
     #cookies = [];
     constructor(init) {
       nextHeadersAreForRequest = false;
       nextHeadersAreForResponse = false;
+      nextRequestIsNoCors = false;
       if (init === undefined) return;
       for (const [name, value] of headerPairs(init)) this.append(name, value);
     }
@@ -1144,6 +1153,7 @@
       const joined = this.#map.has(key) ? `${this.#map.get(key)}, ${text}` : text;
       if (this.#request && forbiddenRequestHeader(key, joined)) return;
       if (this.#response && key.startsWith('set-cookie')) return;
+      if (this.#noCors && !safelisted(key, joined)) return;
       this.#map.set(key, joined);
       if (key === 'set-cookie') this.#cookies.push(text);
     }
@@ -1151,6 +1161,7 @@
       const [key, text] = headerValue(name, value);
       if (this.#request && forbiddenRequestHeader(key, text)) return;
       if (this.#response && key.startsWith('set-cookie')) return;
+      if (this.#noCors && !safelisted(key, text)) return;
       this.#map.set(key, text);
       if (key === 'set-cookie') this.#cookies = [text];
     }
@@ -1334,53 +1345,102 @@
       return this.#take((b) => new global.Blob([b], { type }));
     }
   }
+  // attributes scripts can read but not assign
+  const expose = (object, values) => {
+    for (const [name, value] of Object.entries(values)) {
+      Object.defineProperty(object, name, { value, enumerable: true, configurable: true });
+    }
+  };
+  const oneOf = (value, allowed, what) => {
+    if (!allowed.includes(value)) throw new TypeError(`Invalid ${what}: ${value}`);
+    return value;
+  };
+  const NULL_BODY = [101, 103, 204, 205, 304];
   class Request extends Body {
     constructor(input, init = {}) {
+      init = init ?? {};
       const from = input instanceof Request ? input : null;
-      super(init.body ?? (from ? from._fork() : null));
-      this.url = from ? from.url : new URL(String(input), document.baseURI).href;
-      this.method = String(init.method || (from && from.method) || 'GET').toUpperCase();
+      const url = from ? null : new URL(String(input), document.baseURI);
+      if (url && (url.username || url.password)) throw new TypeError('A request URL cannot hold credentials');
+      if (init.window !== undefined && init.window !== null) throw new TypeError('window can only be null');
+      let method = String(init.method ?? (from ? from.method : 'GET'));
+      if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(method) || /^(connect|trace|track)$/i.test(method)) {
+        throw new TypeError(`Invalid method: ${method}`);
+      }
+      if (/^(delete|get|head|options|post|put)$/i.test(method)) method = method.toUpperCase();
+      const mode = init.mode === undefined ? (from ? from.mode : 'cors')
+        : oneOf(`${init.mode}`, ['same-origin', 'no-cors', 'cors'], 'mode');
+      const credentials = init.credentials === undefined ? (from ? from.credentials : 'same-origin')
+        : oneOf(`${init.credentials}`, ['omit', 'same-origin', 'include'], 'credentials mode');
+      const cache = init.cache === undefined ? (from ? from.cache : 'default')
+        : oneOf(`${init.cache}`, ['default', 'no-store', 'reload', 'no-cache', 'force-cache', 'only-if-cached'], 'cache mode');
+      const redirect = init.redirect === undefined ? (from ? from.redirect : 'follow')
+        : oneOf(`${init.redirect}`, ['follow', 'error', 'manual'], 'redirect mode');
+      if (cache === 'only-if-cached' && mode !== 'same-origin') {
+        throw new TypeError('only-if-cached needs a same-origin request');
+      }
+      if (mode === 'no-cors' && !/^(GET|HEAD|POST)$/.test(method)) {
+        throw new TypeError(`${method} cannot be sent without CORS`);
+      }
+      const body = init.body ?? null;
+      const inherited = body === null && from ? from._fork() : null;
+      if ((body !== null || inherited !== null) && /^(GET|HEAD)$/.test(method)) {
+        throw new TypeError(`A ${method} request cannot have a body`);
+      }
+      super(body ?? inherited);
       // read first: a getter here could construct Headers and take the flag
-      const headers = init.headers || (from && from.headers) || undefined;
+      const given = init.headers || (from && from.headers) || undefined;
       nextHeadersAreForRequest = true;
-      this.headers = new Headers(headers);
-      this.signal = init.signal || (from && from.signal) || null;
+      nextRequestIsNoCors = mode === 'no-cors';
+      const headers = new Headers(given);
       // another origin's URL may not be claimed as the referrer
       let referrer = init.referrer ?? (from ? from.referrer : 'about:client');
       if (referrer !== '' && referrer !== 'about:client') {
-        const given = new URL(`${referrer}`, document.baseURI);
+        const named = new URL(`${referrer}`, document.baseURI);
         // the document's own origin, which `<base>` does not change
-        referrer = given.href === 'about:client' || given.origin !== location.origin
-          ? 'about:client' : given.href;
+        referrer = named.href === 'about:client' || named.origin !== location.origin
+          ? 'about:client' : named.href;
       }
-      this.referrer = referrer;
-      this.referrerPolicy = `${init.referrerPolicy ?? (from ? from.referrerPolicy : '')}`;
-      if (!/^(|no-referrer|no-referrer-when-downgrade|same-origin|origin|strict-origin|origin-when-cross-origin|strict-origin-when-cross-origin|unsafe-url)$/
-        .test(this.referrerPolicy)) throw new TypeError('Invalid referrer policy');
-      this.credentials = init.credentials || (from && from.credentials) || 'same-origin';
-      this.mode = init.mode || (from && from.mode) || 'cors';
-      this._setType(this.headers);
+      const referrerPolicy = oneOf(`${init.referrerPolicy ?? (from ? from.referrerPolicy : '')}`,
+        ['', 'no-referrer', 'no-referrer-when-downgrade', 'same-origin', 'origin', 'strict-origin',
+          'origin-when-cross-origin', 'strict-origin-when-cross-origin', 'unsafe-url'], 'referrer policy');
+      expose(this, {
+        url: from ? from.url : url.href,
+        method, headers, mode, credentials, cache, redirect, referrer, referrerPolicy,
+        destination: '',
+        integrity: `${init.integrity ?? (from ? from.integrity : '')}`,
+        keepalive: Boolean(init.keepalive ?? (from ? from.keepalive : false)),
+        signal: init.signal || (from && from.signal) || null,
+      });
+      this._setType(headers);
     }
     clone() { return new Request(this); }
   }
   class Response extends Body {
     constructor(body, init = {}) {
+      init = init ?? {};
+      const status = init.status === undefined ? 200 : init.status & 0xffff;
+      if (status < 200 || status > 599) throw new RangeError(`Invalid status: ${init.status}`);
+      const statusText = init.statusText === undefined ? '' : `${init.statusText}`;
+      if (!/^[\t\x20-\x7e\x80-\xff]*$/.test(statusText)) throw new TypeError('Invalid status text');
+      if (body !== null && body !== undefined && NULL_BODY.includes(status)) {
+        throw new TypeError(`A ${status} response cannot have a body`);
+      }
       super(body);
-      this.status = init.status === undefined ? 200 : init.status;
-      this.statusText = init.statusText || '';
       const given = init.headers;
       nextHeadersAreForResponse = true;
-      this.headers = new Headers(given);
-      this.url = init.url || '';
-      this.redirected = false;
-      this.type = 'default';
-      this._setType(this.headers);
+      const headers = new Headers(given);
+      expose(this, { status, statusText, headers, url: '', redirected: false, type: 'default' });
+      this._setType(headers);
     }
     get ok() { return this.status >= 200 && this.status < 300; }
     clone() {
-      const copy = new Response(this._fork(), this);
-      for (const name of ['url', 'redirected', 'type']) copy[name] = this[name];
-      return copy;
+      const copy = new Response(null);
+      const source = new Response(this._fork(), { headers: this.headers });
+      Object.setPrototypeOf(source, Object.getPrototypeOf(copy));
+      const { status, statusText, headers, url, redirected, type } = this;
+      expose(source, { status, statusText, headers: new Headers(headers), url, redirected, type });
+      return source;
     }
     static json(data, init = {}) {
       const response = new Response(JSON.stringify(data), init);
@@ -1401,16 +1461,32 @@
       xhr._referrer = request.referrer === 'about:client' ? undefined : request.referrer;
       xhr._referrerPolicy = request.referrerPolicy;
       for (const [name, value] of request.headers) xhr.setRequestHeader(name, value);
+      xhr._manualRedirect = request.redirect !== 'follow';
       xhr.onload = () => {
+        if (xhr._manualRedirect && [301, 302, 303, 307, 308].includes(xhr.status)) {
+          if (request.redirect === 'error') {
+            reject(new TypeError('Redirected although the request refuses redirects'));
+            return;
+          }
+          const opaque = new Response(null);
+          expose(opaque, { status: 0, type: 'opaqueredirect', url: request.url });
+          resolve(opaque);
+          return;
+        }
         const headers = xhr.getAllResponseHeaders().split('\r\n').filter(Boolean)
           .map((line) => [line.slice(0, line.indexOf(':')), line.slice(line.indexOf(':') + 1).trim()]);
-        const response = new Response(xhr.responseText, {
-          status: xhr.status, statusText: xhr.statusText, headers, url: xhr.responseURL || request.url,
-        });
+        const empty = request.method === 'HEAD' || NULL_BODY.includes(xhr.status);
+        const response = new Response(empty ? null : xhr.responseText, { headers });
         // no type is made up for a response the server sent without one
         if (!headers.some(([name]) => name.toLowerCase() === 'content-type')) response.headers.delete('content-type');
-        response.redirected = !!xhr.responseURL && xhr.responseURL !== request.url.split('#')[0];
-        response.type = new URL(request.url).origin === location.origin ? 'basic' : 'cors';
+        // the server's status is taken as it is, whatever scripts may construct
+        expose(response, {
+          status: xhr.status,
+          statusText: xhr.statusText,
+          url: xhr.responseURL || request.url,
+          redirected: !!xhr.responseURL && xhr.responseURL !== request.url.split('#')[0],
+          type: new URL(request.url).origin === location.origin ? 'basic' : 'cors',
+        });
         resolve(response);
       };
       xhr.onerror = () => reject(new TypeError('NetworkError when attempting to fetch resource'));

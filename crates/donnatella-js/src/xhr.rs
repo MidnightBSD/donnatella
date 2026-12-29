@@ -36,6 +36,8 @@ pub struct ScriptRequest {
     pub referrer: Option<String>,
     /// `fetch`'s referrer policy; empty leaves the client's.
     pub referrer_policy: String,
+    /// Answer with a redirect response instead of following it.
+    pub manual_redirect: bool,
     pub same_origin_only: bool,
 }
 
@@ -63,7 +65,12 @@ pub fn network_requester(client: donnatella_net::Client) -> Requester {
         } else {
             donnatella_net::ReferrerPolicy::parse(&request.referrer_policy).unwrap_or(client.referrer_policy)
         };
-        let client = donnatella_net::Client { referer: Some(referrer), referrer_policy, ..client.clone() };
+        let client = donnatella_net::Client {
+            referer: Some(referrer),
+            referrer_policy,
+            manual_redirect: request.manual_redirect,
+            ..client.clone()
+        };
         let response = donnatella_net::request_for_script(&client, &donnatella_net::PageRequest {
             method: &request.method,
             url: &url,
@@ -285,6 +292,7 @@ fn send(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult
             value if value.is_null_or_undefined() => String::new(),
             value => text(&value, ctx)?,
         },
+        manual_redirect: argument(10).to_boolean(),
     };
     let Some(request) = prepare(&document_url, request) else {
         cap.host.push_console("error", "XMLHttpRequest blocked: only well-formed HTTP(S) requests are supported".into());
@@ -407,7 +415,7 @@ const PRELUDE: &str = r#"(function (global, send) {
       };
       var credentials = xhr._credentials || (xhr.withCredentials ? 'include' : 'same-origin');
       var started = send(xhr._method, xhr._url, headers, body, credentials, !!xhr._sameOriginOnly, done, xhr._sync,
-        xhr._referrer, xhr._referrerPolicy);
+        xhr._referrer, xhr._referrerPolicy, !!xhr._manualRedirect);
       if (!started) { fail('error'); return; }
       if (!xhr._sync && xhr.timeout > 0) {
         setTimeout(function () { if (active()) { fail('timeout'); } }, xhr.timeout);
@@ -458,6 +466,7 @@ mod tests {
                 same_origin_only: false,
                 referrer: Some(referrer.into()),
                 referrer_policy: "unsafe-url".into(),
+                manual_redirect: false,
             };
             prepare("https://example.test/page", request).unwrap().referrer
         };
@@ -480,6 +489,7 @@ mod tests {
             credentials: Credentials::SameOrigin,
             referrer: None,
             referrer_policy: String::new(),
+            manual_redirect: false,
             same_origin_only: false,
         })
     }
