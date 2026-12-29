@@ -271,6 +271,7 @@ Gaps:
 
 ### Image maps
 
+- Image, frame, and iframe `longDesc` reflect the description URL. GTK opens these descriptions in a fresh tab from the right-click menu, the browser’s Page descriptions menu, or the page’s Menu key / Shift+F10 shortcut. Descriptions resolve in the declaring document, including in presented child frames.
 - Client-side `usemap` on images (rect, circle, poly, default), hover preview, click, Tab/Enter; clicks dispatch to the matched `area` (also without `href`) and cancellation is honored; server-side `ismap` (in child documents too). HTML 4 / XHTML also support `usemap` on image objects, with shaped links in block content. HTML5 ignores `usemap` on `object`.
 - Maps work in iframes, frames, objects and retained nested object/embed documents. Live nested hover previews use the leaf document's viewport, base URL and navigation restrictions. Tab and Shift+Tab reach nested map regions, with Enter dispatched to the focused region. Keyboard focus outlines follow the region's shape and are clipped to its displayed image and embedded viewports.
 

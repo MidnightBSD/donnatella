@@ -44,6 +44,7 @@ mod image_map;
 mod lazy_images;
 mod link_focus;
 mod listbox_input;
+mod long_description;
 mod accessibility;
 mod gauge_accessibility;
 mod embedded_gauge_accessibility;
@@ -487,6 +488,11 @@ fn build_ui(app: &Application) {
             if !tab.webview.has_focus() && tab.page.borrow().datalist.is_none() {
                 return glib::Propagation::Proceed;
             }
+            if (key == gtk4::gdk::Key::Menu || shift && key == gtk4::gdk::Key::F10)
+                && long_description::show_page(&tab.webview, &tab.page)
+            {
+                return glib::Propagation::Stop;
+            }
             if key == gtk4::gdk::Key::F1 && mods.contains(gtk4::gdk::ModifierType::SHIFT_MASK)
                 && tab.webview.has_focus()
             {
@@ -642,6 +648,7 @@ fn build_ui(app: &Application) {
     let mi_new_tab = Button::with_label("New tab");
     let mi_close_tab = Button::with_label("Close tab");
     let mi_source = Button::with_label("View source (Ctrl+U)");
+    let mi_descriptions = Button::with_label("Page descriptions");
     let popover = gtk4::Popover::new();
     let mi_styles = page_styles::menu_item(&popover, {
         let tabs = tabs.clone();
@@ -654,6 +661,7 @@ fn build_ui(app: &Application) {
     menu_box.append(&mi_new_tab);
     menu_box.append(&mi_close_tab);
     menu_box.append(&mi_source);
+    menu_box.append(&mi_descriptions);
     menu_box.append(&mi_styles);
     menu_box.append(&mi_private);
     menu_box.append(&mi_devtools);
@@ -704,6 +712,20 @@ fn build_ui(app: &Application) {
     mi_devtools.connect_toggled({
         let devtools = devtools.clone();
         move |b| devtools.set_visible(b.is_active())
+    });
+    mi_descriptions.connect_clicked({
+        let tabs = tabs.clone();
+        let notebook = notebook.clone();
+        let popover = popover.clone();
+        let status = status.clone();
+        move |_| {
+            popover.popdown();
+            let opened = current_tab(&tabs, &notebook)
+                .is_some_and(|tab| long_description::show_page(&tab.webview, &tab.page));
+            if !opened {
+                status.set_label("No descriptions on this page.");
+            }
+        }
     });
     mi_source.connect_clicked({
         let window = window.clone();
@@ -1693,6 +1715,8 @@ fn make_tab(
             }
         }
     });
+
+    long_description::connect(&webview, &page);
 
     // phase 7 interaction: click = link/form navigation, hover = link preview
     webview.set_click_handler(Box::new({

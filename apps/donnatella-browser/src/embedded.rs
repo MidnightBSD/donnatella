@@ -19,7 +19,7 @@ use crate::child_runtime::ChildViewport;
 pub(crate) struct EmbeddedDocument {
     pub(crate) url: String,
     pub(crate) base_url: String,
-    security_url: String,
+    pub(crate) security_url: String,
     pub(crate) document: Document,
     pub(crate) tree: BoxTree,
     pub(crate) image: Image,
