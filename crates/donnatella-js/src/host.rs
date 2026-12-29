@@ -201,6 +201,10 @@ pub struct DomHost {
     #[unsafe_ignore_trace]
     pub(crate) initial_frames: RefCell<HashMap<NodeId, crate::document_realm::InitialFrame>>,
     #[unsafe_ignore_trace]
+    pub(crate) completed_stylesheets: RefCell<HashMap<NodeId, donnatella_render::AuthorSheet>>,
+    #[unsafe_ignore_trace]
+    pub(crate) completed_preloads: RefCell<HashMap<NodeId, String>>,
+    #[unsafe_ignore_trace]
     pub(crate) realm_agent: RefCell<Option<(Weak<crate::document_realm::RealmAgent>, crate::Origin)>>,
     /// Detached documents can queue element tasks in this realm.
     #[unsafe_ignore_trace]
@@ -518,6 +522,8 @@ impl DomHost {
             template_node_owner_depths: RefCell::new(HashMap::new()),
             child_documents: RefCell::new(HashMap::new()),
             initial_frames: RefCell::default(),
+            completed_stylesheets: RefCell::default(),
+            completed_preloads: RefCell::default(),
             realm_agent: RefCell::default(),
             detached_documents: RefCell::default(),
             listeners: GcRefCell::new(Vec::new()),
@@ -791,6 +797,8 @@ impl DomHost {
         self.animation_frames.borrow_mut().clear();
         self.dynamic_script_tasks.borrow_mut().clear();
         self.completed_image_preloads.borrow_mut().clear();
+        self.completed_stylesheets.borrow_mut().clear();
+        self.completed_preloads.borrow_mut().clear();
         self.form_submitter.borrow_mut().take();
         self.link_activation.borrow_mut().take();
         self.declarative_refresh.borrow_mut().take();

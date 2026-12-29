@@ -8,7 +8,7 @@ use donnatella_dom::{DOCUMENT_NODE, Document, NodeId};
 use donnatella_layout::box_tree::{BorderStyle, BoxKind, BoxNode, BoxSizing, BoxTree, Display, LegacyBaseFonts, Position};
 use donnatella_render::{ImageViewport, StylesheetResource};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 type StylesheetLoader = Rc<dyn Fn(&str) -> Option<StylesheetResource>>;
@@ -349,37 +349,66 @@ impl crate::JsEngine {
     /// Deliver the load result of each current author sheet at a document task
     /// checkpoint. Handlers may replace or detach other sheets in the batch.
     pub fn pump_stylesheet_tasks(&mut self) -> boa_engine::JsResult<()> {
-        self.host.doc.borrow_mut().start_stylesheet_associations();
+        use crate::bindings::child_document::Container;
+        let mut frames = VecDeque::new();
+        let enqueue_frames = |host: &Rc<DomHost>, frames: &mut VecDeque<_>| {
+            let initial = host.initial_frames.borrow();
+            if initial.is_empty() {
+                return;
+            }
+            for node in host.doc.borrow().document_tree_navigable_containers() {
+                if let Some(frame) = initial.get(&node) {
+                    frames.push_back((host.clone(), node, frame.initialization.connection_epoch));
+                }
+            }
+        };
+        Self::pump_document_stylesheets(&self.host, &mut self.ctx)?;
+        enqueue_frames(&self.host, &mut frames);
+        while let Some((owner, node, epoch)) = frames.pop_front() {
+            if owner.retired.get() || !Container::Frame(epoch).is_current(&owner.doc.borrow(), node) {
+                continue;
+            }
+            let initial = owner.initial_frames.borrow().get(&node)
+                .filter(|frame| frame.initialization.connection_epoch == epoch)
+                .map(|frame| frame.document.host().clone());
+            if let Some(host) = initial {
+                Self::pump_document_stylesheets(&host, &mut self.ctx)?;
+                enqueue_frames(&host, &mut frames);
+            }
+        }
+        Ok(())
+    }
+
+    fn pump_document_stylesheets(host: &Rc<DomHost>, ctx: &mut boa_engine::Context) -> boa_engine::JsResult<()> {
+        host.doc.borrow_mut().start_stylesheet_associations();
         for _ in 0..50 {
-            let sheets = donnatella_render::author_sheets(&self.host.doc.borrow());
+            let sheets = donnatella_render::author_sheets(&host.doc.borrow());
             let active: std::collections::HashSet<_> = sheets.iter().map(|(node, _)| *node).collect();
-            self.completed_stylesheets.retain(|node, _| active.contains(node));
+            host.completed_stylesheets.borrow_mut().retain(|node, _| active.contains(node));
             let mut fired = false;
             for (node, sheet) in sheets {
-                if self.completed_stylesheets.get(&node) == Some(&sheet)
-                    || donnatella_render::author_sheet(&self.host.doc.borrow(), node).as_ref() != Some(&sheet)
+                if host.retired.get() {
+                    return Ok(());
+                }
+                if host.completed_stylesheets.borrow().get(&node) == Some(&sheet)
+                    || donnatella_render::author_sheet(&host.doc.borrow(), node).as_ref() != Some(&sheet)
                 {
                     continue;
                 }
                 let success = {
-                    let geometry = self.host.geometry.borrow();
-                    let success = sheet.load(&|url| self.host.load_stylesheet(&geometry, url)).1;
-                    self.host.record_stylesheet_association(node, &sheet, &geometry);
+                    let geometry = host.geometry.borrow();
+                    let success = sheet.load(&|url| host.load_stylesheet(&geometry, url)).1;
+                    host.record_stylesheet_association(node, &sheet, &geometry);
                     success
                 };
-                self.completed_stylesheets.insert(node, sheet);
-                if self.host.doc.borrow().stylesheet_processing_instruction_data(node).is_some() {
+                host.completed_stylesheets.borrow_mut().insert(node, sheet);
+                if host.doc.borrow().stylesheet_processing_instruction_data(node).is_some() {
                     continue;
                 }
-                let event = crate::UiEvent {
-                    kind: if success { "load" } else { "error" },
-                    bubbles: false,
-                    cancelable: false,
-                };
-                self.dispatch_ui_event(node, event)?;
+                Self::dispatch_stylesheet_result(host, node, success, ctx)?;
                 fired = true;
             }
-            fired |= self.report_preloads()?;
+            fired |= Self::report_preloads(host, ctx)?;
             if !fired {
                 break;
             }
@@ -409,9 +438,9 @@ impl crate::JsEngine {
     /// Tell `<link rel=preload>` elements how their resource fared; scripts
     /// wait for that before they use it. Stylesheets are fetched here. Other
     /// kinds are fetched when they are used, so they always report success.
-    fn report_preloads(&mut self) -> boa_engine::JsResult<bool> {
+    fn report_preloads(host: &Rc<DomHost>, ctx: &mut boa_engine::Context) -> boa_engine::JsResult<bool> {
         let links: Vec<(NodeId, String, bool)> = {
-            let doc = self.host.doc.borrow();
+            let doc = host.doc.borrow();
             doc.get_elements_by_tag_name("link").into_iter().filter_map(|node| {
                 let rel = doc.get_attribute(node, "rel")?;
                 if !rel.split_ascii_whitespace().any(|word| {
@@ -430,19 +459,30 @@ impl crate::JsEngine {
             }).collect()
         };
         let present: HashSet<_> = links.iter().map(|(node, ..)| *node).collect();
-        self.completed_preloads.retain(|node, _| present.contains(node));
+        host.completed_preloads.borrow_mut().retain(|node, _| present.contains(node));
         let mut fired = false;
         for (node, url, style) in links {
-            if self.completed_preloads.get(&node) == Some(&url) {
+            if host.retired.get() {
+                break;
+            }
+            if host.completed_preloads.borrow().get(&node) == Some(&url) {
                 continue;
             }
-            let success = !style || self.host.load_stylesheet(&self.host.geometry.borrow(), &url).is_some();
-            self.completed_preloads.insert(node, url);
-            let kind = if success { "load" } else { "error" };
-            self.dispatch_ui_event(node, crate::UiEvent { kind, bubbles: false, cancelable: false })?;
+            let success = !style || host.load_stylesheet(&host.geometry.borrow(), &url).is_some();
+            host.completed_preloads.borrow_mut().insert(node, url);
+            Self::dispatch_stylesheet_result(host, node, success, ctx)?;
             fired = true;
         }
         Ok(fired)
+    }
+
+    fn dispatch_stylesheet_result(
+        host: &Rc<DomHost>, node: NodeId, success: bool, ctx: &mut boa_engine::Context,
+    ) -> boa_engine::JsResult<()> {
+        let kind = if success { "load" } else { "error" };
+        let event = crate::UiEvent { kind, bubbles: false, cancelable: false };
+        crate::events::dispatch(ctx, host, node, event, crate::events::EventDetail::None)?;
+        ctx.run_jobs()
     }
 
     /// Use the same resource cache for the rendered page and script measurements.
@@ -1077,7 +1117,14 @@ impl DomHost {
         self.geometry.borrow().sheets.borrow().get(url)?.clone()
     }
 
+    pub(crate) fn inherit_initial_stylesheet_loader(&self, owner: &DomHost) {
+        self.geometry.borrow_mut().stylesheet_loader = owner.geometry.borrow().stylesheet_loader.clone();
+    }
+
     fn load_stylesheet(&self, geometry: &Geometry, url: &str) -> Option<StylesheetResource> {
+        if !self.allow_local_files.get() && crate::is_file_url(url) {
+            return None;
+        }
         geometry.sheets.borrow_mut().entry(url.to_owned()).or_insert_with(|| {
             if let Some(load) = &geometry.stylesheet_loader {
                 return load(url);

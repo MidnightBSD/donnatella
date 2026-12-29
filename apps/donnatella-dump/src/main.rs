@@ -241,6 +241,11 @@ impl Frames {
                 if let Ok(mut realm) = engine.create_window_document_realm(document, None, opaque, Some(&origin), window) {
                     engine.set_frame_document(node, Some(&realm));
                     engine.with_document(&mut realm, |engine| {
+                        let stylesheet_page_url = base.clone();
+                        engine.set_stylesheet_resource_loader(Rc::new(move |url| {
+                            fetch_for_page(&stylesheet_page_url, url)
+                                .and_then(|response| donnatella_render::stylesheet_resource(&stylesheet_page_url, response))
+                        }));
                         engine.set_script_resource_loader(Rc::new(move |url: &str| {
                             let url = donnatella_net::Url::parse(&base).and_then(|base| base.join(url)).ok()?.to_string();
                             fetch_for_page(&base, &url).filter(|response| (200..300).contains(&response.status))
@@ -266,6 +271,7 @@ impl Frames {
                         let _ = engine.pump_timers_until_quiet(50);
                         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "DOMContentLoaded");
                         images.pump(engine);
+                        let _ = engine.pump_stylesheet_tasks();
                         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "load");
                     });
                     self.realms.push(realm);
@@ -302,6 +308,7 @@ impl Frames {
             let delay = engine.with_document(realm, |engine| {
                 let _ = engine.pump_timers();
                 images.pump(engine);
+                let _ = engine.pump_stylesheet_tasks();
                 engine.next_timer_delay()
             });
             next = match (next, delay) {

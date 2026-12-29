@@ -7,7 +7,6 @@ use std::rc::{Rc, Weak};
 use boa_engine::realm::Realm;
 use boa_engine::{JsObject, JsResult};
 use donnatella_dom::{Document, FrameInitialization, NodeId};
-use donnatella_render::AuthorSheet;
 
 use crate::{
     DomHost, JsEngine, Loader, NavigationInitiator, Origin, OriginSource, WindowProxy,
@@ -39,7 +38,6 @@ pub struct DocumentRealm {
     window: Option<(WindowProxy, JsObject)>,
     lazy_images: Option<LazyImages>,
     auto_image_sizes: HashMap<NodeId, donnatella_render::ImageSourceSize>,
-    completed_stylesheets: HashMap<NodeId, AuthorSheet>,
 }
 
 impl DocumentRealm {
@@ -61,10 +59,6 @@ impl DocumentRealm {
         mem::swap(&mut self.origin, &mut engine.origin);
         mem::swap(&mut self.lazy_images, &mut engine.lazy_images);
         mem::swap(&mut self.auto_image_sizes, &mut engine.auto_image_sizes);
-        mem::swap(
-            &mut self.completed_stylesheets,
-            &mut engine.completed_stylesheets,
-        );
     }
 }
 
@@ -375,7 +369,6 @@ impl RealmAgent {
             window: Some((window, global)),
             lazy_images: None,
             auto_image_sizes: HashMap::new(),
-            completed_stylesheets: HashMap::new(),
         })
     }
 }
@@ -529,6 +522,7 @@ pub(crate) fn ensure_initial_frame(
         crate::set_script_resource_loader(&document.host, loader);
     }
     document.host.script_cors_client.replace(owner.script_cors_client.borrow().clone());
+    document.host.inherit_initial_stylesheet_loader(owner);
     document.host.device_pixel_ratio.set(owner.device_pixel_ratio.get());
     document
         .host

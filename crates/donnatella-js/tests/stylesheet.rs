@@ -4,6 +4,38 @@ use donnatella_js::JsEngine;
 use donnatella_render::StylesheetResource;
 
 #[test]
+fn initial_frame_stylesheets_dispatch_per_document() {
+    let mut doc = donnatella_html::parse("<iframe id=first></iframe><iframe id=second></iframe>");
+    doc.set_url(Some("https://example.test/directory/index.html".into()));
+    let mut engine = JsEngine::new(doc).unwrap();
+    engine.set_stylesheet_resource_loader(Rc::new(|url| {
+        assert_eq!(url, "https://example.test/directory/good.css");
+        Some(StylesheetResource::from_bytes(b"p {color: green}".to_vec(), true))
+    }));
+    engine.eval(r#"
+        globalThis.results = [];
+        const first = document.getElementById('first').contentDocument;
+        const second = document.getElementById('second').contentDocument;
+        for (const [doc, path] of [[first, 'file:///nope.css'], [second, 'good.css']]) {
+            const link = doc.createElement('link');
+            link.rel = 'stylesheet';
+            link.href = path;
+            link.addEventListener('load', event => results.push([event.type, event.target.ownerDocument === doc]));
+            link.addEventListener('error', event => results.push([event.type, event.target.ownerDocument === doc]));
+            doc.head.append(link);
+        }
+        if (results.length) throw Error('stylesheet events fired synchronously');
+    "#).unwrap();
+    engine.pump_stylesheet_tasks().unwrap();
+    engine.pump_stylesheet_tasks().unwrap();
+    engine.eval(r#"
+        if (JSON.stringify(results) !== '[["error",true],["load",true]]' ||
+            second.styleSheets[0].cssRules[0].cssText !== 'p { color: green; }')
+            throw Error(JSON.stringify(results));
+    "#).unwrap();
+}
+
+#[test]
 fn associated_stylesheets_follow_owner_lifetime_and_preserve_list_identity() {
     let doc = donnatella_html::parse(
         "<style id=first title=normal>p { color: red; }</style><style id=second></style>

@@ -221,10 +221,7 @@ pub struct JsEngine {
     origin: Origin,
     lazy_images: Option<image_loading::LazyImages>,
     auto_image_sizes: std::collections::HashMap<NodeId, donnatella_render::ImageSourceSize>,
-    completed_stylesheets: std::collections::HashMap<NodeId, donnatella_render::AuthorSheet>,
     task_slice: Option<std::time::Duration>,
-    /// The address each preload link has reported on.
-    completed_preloads: std::collections::HashMap<NodeId, String>,
 }
 
 impl Drop for JsEngine {
@@ -317,8 +314,6 @@ impl JsEngine {
             origin,
             lazy_images: None,
             auto_image_sizes: Default::default(),
-            completed_stylesheets: Default::default(),
-            completed_preloads: Default::default(),
             task_slice: None,
         })
     }
