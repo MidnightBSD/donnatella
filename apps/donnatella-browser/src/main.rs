@@ -20,6 +20,7 @@ mod download_filename;
 mod downloads;
 mod early_paint;
 mod child_runtime;
+mod cursor;
 mod child_events;
 mod child_history;
 mod embedded;
@@ -120,6 +121,12 @@ fn cancel_navigation_scroll(page: &mut PageState) {
 }
 
 enum InboxMsg {
+    ImageMapCursor {
+        tab_id: usize,
+        navigation: u64,
+        motion: u64,
+        resolved: Option<cursor::ResolvedCursor>,
+    },
     FrameNames {
         tab_id: usize,
         navigation: u64,
@@ -1108,6 +1115,16 @@ fn build_ui(app: &Application) {
                             repaint_page(&tab.page);
                         }
                     }
+                    InboxMsg::ImageMapCursor { tab_id, navigation, motion, resolved } => {
+                        let tab = tabs.borrow().iter().find(|tab| {
+                            let page = tab.page.borrow();
+                            tab.id == tab_id && page.navigation_seq == navigation && page.motion_sequence == motion
+                        }).cloned();
+                        if let Some(tab) = tab {
+                            let cursor = resolved.and_then(cursor::ResolvedCursor::into_gdk);
+                            tab.webview.set_cursor(cursor.as_ref());
+                        }
+                    }
                     InboxMsg::FormFocus { tab_id, navigation, previous, node } => {
                         let tab = tabs.borrow().iter()
                             .find(|t| t.id == tab_id && t.page.borrow().navigation_seq == navigation)
@@ -1731,6 +1748,7 @@ fn make_tab(
         range_pointer: None,
         link_press: None,
         pointer_sequence: 0,
+        motion_sequence: 0,
         dialog_pointer_down: None,
         popover_pointer_down: None,
         forms: FormState::default(),
@@ -1774,6 +1792,7 @@ fn make_tab(
                     handle_motion(&page, &widget, x, y, input, &status);
                 } else {
                     offer_mouse_motion(&page, None);
+                    widget.set_cursor_from_name(None);
                 }
             }
         }
@@ -2466,7 +2485,7 @@ enum PageCmd {
     ChildViewportScroll(frame_scroll::Offsets),
     /// Run the page's handlers, then let the UI do what was not canceled.
     Activate(FormState, Activation, Instant),
-    MouseMotion(Option<MouseMotion>),
+    MouseMotion(u64, Option<MouseMotion>),
     AccessKey(FormState, char, Instant),
     SelectKey(NodeId, gtk4::gdk::Key, bool, bool, Instant),
     PlaceCaret(FormState, NodeId, u32),
@@ -2986,6 +3005,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let mut load_repaints = 0;
         let mut mouse_target = None;
         let mut mouse_position = MousePosition::default();
+        let mut map_cursor = None;
         let mut passes_began = Instant::now();
         // a script changed the page and a repaint has not been asked for yet
         let mut repaint = false;
@@ -3172,14 +3192,16 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         }
                         continue;
                     }
-                    Ok(PageCmd::MouseMotion(motion)) => {
-                        let target = motion.and_then(|MouseMotion { hit, map, input }| {
+                    Ok(PageCmd::MouseMotion(sequence, motion)) => {
+                        let requested_map = motion.as_ref().is_some_and(|motion| motion.map.is_some());
+                        let (target, region) = motion.map_or((None, None), |MouseMotion { hit, map, input }| {
                             mouse_position = input;
                             let doc = engine.host.doc.borrow();
-                            let target = map.filter(|map| map.is_current(&doc))
-                                .map_or(hit, |map| map.area);
-                            (doc.is_connected(target) && doc.dialog_allows_interaction(target)
-                                && form_state::disclosure_visible(&doc, target)).then_some(target)
+                            let region = map.filter(|map| map.is_current(&doc));
+                            let target = region.map_or(hit, |map| map.area);
+                            let eligible = doc.is_connected(target) && doc.dialog_allows_interaction(target)
+                                && form_state::disclosure_visible(&doc, target);
+                            (eligible.then_some(target), region.filter(|_| eligible))
                         });
                         if target.is_some() || mouse_target.is_some() {
                             let previous = std::mem::replace(&mut mouse_target, target);
@@ -3190,6 +3212,31 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                             }
                             report(&mut engine, tab_id, navigation);
                             report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
+                        }
+                        let region = region.filter(|region| region.is_current(&engine.host.doc.borrow()));
+                        if let Some(region) = region {
+                            let (base, is_link) = {
+                                let doc = engine.host.doc.borrow();
+                                let address = doc.url.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok());
+                                let base = donnatella_render::resolve_document_base(&doc, address.as_ref())
+                                    .map_or_else(String::new, |url| url.to_string());
+                                let is_link = image_map::area_href(&doc, region.image, region.area).is_some();
+                                (base, is_link)
+                            };
+                            let value = engine.image_map_cursor(region.image, region.area);
+                            let key = (base, is_link, value);
+                            if map_cursor.as_ref().is_none_or(|(last, _)| last != &key) {
+                                let cursor = resolve_map_cursor(&engine, &key, &resource);
+                                map_cursor = Some((key, cursor));
+                            }
+                        } else {
+                            map_cursor = None;
+                        }
+                        if requested_map {
+                            inbox().lock().unwrap().push(InboxMsg::ImageMapCursor {
+                                tab_id, navigation, motion: sequence,
+                                resolved: map_cursor.as_ref().map(|(_, resolved)| resolved.clone()),
+                            });
                         }
                         continue;
                     }
@@ -8260,10 +8307,25 @@ fn click_default(
     perform_control_action(action, page, widget, x, y, url_entry, status);
 }
 
+fn resolve_map_cursor(
+    engine: &JsEngine, (base, is_link, value): &(String, bool, Option<String>),
+    resource: &impl Fn(&str) -> Option<Vec<u8>>,
+) -> cursor::ResolvedCursor {
+    let blobs = engine.blob_url_loader();
+    cursor::resolve(value.as_deref(), base, engine.allows_local_files(), *is_link, |url| {
+        if embedded::is_blob_url(url) {
+            blobs.fetch(url).map(|response| response.body)
+        } else {
+            resource(url)
+        }
+    })
+}
+
 fn offer_mouse_motion(page: &Rc<RefCell<PageState>>, motion: Option<MouseMotion>) {
-    let state = page.borrow();
+    let mut state = page.borrow_mut();
+    state.motion_sequence = state.motion_sequence.wrapping_add(1);
     if let Some(live) = state.live.as_ref().filter(|live| live.navigation == state.navigation_seq) {
-        let _ = live.sender.send(PageCmd::MouseMotion(motion));
+        let _ = live.sender.send(PageCmd::MouseMotion(state.motion_sequence, motion));
     }
 }
 
@@ -8273,31 +8335,36 @@ fn handle_motion(
     mut input: MousePosition, status: &Label,
 ) {
     if move_range_pointer(page, widget, [x, y], false) {
+        offer_mouse_motion(page, None);
         return;
     }
     #[cfg(feature = "media")]
     if widget.move_scrub(x, false).is_some() {
+        offer_mouse_motion(page, None);
         widget.set_cursor_from_name(Some("ew-resize"));
         return;
     }
     if drag_frame_divider(page, widget, x, y) {
+        offer_mouse_motion(page, None);
         return;
     }
     if drag_child_scrollbar(page, widget, x, y) {
+        offer_mouse_motion(page, None);
         return;
     }
     if let Some((_, _, hit)) = child_scrollbar_at(page, x, y) {
+        offer_mouse_motion(page, None);
         widget.set_cursor_from_name(Some(hit.axis.cursor()));
         return;
     }
     if let Some((divider, _)) = frame_divider_at(page, x, y) {
+        offer_mouse_motion(page, None);
         widget.set_cursor_from_name(Some(match divider.axis {
             frames::DividerAxis::Columns => "col-resize",
             frames::DividerAxis::Rows => "row-resize",
         }));
         return;
     }
-    widget.set_cursor_from_name(None);
     let nested_preview = {
         let frames = page.borrow().frames.clone();
         let state = frames.lock().unwrap();
@@ -8305,6 +8372,8 @@ fn handle_motion(
             .and_then(|frame| state.nested_map_preview(frame.slot.node, x, y))
     };
     if let Some(preview) = nested_preview {
+        offer_mouse_motion(page, None);
+        widget.set_cursor_from_name(None);
         status.set_label(&preview.map_or_else(String::new, |url| format!("→ {url}")));
         return;
     }
@@ -8315,17 +8384,23 @@ fn handle_motion(
         else { Some(frames::link_at(&state.slots, &state.content, x, y)) }
     };
     if let Some(action) = frame_action {
+        offer_mouse_motion(page, None);
+        widget.set_cursor_from_name(None);
         if let Some(link) = action { status.set_label(&format!("→ {}", link.url)); }
         return;
     }
     let Some(hit) = page_hit(page, x, y) else {
         offer_mouse_motion(page, None);
+        widget.set_cursor_from_name(None);
+        offer_mouse_motion(page, None);
         return;
     };
     input.client = viewport_point(page, x, y).map(|value| value.floor() as i32);
-    offer_mouse_motion(page, Some(MouseMotion {
-        hit, map: map_click_at(page, hit, (x, y)), input,
-    }));
+    let map = map_click_at(page, hit, (x, y));
+    if map.is_none() {
+        widget.set_cursor_from_name(None);
+    }
+    offer_mouse_motion(page, Some(MouseMotion { hit, map, input }));
     let nested_preview = {
         let frames = page.borrow().iframe_frames.clone();
         let preview = frames.lock().unwrap().nested_map_preview(hit, x, y);

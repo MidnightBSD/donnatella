@@ -163,6 +163,7 @@ const INITIAL: &[(&str, &str)] = &[
     ("color", "black"),
     ("content", "normal"),
     ("content-visibility", "visible"),
+    ("cursor", "auto"),
     ("counter-increment", "none"),
     ("counter-reset", "none"),
     ("counter-set", "none"),

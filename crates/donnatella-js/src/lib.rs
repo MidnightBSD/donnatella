@@ -335,6 +335,11 @@ impl JsEngine {
         Ok(host)
     }
 
+    /// Return the cursor style for a displayed image-map region.
+    pub fn image_map_cursor(&self, image: NodeId, region: NodeId) -> Option<String> {
+        self.host.image_map_cursor(image, region)
+    }
+
     /// Update the primary pointer's pressed element, returning whether it changed.
     pub fn set_pointer_active(&self, node: Option<NodeId>) -> bool {
         let changed = self.host.doc.borrow_mut().set_pointer_active(node);

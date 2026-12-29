@@ -133,3 +133,27 @@ fn native_mouse_motion_dispatches_area_boundary_events() {
         ),
     );
 }
+
+#[test]
+fn image_map_cursor_inherits_from_the_displayed_image() {
+    let mut doc = donnatella_html::parse_document(
+        "<!doctype html><base href='/assets/'><img id=image usemap='#regions' style='cursor:crosshair'>
+         <map name=regions style='cursor:wait'><area id=first style='cursor:inherit'>
+           <area id=second style='cursor:url(images/cursor.png) 1 2, help'>
+           <area id=third style='cursor:initial'></map>",
+    );
+    doc.set_url(Some("https://example.test/index.html".into()));
+    let image = doc.get_element_by_id("image").unwrap();
+    let first = doc.get_element_by_id("first").unwrap();
+    let third = doc.get_element_by_id("third").unwrap();
+    let mut engine = JsEngine::new(doc).unwrap();
+    assert_eq!(engine.image_map_cursor(image, first).as_deref(), Some("crosshair"));
+    let cursor = engine.eval("getComputedStyle(document.getElementById('second')).cursor").unwrap();
+    assert_eq!(
+        cursor.as_string().unwrap().to_std_string_escaped(),
+        "url(\"https://example.test/assets/images/cursor.png\") 1 2, help",
+    );
+    let computed = engine.eval("getComputedStyle(document.getElementById('first')).cursor").unwrap();
+    assert_eq!(computed.as_string().unwrap().to_std_string_escaped(), "wait");
+    assert_eq!(engine.image_map_cursor(image, third).as_deref(), Some("auto"));
+}

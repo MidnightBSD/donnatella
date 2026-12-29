@@ -561,6 +561,15 @@ impl DomHost {
         donnatella_layout::style_document_full_vh(doc, &css, Some(viewport.width), viewport.height).0
     }
 
+    /// The displayed region inherits from its image, independently of the area DOM style.
+    pub(crate) fn image_map_cursor(&self, image: NodeId, region: NodeId) -> Option<String> {
+        self.element_boxes();
+        let geometry = self.geometry.borrow();
+        let style = geometry.styles.get(&region).filter(|style| style.cursor_declared)
+            .or_else(|| geometry.styles.get(&image))?;
+        style.get("cursor").map(str::to_owned)
+    }
+
     pub(crate) fn computed_cascaded_value(&self, node: NodeId, name: &str, initial: &str) -> Option<String> {
         self.element_boxes();
         let geometry = self.geometry.borrow();

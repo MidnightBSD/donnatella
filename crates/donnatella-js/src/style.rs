@@ -254,6 +254,19 @@ fn computed_value(cap: &ElCap, name: &str) -> String {
             .and_then(|value| donnatella_css::parse_aspect_ratio(&donnatella_css::Tokenizer::tokenize(&value)))
             .map_or_else(|| "auto".into(), |ratio| ratio.to_string());
     }
+    if name == "cursor" {
+        let value = cap.host.computed_cascaded_value(cap.node, name, "auto");
+        let Some(cursor) = value.as_deref().and_then(donnatella_css::cursor::CursorValue::parse) else {
+            return "auto".to_owned();
+        };
+        let doc = cap.host.doc.borrow();
+        let address = doc.url.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok());
+        let base = donnatella_render::resolve_document_base(&doc, address.as_ref());
+        return cursor.to_css(|url| {
+            donnatella_net::Url::parse_with_base(url, base.as_ref())
+                .map_or_else(|_| url.to_owned(), |url| url.to_string())
+        });
+    }
     let initial_keyword = match name {
         "appearance" => Some("none"),
         "ruby-align" => Some("space-around"),

@@ -107,6 +107,8 @@ pub struct ComputedStyle {
     pub vertical_align_declared: bool,
     /// A local declaration supplies text alignment in place of inheritance.
     pub text_align_declared: bool,
+    /// A local cursor declaration overrides the cursor inherited by a map region.
+    pub cursor_declared: bool,
     /// The original pixel dimensions for the image, before author CSS.
     pub image_attr_size: Option<(f64, f64)>,
 }
@@ -830,6 +832,7 @@ impl StyleEngine {
                 image_attr_size,
                 vertical_align_declared: false,
                 text_align_declared: false,
+                cursor_declared: false,
                 author_font_size: matched.iter()
                     .filter(|declaration| declaration.decl.name == "font-size")
                     .max_by_key(|declaration| declaration.rank())
@@ -869,6 +872,9 @@ impl StyleEngine {
             // custom properties inherit by default; the parent's values are
             // already resolved (elements are processed in tree order)
             resolve_variables(&mut cs, parent_style, &mut custom_properties);
+            cs.cursor_declared = cs.get("cursor").is_some_and(|value| {
+                value.eq_ignore_ascii_case("initial") || crate::cursor::CursorValue::parse(value).is_some()
+            });
             resolve_inherited_keywords(&mut cs, parent_style);
             let box_parent = std::iter::successors(parent, |&parent| {
                 if shadow_dom { doc.flat_parent(parent).or_else(|| doc.parent(parent)) }
@@ -1932,7 +1938,7 @@ fn resolve_inherited_keywords(style: &mut ComputedStyle, parent: Option<&Compute
     for (name, initial) in LONGHANDS.into_iter().chain([
         ("quotes", "auto"), ("direction", "ltr"), ("writing-mode", "horizontal-tb"),
         ("ruby-align", "space-around"), ("text-align", "start"), ("text-justify", "auto"),
-        ("empty-cells", "show"), ("visibility", "visible"),
+        ("empty-cells", "show"), ("visibility", "visible"), ("cursor", "auto"),
         ("flex-direction", "row"), ("flex-wrap", "nowrap"), ("row-gap", "normal"), ("column-gap", "normal"),
     ]) {
         let resolved = match style.get(name).map(str::to_ascii_lowercase).as_deref() {

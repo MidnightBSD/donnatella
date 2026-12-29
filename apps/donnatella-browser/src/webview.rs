@@ -85,6 +85,7 @@ pub struct PageState {
     pub(crate) range_pointer: Option<crate::RangePointer>,
     pub(crate) link_press: Option<crate::LinkPress>,
     pub(crate) pointer_sequence: u64,
+    pub(crate) motion_sequence: u64,
     pub(crate) dialog_pointer_down: Option<crate::dialog_input::PointerDown>,
     pub(crate) popover_pointer_down: Option<crate::dialog_input::PopoverPointerDown>,
 
