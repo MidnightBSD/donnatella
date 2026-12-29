@@ -378,7 +378,7 @@ Layout measurements (`offset*`, `client*`, `getBoundingClientRect`, `getClientRe
 | Selectors | `:not()`, `:is()`, `:where()`, `:has()` with descendant, child, and sibling relations, `::before`/`::after`, `::marker`, `:dir()`, `:lang()`, `:link`, `:active`, `:hover` in live GTK documents, `\|name` for no namespace; each element ranks a selector list by its most specific match | `:focus` parses but never matches in documents. The visited state only affects foreground text paint in the browser, while selector and computed-style APIs report the unvisited state. `::first-line` and `::first-letter` parse but have no effect. |
 | At-rules | `@import` (each sheet resolves against its own URL), `@media` (`not`/`only`/`and`, range syntax, `all`/`screen`, width, height, orientation, `device-*`), `@supports`, `@container` size queries, `@font-face` | No `@keyframes`/CSS animations or transitions, no `@page`. `@layer` blocks apply without layer ordering. Container query units are unsupported. |
 | Custom properties | Case-sensitive names, inheritance, nested fallbacks, cycle detection; an unresolvable `var()` is invalid at computed-value time | No `@property`, no `var()` in `@media`/`@supports` preludes, no animation of custom properties. |
-| Lengths | `px`, `em`, `rem`, `ex`, `pt`, `pc`, `in`, `cm`, `mm`, `%`, `vw`/`vh`/`vmin`/`vmax`, `calc()`/`min()`/`max()`/`clamp()` | No `ch` or `lh`. Unitless lengths parse as px in every mode, not only quirks. |
+| Lengths | `px`, `em`, `rem`, `ex`, `pt`, `pc`, `in`, `cm`, `mm`, `%`, `vw`/`vh`/`vmin`/`vmax` and their small, large, and dynamic variants, `calc()`/`min()`/`max()`/`clamp()` | The desktop uses one page viewport for the physical viewport units. Logical viewport units, `ch`, and `lh` are unsupported. Unitless lengths parse as px in every mode. |
 
 - Adjacent and subsequent sibling selectors ignore intervening text and comments, including indentation between table rows.
 - Logical margins and size constraints cascade against their physical equivalents and follow direction and writing mode.
@@ -591,7 +591,9 @@ Still open compared with Firefox:
 | General | Font metrics differ slightly |
 | midnightbsd.org, justjournal.com | Only the general differences are known |
 | cnn.com | No container query units; baselines of lines mixing text and inline blocks; the opening dialog appears about half a minute after opening; lead stories that are videos show an empty box without the `media` feature |
-| yahoo.com | Its scripts stay busy for most of a minute, so its `scrollTo(0, 0)` at startup can come after the reader has scrolled |
+| yahoo.com | The search and Mail controls draw square outlines around rounded boxes. Header spacing differs even with site scripts disabled. Startup scripts can scroll after the reader has begun scrolling. |
+| duckduckgo.com | The search pill and cards rely on layered `box-shadow`, which is unsupported. The isolated headless run with site scripts enabled did not finish within 38 seconds. |
+| mistral.ai | The hero CTA uses a flex container's static position for an absolutely positioned child and renders too far left. Individual `translate` and portions of the live hero rendering remain open. |
 | apple.com | Carousel content positioned by its scroll-animation scripts may be missing |
 
 Related general limits: the `font` shorthand ignores line height; `rem` outside `font-size` can assume a 16px root; `::placeholder` borders and background images are not painted; `<select>` is always 300px wide.

@@ -55,11 +55,13 @@ pub fn parse_aspect_ratio(tokens: &[Token]) -> Option<AspectRatio> {
 pub(crate) fn viewport_length(
     value: f64, unit: &str, width: Option<f64>, height: Option<f64>,
 ) -> Option<f64> {
+    // Desktop chrome leaves a single viewport size for the page, so the
+    // small, large, and dynamic variants share the same physical dimensions.
     let base = match unit.to_ascii_lowercase().as_str() {
-        "vw" => width?,
-        "vh" => height?,
-        "vmin" => width?.min(height?),
-        "vmax" => width?.max(height?),
+        "vw" | "svw" | "lvw" | "dvw" => width?,
+        "vh" | "svh" | "lvh" | "dvh" => height?,
+        "vmin" | "svmin" | "lvmin" | "dvmin" => width?.min(height?),
+        "vmax" | "svmax" | "lvmax" | "dvmax" => width?.max(height?),
         _ => return None,
     };
     let pixels = value / 100.0 * base;

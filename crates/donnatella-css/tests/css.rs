@@ -1158,6 +1158,31 @@ fn logical_box_properties_follow_axes_and_cascade_with_physical_properties() {
 }
 
 #[test]
+fn viewport_variants_resolve_inside_math_and_recompute_on_resize() {
+    let doc = donnatella_html::parse(
+        "<div id=target style='height:calc(100dvh - 200px);width:25dvw;
+        padding:10svmin 5LVMAX;margin:2svh 3lvw'></div>",
+    );
+    let target = doc.get_element_by_id("target").unwrap();
+    let engine = donnatella_css::StyleEngine::new();
+    for (width, height, expected) in [
+        (800.0, 500.0, [300.0, 200.0, 50.0, 40.0, 10.0, 24.0]),
+        (400.0, 700.0, [500.0, 100.0, 40.0, 35.0, 14.0, 12.0]),
+    ] {
+        engine.set_viewport_width(width);
+        engine.set_viewport_height(height);
+        let styles = engine.compute_all(&doc);
+        let style = &styles[&target];
+        for (property, expected) in ["height", "width", "padding-top", "padding-right", "margin-top", "margin-right"]
+            .into_iter().zip(expected)
+        {
+            let tokens = donnatella_css::Tokenizer::tokenize(style.get(property).unwrap());
+            assert_eq!(donnatella_css::parse_length(&tokens, 16.0, 16.0, None), Some(expected), "{property}");
+        }
+    }
+}
+
+#[test]
 fn viewport_lengths_resolve_after_custom_properties_and_logical_sizing() {
     let doc = donnatella_html::parse(
         "<main style='--spacing: 10vmin'><div id=target style='block-size: 1000vh;          width: 25vw; margin-left: var(--spacing); padding-top: 5VMAX'></div></main>",
