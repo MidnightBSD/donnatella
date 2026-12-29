@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use donnatella_css::{Tokenizer, expand_imports_with_context, matches_screen_media};
+use donnatella_css::{Tokenizer, expand_imports_with_response_url, matches_screen_media};
 use donnatella_dom::{Document, NodeId};
 use donnatella_net::{FetchResponse, Url};
 use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE};
@@ -80,25 +80,30 @@ impl AuthorSheet {
         override_text: Option<&str>,
     ) -> (String, bool) {
         let linked;
+        let response_url;
         let (base, text, encoding) = match self {
-            Self::Inline { base, text, encoding } => (base, text.as_str(), *encoding),
+            Self::Inline { base, text, encoding } => (base.as_str(), text.as_str(), *encoding),
             Self::Linked { url, encoding, .. } => {
                 let Some(resource) = load(url) else {
                     return (String::new(), false);
                 };
                 let (text, encoding) = resource.decode(encoding);
                 linked = text;
-                (url, linked.as_str(), encoding)
+                response_url = resource.response_url;
+                (response_url.as_deref().unwrap_or(url), linked.as_str(), encoding)
             }
         };
         let success = Cell::new(true);
-        let css = expand_imports_with_context(
+        let css = expand_imports_with_response_url(
             override_text.unwrap_or(text), base, encoding, &join, &|url, encoding| {
                 let response = load(url);
                 if response.is_none() {
                     success.set(false);
                 }
-                response.map(|resource| resource.decode(encoding))
+                response.map(|resource| {
+                    let (text, encoding) = resource.decode(encoding);
+                    (text, encoding, resource.response_url.as_deref().map(str::to_owned))
+                })
             },
         );
         (css, success.get())
@@ -318,11 +323,12 @@ pub struct StylesheetResource {
     pub origin_clean: bool,
     bytes: Arc<[u8]>,
     transport_encoding: Option<&'static Encoding>,
+    response_url: Option<Arc<str>>,
 }
 
 impl StylesheetResource {
     pub fn from_bytes(bytes: Vec<u8>, origin_clean: bool) -> Self {
-        Self { origin_clean, bytes: bytes.into(), transport_encoding: None }
+        Self { origin_clean, bytes: bytes.into(), transport_encoding: None, response_url: None }
     }
 
     pub fn decode(&self, environment: &'static Encoding) -> (String, &'static Encoding) {
@@ -374,7 +380,12 @@ pub fn stylesheet_resource(page_url: &str, response: FetchResponse) -> Option<St
     let origin_clean = !response.crossed_origin
         && (response.final_url.scheme() == "data"
             || Url::parse(page_url).is_ok_and(|page| page.same_http_origin(&response.final_url)));
-    Some(StylesheetResource { origin_clean, bytes: response.body.into(), transport_encoding })
+    Some(StylesheetResource {
+        origin_clean,
+        bytes: response.body.into(),
+        transport_encoding,
+        response_url: Some(response.final_url.to_string().into()),
+    })
 }
 
 fn mime_types(value: &str) -> impl Iterator<Item = (&str, &str)> {
@@ -547,6 +558,42 @@ mod tests {
                 body: body.to_vec(),
             }).unwrap();
             assert_eq!(resource.decode(environment).0, expected);
+        }
+    }
+
+    #[test]
+    fn redirected_stylesheets_resolve_relative_urls_from_each_response() {
+        let mut doc = donnatella_html::parse("<link rel=stylesheet href=/requested/entry.css>");
+        let origin = "https://example.test";
+        doc.set_url(Some(format!("{origin}/index.html")));
+        let css = collect_author_css(&doc, VIEWPORT, &|request| {
+            let (path, text) = match request.strip_prefix(origin)? {
+                "/requested/entry.css" => (
+                    "/actual/entry.css",
+                    r#"@import "child.css"; p {background-image: url(entry.svg)}"#,
+                ),
+                "/actual/child.css" => (
+                    "/imported/child.css",
+                    r#"@import "leaf.css"; q {background-image: url(child.svg)}"#,
+                ),
+                "/imported/leaf.css" => (
+                    "/imported/leaf.css",
+                    r#"span {list-style-image: url(leaf.svg)}"#,
+                ),
+                _ => return None,
+            };
+            stylesheet_resource(origin, FetchResponse {
+                final_url: Url::parse(&format!("{origin}{path}")).unwrap(),
+                crossed_origin: false,
+                status: 200,
+                reason: "OK".into(),
+                version: "HTTP/1.1".into(),
+                headers: vec![("Content-Type".into(), "text/css".into())],
+                body: text.as_bytes().to_vec(),
+            })
+        });
+        for path in ["/actual/entry.svg", "/imported/child.svg", "/imported/leaf.svg"] {
+            assert!(css.contains(&format!("{origin}{path}")), "{css}");
         }
     }
 

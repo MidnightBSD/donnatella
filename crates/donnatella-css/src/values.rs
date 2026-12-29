@@ -268,6 +268,19 @@ pub fn expand_imports_with_context<C: Copy>(
     resolve: &dyn Fn(&str, &str) -> String,
     loader: &dyn Fn(&str, C) -> Option<(String, C)>,
 ) -> String {
+    expand_imports_with_response_url(css, base_url, context, resolve, &|url, context| {
+        loader(url, context).map(|(text, context)| (text, context, None))
+    })
+}
+
+/// Expand imports using the fetched sheet's response URL when it is available.
+pub fn expand_imports_with_response_url<C: Copy>(
+    css: &str,
+    base_url: &str,
+    context: C,
+    resolve: &dyn Fn(&str, &str) -> String,
+    loader: &dyn Fn(&str, C) -> Option<(String, C, Option<String>)>,
+) -> String {
     expand_imports_depth(css, base_url, context, resolve, loader, 0)
 }
 
@@ -276,7 +289,7 @@ fn expand_imports_depth<C: Copy>(
     base_url: &str,
     context: C,
     resolve: &dyn Fn(&str, &str) -> String,
-    loader: &dyn Fn(&str, C) -> Option<(String, C)>,
+    loader: &dyn Fn(&str, C) -> Option<(String, C, Option<String>)>,
     depth: u32,
 ) -> String {
     if depth > 8 {
@@ -296,9 +309,10 @@ fn expand_imports_depth<C: Copy>(
                     });
                     if let Some(u) = url {
                         let abs = resolve(base_url, &u);
-                        if let Some((text, context)) = loader(&abs, context) {
+                        if let Some((text, context, response_url)) = loader(&abs, context) {
                             out.push_str(&expand_imports_depth(
-                                &text, &abs, context, resolve, loader, depth + 1,
+                                &text, response_url.as_deref().unwrap_or(&abs), context,
+                                resolve, loader, depth + 1,
                             ));
                             out.push('\n');
                         }
