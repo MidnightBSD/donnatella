@@ -388,6 +388,7 @@ struct VerticalCaret {
     node: NodeId,
     value: String,
     selection: TextSelection,
+    upstream: bool,
     geometry: TextareaGeometry,
     x: i32,
 }
@@ -429,10 +430,10 @@ impl LiveForms {
         let (offset, upstream, preferred_x) = if let Action::Vertical { down, .. } = action {
             let preferred_x = previous.filter(|previous| {
                 previous.node == node && previous.value == value && previous.selection == selection
-                    && previous.geometry == geometry
+                    && previous.upstream == upstream && previous.geometry == geometry
             }).map(|previous| previous.x);
-            let (offset, x) = geometry.vertical_caret(&metrics, &value, caret, down, preferred_x);
-            (offset, false, Some(x))
+            let ((offset, upstream), x) = geometry.vertical_caret(&metrics, &value, caret, down, preferred_x);
+            (offset, upstream, Some(x))
         } else {
             let (offset, upstream) = geometry.line_edge(&metrics, &value, caret, matches!(action, Action::End { .. }));
             (offset, upstream, None)
@@ -441,7 +442,7 @@ impl LiveForms {
         let changed = self.edit_text(engine, node, Action::MoveTo { offset, extend, upstream })?;
         if let Some(x) = preferred_x {
             let selection = engine.host.doc.borrow().text_selection(node)?;
-            self.vertical = Some(VerticalCaret { node, value, selection, geometry, x });
+            self.vertical = Some(VerticalCaret { node, value, selection, upstream, geometry, x });
         }
         Some(changed)
     }
