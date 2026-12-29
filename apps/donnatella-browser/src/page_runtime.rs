@@ -168,7 +168,8 @@ impl MapClick {
 /// What the user did, so the default action can follow the page's handlers.
 #[derive(Debug, Clone)]
 pub(crate) enum Activation {
-    Click { hit: NodeId, x: f64, y: f64, pointer: u64, input: PointerClick },
+    Click { hit: NodeId, x: f64, y: f64, pointer: u64, input: PointerClick, form_button_release: bool },
+    FormMouseButton { hit: NodeId, input: PointerClick, pressed: bool },
     MapClick(MapClick),
     Keyboard { path: NodePath },
     ImplicitSubmit { path: NodePath },
@@ -203,6 +204,14 @@ pub(crate) fn activate_at_with_outcome(
     activation: &Activation,
     input_time: Instant,
 ) -> ActivationOutcome {
+    if let Activation::FormMouseButton { hit, input, pressed } = activation {
+        if *pressed {
+            press_form_button(engine, *hit, *input, input_time);
+        } else {
+            release_form_button(engine, *hit, *input);
+        }
+        return outcome(true);
+    }
     if let Activation::KeyDown { path, key, shift, control } | Activation::KeyUp { path, key, shift, control } = activation {
         let node = path_to_node(&engine.host.doc.borrow(), path);
         let Some(node) = node.filter(|&node| {
@@ -231,6 +240,9 @@ pub(crate) fn activate_at_with_outcome(
         return outcome(engine.dispatch_ui_event(click.area, UiEvent::cancelable("click")).unwrap_or(false)
             || !click.is_current(&engine.host.doc.borrow()));
     }
+    if let Activation::Click { hit, input, form_button_release: true, .. } = activation {
+        release_form_button(engine, *hit, *input);
+    }
     let previously_open = match activation {
         Activation::Click { hit, .. } => crate::listbox_input::dismiss_outside_picker(engine, *hit),
         _ => None,
@@ -253,7 +265,7 @@ pub(crate) fn activate_at_with_outcome(
                 let Some(node) = node else { return outcome(true) };
                 (Some(node), None)
             }
-            Activation::MapClick(_) | Activation::KeyDown { .. } | Activation::KeyUp { .. } => return outcome(false),
+            Activation::MapClick(_) | Activation::FormMouseButton { .. } | Activation::KeyDown { .. } | Activation::KeyUp { .. } => return outcome(false),
             Activation::ImplicitSubmit { path } => {
                 let Some(field) = path_to_node(&doc, path).filter(|&node| visible_target(&doc, node)) else {
                     return outcome(true);
@@ -337,6 +349,39 @@ pub(crate) fn activate_at_with_outcome(
     }
 }
 
+/// Controls whose native default activation can wait for the button release.
+pub(crate) fn form_mouse_button(doc: &Document, hit: NodeId) -> Option<NodeId> {
+    if !visible_target(doc, hit) || !doc.dialog_allows_interaction(hit) || doc.label_click_target(hit).is_some() {
+        return None;
+    }
+    let node = hit_control(doc, hit).filter(|&node| !is_disabled(doc, node))?;
+    (doc.is_html_element(node, "button")
+        || doc.is_html_element(node, "input")
+            && matches!(input_type(doc, node).as_str(), "button" | "submit" | "reset" | "image" | "checkbox" | "radio"))
+        .then_some(node)
+}
+
+pub(crate) fn press_form_button(engine: &mut JsEngine, hit: NodeId, input: PointerClick, time: Instant) {
+    let target = form_mouse_button(&engine.host.doc.borrow(), hit);
+    let Some(target) = target else { return };
+    engine.notify_user_activation(time);
+    let allowed = engine.dispatch_native_mouse_button(hit, input, true).unwrap_or(false);
+    if allowed && form_mouse_button(&engine.host.doc.borrow(), hit) == Some(target) {
+        let _ = engine.set_native_focus(Some(target));
+    }
+}
+
+pub(crate) fn release_form_button(engine: &mut JsEngine, hit: NodeId, input: PointerClick) {
+    let allowed = {
+        let doc = engine.host.doc.borrow();
+        visible_target(&doc, hit) && doc.dialog_allows_interaction(hit)
+            && !hit_control(&doc, hit).is_some_and(|node| is_disabled(&doc, node))
+    };
+    if allowed {
+        let _ = engine.dispatch_native_mouse_button(hit, input, false);
+    }
+}
+
 pub(crate) fn click_control(doc: &Document, hit: NodeId, label_control: Option<NodeId>) -> Option<NodeId> {
     match label_control {
         Some(node) => (visible_target(doc, node) && labelable(doc, node)).then_some(node),
@@ -348,7 +393,7 @@ pub(crate) fn picker_is_default_target(doc: &Document, activation: &Activation, 
     let target = match activation {
         Activation::Click { hit, .. } => click_control(doc, *hit, label_control),
         Activation::Keyboard { path } => path_to_node(doc, path),
-        Activation::MapClick(_) | Activation::ImplicitSubmit { .. } | Activation::KeyDown { .. } | Activation::KeyUp { .. } => None,
+        Activation::MapClick(_) | Activation::FormMouseButton { .. } | Activation::ImplicitSubmit { .. } | Activation::KeyDown { .. } | Activation::KeyUp { .. } => None,
     };
     target == Some(node)
 }
@@ -727,7 +772,7 @@ mod tests {
     }
 
     fn click(engine: &JsEngine, id: &str) -> Activation {
-        Activation::Click { hit: engine.host.doc.borrow().get_element_by_id(id).unwrap(), x: 0.0, y: 0.0, pointer: 0, input: PointerClick::default() }
+        Activation::Click { hit: engine.host.doc.borrow().get_element_by_id(id).unwrap(), x: 0.0, y: 0.0, pointer: 0, input: PointerClick::default(), form_button_release: false }
     }
 
     const FORM: &str = "<form id=f><input id=u name=u><input id=p type=password name=p>
@@ -858,7 +903,7 @@ mod tests {
             pointer_type: "mouse", pointer_id: 1, detail: 2, client: [21, 33],
             shift: true, alt: true, ..PointerClick::default()
         };
-        let activation = Activation::Click { hit, x: 21.0, y: 33.0, pointer: 0, input };
+        let activation = Activation::Click { hit, x: 21.0, y: 33.0, pointer: 0, input, form_button_release: false };
         assert!(!activate(&mut engine, &activation));
         assert_eq!(text(&mut engine, "seen.join('|')"),
             "l:true:true:true:mouse:1:true:2:21:33:true:true|c:true:true:true:mouse:1:true:2:21:33:true:true");

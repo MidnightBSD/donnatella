@@ -1273,26 +1273,45 @@ impl JsEngine {
                 (departed, entered)
             };
             if let Some(node) = previous.filter(|&node| host.doc.borrow().is_connected(node)) {
-                bindings::fire_mouse_event(host, node, target, "mouseout", input, &mut self.ctx)?;
+                bindings::fire_mouse_event(host, node, target, "mouseout", input, 0, &mut self.ctx)?;
             }
             for node in departed {
                 if host.doc.borrow().is_connected(node) {
-                    bindings::fire_mouse_event(host, node, target, "mouseleave", input, &mut self.ctx)?;
+                    bindings::fire_mouse_event(host, node, target, "mouseleave", input, 0, &mut self.ctx)?;
                 }
             }
             if let Some(node) = target.filter(|&node| host.doc.borrow().is_connected(node)) {
-                bindings::fire_mouse_event(host, node, previous, "mouseover", input, &mut self.ctx)?;
+                bindings::fire_mouse_event(host, node, previous, "mouseover", input, 0, &mut self.ctx)?;
             }
             for node in entered.into_iter().rev() {
                 if host.doc.borrow().is_connected(node) {
-                    bindings::fire_mouse_event(host, node, previous, "mouseenter", input, &mut self.ctx)?;
+                    bindings::fire_mouse_event(host, node, previous, "mouseenter", input, 0, &mut self.ctx)?;
                 }
             }
         }
         if let Some(node) = target.filter(|&node| host.doc.borrow().is_connected(node)) {
-            bindings::fire_mouse_event(host, node, None, "mousemove", input, &mut self.ctx)?;
+            bindings::fire_mouse_event(host, node, None, "mousemove", input, 0, &mut self.ctx)?;
         }
         self.ctx.run_jobs()
+    }
+
+    /// Dispatch a native primary mouse button edge and report whether it was allowed.
+    pub fn dispatch_native_mouse_button(&mut self, node: NodeId, input: PointerClick, pressed: bool) -> JsResult<bool> {
+        let element = {
+            let doc = self.host.doc.borrow();
+            if !doc.is_connected(node) { return Ok(false); }
+            std::iter::successors(Some(node), |&node| doc.parent(node))
+                .find(|&node| doc.is_element(node))
+        };
+        let Some(element) = element else { return Ok(false) };
+        let position = MousePosition {
+            client: input.client, buttons: u16::from(pressed), shift: input.shift,
+            control: input.control, alt: input.alt, meta: input.meta,
+        };
+        let kind = if pressed { "mousedown" } else { "mouseup" };
+        let allowed = bindings::fire_mouse_event(&self.host, element, None, kind, position, input.detail, &mut self.ctx)?;
+        self.ctx.run_jobs()?;
+        Ok(allowed)
     }
 
     /// Dispatch a trusted click and forward it through an associated label.

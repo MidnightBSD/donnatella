@@ -99,8 +99,8 @@ pub struct MousePosition {
 
 pub(crate) fn fire_mouse_event(
     host: &Rc<DomHost>, node: NodeId, related: Option<NodeId>, kind: &str,
-    input: MousePosition, ctx: &mut Context,
-) -> JsResult2<()> {
+    input: MousePosition, detail: i32, ctx: &mut Context,
+) -> JsResult2<bool> {
     let proto = ctx.realm().host_defined().get::<MousePrototype>()
         .expect("MouseEvent prototype").0.clone();
     let related = related.filter(|&node| host.doc.borrow().is_live_node(node))
@@ -124,10 +124,9 @@ pub(crate) fn fire_mouse_event(
         ("clientX", x.into()), ("clientY", y.into()),
         ("screenX", 0.into()), ("screenY", 0.into()),
         ("button", 0.into()), ("buttons", input.buttons.into()),
-        ("detail", 0.into()), ("view", crate::window_proxy::global_this(ctx).into()),
+        ("detail", detail.into()), ("view", crate::window_proxy::global_this(ctx).into()),
     ].into_iter().chain(flags.map(|(name, enabled)| (name, enabled.into()))))?;
-    events::dispatch_object(ctx, host, node, &event)?;
-    Ok(())
+    events::dispatch_object(ctx, host, node, &event)
 }
 
 pub(crate) fn fire_focus_event(

@@ -1232,8 +1232,8 @@ fn build_ui(app: &Application) {
                             continue;
                         }
                         match activation {
-                            Activation::Click { hit, x, y, pointer, .. } => {
-                                click_default(&tab.page, &tab.webview, hit, (x, y), pointer, label_control, checkable_default, base_listbox, &url_entry, &status);
+                            Activation::Click { hit, x, y, pointer, form_button_release, .. } => {
+                                click_default(&tab.page, &tab.webview, hit, (x, y), pointer, label_control, checkable_default, base_listbox, form_button_release, &url_entry, &status);
                             }
                             Activation::MapClick(click) => {
                                 click_map_default(&tab.page, &tab.webview, click, &url_entry, &status);
@@ -1254,7 +1254,7 @@ fn build_ui(app: &Application) {
                                     offer_to_page(&tab.page, Activation::KeyUp { path, key, shift, control });
                                 }
                             }
-                            Activation::KeyUp { .. } => {}
+                            Activation::FormMouseButton { .. } | Activation::KeyUp { .. } => {}
                         }
                     }
                     InboxMsg::ChildNavigate { tab_id, navigation, target, output } => {
@@ -3361,11 +3361,20 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         } else {
                             false
                         };
+                        let previous_focus = engine.focused_node();
                         let activated = if listbox_handled {
                             page_runtime::ActivationOutcome::default()
                         } else {
                             page_runtime::activate_at_with_outcome(&mut engine, &activation, input_time)
                         };
+                        if matches!(activation, Activation::FormMouseButton { .. } | Activation::Click { form_button_release: true, .. }) {
+                            let node = engine.focused_node();
+                            if previous_focus != node {
+                                inbox().lock().unwrap().push(InboxMsg::FormFocus {
+                                    tab_id, navigation, previous: previous_focus, node,
+                                });
+                            }
+                        }
                         let canceled = activated.canceled;
                         let text_key = match &activation {
                             _ if listbox_handled => Some(false),
@@ -3410,7 +3419,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         } else {
                             activated.submission.and_then(|(form, button)| {
                                 let submitter = button.map(|node| Submitter::from_document(&engine.host.doc.borrow(), node));
-                                let focus = if matches!(activation, Activation::ImplicitSubmit { .. }) {
+                                let focus = if matches!(activation, Activation::ImplicitSubmit { .. } | Activation::Click { form_button_release: true, .. }) {
                                     None
                                 } else {
                                     button
@@ -5690,6 +5699,7 @@ enum RangeEdit {
 
 pub(crate) struct RangePointer {
     active_element: Option<NodeId>,
+    form_button: Option<NodeId>,
     active_child: Option<ActiveChildPointer>,
     input: PointerClick,
     id: u64,
@@ -8595,6 +8605,7 @@ fn clear_active_pointer(
         let (active, child, input) = state.range_pointer.as_mut().map_or((None, None, PointerClick::default()), |pointer| {
             if release.is_none() {
                 pointer.text = None;
+                pointer.form_button = None;
             }
             (pointer.active_element.take(), pointer.active_child.take(), pointer.input)
         });
@@ -8668,6 +8679,22 @@ fn map_click_at(page: &Rc<RefCell<PageState>>, hit: NodeId, point: (f64, f64)) -
 }
 
 fn release_link(page: &Rc<RefCell<PageState>>, widget: &WebView, x: f64, y: f64, url_entry: &Entry, status: &Label) {
+    let form_press = {
+        let mut state = page.borrow_mut();
+        state.range_pointer.as_mut().and_then(|pointer| {
+            pointer.form_button.take().map(|button| (button, pointer.id, pointer.input))
+        })
+    };
+    if let Some((button, pointer, input)) = form_press {
+        if let Some(hit) = page_hit(page, x, y) {
+            let input = viewport_click(page, x, y, input);
+            if with_document(page, |doc| page_runtime::form_mouse_button(doc, hit)) == Some(Some(button)) {
+                offer_to_page(page, Activation::Click { hit, x, y, pointer, input, form_button_release: true });
+            } else {
+                offer_to_page(page, Activation::FormMouseButton { hit, input, pressed: false });
+            }
+        }
+    }
     let (press, child) = clear_active_pointer(page, widget, Some([x, y]));
     if let Some((source, link)) = child {
         follow_child_link(page, source, link, url_entry, status);
@@ -8684,8 +8711,8 @@ fn release_link(page: &Rc<RefCell<PageState>>, widget: &WebView, x: f64, y: f64,
                 (page.pointer_sequence, page.range_pointer.as_ref().map_or_else(PointerClick::default, |p| p.input))
             };
             let input = viewport_click(page, x, y, input);
-            if !offer_to_page(page, Activation::Click { hit, x, y, pointer, input }) {
-                click_default(page, widget, hit, (x, y), pointer, None, None, None, url_entry, status);
+            if !offer_to_page(page, Activation::Click { hit, x, y, pointer, input, form_button_release: false }) {
+                click_default(page, widget, hit, (x, y), pointer, None, None, None, false, url_entry, status);
             }
         }
         LinkPress::MapArea(area) => {
@@ -8735,7 +8762,7 @@ fn handle_click(
         state.range_pointer = Some(RangePointer {
             id, input, point: [x, y], viewport_point: press_viewport_point, next_viewport_scroll: None,
             pressed: true, drag: None, child: None, text: None,
-            active_element: None, active_child: None,
+            active_element: None, form_button: None, active_child: None,
         });
         id
     };
@@ -8828,8 +8855,18 @@ fn handle_click(
         }
     }
     let input = viewport_click(page, x, y, input);
-    if !interactive || !offer_to_page(page, Activation::Click { hit, x, y, pointer, input }) {
-        click_default(page, widget, hit, (x, y), pointer, None, None, None, url_entry, status);
+    if input.pointer_type == "mouse" {
+        if let Some(button) = with_document(page, |doc| page_runtime::form_mouse_button(doc, hit)).flatten() {
+            if offer_to_page(page, Activation::FormMouseButton { hit, input, pressed: true }) {
+                if let Some(capture) = page.borrow_mut().range_pointer.as_mut() {
+                    capture.form_button = Some(button);
+                }
+                return;
+            }
+        }
+    }
+    if !interactive || !offer_to_page(page, Activation::Click { hit, x, y, pointer, input, form_button_release: false }) {
+        click_default(page, widget, hit, (x, y), pointer, None, None, None, false, url_entry, status);
     }
 }
 
@@ -8866,6 +8903,7 @@ fn click_default(
     label_control: Option<NodeId>,
     checkable_default: Option<NodeId>,
     base_listbox: Option<bool>,
+    preserve_focus: bool,
     url_entry: &Entry,
     status: &Label,
 ) {
@@ -8938,7 +8976,12 @@ fn click_default(
                 with_control_box(page, control, |b| text_caret_at(doc, control, b, [x, y])).flatten()
             }).flatten();
             let mut state = page.borrow_mut();
+            let focus = preserve_focus.then(|| (state.forms.focus.clone(), state.forms.map_image.clone()));
             let action = activate_control(doc, &mut state.forms, control, image_coordinates, checkable_default);
+            if let Some((focus, map_image)) = focus {
+                state.forms.focus = focus;
+                state.forms.map_image = map_image;
+            }
             if let Some(offset) = caret.filter(|_| state.forms.focus_target(doc) == Some(control)) {
                 if let Some(live) = state.live.as_ref().filter(|live| live.navigation == state.navigation_seq) {
                     let sender = live.sender.clone();

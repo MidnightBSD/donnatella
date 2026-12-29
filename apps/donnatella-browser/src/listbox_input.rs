@@ -317,6 +317,7 @@ mod tests {
                 y: 0.0,
                 pointer: 1,
                 input: PointerClick::default(),
+                form_button_release: false,
             },
             Instant::now(),
         );

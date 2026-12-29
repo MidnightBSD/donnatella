@@ -257,6 +257,7 @@ pub(crate) struct State {
     range_drag: Option<(u64, RangeDrag)>,
     text_drag: Option<(u64, NodeId, u32)>,
     pressed_link: Option<NodeId>,
+    pressed_form_button: Option<NodeId>,
     mouse: crate::mouse_motion::State,
     pub(crate) script_actions: Rc<ScriptActions>,
 }
@@ -277,6 +278,7 @@ impl State {
         let mouse_motion = matches!(&action, Action::MouseMotion(..));
         let releasing = matches!(&action, Action::PointerRelease(_));
         let mut pointer_id = None;
+        let mut preserve_click_focus = false;
         let mut drag_focus = None;
         let action = match action {
             Action::PointerPress(id, action, focus) => {
@@ -285,10 +287,24 @@ impl State {
                 drag_focus = focus;
                 let link = action.pointer_link(&engine.host.doc.borrow());
                 self.pressed_link = link.map(|(link, _)| link);
+                self.pressed_form_button = match action.as_ref() {
+                    Action::Click { hit, input, .. } if link.is_none() && input.pointer_type == "mouse" => {
+                        crate::page_runtime::form_mouse_button(&engine.host.doc.borrow(), *hit)
+                    }
+                    _ => None,
+                };
                 if let Some((_, hit)) = link {
                     self.range_drag = None;
                     let _ = engine.dismiss_popovers_at(Some(hit));
                     pointer_changed = engine.set_pointer_active(Some(hit));
+                    Action::PointerRelease(None)
+                } else if let (Some(_), Action::Click { hit, input, .. }) = (self.pressed_form_button, action.as_ref()) {
+                    self.range_drag = None;
+                    pointer_changed = engine.set_pointer_active(Some(*hit));
+                    crate::page_runtime::press_form_button(engine, *hit, *input, input_time);
+                    let focus = engine.focused_node();
+                    self.focus(engine, focus);
+                    focus_update = Some(focus);
                     Action::PointerRelease(None)
                 } else {
                     *action
@@ -298,11 +314,25 @@ impl State {
                 self.text_drag = None;
                 pointer_changed = engine.set_pointer_active(None);
                 let pressed = self.pressed_link.take();
-                let doc = engine.host.doc.borrow();
-                hit.zip(pressed).and_then(|(hit, pressed)| {
-                    let action = hit.activation(&doc);
-                    (action.pointer_link(&doc).map(|(link, _)| link) == Some(pressed)).then_some(action)
-                }).unwrap_or(Action::PointerRelease(None))
+                if let Some(button) = self.pressed_form_button.take() {
+                    let action = hit.and_then(|hit| {
+                        let input = hit.input.at([
+                            hit.point[0] - hit.viewport_offset[0], hit.point[1] - hit.viewport_offset[1],
+                        ]);
+                        crate::page_runtime::release_form_button(engine, hit.node, input);
+                        let doc = engine.host.doc.borrow();
+                        (crate::page_runtime::form_mouse_button(&doc, hit.node) == Some(button))
+                            .then(|| hit.activation(&doc))
+                    });
+                    preserve_click_focus = true;
+                    action.unwrap_or(Action::PointerRelease(None))
+                } else {
+                    let doc = engine.host.doc.borrow();
+                    hit.zip(pressed).and_then(|(hit, pressed)| {
+                        let action = hit.activation(&doc);
+                        (action.pointer_link(&doc).map(|(link, _)| link) == Some(pressed)).then_some(action)
+                    }).unwrap_or(Action::PointerRelease(None))
+                }
             }
             action => action,
         };
@@ -347,7 +377,8 @@ impl State {
                     engine.notify_user_activation(input_time);
                 }
                 let effect = self.click(engine, hit, coordinates, range, nested_fragment, input);
-                if effect.is_some() {
+                if effect.is_some() || preserve_click_focus {
+                    let focus = if preserve_click_focus { engine.focused_node() } else { focus };
                     self.focus(engine, focus);
                     focus_update = Some(focus);
                     if let Some((node, offset)) = caret.filter(|(node, _)| Some(*node) == focus) {
@@ -1263,6 +1294,47 @@ mod tests {
         assert!(!inside.document.is_pointer_active(link));
         assert!(matches!(inside.effect, Effect::Link(node) if node == label));
         assert!(engine.eval("clicks === 1").unwrap().to_boolean());
+    }
+
+    #[test]
+    fn child_form_button_mouse_edges_control_focus_and_defer_activation() {
+        let doc = donnatella_html::parse(
+            "<button id=first>One</button><button id=second>Two</button>",
+        );
+        let first = doc.get_element_by_id("first").unwrap();
+        let second = doc.get_element_by_id("second").unwrap();
+        let mut engine = JsEngine::new(doc).unwrap();
+        engine.eval(r#"
+            const trace = [];
+            for (const type of ['mousedown', 'mouseup', 'click']) {
+                document.addEventListener(type, e => {
+                    if (type === 'mousedown' && e.target.id === 'second') e.preventDefault();
+                    if (type === 'mouseup') e.preventDefault();
+                    trace.push(type + ':' + e.target.id + ':' + e.buttons + ':' + e.isTrusted);
+                });
+            }
+        "#).unwrap();
+        let mut state = State::default();
+        let input = PointerClick { pointer_type: "mouse", detail: 1, ..Default::default() };
+        let press = |id, node| Action::PointerPress(id, Box::new(Action::Click {
+            hit: node, focus: Some(node), input, coordinates: (0, 0),
+            range: None, nested_fragment: None, caret: None,
+        }), None);
+        let release = |node| Action::PointerRelease(Some(PointerHit {
+            node, point: [0.0; 2], viewport_offset: [0.0; 2], image: None, input,
+        }));
+        state.interact(&mut engine, press(1, first));
+        assert_eq!(engine.focused_node(), Some(first));
+        assert!(engine.eval("trace.join() === 'mousedown:first:1:true'").unwrap().to_boolean());
+        state.interact(&mut engine, release(second));
+        assert!(engine.eval("trace.join() === 'mousedown:first:1:true,mouseup:second:0:true'").unwrap().to_boolean());
+        state.interact(&mut engine, press(2, second));
+        assert_eq!(engine.focused_node(), Some(first));
+        state.interact(&mut engine, release(second));
+        assert_eq!(engine.focused_node(), Some(first));
+        assert!(engine.eval(r#"
+            trace.slice(2).join() === 'mousedown:second:1:true,mouseup:second:0:true,click:second:0:true'
+        "#).unwrap().to_boolean());
     }
 
     #[test]
