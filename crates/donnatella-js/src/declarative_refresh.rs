@@ -81,15 +81,12 @@ impl DeclarativeRefresh {
         };
         let source = doc.url.as_deref().and_then(|url| Url::parse(url).ok());
         let url = match target {
-            Some(target) => {
-                // The response header is processed before any <base> element.
-                let base = if from_meta {
-                    donnatella_render::resolve_document_base(doc, source.as_ref())
-                } else {
-                    source.clone()
-                };
-                Url::parse_with_base(target, base.as_ref()).ok()
+            Some(target) if from_meta => {
+                let base = donnatella_render::resolve_document_base(doc, source.as_ref());
+                Url::parse_with_base_and_encoding(target, base.as_ref(), doc.character_encoding).ok()
             }
+            // The response header is processed before any <base> element.
+            Some(target) => Url::parse_with_base(target, source.as_ref()).ok(),
             None => source.clone(),
         };
         let Some(url) = url else { return };
@@ -214,6 +211,28 @@ mod tests {
         );
         refresh.observe_document(&doc);
         assert_eq!(refresh.take_due(), None);
+    }
+
+    #[test]
+    fn meta_refresh_uses_the_document_encoding_for_query_only() {
+        for (encoding, query) in [
+            ("windows-1252", "%FF"),
+            ("windows-1251", "%26%23255%3B"),
+            ("UTF-8", "%C3%BF"),
+        ] {
+            let mut doc = donnatella_html::parse_document(
+                r#"<base href="/other/"><meta http-equiv="refresh" content="0; url=ÿ?q=ÿ#ÿ">"#,
+            );
+            doc.set_url(Some("https://example.test/start".into()));
+            doc.character_encoding = encoding;
+            let mut refresh = DeclarativeRefresh::default();
+            refresh.observe_document(&doc);
+            refresh.document_loaded();
+            assert_eq!(
+                refresh.take_due(),
+                Some(format!("https://example.test/other/%C3%BF?q={query}#%C3%BF"))
+            );
+        }
     }
 
     #[test]
