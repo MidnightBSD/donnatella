@@ -178,6 +178,7 @@ dir, menu, ol, ul { padding-inline-start: 40px }
 blockquote { margin-inline: 40px }
 q::before { content: open-quote }
 q::after { content: close-quote }
+q q { quotes: match-parent }
 plaintext, pre, listing, xmp { font-family: monospace; white-space: pre }
 dd { margin-inline-start: 40px }
 center { text-align: center }

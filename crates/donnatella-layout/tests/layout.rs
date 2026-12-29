@@ -839,6 +839,7 @@ fn html4_inline_text_elements_have_ua_presentation() {
 #[test]
 fn inline_quotations_follow_nesting_language_and_author_styles() {
     let html = r#"<html lang="en"><body><q lang="ja">one <q>two</q></q>
+        <q lang="ja">wrap <span><q>inside</q></span></q>
         <div lang="FR-latn-CH"><q>three <q>four</q></q></div></body></html>"#;
     let docs = [
         donnatella_html::parse_with_mode(html, donnatella_html::ParserMode::Html4),
@@ -846,6 +847,7 @@ fn inline_quotations_follow_nesting_language_and_author_styles() {
         donnatella_xml::parse(
             r#"<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en"><body>
                 <q xml:lang="ja">one <q>two</q></q>
+                <q xml:lang="ja">wrap <span><q>inside</q></span></q>
                 <div lang="de" xml:lang="FR-latn-CH"><q>three <q>four</q></q></div>
             </body></html>"#,
         ).unwrap(),
@@ -853,11 +855,15 @@ fn inline_quotations_follow_nesting_language_and_author_styles() {
     for doc in docs {
         let text = |css| collect_text(&build_and_layout(&doc, css, 800.0, &MockMetrics).root);
         let default = text("");
-        assert!(default.contains("“one 『two』”"), "{default}");
+        assert!(default.contains("“one ‘two’”"), "{default}");
+        assert!(default.contains("“wrap 『inside』”"), "{default}");
         assert!(default.contains("«three ‹four›»"), "{default}");
 
-        let inherited = text("q q { quotes: match-parent }");
-        assert!(inherited.contains("“one ‘two’”"), "{inherited}");
+        let automatic = text("q { quotes: auto }");
+        assert!(automatic.contains("“one 『two』”"), "{automatic}");
+
+        let inherited = text(r#"body { quotes: "[" "]" "(" ")" }"#);
+        assert!(inherited.contains("[one (two)]"), "{inherited}");
 
         let override_text = text(r#"q { quotes: "[" "]" } div q { quotes: none }"#);
         assert!(override_text.contains("[one [two]]"), "{override_text}");

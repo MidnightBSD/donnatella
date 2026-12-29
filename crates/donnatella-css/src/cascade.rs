@@ -1629,7 +1629,7 @@ fn apply_table_alignment_defaults(
 fn has_origin_rank(name: &str) -> bool {
     matches!(name, "display" | "color" | "font-family" | "font-size" | "empty-cells" | "visibility" | "width" | "min-width"
         | "contain" | "contain-intrinsic-size" | "border-collapse" | "border-spacing" | "vertical-align" | "text-align" | "white-space"
-        | "content-visibility" | "object-fit" | "object-position" | "overflow-x" | "overflow-y" | "box-shadow")
+        | "content-visibility" | "object-fit" | "object-position" | "overflow-x" | "overflow-y" | "box-shadow" | "quotes")
         // any author `* { margin: 0 }` beats a more specific built-in rule
         || name.starts_with("margin")
         || name.starts_with("padding")
