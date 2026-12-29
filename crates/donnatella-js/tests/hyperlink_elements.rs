@@ -85,3 +85,51 @@ fn hyperlink_interfaces_follow_live_urls_and_the_document_base() {
         assert!(result.is_ok(), "{:?}", e.host.take_console());
     }
 }
+
+#[test]
+fn native_mouse_motion_dispatches_area_boundary_events() {
+    let mut engine = JsEngine::new(donnatella_html::parse_document(
+        "<!doctype html><map name=regions id=map><area id=first><area id=second></map>",
+    )).unwrap();
+    let (first, second) = {
+        let doc = engine.host.doc.borrow();
+        (doc.get_element_by_id("first").unwrap(), doc.get_element_by_id("second").unwrap())
+    };
+    engine.eval(r#"
+        const trace = [];
+        for (const node of document.querySelectorAll('map, area')) {
+            for (const type of ['mouseover', 'mouseout', 'mouseenter', 'mouseleave', 'mousemove']) {
+                node.addEventListener(type, event => {
+                    if (type === 'mousemove' && event.target !== node) return;
+                    const boundary = type === 'mouseenter' || type === 'mouseleave';
+                    if (!(event instanceof MouseEvent) || !event.isTrusted ||
+                        event.clientX !== 30 || event.clientY !== 20 ||
+                        event.x !== 30 || event.buttons !== 1 || !event.shiftKey ||
+                        event.cancelable === boundary || event.bubbles === boundary ||
+                        event.composed === boundary || !event.getModifierState('Shift')) {
+                        trace.push('invalid mouse event');
+                    }
+                    trace.push(node.id + ':' + type + ':' + (event.relatedTarget?.id ?? 'none'));
+                });
+            }
+        }
+    "#).unwrap();
+    let input = donnatella_js::MousePosition {
+        client: [30, 20], buttons: 1, shift: true, ..Default::default()
+    };
+    engine.dispatch_native_mouse_motion(None, Some(first), input).unwrap();
+    engine.dispatch_native_mouse_motion(Some(first), Some(first), input).unwrap();
+    engine.dispatch_native_mouse_motion(Some(first), Some(second), input).unwrap();
+    engine.dispatch_native_mouse_motion(Some(second), None, input).unwrap();
+    assert_eq!(
+        engine.eval("trace.join(',')").unwrap().as_string().unwrap().to_std_string_escaped(),
+        concat!(
+            "first:mouseover:none,map:mouseover:none,map:mouseenter:none,",
+            "first:mouseenter:none,first:mousemove:none,first:mousemove:none,",
+            "first:mouseout:second,map:mouseout:second,first:mouseleave:second,",
+            "second:mouseover:first,map:mouseover:first,second:mouseenter:first,",
+            "second:mousemove:none,second:mouseout:none,map:mouseout:none,",
+            "second:mouseleave:none,map:mouseleave:none",
+        ),
+    );
+}

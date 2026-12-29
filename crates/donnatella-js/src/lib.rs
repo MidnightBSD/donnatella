@@ -73,7 +73,7 @@ use boa_engine::{js_string, Context, JsData, JsError, JsResult, JsValue, Source}
 use donnatella_dom::{Document, NodeId, DOCUMENT_NODE};
 
 pub use events::UiEvent;
-pub use bindings::PointerClick;
+pub use bindings::{MousePosition, PointerClick};
 pub use bindings::media_playback::{MediaCommand, MediaPosition, MediaSeek};
 pub use host::{DomHost, ImageRequest, Loader, NativeFocus, ValidationStamp};
 pub use history_state::{HistoryEdit, HistoryPosition, HistoryScrollRestoration, HistoryState};
@@ -1200,6 +1200,49 @@ impl JsEngine {
     /// Notify a document whose embedded representation is about to be discarded.
     pub fn dispatch_pagehide(&mut self) -> JsResult<()> {
         events::dispatch_pagehide(&mut self.ctx, &self.host)
+    }
+
+    /// Dispatch trusted mouse boundary events and motion for a native hit.
+    pub fn dispatch_native_mouse_motion(
+        &mut self, previous: Option<NodeId>, target: Option<NodeId>, input: MousePosition,
+    ) -> JsResult<()> {
+        let host = &self.host;
+        if previous != target {
+            let (departed, entered) = {
+                let doc = host.doc.borrow();
+                let ancestors = |node| {
+                    std::iter::successors(node, |&node| doc.flat_parent(node))
+                        .filter(|&node| doc.is_element(node)).collect::<Vec<_>>()
+                };
+                let mut departed = ancestors(previous);
+                let mut entered = ancestors(target);
+                while departed.last().is_some() && departed.last() == entered.last() {
+                    departed.pop();
+                    entered.pop();
+                }
+                (departed, entered)
+            };
+            if let Some(node) = previous.filter(|&node| host.doc.borrow().is_connected(node)) {
+                bindings::fire_mouse_event(host, node, target, "mouseout", input, &mut self.ctx)?;
+            }
+            for node in departed {
+                if host.doc.borrow().is_connected(node) {
+                    bindings::fire_mouse_event(host, node, target, "mouseleave", input, &mut self.ctx)?;
+                }
+            }
+            if let Some(node) = target.filter(|&node| host.doc.borrow().is_connected(node)) {
+                bindings::fire_mouse_event(host, node, previous, "mouseover", input, &mut self.ctx)?;
+            }
+            for node in entered.into_iter().rev() {
+                if host.doc.borrow().is_connected(node) {
+                    bindings::fire_mouse_event(host, node, previous, "mouseenter", input, &mut self.ctx)?;
+                }
+            }
+        }
+        if let Some(node) = target.filter(|&node| host.doc.borrow().is_connected(node)) {
+            bindings::fire_mouse_event(host, node, None, "mousemove", input, &mut self.ctx)?;
+        }
+        self.ctx.run_jobs()
     }
 
     /// Dispatch a trusted click and forward it through an associated label.

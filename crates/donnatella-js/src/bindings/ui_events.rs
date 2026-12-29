@@ -23,6 +23,9 @@ pub(crate) struct RelatedEvent {
 struct FocusPrototype(JsObject);
 
 #[derive(Trace, Finalize, JsData)]
+struct MousePrototype(JsObject);
+
+#[derive(Trace, Finalize, JsData)]
 struct PointerPrototype(JsObject);
 
 /// Input data copied onto a click and any click it forwards to a labeled control.
@@ -78,6 +81,49 @@ pub(crate) fn fire_click(
     events::dispatch_object(ctx, host, node, &event)
 }
 
+
+/// Mouse position and button state sampled from a native motion event.
+#[derive(Clone, Copy, Default)]
+pub struct MousePosition {
+    pub client: [i32; 2],
+    pub buttons: u16,
+    pub shift: bool,
+    pub control: bool,
+    pub alt: bool,
+    pub meta: bool,
+}
+
+pub(crate) fn fire_mouse_event(
+    host: &Rc<DomHost>, node: NodeId, related: Option<NodeId>, kind: &str,
+    input: MousePosition, ctx: &mut Context,
+) -> JsResult2<()> {
+    let proto = ctx.realm().host_defined().get::<MousePrototype>()
+        .expect("MouseEvent prototype").0.clone();
+    let related = related.filter(|&node| host.doc.borrow().is_live_node(node))
+        .map(|node| events::target_object(ctx, host, node))
+        .transpose()?.unwrap_or_else(JsValue::null);
+    let flags = [
+        ("shiftKey", input.shift), ("ctrlKey", input.control),
+        ("altKey", input.alt), ("metaKey", input.meta),
+    ];
+    let modifiers = MODIFIERS.iter().enumerate().fold(0, |bits, (index, (_, key))| {
+        bits | (u16::from(flags.iter().any(|&(name, enabled)| name == *key && enabled)) << index)
+    });
+    let event = JsObject::from_proto_and_data(proto, RelatedEvent {
+        related: GcRefCell::new(related), modifiers, mouse_client: Some(input.client),
+    });
+    let bubbles = !matches!(kind, "mouseenter" | "mouseleave");
+    initialize_event(&event, ctx, host, kind, (bubbles, bubbles, bubbles), true)?;
+    let [x, y] = input.client;
+    define_fields(&event, ctx, [
+        ("clientX", x.into()), ("clientY", y.into()), ("x", x.into()), ("y", y.into()),
+        ("screenX", 0.into()), ("screenY", 0.into()),
+        ("button", 0.into()), ("buttons", input.buttons.into()),
+        ("detail", 0.into()), ("view", crate::window_proxy::global_this(ctx).into()),
+    ].into_iter().chain(flags.map(|(name, enabled)| (name, enabled.into()))))?;
+    events::dispatch_object(ctx, host, node, &event)?;
+    Ok(())
+}
 
 pub(crate) fn fire_focus_event(
     host: &Rc<DomHost>, node: NodeId, related: Option<NodeId>, kind: &str, ctx: &mut Context,
@@ -169,6 +215,7 @@ pub(super) fn install(ctx: &mut Context, cap: &Cap, parent: &JsObject) -> JsResu
     )).name(js_string!("getModifierState")).length(1).build();
     mouse.define_property_or_throw(js_string!("getModifierState"),
         PropertyDescriptor::builder().value(modifier).writable(true).enumerable(true).configurable(true).build(), ctx)?;
+    ctx.realm().host_defined_mut().insert(MousePrototype(mouse));
     ctx.realm().host_defined_mut().insert(FocusPrototype(focus));
     ctx.realm().host_defined_mut().insert(PointerPrototype(pointer));
     Ok(())

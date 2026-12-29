@@ -68,7 +68,7 @@ use donnatella_layout::image_map::image_rect;
 use form_state::{disclosure_visible, hit_control, hit_disclosure, input_type, labelable, node_path, path_to_node, text_like, FormState, NodePath};
 use forms::{build_submission_with_files, dialog_submission, enter_submits, form_owner, is_disabled, is_submit_button, options, Submission, Submitter};
 use webview::{PageState, WebView};
-use donnatella_js::{JsEngine, NativeFocus, PointerClick, UiEvent};
+use donnatella_js::{JsEngine, MousePosition, NativeFocus, PointerClick, UiEvent};
 use page_runtime::{Activation, LiveForms, ScriptActions};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{channel, RecvTimeoutError, SendError, Sender, TryRecvError};
@@ -1768,9 +1768,13 @@ fn make_tab(
         let page = page.clone();
         let status = status.clone();
         let widget = webview.downgrade();
-        move |x, y| {
+        move |point, input| {
             if let Some(widget) = widget.upgrade() {
-                handle_motion(&page, &widget, x, y, &status);
+                if let Some([x, y]) = point {
+                    handle_motion(&page, &widget, x, y, input, &status);
+                } else {
+                    offer_mouse_motion(&page, None);
+                }
             }
         }
     }));
@@ -2424,6 +2428,12 @@ impl RenderRequest {
     }
 }
 
+struct MouseMotion {
+    hit: NodeId,
+    map: Option<page_runtime::MapClick>,
+    input: MousePosition,
+}
+
 enum PageCmd {
     Render(RenderRequest),
     SelectStylesheetSet(Option<String>),
@@ -2456,6 +2466,7 @@ enum PageCmd {
     ChildViewportScroll(frame_scroll::Offsets),
     /// Run the page's handlers, then let the UI do what was not canceled.
     Activate(FormState, Activation, Instant),
+    MouseMotion(Option<MouseMotion>),
     AccessKey(FormState, char, Instant),
     SelectKey(NodeId, gtk4::gdk::Key, bool, bool, Instant),
     PlaceCaret(FormState, NodeId, u32),
@@ -2904,7 +2915,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         Ok(PageCmd::StaticDeclaration(node, token, fragment)) => {
                             dirty = activate_static_declaration(&mut engine, &frame_state, &mut children, node, &token, &fragment);
                         }
-                        Ok(PageCmd::Activate(..) | PageCmd::AccessKey(..) | PageCmd::SelectKey(..) | PageCmd::PlaceCaret(..) | PageCmd::RequestDialogClose(..) | PageCmd::DismissPopovers { .. } | PageCmd::ClosePopover(..)) => {}
+                        Ok(PageCmd::Activate(..) | PageCmd::MouseMotion(..) | PageCmd::AccessKey(..) | PageCmd::SelectKey(..) | PageCmd::PlaceCaret(..) | PageCmd::RequestDialogClose(..) | PageCmd::DismissPopovers { .. } | PageCmd::ClosePopover(..)) => {}
                         Ok(PageCmd::ViewportScroll(..)) => {}
                         Ok(PageCmd::ChildViewportScroll(offsets)) => children.sync_viewport_offsets(offsets, Some(&mut engine)),
                         #[cfg(feature = "media")]
@@ -2973,6 +2984,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let mut frame_due = Instant::now() + FRAME_INTERVAL;
         let mut shown = seq;
         let mut load_repaints = 0;
+        let mut mouse_target = None;
+        let mut mouse_position = MousePosition::default();
         let mut passes_began = Instant::now();
         // a script changed the page and a repaint has not been asked for yet
         let mut repaint = false;
@@ -3156,6 +3169,27 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                             report(&mut engine, tab_id, navigation);
                             report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
                             repaint |= engine.take_dirty();
+                        }
+                        continue;
+                    }
+                    Ok(PageCmd::MouseMotion(motion)) => {
+                        let target = motion.and_then(|MouseMotion { hit, map, input }| {
+                            mouse_position = input;
+                            let doc = engine.host.doc.borrow();
+                            let target = map.filter(|map| map.is_current(&doc))
+                                .map_or(hit, |map| map.area);
+                            (doc.is_connected(target) && doc.dialog_allows_interaction(target)
+                                && form_state::disclosure_visible(&doc, target)).then_some(target)
+                        });
+                        if target.is_some() || mouse_target.is_some() {
+                            let previous = std::mem::replace(&mut mouse_target, target);
+                            let _ = engine.dispatch_native_mouse_motion(previous, target, mouse_position);
+                            if engine.take_dirty() {
+                                *dom_slot.lock().unwrap() = (shown, Some(engine.host.doc.borrow().clone()));
+                                repaint = true;
+                            }
+                            report(&mut engine, tab_id, navigation);
+                            report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
                         }
                         continue;
                     }
@@ -7963,11 +7997,15 @@ fn page_hit(page: &Rc<RefCell<PageState>>, x: f64, y: f64) -> Option<NodeId> {
     tree.as_ref().and_then(|tree| donnatella_layout::hit_test_visible_overflow(&tree.root, x, y))
 }
 
-fn viewport_click(page: &Rc<RefCell<PageState>>, x: f64, y: f64, input: PointerClick) -> PointerClick {
+fn viewport_point(page: &Rc<RefCell<PageState>>, x: f64, y: f64) -> [f64; 2] {
     let [sx, sy] = page.borrow().viewport.upgrade().map_or([0.0; 2], |viewport| {
         [viewport.hadjustment().value(), viewport.vadjustment().value()]
     });
-    input.at([x - sx, y - sy])
+    [x - sx, y - sy]
+}
+
+fn viewport_click(page: &Rc<RefCell<PageState>>, x: f64, y: f64, input: PointerClick) -> PointerClick {
+    input.at(viewport_point(page, x, y))
 }
 
 fn handle_click(
@@ -8222,8 +8260,18 @@ fn click_default(
     perform_control_action(action, page, widget, x, y, url_entry, status);
 }
 
+fn offer_mouse_motion(page: &Rc<RefCell<PageState>>, motion: Option<MouseMotion>) {
+    let state = page.borrow();
+    if let Some(live) = state.live.as_ref().filter(|live| live.navigation == state.navigation_seq) {
+        let _ = live.sender.send(PageCmd::MouseMotion(motion));
+    }
+}
+
 /// Hover: show the link target in the status bar.
-fn handle_motion(page: &Rc<RefCell<PageState>>, widget: &WebView, x: f64, y: f64, status: &Label) {
+fn handle_motion(
+    page: &Rc<RefCell<PageState>>, widget: &WebView, x: f64, y: f64,
+    mut input: MousePosition, status: &Label,
+) {
     if move_range_pointer(page, widget, [x, y], false) {
         return;
     }
@@ -8270,14 +8318,14 @@ fn handle_motion(page: &Rc<RefCell<PageState>>, widget: &WebView, x: f64, y: f64
         if let Some(link) = action { status.set_label(&format!("→ {}", link.url)); }
         return;
     }
-    let hit = {
-        let p = page.borrow();
-        let tree_guard = p.tree.lock().unwrap();
-        tree_guard
-            .as_ref()
-            .and_then(|t| donnatella_layout::hit_test_visible_overflow(&t.root, x, y))
+    let Some(hit) = page_hit(page, x, y) else {
+        offer_mouse_motion(page, None);
+        return;
     };
-    let Some(hit) = hit else { return };
+    input.client = viewport_point(page, x, y).map(|value| value.floor() as i32);
+    offer_mouse_motion(page, Some(MouseMotion {
+        hit, map: map_click_at(page, hit, (x, y)), input,
+    }));
     let nested_preview = {
         let frames = page.borrow().iframe_frames.clone();
         let preview = frames.lock().unwrap().nested_map_preview(hit, x, y);

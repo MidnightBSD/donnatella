@@ -9,7 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Instant;
 
-use donnatella_js::PointerClick;
+use donnatella_js::{MousePosition, PointerClick};
 use gtk4::{gdk, glib};
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
@@ -129,7 +129,7 @@ pub struct WebViewImp {
     /// Pointer-release handler in widget coordinates.
     pub release_handler: RefCell<Option<Box<dyn Fn(f64, f64)>>>,
     /// Pointer-motion handler (widget coordinates), set for hover previews.
-    pub motion_handler: RefCell<Option<Box<dyn Fn(f64, f64)>>>,
+    pub motion_handler: RefCell<Option<Box<dyn Fn(Option<[f64; 2]>, MousePosition)>>>,
 }
 
 impl Default for WebViewImp {
@@ -342,10 +342,32 @@ impl WebView {
         {
             let weak = obj.downgrade();
             let motion = gtk4::EventControllerMotion::new();
-            motion.connect_motion(move |_, x, y| {
+            motion.connect_motion(move |controller, x, y| {
                 if let Some(w) = weak.upgrade() {
-                    if let Some(h) = &*w.imp().motion_handler.borrow() {
-                        h(x, y);
+                    if let Some(handler) = &*w.imp().motion_handler.borrow() {
+                        use gdk::ModifierType as Mod;
+                        let state = controller.current_event_state();
+                        let buttons = [
+                            Mod::BUTTON1_MASK, Mod::BUTTON3_MASK, Mod::BUTTON2_MASK,
+                            Mod::BUTTON4_MASK, Mod::BUTTON5_MASK,
+                        ].into_iter().enumerate().fold(0, |bits, (index, mask)| {
+                            bits | (u16::from(state.contains(mask)) << index)
+                        });
+                        handler(Some([x, y]), MousePosition {
+                            client: [0; 2], buttons,
+                            shift: state.contains(Mod::SHIFT_MASK),
+                            control: state.contains(Mod::CONTROL_MASK),
+                            alt: state.contains(Mod::ALT_MASK),
+                            meta: state.intersects(Mod::META_MASK | Mod::SUPER_MASK),
+                        });
+                    }
+                }
+            });
+            let weak = obj.downgrade();
+            motion.connect_leave(move |_| {
+                if let Some(w) = weak.upgrade() {
+                    if let Some(handler) = &*w.imp().motion_handler.borrow() {
+                        handler(None, MousePosition::default());
                     }
                 }
             });
@@ -363,8 +385,8 @@ impl WebView {
         *self.imp().release_handler.borrow_mut() = Some(f);
     }
 
-    /// Called when the pointer moves to widget coordinates `(x, y)`.
-    pub fn set_motion_handler(&self, f: Box<dyn Fn(f64, f64)>) {
+    /// Called when the pointer moves in widget coordinates or leaves the widget.
+    pub fn set_motion_handler(&self, f: Box<dyn Fn(Option<[f64; 2]>, MousePosition)>) {
         *self.imp().motion_handler.borrow_mut() = Some(f);
     }
 
