@@ -6536,3 +6536,50 @@ fn legend_block_margins_limit_centering_without_changing_the_content_reservation
         assert_eq!(offset("content") - fieldset_top, content_top, "{border}, {height}, {top}, {bottom}");
     }
 }
+
+#[test]
+fn ordinary_vertical_inline_blocks_measure_and_place_their_block_children() {
+    let doc = donnatella_html::parse("<!doctype html><article id=outer>
+        <section id=first></section><section id=second></section></article>");
+    for (mode, first_x, second_x) in [
+        ("vertical-lr", 0.0, 64.0), ("vertical-rl", 64.0, 0.0),
+        ("sideways-lr", 0.0, 64.0), ("sideways-rl", 64.0, 0.0),
+    ] {
+        let css = format!(
+            "body {{ margin:0 }} article {{ display:inline-block; writing-mode:{mode} }}
+             section {{ width:32px; height:160px; border:16px solid }}"
+        );
+        let tree = build_and_layout(&doc, &css, 800.0, &MockMetrics);
+        let rect = |id| {
+            let b = find(&tree.root, &|b| b.element == doc.get_element_by_id(id)).unwrap();
+            [b.x, b.y, b.width, b.height]
+        };
+        assert_eq!(rect("outer"), [0.0, 0.0, 128.0, 192.0], "{mode}");
+        assert_eq!(rect("first"), [first_x, 0.0, 64.0, 192.0], "{mode}");
+        assert_eq!(rect("second"), [second_x, 0.0, 64.0, 192.0], "{mode}");
+    }
+}
+
+#[test]
+fn ordinary_vertical_block_uses_inline_margins_and_rotated_text_lines() {
+    let doc = donnatella_html::parse("<!doctype html><article id=outer>
+        <section id=text>AAAA BBBB</section><section id=end></section></article>");
+    for mode in ["vertical-lr", "vertical-rl"] {
+        let css = format!(
+            "body {{ margin:0 }} article {{ writing-mode:{mode}; width:80px; height:80px;
+                                             font:16px/20px monospace }}
+             #text {{ height:40px; margin-top:auto; margin-bottom:auto }}
+             #end {{ width:20px; height:20px; margin-top:auto }}"
+        );
+        let tree = build_and_layout(&doc, &css, 800.0, &MockMetrics);
+        let box_for = |id| find(&tree.root, &|b| b.element == doc.get_element_by_id(id)).unwrap();
+        let text = box_for("text");
+        let end = box_for("end");
+        let first = find(text, &|b| b.kind == BoxKind::TextRun && b.text == "AAAA").unwrap();
+        let second = find(text, &|b| b.kind == BoxKind::TextRun && b.text == "BBBB").unwrap();
+        assert_eq!([text.width, text.height, text.y, end.y], [40.0, 40.0, 20.0, 60.0], "{mode}");
+        assert!(first.vertical_text && second.vertical_text, "{mode}");
+        assert_eq!(first.x > second.x, mode == "vertical-rl", "{mode}");
+        assert_eq!(text.x > end.x, mode == "vertical-rl", "{mode}");
+    }
+}

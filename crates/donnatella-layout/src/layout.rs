@@ -25,6 +25,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use unicode_segmentation::UnicodeSegmentation;
 
+mod vertical_block;
+
 /// A placed float rectangle (absolute coords).
 #[derive(Clone, Copy, Debug)]
 pub struct FloatRect {
@@ -769,6 +771,11 @@ fn layout_block_with_child_height_context(
     }
     if b.fieldset.is_none() && matches!(props.display, Display::Grid | Display::InlineGrid) {
         return layout_grid_f(b, x, y, containing_width, l, floats, cb, subgrid, None);
+    }
+    if floats.is_empty() && vertical_block::supported(b, l) {
+        return vertical_block::layout(b, [x, y], containing_width,
+            collapsing.map(|margins| margins.top.value()),
+            collapsing.map(|margins| margins.bottom.value()), l, cb);
     }
     let geometry = block_geometry(b, containing_width, l);
     let BlockGeometry { margin, padding, border, width, margin_left } = geometry;
@@ -4032,6 +4039,9 @@ fn inline_table_first_baseline(table: &BoxNode, l: &Layout) -> f64 {
 /// Find the last in-flow line of an inline block. A block-level table does
 /// not itself establish an inline-block baseline, but an inline table does.
 fn inline_block_last_baseline(node: &BoxNode, l: &Layout) -> Option<f64> {
+    if node.props.writing_mode.is_vertical() && node.props.display != Display::InlineTable {
+        return None;
+    }
     if matches!(node.props.position, Position::Absolute | Position::Fixed)
         || node.props.float != FloatSide::None || node.props.display == Display::Table {
         return None;
@@ -8288,6 +8298,9 @@ fn flatten_inline(
                 let (w, lh) = if b.props.display == Display::InlineTable {
                     let (width, height) = inline_table_size(&mut b, avail, l, cb);
                     (width, height.max(line_height))
+                } else if !vertical && vertical_block::supported(&b, l) {
+                    let measured = l.measure_trial(&b, avail.max(0.0), cb, None);
+                    (measured.width, measured.height.max(line_height))
                 } else if b.ruby_base_row.is_some() {
                     (max_content_width(&b, l), line_height)
                 } else if b.props.display == Display::InlineGrid && b.fieldset.is_some()
@@ -9122,7 +9135,12 @@ impl<'f> LineBuilder<'f> {
                     continue;
                 }
                 let [top, right, bottom, left] = inline_block_margins(&ib, Some(self.width), l);
-                if let Some((tracks, _)) = ruby_segment_widths(&ib, l) {
+                if vertical_block::supported(&ib, l) {
+                    ib.props.margin = [Length::Px(0.0); 4];
+                    layout_block_f(&mut ib, cx + left, self.line_y + top, self.width, l, &mut Vec::new(), cb);
+                    let margin = [top, right, bottom, left];
+                    ib.used_inline_margin = (margin != [0.0; 4]).then(|| Box::new(margin));
+                } else if let Some((tracks, _)) = ruby_segment_widths(&ib, l) {
                     layout_ruby_segment(&mut ib, cx, self.line_y, w, &tracks, l, cb);
                 } else {
                     // lay out the inline-block's contents shrink-to-fit inside its margins
