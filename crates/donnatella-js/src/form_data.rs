@@ -109,10 +109,7 @@ impl Class for FormData {
                     ctx,
                 ));
             }
-            Some(Submitter {
-                node: button.node,
-                image_coordinates: (0, 0),
-            })
+            Some(Submitter::from_document(&doc, button.node))
         } else {
             None
         };

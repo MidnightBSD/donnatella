@@ -16,7 +16,7 @@ use super::{
 pub(crate) struct RelatedEvent {
     pub(crate) related: GcRefCell<JsValue>,
     modifiers: u16,
-    pub(crate) mouse: bool,
+    pub(crate) mouse_client: Option<[i32; 2]>,
 }
 
 #[derive(Trace, Finalize, JsData)]
@@ -60,7 +60,7 @@ pub(crate) fn fire_click(
         bits | (u16::from(flags.iter().any(|&(name, enabled)| name == *key && enabled)) << i)
     });
     let event = JsObject::from_proto_and_data(proto, RelatedEvent {
-        related: GcRefCell::new(JsValue::null()), modifiers, mouse: true,
+        related: GcRefCell::new(JsValue::null()), modifiers, mouse_client: Some(click.client),
     });
     initialize_event(&event, ctx, host, "click", (true, true, true), trusted)?;
     let view = crate::window_proxy::global_this(ctx);
@@ -85,7 +85,7 @@ pub(crate) fn fire_focus_event(
     let proto = ctx.realm().host_defined().get::<FocusPrototype>().expect("FocusEvent prototype").0.clone();
     let related = related.filter(|&node| host.doc.borrow().is_live_node(node))
         .map(|node| events::target_object(ctx, host, node)).transpose()?.unwrap_or_else(JsValue::null);
-    let event = JsObject::from_proto_and_data(proto, RelatedEvent { related: GcRefCell::new(related), modifiers: 0, mouse: false });
+    let event = JsObject::from_proto_and_data(proto, RelatedEvent { related: GcRefCell::new(related), modifiers: 0, mouse_client: None });
     let bubbles = matches!(kind, "focusin" | "focusout");
     initialize_event(&event, ctx, host, kind, (bubbles, false, true), true)?;
     event.define_property_or_throw(js_string!("detail"),
@@ -204,6 +204,7 @@ fn construct(
     let mouse = matches!(interface, Interface::Mouse | Interface::Wheel | Interface::Pointer);
     let mut fields = Vec::new();
     let mut modifiers = 0;
+    let mut mouse_client = None;
     if mouse {
         for (index, (_, key)) in MODIFIERS.iter().enumerate() {
             let enabled = read(key, ctx)?.to_boolean();
@@ -215,7 +216,11 @@ fn construct(
         let button = read("button", ctx)?.to_i32(ctx)? as i16;
         let buttons = read("buttons", ctx)?.to_u32(ctx)? as u16;
         fields.extend([("button", button.into()), ("buttons", buttons.into())]);
-        for key in ["clientX", "clientY", "screenX", "screenY"] {
+        let client_x = read("clientX", ctx)?.to_i32(ctx)?;
+        let client_y = read("clientY", ctx)?.to_i32(ctx)?;
+        mouse_client = Some([client_x, client_y]);
+        fields.extend([("clientX", client_x.into()), ("clientY", client_y.into())]);
+        for key in ["screenX", "screenY"] {
             fields.push((key, read(key, ctx)?.to_i32(ctx)?.into()));
         }
     }
@@ -268,7 +273,7 @@ fn construct(
         }
     }
     let proto = constructor.get(js_string!("prototype"), ctx)?.as_object().unwrap_or_else(|| default_proto.clone());
-    let event = JsObject::from_proto_and_data(proto, RelatedEvent { related: GcRefCell::new(related), modifiers, mouse });
+    let event = JsObject::from_proto_and_data(proto, RelatedEvent { related: GcRefCell::new(related), modifiers, mouse_client });
     initialize_event(&event, ctx, &cap.host, &ty, base, false)?;
     define_fields(&event, ctx, fields.into_iter().chain([("detail", detail.into()), ("view", view)]))?;
     Ok(event.into())

@@ -3189,16 +3189,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                             None
                         } else {
                             activated.submission.and_then(|(form, button)| {
-                                let submitter = button.map(|node| {
-                                    let image_coordinates = if let (Activation::Click { x, y, .. }, None) = (&activation, activated.label_control) {
-                                        tree_slot.lock().unwrap().as_ref()
-                                            .and_then(|tree| control_box(&tree.root, node))
-                                            .map_or((0, 0), |control| image_submit_coordinates(control, [*x, *y]))
-                                    } else {
-                                        (0, 0)
-                                    };
-                                    Submitter { node, image_coordinates }
-                                });
+                                let submitter = button.map(|node| Submitter::from_document(&engine.host.doc.borrow(), node));
                                 let focus = if matches!(activation, Activation::ImplicitSubmit { .. }) {
                                     None
                                 } else {

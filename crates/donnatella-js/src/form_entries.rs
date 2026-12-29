@@ -10,6 +10,12 @@ pub struct Submitter {
     pub image_coordinates: (i32, i32),
 }
 
+impl Submitter {
+    pub fn from_document(doc: &Document, node: NodeId) -> Self {
+        Self { node, image_coordinates: doc.image_submit_point(node) }
+    }
+}
+
 fn html_name(doc: &Document, node: NodeId) -> Option<&str> {
     match doc.kind(node) {
         NodeKind::Element {

@@ -561,7 +561,7 @@ impl State {
             if engine.dispatch_submit_event(form, Some(node)).unwrap_or(true) {
                 return Some(Effect::None);
             }
-            let submitter = crate::forms::Submitter { node, image_coordinates: coordinates };
+            let submitter = crate::forms::Submitter::from_document(&engine.host.doc.borrow(), node);
             if let Some(action) = crate::native_submission_action(engine, form, Some(submitter)) {
                 self.sync_script_values(engine);
                 let doc = engine.host.doc.borrow();

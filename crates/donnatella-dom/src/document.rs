@@ -105,6 +105,7 @@ pub struct Document {
     pub(crate) radio_inputs: BTreeSet<NodeId>,
     pub(crate) input_check_states: BTreeMap<NodeId, crate::forms::InputCheckState>,
     pub(crate) live_input_values: BTreeMap<NodeId, String>,
+    pub(crate) image_submit_points: BTreeMap<NodeId, (i32, i32)>,
     pub(crate) user_edited_text_controls: BTreeSet<NodeId>,
     pub(crate) option_states: BTreeMap<NodeId, crate::selection::OptionState>,
     pub(crate) empty_selects: BTreeSet<NodeId>,
@@ -240,6 +241,7 @@ impl Document {
             radio_inputs: BTreeSet::new(),
             input_check_states: BTreeMap::new(),
             live_input_values: BTreeMap::new(),
+            image_submit_points: BTreeMap::new(),
             user_edited_text_controls: BTreeSet::new(),
             option_states: BTreeMap::new(),
             empty_selects: BTreeSet::new(),
@@ -1493,6 +1495,7 @@ impl Document {
             if source.radio_inputs.remove(&id) { self.radio_inputs.insert(mapped); }
             if let Some(state) = source.input_check_states.remove(&id) { self.input_check_states.insert(mapped, state); }
             if let Some(value) = source.live_input_values.remove(&id) { self.live_input_values.insert(mapped, value); }
+            if let Some(point) = source.image_submit_points.remove(&id) { self.image_submit_points.insert(mapped, point); }
             if source.user_edited_text_controls.remove(&id) { self.user_edited_text_controls.insert(mapped); }
             if let Some(state) = source.option_states.remove(&id) { self.option_states.insert(mapped, state); }
             if source.empty_selects.remove(&id) { self.empty_selects.insert(mapped); }

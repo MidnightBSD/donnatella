@@ -2368,7 +2368,8 @@ fn submit_form_default(cap: &ElCap, submitter: Option<NodeId>, ctx: &mut Context
             .find(|&node| doc.is_html_element(node, "dialog"));
         let value = button.and_then(|node| {
             if doc.is_input_type(node, "image") {
-                Some("0,0".to_owned())
+                let (x, y) = doc.image_submit_point(node);
+                Some(format!("{x},{y}"))
             } else {
                 doc.get_attribute(node, "value").map(str::to_owned)
             }
@@ -2378,11 +2379,8 @@ fn submit_form_default(cap: &ElCap, submitter: Option<NodeId>, ctx: &mut Context
             close_dialog(&ElCap::new(cap.host.clone(), node), value, ctx)?;
         }
     } else {
+        let entry_submitter = submitter.map(|node| crate::form_entries::Submitter::from_document(&doc, node));
         drop(doc);
-        let entry_submitter = submitter.map(|node| crate::form_entries::Submitter {
-            node,
-            image_coordinates: (0, 0),
-        });
         if let Some(entries) = crate::form_data::submission_entries(cap, entry_submitter, ctx)? {
             if let Some(submit) = cap.host.form_submitter.borrow().clone() {
                 submit(&cap.host.doc.borrow(), cap.node, entry_submitter, entries);

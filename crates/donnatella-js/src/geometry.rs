@@ -52,6 +52,7 @@ pub(crate) struct ElementBox {
     pub display: Option<Display>,
     pub(crate) base_select_listbox: bool,
     pub(crate) custom_select_picker: bool,
+    image_button_offset: Option<[f64; 2]>,
     pub position: Option<Position>,
     pub border_box: bool,
     pub iframe_zoom: Option<f64>,
@@ -395,6 +396,19 @@ impl DomHost {
     pub(crate) fn viewport(&self) -> (f64, f64) {
         let geometry = self.geometry.borrow();
         (geometry.width, geometry.height)
+    }
+
+    pub(crate) fn image_submit_point_from_client(&self, node: NodeId, [x, y]: [i32; 2]) -> Option<(i32, i32)> {
+        if !self.doc.borrow().is_input_type(node, "image") {
+            return None;
+        }
+        let rect = self.element_box(node)?;
+        let [left, top] = rect.image_button_offset?;
+        let [scroll_x, scroll_y] = self.scroll_position(DOCUMENT_NODE);
+        let x = f64::from(x) + scroll_x - rect.x;
+        let y = f64::from(y) + scroll_y - rect.y;
+        ((0.0..=rect.width).contains(&x) && (0.0..=rect.height).contains(&y))
+            .then(|| ((x - left).floor() as i32, (y - top).floor() as i32))
     }
 
     pub(crate) fn element_box(&self, node: NodeId) -> Option<ElementBox> {
@@ -829,6 +843,7 @@ fn collect(
         display: Some(props.display),
         base_select_listbox: node.is_base_select_listbox(),
         custom_select_picker: node.custom_select_picker,
+        image_button_offset: node.image_button_content_rect().map(|rect| [rect[0] - node.x, rect[1] - node.y]),
         position: Some(props.position),
         border_box: props.box_sizing == BoxSizing::BorderBox,
         iframe_zoom: (props.iframe_zoom != 1.0).then_some(props.iframe_zoom),

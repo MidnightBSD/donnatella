@@ -897,6 +897,61 @@ fn responsive_image_properties_reflect_the_current_request_and_load_once() {
 }
 
 #[test]
+fn image_submit_coordinates_follow_allowed_clicks_and_formdata() {
+    let mut engine = engine_with(
+        "<!doctype html><form><input type=image src=map.png name=map \
+         style='border: 3px solid; padding: 5px'></form>",
+    );
+    let node = engine.host.doc.borrow().get_elements_by_tag_name("input")[0];
+    engine.update_image_requests([(node, donnatella_js::ImageRequest {
+        url: "https://example.test/map.png".into(),
+        natural_size: Some((100, 100)),
+        bitmap: None,
+        origin_clean: true,
+    })]).unwrap();
+    engine.eval(r#"
+        const button = document.querySelector("input");
+        const form = button.form;
+        const coordinates = () => {
+            const data = new FormData(form, button);
+            return data.get("map.x") + "," + data.get("map.y");
+        };
+        const expect = (actual, expected) => {
+            if (actual !== expected) throw Error("expected " + expected + " but got " + actual);
+        };
+        const click = (x, y) => {
+            const rect = button.getBoundingClientRect();
+            button.dispatchEvent(new MouseEvent("click", {
+                clientX: rect.left + 8 + x,
+                clientY: rect.top + 8 + y,
+                cancelable: true
+            }));
+        };
+        let duringSubmit = "";
+        form.addEventListener("submit", event => {
+            duringSubmit = coordinates();
+            event.preventDefault();
+        });
+        expect(coordinates(), "0,0");
+        click(23, 46);
+        expect(duringSubmit, "23,46");
+        button.addEventListener("click", event => event.preventDefault(), {once: true});
+        click(7, 8);
+        expect(coordinates(), "23,46");
+        click(-4, -2);
+        expect(duringSubmit, "-4,-2");
+        form.requestSubmit(button);
+        expect(duringSubmit, "-4,-2");
+        button.click();
+        expect(duringSubmit, "-4,-2");
+        button.disabled = true;
+        click(15, 16);
+        button.disabled = false;
+        expect(coordinates(), "-4,-2");
+    "#).unwrap();
+}
+
+#[test]
 fn image_button_dimensions_and_broken_alt_follow_request_completion() {
     let mut e = engine_with(
         "<!doctype html><input id=button type=image src=map.png width=60 alt=Map>\

@@ -153,7 +153,7 @@ Supported:
 - Datalist: prefix-matched popup (keyboard and pointer) in top-level and live child documents, including nested objects and embeds. `input.list` and `datalist.options` are exposed.
 - File inputs: native chooser, `FileList`, `File` reads, `C:\fakepath\` value; script-built `DataTransfer` lists. File inputs with a split selector button remain in the Tab order of embedded documents.
 - `input[type=hidden]` stays non-rendered under author display rules; the generic `[hidden]` presentation can be overridden by author CSS.
-- Image submit buttons with click coordinates, image sizing and `alt` fallback. Legacy `align`, `hspace`, `vspace` and `border` apply only while the input is an image button.
+- Image submit buttons with image sizing and `alt` fallback. Native and dispatched mouse clicks on a rendered image select coordinates relative to its content box, including clicks on its padding or border. Form submission and `FormData(form, submitter)` expose the selected coordinates. Legacy `align`, `hspace`, `vspace` and `border` apply only while the input is an image button.
 - `showPicker()` for temporal, color, file, datalist and select (needs user activation; origin checks apply).
 
 Gaps:
@@ -180,9 +180,8 @@ Supported:
 Gaps:
 
 - `FormData` cannot preserve unpaired UTF-16 surrogates.
-- Synthetic mouse coordinates on image submitters are not handled.
 - The pinned `SubmitEvent.window.js` passes 6/7 assertions. Trusted submit events stay inside their shadow tree under the published algorithm. The remaining test expects composed dispatch from the [WHATWG reference-target proposal](https://github.com/whatwg/html/pull/10995).
-- In GTK, the full pinned `form-submission-algorithm.html` reaches 9/14 before timing out on navigation after the form entry list is constructed. The two reassociation cases pass together when run as a pair.
+- In GTK, the full pinned `form-submission-algorithm.html` passes 14/14 with a 3× harness timeout for the debug build. The two navigation-cancellation cases and the two reassociation cases also pass as pairs under the default timeout.
 - POST is sent over HTTP/1.x only. A GET into an embedded target may be re-fetched on relayout.
 
 ### Shadow DOM, commands and related DOM APIs

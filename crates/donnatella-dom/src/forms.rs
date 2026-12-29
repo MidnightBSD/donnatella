@@ -38,6 +38,19 @@ pub(crate) struct RadioGroupBefore {
 }
 
 impl Document {
+    /// The last explicitly selected coordinate of an image submit button.
+    pub fn image_submit_point(&self, node: NodeId) -> (i32, i32) {
+        self.image_submit_points.get(&node).copied().unwrap_or_default()
+    }
+
+    pub fn set_image_submit_point(&mut self, node: NodeId, point: (i32, i32)) {
+        if self.is_input_type(node, "image")
+            && !self.form_control_disabled(node) && self.form_owner(node).is_some()
+        {
+            self.image_submit_points.insert(node, point);
+        }
+    }
+
     /// The default value is the character data of direct text children.
     pub fn textarea_default_value(&self, node: NodeId) -> String {
         self.child_text_content(node)

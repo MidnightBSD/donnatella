@@ -1211,7 +1211,16 @@ impl JsEngine {
         };
         let target = bindings::ElCap::new(host.clone(), node);
         let label = label.map(|label| bindings::ElCap::new(host.clone(), label));
+        let point = if label.is_none() && !input.pointer_type.is_empty() {
+            host.image_submit_point_from_client(node, input.client)
+        } else {
+            None
+        };
         let mut result = Self::dispatch_trusted_click(&target, input, &mut self.ctx)?;
+        if let Some(point) = point.filter(|_| result.allowed) {
+            let current = target.current();
+            current.host.doc.borrow_mut().set_image_submit_point(current.node, point);
+        }
         if let Some(label) = label.filter(|_| result.allowed) {
             result = NativeClick::default();
             let label = label.current();
@@ -1488,17 +1497,22 @@ pub fn dispatch_event_object(
         submit.trusted.set(false);
     }
     let target = if window { hashchange::WINDOW_TARGET } else { node };
-    let mouse = event.downcast_ref::<bindings::RelatedEvent>().is_some_and(|data| data.mouse);
-    if !window && mouse && event.get(js_string!("type"), ctx)?.as_string()
+    let client = event.downcast_ref::<bindings::RelatedEvent>().and_then(|data| data.mouse_client);
+    if !window && client.is_some() && event.get(js_string!("type"), ctx)?.as_string()
         .is_some_and(|kind| kind == js_string!("click"))
     {
         let cap = bindings::ElCap::new(host.clone(), target);
         let bubbles = event.get(js_string!("bubbles"), ctx)?.to_boolean();
         let targets = bindings::ActivationTargets::of(&cap, bubbles);
+        let point = client.and_then(|client| host.image_submit_point_from_client(target, client));
         let allowed = checkable_activation::dispatch(&cap, ctx, |ctx| {
             events::dispatch_object(ctx, host, target, event)
         })?;
         if allowed {
+            if let Some(point) = point {
+                let current = cap.current();
+                current.host.doc.borrow_mut().set_image_submit_point(current.node, point);
+            }
             targets.activate(&cap, ctx)?;
         }
         Ok(allowed)
