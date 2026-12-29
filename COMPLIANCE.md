@@ -603,6 +603,25 @@ Related general limits: the `font` shorthand ignores line height; `rem` outside 
 - WPT reftests: `tools/wpt/run_reftests.sh`.
 - WPT script tests: `tools/wpt/run_testharness.py`.
 
+### Headless render performance
+
+`tools/bench_render.py` renders the same local table-heavy, mixed-flow, and positioned-box pages at 900×768 with each build. It warms up every build, rotates run order, and reports median CPU time, elapsed time, and per-process peak resident memory. Use the same build profile, machine, and CPU affinity for both builds. The JSON output retains individual samples so large changes can be distinguished from run-to-run variation.
+
+```sh
+python3 tools/bench_render.py --output /tmp/render-perf.json \
+  baseline=/path/to/baseline/donnatella-dump candidate=./target/debug/donnatella-dump
+```
+
+First baseline, 2026-12-28. MidnightBSD 4.2, Intel Core i7-1260P, one logical CPU, dev binaries built with Cargo 1.99.1, seven measured runs per workload and revision. Each entry gives CPU seconds, elapsed seconds, and peak RSS in MiB.
+
+| Workload | `65c9d77` | `adfbd87` | `fcf1fa8` |
+|---|---:|---:|---:|
+| Tables | 2.010 / 2.011 / 197.6 | 2.022 / 2.039 / 196.8 | 1.913 / 1.939 / 196.8 |
+| Mixed flow | 1.464 / 1.465 / 164.4 | 1.474 / 1.476 / 164.4 | 1.465 / 1.467 / 164.4 |
+| Positioned boxes | 1.280 / 1.286 / 137.4 | 1.272 / 1.276 / 137.4 | 1.278 / 1.280 / 137.4 |
+
+After the HTML tag audit work is complete, repeat the performance comparison with release builds and check browser startup, live page load, and interaction. Review the audited tag paths for security issues, including parsing, form submission, navigation, and embedded document boundaries.
+
 ### Web Platform Tests
 
 `tools/wpt/run_reftests.sh WPT_ROOT DUMP_BIN OUT_DIR 800 [css dirs…]` renders each `rel=match` reftest and its reference with `donnatella-dump` at 800px, with scripts off, and compares them with ImageMagick (5% fuzz; pass if differing pixels ≤ max(50, 0.2%)). testharness.js and `rel=mismatch` tests are skipped; `/fonts/` and `/resources/` map into the WPT checkout. Local `.xhtml` and `.xht` documents use the XML parser. Earlier runs that used the HTML parser for local XHTML files are not directly comparable. Raw output is `results.tsv` and `failures.txt` in `OUT_DIR`.
@@ -625,10 +644,10 @@ Most recent recorded score per directory. Rows were measured at different times 
 | `css/css-lists` | 101/180 |
 | `css/css-multicol` | 55/148 |
 | `css/css-overflow` | 210/669 |
-| `css/css-position` | 35/167 |
+| `css/css-position` | 52/259 |
 | `css/css-ruby` | 53/141 |
 | `css/css-shadow` (scripts on) | 22/69 |
-| `css/css-tables` | 120/188 |
+| `css/css-tables` | 129/188 |
 | `css/css-text` | 382/1292 |
 | `css/css-ui` | 867/908 |
 | `css/css-values` | 35/106 |
@@ -640,6 +659,8 @@ Most recent recorded score per directory. Rows were measured at different times 
 With the XML parser selected for local XHTML reftests at WPT revision `078ddfbdf`, 104/188 CSS table references matched (85/188 using the earlier HTML parser default). The HTML table score stayed at 35/37.
 
 At the same WPT revision, the table row height and percentage width fixes bring the CSS table sweep from 118/188 to 120/188. `percentage-sizing-of-table-cell-children-002.html` and `table-cell-width-0-excess-width-distribution.html` match pixel for pixel, and all previous passes remain.
+
+Block static positioning and percentage widths on replaced cell children bring the CSS table sweep to 129/188, with all previous passes retained. The pinned related script test `percentage-sizing-of-table-cell-children.html` passes all ten assertions.
 
 At WPT revision `078ddfbdf`, the disclosure and vertical table updates kept the same passing references in all three suites. In `display-contents-details.html`, the number of differing pixels fell from 16,519 to 190. The remaining differences are in the text raster, above the 150-pixel match threshold for that fixture.
 
