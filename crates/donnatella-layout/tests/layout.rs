@@ -2131,6 +2131,60 @@ fn legacy_side_caption_grid_overflow_is_not_hit_through_caption() {
 }
 
 #[test]
+fn vertical_table_cell_places_multiple_blocks_along_the_block_axis() {
+    let doc = donnatella_html::parse(
+        "<!doctype html><table id=table><tr><td id=cell><div id=first></div><div id=second></div></td>
+         <td><div class=small></div></td></tr><tr><td><div class=small></div></td>
+         <td><div class=small></div></td></tr></table>",
+    );
+    let css = "
+        body { margin:0 }
+        table { writing-mode:vertical-rl; border-spacing:3px 5px; border:2px solid }
+        td { padding:3px 4px 5px 6px; border:1px solid; vertical-align:middle }
+        #first { width:18px; height:30px }
+        #second { width:27px }
+        .small { width:11px; height:35px }
+    ";
+    let tree = build_and_layout(&doc, css, 800.0, &MockMetrics);
+    let rect = |id| {
+        let node = doc.get_element_by_id(id).unwrap();
+        let item = find(&tree.root, &|b| b.element == Some(node)).unwrap();
+        (item.x, item.y, item.width, item.height)
+    };
+    assert_eq!(rect("table"), (0.0, 0.0, 99.0, 103.0));
+    assert_eq!(rect("cell"), (35.0, 5.0, 57.0, 45.0));
+    assert_eq!(rect("first"), (69.0, 9.0, 18.0, 30.0));
+    assert_eq!(rect("second"), (42.0, 9.0, 27.0, 35.0));
+}
+
+#[test]
+fn vertical_table_cell_wraps_text_inside_block_children_before_sizing_rows() {
+    let doc = donnatella_html::parse(
+        "<!doctype html><table id=table><tr><td><div id=first>AA AA</div><div id=second>BB</div></td>
+         <td><div class=small></div></td></tr><tr><td><div class=small></div></td>
+         <td><div class=small></div></td></tr></table>",
+    );
+    let css = "
+        body { margin:0; font:16px/20px monospace }
+        table { writing-mode:vertical-lr; height:95px; border-spacing:3px 5px; border:2px solid }
+        td { padding:3px 4px 5px 6px; border:1px solid; vertical-align:middle }
+        .small { width:11px; height:35px }
+    ";
+    let tree = build_and_layout(&doc, css, 800.0, &MockMetrics);
+    let rect = |id| {
+        let node = doc.get_element_by_id(id).unwrap();
+        let item = find(&tree.root, &|b| b.element == Some(node)).unwrap();
+        (item.x, item.y, item.width, item.height)
+    };
+    let (first_x, first_y, first_width, first_height) = rect("first");
+    let (second_x, second_y, second_width, second_height) = rect("second");
+    assert_eq!((first_width, second_width), (40.0, 20.0));
+    assert_eq!(second_x, first_x + first_width);
+    assert_eq!((first_y, first_height), (second_y, second_height));
+    assert_eq!(rect("table").2, 114.0);
+}
+
+#[test]
 fn table_caption_boxes_stay_outside_grid_decoration() {
     for (markup, css) in [
         ("<table id=t><caption id=c></caption><tr><td></td></tr></table>", "caption { margin-bottom:5px }"),

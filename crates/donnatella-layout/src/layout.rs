@@ -5668,8 +5668,7 @@ fn vertical_cell_baseline_alignment(cell: &BoxNode) -> bool {
             && cell.props.table_vertical_align == Some(VAlign::Baseline))
 }
 
-/// Intrinsic content we can currently measure on physical axes without a
-/// vertical text or multi-block formatting implementation.
+/// Intrinsic sizes of an empty cell or a single unstyled empty block.
 fn vertical_simple_intrinsic(cell: &BoxNode) -> Option<[f64; 2]> {
     let child = match cell.children.as_slice() {
         [] => return Some([0.0, 0.0]),
@@ -5708,11 +5707,12 @@ enum VerticalCellContent {
     Block,
     Image(NodeId),
     Inline { min_inline: f64, first_baseline: f64 },
+    BlockFlow { min_inline: f64 },
 }
 
 impl VerticalIntrinsic {
-    fn is_inline(self) -> bool {
-        matches!(self.content, VerticalCellContent::Inline { .. })
+    fn needs_vertical_layout(self) -> bool {
+        matches!(self.content, VerticalCellContent::Inline { .. } | VerticalCellContent::BlockFlow { .. })
     }
 }
 
@@ -5824,6 +5824,64 @@ fn vertical_cell_inline_intrinsic(cell: &BoxNode, l: &Layout) -> Option<Vertical
     })
 }
 
+/// Intrinsic inline contributions of a cell with ordinary parallel block
+/// children. Their used block extent depends on the assigned column size.
+fn vertical_cell_block_intrinsic(cell: &BoxNode, l: &Layout) -> Option<VerticalIntrinsic> {
+    let baseline = vertical_cell_baseline_alignment(cell);
+    if !baseline && (cell.props.vertical_align != VAlign::Middle
+        || cell.props.align_content != AlignContent::Normal)
+    {
+        return None;
+    }
+    let children = cell.table_part_source_content.as_deref().unwrap_or(&cell.children);
+    if children.is_empty() {
+        return None;
+    }
+    let mut inline: [f64; 2] = [0.0; 2];
+    for child in children {
+        let p = &child.props;
+        let simple = |length: Option<Length>| length.is_none_or(|length| matches!(length, Length::Px(_) | Length::Auto));
+        if child.kind != BoxKind::Block || p.display != Display::Block
+            || child.fieldset.is_some() || child.outside_marker.is_some()
+            || p.writing_mode != cell.props.writing_mode
+            || p.position != Position::Static || p.float != FloatSide::None || p.clear != ClearSide::None
+            || !p.transform.is_empty() || p.aspect_ratio.is_some() || p.intrinsic_width.is_some()
+            || ![p.width, p.height, p.min_width, p.max_width, p.min_height, p.max_height].into_iter().all(simple)
+            || p.margin.iter().chain(&p.padding).chain(&p.border_width).any(Length::has_percent)
+            || !supports_vertical_inline(p)
+        {
+            return None;
+        }
+        let content = match child.children.as_slice() {
+            [wrapper] if wrapper.kind == BoxKind::AnonymousBlock => wrapper.children.as_slice(),
+            contents => contents,
+        };
+        let has_inline = vertical_inline_children(content, p.writing_mode, l, true)?;
+        if baseline && has_inline {
+            return None;
+        }
+        let edge = |side: usize| l.resolve_len(&p.padding[side], p, None)
+            + l.resolve_len(&p.border_width[side], p, None);
+        let outside = l.resolve_len(&p.margin[0], p, None) + l.resolve_len(&p.margin[2], p, None);
+        let edges = edge(0) + edge(2);
+        let inset = if p.box_sizing == BoxSizing::BorderBox { 0.0 } else { edges };
+        let size = |length: Option<Length>| match length {
+            Some(Length::Px(size)) => Some((size + inset).max(edges)),
+            _ => None,
+        };
+        let clamp = |value: f64| value.min(size(p.max_height).unwrap_or(f64::INFINITY))
+            .max(size(p.min_height).unwrap_or(edges)) + outside;
+        for (index, contribution) in inline.iter_mut().enumerate() {
+            let natural = || measure_inline_width_on_axis(content, l, index == 0, true) + edges;
+            *contribution = contribution.max(clamp(size(p.height).unwrap_or_else(natural)));
+        }
+    }
+    Some(VerticalIntrinsic {
+        size: [0.0, inline[1]],
+        content: VerticalCellContent::BlockFlow { min_inline: inline[0] },
+    })
+}
+
 /// The physical-size fallback also handles loaded block images and sole
 /// inline images in a zero-height strut outside the inline formatter's scope.
 fn vertical_cell_intrinsic(cell: &BoxNode, l: &Layout) -> Option<VerticalIntrinsic> {
@@ -5832,6 +5890,9 @@ fn vertical_cell_intrinsic(cell: &BoxNode, l: &Layout) -> Option<VerticalIntrins
     }
     if let Some(size) = vertical_simple_intrinsic(cell) {
         return Some(VerticalIntrinsic { size, content: VerticalCellContent::Block });
+    }
+    if let Some(flow) = vertical_cell_block_intrinsic(cell, l) {
+        return Some(flow);
     }
     if cell.props.vertical_align != VAlign::Middle { return None; }
     let children = cell.table_part_source_content.as_deref().unwrap_or(&cell.children);
@@ -6299,9 +6360,8 @@ fn layout_vertical_measured_grid(
             || row.children.iter().any(|cell| {
                 let baseline = vertical_cell_baseline_alignment(cell);
                 cell.props.position != Position::Static
-                    || (cell.props.table_vertical_align.is_some() && !baseline)
-                    || (baseline && (cell.rowspan != 1 || (vertical_simple_intrinsic(cell).is_none()
-                        && vertical_cell_inline_intrinsic(cell, l).is_none())))
+                    || (cell.props.table_vertical_align.is_some_and(|align| align != VAlign::Middle) && !baseline)
+                    || (baseline && (cell.rowspan != 1 || vertical_cell_intrinsic(cell, l).is_none()))
                     || (cell.props.writing_mode != p.writing_mode && !cell.children.is_empty())
                     || !(auto(cell.props.width) || cyclic_cell_width(cell.props.width) || definite(cell.props.width))
                     || !(auto(cell.props.height) || definite(cell.props.height)
@@ -6367,6 +6427,7 @@ fn layout_vertical_measured_grid(
         || rows.iter().flat_map(|row| &row.children).any(|cell| {
             intrinsic_cell(&cell.props) || vertical_cell_baseline_alignment(cell)
                 || vertical_cell_inline_intrinsic(cell, l).is_some()
+                || (vertical_simple_intrinsic(cell).is_none() && vertical_cell_block_intrinsic(cell, l).is_some())
         });
     // Rows of the physical border grid are logical columns, and its columns
     // are logical rows. Offer physical sides without rotating their styles.
@@ -6416,7 +6477,7 @@ fn layout_vertical_measured_grid(
     let mut intrinsic_content: Vec<Vec<_>> = rows.iter().map(|row| {
         row.children.iter().map(|cell| has_intrinsic.then(|| vertical_cell_intrinsic(cell, l)).flatten()).collect()
     }).collect();
-    let has_inline = intrinsic_content.iter().flatten().flatten().any(|content| content.is_inline());
+    let needs_content_layout = intrinsic_content.iter().flatten().flatten().any(|content| content.needs_vertical_layout());
     let baseline_sides = |cell: &BoxNode, intrinsic: Option<VerticalIntrinsic>| {
         // Empty cells do not contribute a shared baseline for their row.
         if !vertical_cell_baseline_alignment(cell) || cell.children.is_empty() { return None; }
@@ -6439,7 +6500,7 @@ fn layout_vertical_measured_grid(
         let specified = width.map_or(natural, |width| {
             if cell.props.box_sizing == BoxSizing::BorderBox { width.max(edges) } else { width + edges }
         });
-        let minimum = if intrinsic.is_some_and(VerticalIntrinsic::is_inline) {
+        let minimum = if intrinsic.is_some_and(VerticalIntrinsic::needs_vertical_layout) {
             natural
         } else {
             min_content_width(cell, l)
@@ -6522,7 +6583,7 @@ fn layout_vertical_measured_grid(
                 cell.table_part_source_content = Some(cell.children.clone().into());
             }
             let width = row_widths[r..r + rs].iter().sum::<f64>() + hs * (rs - 1) as f64;
-            let fallback = if !has_inline {
+            let fallback = if !needs_content_layout {
                 layout_cell_content(cell, 0.0, 0.0, width, &context, cb);
                 cell.height
             } else if intrinsic.is_none() && !fixed {
@@ -6559,7 +6620,7 @@ fn layout_vertical_measured_grid(
                 || (fallback.max(edges), fallback.max(edges)),
                 |content| {
                     let min = match content.content {
-                        VerticalCellContent::Inline { min_inline, .. } => min_inline,
+                        VerticalCellContent::Inline { min_inline, .. } | VerticalCellContent::BlockFlow { min_inline } => min_inline,
                         _ => content.size[1],
                     };
                     (min + edges, content.size[1] + edges)
@@ -6624,7 +6685,7 @@ fn layout_vertical_measured_grid(
         };
         let minimum = min_col_heights.iter().sum::<f64>();
         let preferred_box = preferred + track_gutters + inline_edges - inline_inset;
-        let automatic = if has_inline || percentage_hints {
+        let automatic = if needs_content_layout || percentage_hints {
             l.containing_height.map_or(preferred_box, |height| {
                 preferred_box.min(height - margin[0] - margin[2] - inline_inset)
             })
@@ -6649,13 +6710,21 @@ fn layout_vertical_measured_grid(
     let inline_extent = |column: usize, span: usize| {
         col_heights[column..column + span].iter().sum::<f64>() + vs * (span - 1) as f64
     };
-    if has_inline {
+    if needs_content_layout {
         for (r, row) in rows.iter_mut().enumerate() {
             for ((cell, &(column, span, _)), intrinsic) in row.children.iter_mut().zip(&placements[r]).zip(&mut intrinsic_content[r]) {
-                if let Some(VerticalIntrinsic {
-                    size, content: VerticalCellContent::Inline { first_baseline, .. },
-                }) = intrinsic {
-                    (size[0], *first_baseline) = measure_vertical_table_inline(cell, inline_extent(column, span), l, cb);
+                let assigned = inline_extent(column, span);
+                if let Some(content) = intrinsic {
+                    match &mut content.content {
+                        VerticalCellContent::Inline { first_baseline, .. } => {
+                            (content.size[0], *first_baseline) = measure_vertical_table_inline(cell, assigned, l, cb);
+                        }
+                        VerticalCellContent::BlockFlow { .. } => {
+                            let inline = (assigned - cell_vertical_edges(cell, l)).max(0.0);
+                            content.size[0] = vertical_block::layout_table_cell_blocks(cell, inline, l, cb);
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -6706,10 +6775,10 @@ fn layout_vertical_measured_grid(
             // inline start of that content follows the compacted cell.
             let inline_y = if reverse_inline { cy + ch - uncollapsed_inline } else { cy };
             let content = intrinsic_content[row_index][i];
-            if has_inline && !content.is_some_and(VerticalIntrinsic::is_inline) {
+            if needs_content_layout && !content.is_some_and(VerticalIntrinsic::needs_vertical_layout) {
                 layout_cell_content(cell, 0.0, 0.0, uncollapsed_block, &context, cb);
             }
-            if content.is_some_and(VerticalIntrinsic::is_inline) {
+            if content.is_some_and(VerticalIntrinsic::needs_vertical_layout) {
                 (cell.x, cell.y) = (cx, inline_y);
             } else {
                 translate(cell, cx - cell.x, inline_y - cell.y);
@@ -6745,8 +6814,16 @@ fn layout_vertical_measured_grid(
                     } else if cell.props.vertical_align == VAlign::Middle { block_extra / 2.0 }
                         else if reverse_block { block_extra } else { 0.0 };
                     let dx = dx + block_overflow;
-                    if content.is_inline() {
+                    if matches!(content.content, VerticalCellContent::Inline { .. }) {
                         place_vertical_table_inline(cell, dx, content_width, l);
+                    } else if matches!(content.content, VerticalCellContent::BlockFlow { .. }) {
+                        let edge = |side| l.resolve_len(&cell.props.padding[side], &cell.props, None)
+                            + l.resolve_len(&cell.props.border_width[side], &cell.props, None);
+                        let left = cell.x + edge(3) + dx;
+                        let top = cell.y + edge(0);
+                        for child in &mut cell.children {
+                            translate(child, left, top);
+                        }
                     } else if let [child] = cell.children.as_mut_slice() {
                         // The measured empty block uses its content width
                         // on the block axis and stretches on the inline axis.

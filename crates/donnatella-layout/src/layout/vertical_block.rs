@@ -152,6 +152,83 @@ pub(super) fn min_outer_inline_content(b: &BoxNode, l: &Layout) -> f64 {
     size.max(insets) + margin[0] + margin[2]
 }
 
+/// Format the ordinary, parallel block children of a vertical table cell once
+/// the grid has assigned its inline size. The caller checks the subtree first
+/// so it cannot enter the horizontal fallback during this pass.
+pub(super) fn layout_table_cell_blocks(cell: &mut BoxNode, inline: f64, l: &Layout, cb: Cb) -> f64 {
+    let mut context = l.with_containing_height(Some(inline));
+    context.inside_table_cell = false;
+    context.containing_width = None;
+    let containing = ContainingBlock {
+        width: None,
+        height: Some(inline),
+        inline_size: Some(inline),
+        inline_sizing: InlineSizing::Fill,
+    };
+    let (extent, positions) = measure_block_children(
+        &mut cell.children, &cell.props, containing, l.viewport_width.get(), &context, cb,
+    );
+    let extent = extent.max(0.0);
+    let axes = TableAxes::new(cell.props.writing_mode, cell.props.direction_rtl);
+    place_block_children(&mut cell.children, positions, axes, [0.0; 2], [inline, extent], &context);
+    extent
+}
+
+fn measure_block_children(
+    children: &mut [BoxNode],
+    p: &ResolvedProps,
+    containing: ContainingBlock,
+    available_width: f64,
+    l: &Layout,
+    cb: Cb,
+) -> (f64, Vec<[f64; 4]>) {
+    let block_start = if p.writing_mode.block_reversed() { 1 } else { 3 };
+    let block_end = 4 - block_start;
+    let inline_start = usize::from(p.writing_mode.inline_reversed(p.direction_rtl)) * 2;
+    let inline_end = 2 - inline_start;
+    let inline = containing.height.unwrap_or_default();
+    let mut cursor = 0.0;
+    let mut previous_margin = None;
+    let mut positions = Vec::with_capacity(children.len());
+    for child in children {
+        let margins = if supported(child, l) {
+            layout_vertical_block(child, [0.0; 2], containing, l, cb)
+        } else {
+            layout_block_f(child, 0.0, 0.0, containing.width.unwrap_or(available_width), l, &mut Vec::new(), cb);
+            edges(&child.props, l, Some(inline)).0
+        };
+        let before = MarginStrut::from_value(margins[block_start]);
+        cursor += previous_margin.map_or(before.value(), |previous: MarginStrut| previous.merge(before).value());
+        let free = (inline - child.height - margins[inline_start] - margins[inline_end]).max(0.0);
+        let start_auto = child.props.margin[inline_start] == Length::Auto;
+        let end_auto = child.props.margin[inline_end] == Length::Auto;
+        let leading = margins[inline_start] + if start_auto {
+            if end_auto { free / 2.0 } else { free }
+        } else { 0.0 };
+        positions.push([leading, cursor, child.height, child.width]);
+        cursor += child.width;
+        previous_margin = Some(MarginStrut::from_value(margins[block_end]));
+    }
+    (cursor + previous_margin.map_or(0.0, MarginStrut::value), positions)
+}
+
+fn place_block_children(
+    children: &mut [BoxNode],
+    positions: Vec<[f64; 4]>,
+    axes: TableAxes,
+    origin: [f64; 2],
+    extents: [f64; 2],
+    l: &Layout,
+) {
+    for (child, logical) in children.iter_mut().zip(positions) {
+        let [left, top, ..] = axes.rect(origin, extents, logical);
+        let (dx, dy) = if child.props.position == Position::Relative {
+            relative_offset(&child.props, l, extents[1])
+        } else { (0.0, 0.0) };
+        translate(child, left + dx - child.x, top + dy - child.y);
+    }
+}
+
 fn layout_vertical_block(
     b: &mut BoxNode,
     [x, y]: [f64; 2],
@@ -217,8 +294,6 @@ fn layout_vertical_block(
     child_context.containing_height = Some(inline);
 
     let block_start = if p.writing_mode.block_reversed() { 1 } else { 3 };
-    let inline_start = usize::from(p.writing_mode.inline_reversed(p.direction_rtl)) * 2;
-    let inline_end = 2 - inline_start;
     let legend_placement = legend.as_mut().map(|(_, legend)| {
         let containing = ContainingBlock {
             width,
@@ -286,38 +361,11 @@ fn layout_vertical_block(
             inline_size: Some(inline),
             inline_sizing: InlineSizing::Fill,
         };
-        let border_end = 4 - block_start;
-        let mut cursor = 0.0;
-        let mut previous_margin = None;
-        let mut positions = Vec::with_capacity(b.children.len());
-        for child in &mut b.children {
-            let margins = if supported(child, &child_context) {
-                layout_vertical_block(child, [0.0; 2], child_containing, &child_context, cb)
-            } else {
-                layout_block_f(child, 0.0, 0.0, width.unwrap_or(available_width), &child_context, &mut Vec::new(), cb);
-                edges(&child.props, l, Some(inline)).0
-            };
-            let before = MarginStrut::from_value(margins[block_start]);
-            cursor += previous_margin.map_or(before.value(), |previous: MarginStrut| previous.merge(before).value());
-            let free = (inline - child.height - margins[inline_start] - margins[inline_end]).max(0.0);
-            let start_auto = child.props.margin[inline_start] == Length::Auto;
-            let end_auto = child.props.margin[inline_end] == Length::Auto;
-            let leading = margins[inline_start] + if start_auto {
-                if end_auto { free / 2.0 } else { free }
-            } else { 0.0 };
-            positions.push([leading, cursor, child.height, child.width]);
-            cursor += child.width;
-            previous_margin = Some(MarginStrut::from_value(margins[border_end]));
-        }
-        let extent = cursor + previous_margin.map_or(0.0, MarginStrut::value);
+        let (extent, positions) = measure_block_children(
+            &mut b.children, &p, child_containing, available_width, &child_context, cb,
+        );
         let content_extent = width.unwrap_or_else(|| content_width(extent));
-        for (child, logical) in b.children.iter_mut().zip(positions) {
-            let [left, top, ..] = axes.rect(content_origin, [inline, content_extent], logical);
-            let (dx, dy) = if child.props.position == Position::Relative {
-                relative_offset(&child.props, &child_context, content_extent)
-            } else { (0.0, 0.0) };
-            translate(child, left + dx - child.x, top + dy - child.y);
-        }
+        place_block_children(&mut b.children, positions, axes, content_origin, [inline, content_extent], &child_context);
         extent
     };
     b.width = width.unwrap_or_else(|| content_width(block_extent)) + horizontal_edges + reserve;
