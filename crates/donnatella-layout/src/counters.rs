@@ -8,6 +8,7 @@ use donnatella_dom::{Document, Namespace, NodeId, DOCUMENT_NODE};
 
 use crate::box_tree::{list_display, PseudoStyles};
 use crate::counter_style::CounterStyles;
+use crate::quote_delimiters::QUOTE_DELIMITERS;
 
 const LIST_ITEM: &str = "list-item";
 
@@ -177,34 +178,23 @@ fn language(doc: &Document, mut node: Option<NodeId>) -> &str {
 
 fn automatic_quotes(language: &str) -> [&'static str; 4] {
     let language = language.to_ascii_lowercase();
-    let mut subtags = language.split('-');
-    let primary = subtags.next().unwrap_or_default();
-    // Region subtags can follow a script subtag, and extensions start with a singleton.
-    let mut subtags = subtags.take_while(|subtag| subtag.len() > 1);
-    match primary {
-        "am" | "fa" => ["«", "»", "‹", "›"],
-        "ar" => ["”", "“", "’", "‘"],
-        "de" if subtags.any(|part| part == "ch" || part == "li") => ["«", "»", "‹", "›"],
-        "de" => ["„", "“", "‚", "‘"],
-        "el" => ["«", "»", "“", "”"],
-        "fi" | "he" | "sv" => ["”", "”", "’", "’"],
-        "fr" if subtags.any(|part| part == "ch") => ["«", "»", "‹", "›"],
-        "fr" => ["«", "»", "«", "»"],
-        "hu" => ["„", "”", "»", "«"],
-        "ja" => ["「", "」", "『", "』"],
-        "nl" => ["‘", "’", "‘", "’"],
-        "zh" => {
-            let traditional = subtags
-                .find_map(|part| match part {
-                    "hant" | "tw" | "hk" | "mo" => Some(true),
-                    "hans" => Some(false),
-                    _ => None,
-                })
-                .unwrap_or(false);
-            if traditional { ["「", "」", "『", "』"] } else { ["“", "”", "‘", "’"] }
+    // Ignore BCP 47 extensions and private-use subtags during locale lookup.
+    let mut locale = language.as_str();
+    let mut end = 0usize;
+    for subtag in locale.split('-') {
+        if subtag.len() <= 1 {
+            locale = &locale[..end.saturating_sub(1)];
+            break;
         }
-        _ => ["“", "”", "‘", "’"],
+        end += subtag.len() + 1;
     }
+    while !locale.is_empty() {
+        if let Ok(index) = QUOTE_DELIMITERS.binary_search_by_key(&locale, |(tag, _)| *tag) {
+            return QUOTE_DELIMITERS[index].1;
+        }
+        locale = locale.rsplit_once('-').map_or("", |(parent, _)| parent);
+    }
+    ["“", "”", "‘", "’"]
 }
 
 fn quote_pairs(input: &CounterInput<'_>, mut node: NodeId, pseudo: &ComputedStyle) -> Vec<String> {

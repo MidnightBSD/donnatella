@@ -876,6 +876,33 @@ fn inline_quotations_follow_nesting_language_and_author_styles() {
 }
 
 #[test]
+fn inline_quotations_use_locale_delimiters_and_bcp47_fallbacks() {
+    let doc = donnatella_html::parse(r#"<html lang="en"><body>
+        <p lang="pl-PL"><q lang="en">Poland <q>inside</q></q></p>
+        <p lang="RU"><q>Russia <q>inside</q></q></p>
+        <p lang="fr-Latn-CA-u-nu-latn"><q>Canada <q>inside</q></q></p>
+        <p lang="fr-x-ca"><q>France <q>inside</q></q></p>
+        <p lang="de-CH"><q>Switzerland <q>inside</q></q></p>
+        <p lang="zh-TW"><q>Taiwan <q>inside</q></q></p>
+        <p lang="zh-Hans-TW"><q>Simplified <q>inside</q></q></p>
+        <p lang="x-ru"><q>Fallback <q>inside</q></q></p>
+    </body></html>"#);
+    let text = collect_text(&build_and_layout(&doc, "", 800.0, &MockMetrics).root);
+    for expected in [
+        "„Poland «inside»”",
+        "«Russia „inside“»",
+        "«Canada ”inside“»",
+        "«France «inside»»",
+        "«Switzerland ‹inside›»",
+        "「Taiwan 『inside』」",
+        "“Simplified ‘inside’”",
+        "“Fallback ‘inside’”",
+    ] {
+        assert!(text.contains(expected), "missing {expected} in {text}");
+    }
+}
+
+#[test]
 fn automatic_quote_language_follows_shadow_and_slot_parentage() {
     let html = r#"<html lang="en"><body>
         <div lang="ja"><template shadowrootmode="open"><q>shadow <q>nested</q></q></template></div>
