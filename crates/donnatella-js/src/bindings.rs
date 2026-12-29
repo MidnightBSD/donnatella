@@ -2433,7 +2433,7 @@ pub(crate) fn reflect_url(host: &Rc<DomHost>, doc: &Document, node: NodeId, attr
         donnatella_render::resolve_document_base(doc, fallback_url.as_ref())
     };
     let legacy_encoding = is_base || (attribute == "href" && doc.is_html_element(node, "link"))
-        || (attribute == "src" && doc.is_frame_element(node));
+        || (attribute == "src" && (doc.is_frame_element(node) || doc.is_html_element(node, "script")));
     let parsed = if legacy_encoding {
         donnatella_net::Url::parse_with_base_and_encoding(value, base.as_ref(), doc.character_encoding)
     } else {

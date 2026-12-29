@@ -151,14 +151,18 @@ fn script_kind(doc: &Document, node: NodeId) -> Option<Kind> {
         .then_some(Kind::Classic)
 }
 
-fn resolve_script_url(doc: &Document, source: &str) -> Option<String> {
+fn resolve_script_url(doc: &Document, node: NodeId, source: &str) -> Option<String> {
     if source.trim_ascii().is_empty() {
         return None;
     }
     let fallback = doc.url.as_deref().and_then(|url| Url::parse(url).ok());
     let base = donnatella_render::resolve_document_base(doc, fallback.as_ref());
-    Url::parse_with_base(source, base.as_ref())
-        .ok()
+    let url = if doc.is_html_element(node, "script") {
+        Url::parse_with_base_and_encoding(source, base.as_ref(), doc.character_encoding)
+    } else {
+        Url::parse_with_base(source, base.as_ref())
+    };
+    url.ok()
         .map(|url| url.to_string())
         // Embedders using an in-memory document can provide a relative-name loader.
         .or_else(|| base.is_none().then(|| source.to_owned()))
@@ -196,7 +200,7 @@ fn prepare(host: &Rc<DomHost>, node: NodeId, parser_inserted: bool) -> Option<Pr
                 .and_then(|charset| Encoding::for_label(charset.as_bytes()))
                 .or_else(|| Encoding::for_label(doc.character_encoding.as_bytes()))
                 .unwrap_or(UTF_8);
-            ScriptSource::External { url: resolve_script_url(&doc, src), encoding }
+            ScriptSource::External { url: resolve_script_url(&doc, node, src), encoding }
         } else {
             let url = if kind == Kind::Module {
                 let fallback = doc.url.as_deref().and_then(|url| Url::parse(url).ok());
@@ -258,7 +262,7 @@ pub fn document_script_urls(doc: &Document) -> Vec<String> {
             Some(Kind::Module) => true,
             None => false,
         })
-        .filter_map(|node| resolve_script_url(doc, doc.get_attribute(node, "src")?))
+        .filter_map(|node| resolve_script_url(doc, node, doc.get_attribute(node, "src")?))
         .collect()
 }
 
