@@ -341,7 +341,7 @@ impl State {
                     if let Some((node, offset)) = caret.filter(|(node, _)| Some(*node) == focus) {
                         self.live.edit_text(engine, node, crate::text_edit::Action::Place(offset));
                         let doc = engine.host.doc.borrow();
-                        if interactive(&doc, node) && doc.is_html_element(node, "textarea")
+                        if interactive(&doc, node) && doc.text_selection_applies(node)
                             && engine.focused_node() == Some(node)
                         {
                             self.text_drag = pointer_id.map(|id| (id, node, offset));
@@ -1228,6 +1228,24 @@ mod tests {
         state.interact(&mut engine, press(2, 0));
         let canceled = state.interact(&mut engine, drag(2, 3));
         assert_eq!(canceled.document.text_selection(node), Some(selection));
+    }
+
+    #[test]
+    fn child_password_drag_selects_utf16_ranges_without_editing_the_value() {
+        let doc = donnatella_html::parse("<input id=p type=password value='a😀b'>");
+        let node = doc.get_element_by_id("p").unwrap();
+        let mut engine = JsEngine::new(doc).unwrap();
+        let mut state = State::default();
+        let press = Action::PointerPress(1, Box::new(Action::Click {
+            hit: node, focus: Some(node), input: PointerClick::default(), coordinates: (0, 0),
+            range: None, nested_fragment: None, caret: Some((node, 3)),
+        }));
+        state.interact(&mut engine, press);
+        let selected = state.interact(&mut engine, Action::TextDrag { id: 1, offset: 1 });
+        assert_eq!(selected.document.text_selection(node), Some(donnatella_dom::TextSelection {
+            start: 1, end: 3, direction: donnatella_dom::SelectionDirection::Backward,
+        }));
+        assert_eq!(selected.document.text_control_edit_value(node).as_deref(), Some("a😀b"));
     }
 
     #[test]

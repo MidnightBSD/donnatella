@@ -299,7 +299,13 @@ pub fn control_text_offset_at(
     );
     let [left, top] = text.origin;
     let units = |px| (px * f64::from(SCALE)) as i32;
-    let (_, index, trailing) = text.layout.xy_to_index(units(x - left), units(y - top));
+    // A single-line drag above or below the field still selects by x.
+    let line_y = if matches!(appearance.kind, ControlKind::Field { .. }) {
+        0
+    } else {
+        units(y - top)
+    };
+    let (_, index, trailing) = text.layout.xy_to_index(units(x - left), line_y);
     Some(trailing_offset(label, index, trailing))
 }
 
@@ -414,6 +420,18 @@ mod tests {
         assert!(unwrapped.origin[0] < 0.0);
         assert_eq!(x, control.width - 1.0);
         assert_eq!(control_text_offset_at(&control, &metrics, [x, y]), Some(end));
+    }
+
+    #[test]
+    fn single_line_selection_uses_x_even_outside_the_fields_height() {
+        let metrics = PangoMetrics::new();
+        let label = "aébc";
+        let control = control(ControlKind::Field { size: 10 }, label, [0, 0]);
+        let text = LabelLayout::new(&control, label, metrics.layout_for(label, &control.props.font));
+        let x = text.origin[0] + pixels(text.layout.cursor_pos(3).0.x());
+        for y in [-100.0, 20.0, 200.0] {
+            assert_eq!(control_text_offset_at(&control, &metrics, [x, y]), Some(3));
+        }
     }
 
     #[test]

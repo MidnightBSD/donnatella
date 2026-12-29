@@ -5693,7 +5693,6 @@ fn move_text_pointer(page: &Rc<RefCell<PageState>>, capture: TextPointer, id: u6
     match capture {
         TextPointer::Local { node, anchor } => {
             let focus = with_document(page, |doc| {
-                if !doc.is_html_element(node, "textarea") { return None; }
                 with_control_box(page, node, |control| text_caret_at(doc, node, control, point)).flatten()
             }).flatten();
             let Some(focus) = focus else { return };
@@ -5704,9 +5703,7 @@ fn move_text_pointer(page: &Rc<RefCell<PageState>>, capture: TextPointer, id: u6
         }
         TextPointer::Direct { target, node } => {
             offer_child_input(page, target.source, |state, frame| {
-                if !state.has_child_document(target.source.node(), &target.token)
-                    || !frame.document.is_html_element(node, "textarea")
-                {
+                if !state.has_child_document(target.source.node(), &target.token) {
                     return None;
                 }
                 Some(child_events::Action::TextDrag { id, offset: frame.caret_at(node, point)? })
@@ -5720,7 +5717,6 @@ fn move_text_pointer(page: &Rc<RefCell<PageState>>, capture: TextPointer, id: u6
                 if !frames.has_child_document(source.node(), &target.outer.token) { return None; }
                 let frame = frames.child(source.node())?;
                 let (leaf, point) = frame.live_leaf_at(&target.path, Some(point))?;
-                if !leaf.document.is_html_element(node, "textarea") { return None; }
                 let control = control_box(&leaf.tree.root, node)?;
                 text_caret_at(&leaf.document, node, control, point?)
             })();
@@ -7164,8 +7160,7 @@ fn offer_nested_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f
             })
         });
         let is_map = map.is_some() || server_map.is_some();
-        let text_node = caret.filter(|(node, _)| !is_map && doc.is_html_element(*node, "textarea"))
-            .map(|(node, _)| node);
+        let text_node = caret.filter(|_| !is_map).map(|(node, _)| node);
         let action = map.or(server_map).unwrap_or(child_events::Action::Click {
             hit: hit.node, focus, coordinates, range, nested_fragment: None, caret, input,
         });
@@ -7232,8 +7227,7 @@ fn offer_child_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f6
             None
         };
         let caret = control.and_then(|(node, _)| frame.caret_at(node, [x, y]).map(|offset| (node, offset)));
-        text_node = caret.filter(|(node, _)| frame.document.is_html_element(*node, "textarea"))
-            .map(|(node, _)| node);
+        text_node = caret.map(|(node, _)| node);
         Some(child_events::Action::PointerPress(pointer, Box::new(child_events::Action::Click {
             hit, focus, coordinates, range, nested_fragment: None, caret, input,
         })))
@@ -8472,19 +8466,17 @@ fn click_default(
                 if let Some(live) = state.live.as_ref().filter(|live| live.navigation == state.navigation_seq) {
                     let sender = live.sender.clone();
                     let mut selection = text_edit::Action::Place(offset);
-                    if doc.is_html_element(control, "textarea") {
-                        if let Some(capture) = state.range_pointer.as_mut().filter(|capture| capture.id == pointer) {
-                            let point = capture.point;
-                            if capture.pressed {
-                                capture.text = Some(Box::new(TextPointer::Local { node: control, anchor: offset }));
-                            }
-                            if point != [x, y] {
-                                // A fast drag can move or finish before the worker accepts the press.
-                                if let Some(focus) = with_control_box_tree(&state.tree, control, |box_node| {
-                                    text_caret_at(doc, control, box_node, point)
-                                }).flatten() {
-                                    selection = text_edit::Action::Drag { anchor: offset, focus };
-                                }
+                    if let Some(capture) = state.range_pointer.as_mut().filter(|capture| capture.id == pointer) {
+                        let point = capture.point;
+                        if capture.pressed {
+                            capture.text = Some(Box::new(TextPointer::Local { node: control, anchor: offset }));
+                        }
+                        if point != [x, y] {
+                            // A fast drag can move or finish before the worker accepts the press.
+                            if let Some(focus) = with_control_box_tree(&state.tree, control, |box_node| {
+                                text_caret_at(doc, control, box_node, point)
+                            }).flatten() {
+                                selection = text_edit::Action::Drag { anchor: offset, focus };
                             }
                         }
                     }
