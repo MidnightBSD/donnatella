@@ -4175,20 +4175,58 @@ fn set_interval(_t: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) ->
 fn schedule_window_timer(
     args: &[JsValue], host: &Rc<DomHost>, repeating: bool, ctx: &mut Context,
 ) -> JsResult2<JsValue> {
+    enum Handler {
+        Function(JsObject),
+        Script(JsString),
+    }
     let handler = args.first().ok_or_else(|| JsNativeError::typ().with_message("Missing timer handler"))?;
-    let source = if handler.is_callable() { None } else { Some(handler.to_string(ctx)?) };
+    let handler = match handler.as_callable() {
+        Some(callback) => Handler::Function(callback),
+        None => Handler::Script(handler.to_string(ctx)?),
+    };
     let delay = args.get_or_undefined(1).to_i32(ctx)?.max(0) as u64;
-    let callback = if let Some(source) = source {
-        let Some(callback) = timer_script_callback(host, source, ctx) else {
-            return Ok(JsValue::from(0));
-        };
-        callback
-    } else {
-        handler.clone()
+    let callback = match handler {
+        Handler::Function(callback) => {
+            let arguments = args.get(2..).unwrap_or_default().to_vec();
+            timer_function_callback(host, callback, arguments, ctx)
+        }
+        Handler::Script(source) => {
+            let Some(callback) = timer_script_callback(host, source, ctx) else {
+                return Ok(JsValue::from(0));
+            };
+            callback
+        }
     };
     // A zero-delay interval is due immediately, then yields between ticks.
     let id = host.schedule_timer_repeat(delay, callback, repeating.then(|| delay.max(1)));
     Ok(JsValue::from(id as i64))
+}
+
+#[derive(Trace, Finalize)]
+struct TimerFunction {
+    #[unsafe_ignore_trace]
+    host: Weak<DomHost>,
+    callback: JsObject,
+    arguments: Vec<JsValue>,
+}
+
+fn timer_function_callback(
+    host: &Rc<DomHost>, callback: JsObject, arguments: Vec<JsValue>, ctx: &mut Context,
+) -> JsValue {
+    let function = TimerFunction { host: Rc::downgrade(host), callback, arguments };
+    in_document_realm(host, ctx, |ctx| {
+        nf(NativeFunction::from_copy_closure_with_captures(
+            |_, _, function, ctx| {
+                let Some(host) = function.host.upgrade() else { return Ok(JsValue::undefined()) };
+                if host.retired.get() || !host.doc.borrow().scripting_enabled {
+                    return Ok(JsValue::undefined());
+                }
+                let Some(window) = document_window(&host) else { return Ok(JsValue::undefined()) };
+                function.callback.call(&window.into(), &function.arguments, ctx)
+            },
+            function,
+        ), ctx)
+    })
 }
 
 #[derive(Trace, Finalize)]

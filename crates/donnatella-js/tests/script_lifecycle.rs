@@ -198,6 +198,41 @@ fn custom_classic_loader_accepts_same_origin_crossorigin_scripts() {
 }
 
 #[test]
+fn timer_callbacks_keep_their_arguments_and_receive_the_timer_window() {
+    let mut doc = donnatella_html::parse("<iframe id=child></iframe>");
+    doc.set_url(Some("https://example.test/app/index.html".into()));
+    let node = doc.get_element_by_id("child").unwrap();
+    let mut engine = JsEngine::new(doc).unwrap();
+    engine.eval(r#"
+        const child = document.getElementById('child').contentWindow;
+        const token = {};
+        let timeoutPassed = false;
+        const intervalResults = [];
+        setTimeout(function (object, value, explicitUndefined) {
+            'use strict';
+            timeoutPassed = this === window && object === token && value === 42 &&
+                explicitUndefined === undefined && arguments.length === 3;
+        }, 0, token, 42, undefined);
+        const repeating = child.setInterval(function (object, expectedWindow) {
+            'use strict';
+            intervalResults.push(this === expectedWindow && globalThis === window && object === token);
+            if (intervalResults.length === 2) child.clearTimeout(String(repeating));
+        }, 1, token, child);
+    "#).unwrap();
+
+    engine.pump_timers().unwrap();
+    assert_eq!(engine.eval("timeoutPassed && intervalResults.length === 0")
+        .unwrap().as_boolean(), Some(true));
+
+    for _ in 0..4 {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        engine.with_initial_frame(node, 0, |child| child.pump_timers().unwrap()).unwrap();
+    }
+    assert_eq!(engine.eval("intervalResults.length === 2 && intervalResults.every(Boolean)")
+        .unwrap().as_boolean(), Some(true));
+}
+
+#[test]
 fn string_timers_execute_classic_scripts_with_the_prepared_base() {
     let mut doc = donnatella_html::parse(r#"
         <!doctype html>
