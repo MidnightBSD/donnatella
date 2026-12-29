@@ -1319,13 +1319,16 @@ fn apply_logical_box_properties(
     });
     if !has_logical_border && !matched.iter().any(|m| {
         logical::is_box_property(&m.decl.name) || is_logical_edge_shorthand(&m.decl.name)
+            || m.decl.name == "padding" && m.decl.value.iter()
+                .any(|token| matches!(token, Token::Function(name) if name.eq_ignore_ascii_case("var")))
     }) {
         return;
     }
     let mut lookup = |name: &str| style.custom.get(name).cloned();
     // Expand shorthands after substitution and preserve declaration rank.
     let mut expanded = None;
-    for (index, m) in matched.iter().enumerate().filter(|(_, m)| is_logical_edge_shorthand(&m.decl.name)
+    for (index, m) in matched.iter().enumerate().filter(|(_, m)| m.decl.name == "padding"
+        || is_logical_edge_shorthand(&m.decl.name)
         || has_logical_border && (borders::is_shorthand(&m.decl.name)
             || borders::initial(&m.decl.name).is_some()
             || borders::logical_longhand(&m.decl.name).is_some()))
@@ -1337,7 +1340,9 @@ fn apply_logical_box_properties(
         let value = substitute_vars(&raw, &mut lookup).unwrap_or_else(|| "unset".into());
         let mut declaration = m.decl.as_ref().clone();
         declaration.value = Tokenizer::tokenize(&value);
-        let expand = if is_logical_edge_shorthand(&m.decl.name) {
+        let expand = if m.decl.name == "padding" {
+            box_declarations
+        } else if is_logical_edge_shorthand(&m.decl.name) {
             logical_edge_declarations
         } else {
             borders::cascade_declarations

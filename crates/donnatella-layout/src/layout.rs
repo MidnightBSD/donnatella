@@ -4217,16 +4217,6 @@ fn layout_table_f(
     for cell in rows.iter_mut().flat_map(|row| &mut row.children) {
         cell.suppress_empty_cell_paint = !collapse && cell.table_cell_empty;
     }
-    // HTML cellpadding: default padding for cells without CSS padding
-    if let Some(cp) = b.cell_padding {
-        for row in &mut rows {
-            for cell in &mut row.children {
-                if !cell.css_padding {
-                    cell.props.padding = [Length::Px(cp); 4];
-                }
-            }
-        }
-    }
     let resolve_table_height = |value| table_height_value(value, &props, l.containing_height, l);
     let mut table_min_height = resolve_table_height(props.height).unwrap_or(0.0);
     if let Some(maximum) = resolve_table_height(props.max_height) {
@@ -5212,7 +5202,7 @@ fn layout_vertical_measured_grid(
         || p.table_layout != TableLayout::Auto
         || p.intrinsic_width.is_some()
         || p.clear != ClearSide::None || !table.table_columns.is_empty() || !table.col_widths.is_empty()
-        || table.cell_padding.is_some() || p.html_align_hint.is_some() || p.html_align_char
+        || p.html_align_hint.is_some() || p.html_align_char
         || ((p.margin[1] == Length::Auto) != (p.margin[3] == Length::Auto))
         || p.border_spacing.iter().chain(&p.padding).any(|v| v.has_percent())
     { return None; }

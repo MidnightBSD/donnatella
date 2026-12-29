@@ -87,7 +87,7 @@ thead { display: table-header-group }
 tbody { display: table-row-group }
 tfoot { display: table-footer-group }
 tr { display: table-row }
-td, th { display: table-cell }
+td, th { display: table-cell; padding: 1px }
 th { font-weight: bold }
 col { display: table-column }
 colgroup { display: table-column-group }

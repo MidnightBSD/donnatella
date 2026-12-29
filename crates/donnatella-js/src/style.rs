@@ -185,6 +185,16 @@ fn get_trap(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
 }
 
 fn computed_value(cap: &ElCap, name: &str) -> String {
+    if name == "padding" {
+        let sides = ["padding-top", "padding-right", "padding-bottom", "padding-left"]
+            .map(|side| computed_value(cap, side));
+        let [top, right, bottom, left] = &sides;
+        let count = if left != right { 4 }
+            else if bottom != top { 3 }
+            else if right != top { 2 }
+            else { 1 };
+        return sides[..count].join(" ");
+    }
     let margins = match name {
         "margin-block" => Some(["margin-block-start", "margin-block-end"]),
         "margin-inline" => Some(["margin-inline-start", "margin-inline-end"]),
@@ -297,6 +307,11 @@ fn computed_value(cap: &ElCap, name: &str) -> String {
         }
         if matches!(name, "width" | "height") {
             if let Some(value) = cap.host.computed_cascaded_value(cap.node, name, "auto") {
+                return value;
+            }
+        }
+        if matches!(name, "padding-top" | "padding-right" | "padding-bottom" | "padding-left") {
+            if let Some(value) = cap.host.computed_cascaded_value(cap.node, name, "0px") {
                 return value;
             }
         }

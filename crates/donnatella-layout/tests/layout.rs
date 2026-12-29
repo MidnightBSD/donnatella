@@ -2057,7 +2057,9 @@ fn table_caption_boxes_stay_outside_grid_decoration() {
 #[test]
 fn table_cellpadding_attr_and_css_wins() {
     let doc = donnatella_html::parse(
-        "<body><table cellpadding=\"10\"><tr><td>a</td><td style=\"padding: 4px\">b</td></tr></table></body>",
+        "<table cellpadding='10'><tr><td>a</td><td style='padding: 4px'>b</td>
+         <td style='padding-inline-start: 3px'>c</td>
+         <td style='--cell-padding: 2px 5px; padding: var(--cell-padding)'>d</td></tr></table>",
     );
     let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);
     let mut cells = Vec::new();
@@ -2066,6 +2068,8 @@ fn table_cellpadding_attr_and_css_wins() {
     assert!((cells[0].width - 28.0).abs() < 0.01, "cell0 width 28, got {}", cells[0].width);
     // CSS padding beats the attribute: 8 + 8
     assert!((cells[1].width - 16.0).abs() < 0.01, "cell1 width 16, got {}", cells[1].width);
+    assert_eq!(cells[2].props.padding, [Length::Px(10.0), Length::Px(10.0), Length::Px(10.0), Length::Px(3.0)]);
+    assert_eq!(cells[3].props.padding, [Length::Px(2.0), Length::Px(5.0), Length::Px(2.0), Length::Px(5.0)]);
 }
 
 #[test]

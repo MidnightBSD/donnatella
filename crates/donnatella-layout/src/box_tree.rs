@@ -1601,11 +1601,6 @@ pub struct BoxNode {
     /// the element's computed style set a `border*` property (cells: the
     /// HTML `rules` attribute must not override it)
     pub css_border: bool,
-    /// the element's computed style set a `padding*` property (cells: the
-    /// HTML `cellpadding` attribute must not override it)
-    pub css_padding: bool,
-    /// `<table cellpadding>` value in px, collected on a table box
-    pub cell_padding: Option<f64>,
     /// `<table rules>` mode, collected on a table box
     pub table_rules: TableRules,
     pub collapsed_borders: Vec<CollapsedBorderSegment>,
@@ -1759,8 +1754,6 @@ impl BoxNode {
             table_paints_row_color: false,
             col_widths: Vec::new(),
             css_border: false,
-            css_padding: false,
-            cell_padding: None,
             table_rules: TableRules::None,
             collapsed_borders: Vec::new(),
             suppress_border_paint: false,
@@ -4400,14 +4393,6 @@ fn build_children_with(
                         "border-left-color",
                     ];
                     b.css_border = border_keys.iter().any(|k| style.get(k).is_some());
-                    let pad_keys = ["padding", "padding-top", "padding-right", "padding-bottom", "padding-left"];
-                    b.css_padding = pad_keys.iter().any(|k| style.get(k).is_some());
-                    if (name == "td" || name == "th") && !b.css_padding {
-                        // UA-sheet default cell padding, applied here instead of
-                        // in the stylesheet so the cellpadding attr can tell
-                        // "author set padding" apart from the default
-                        b.props.padding = [Length::Px(1.0); 4];
-                    }
                     if let Some(cs) = doc.get_attribute(child, "colspan") {
                         b.colspan = parse_table_span(cs, 1000).max(1);
                     }
@@ -4722,13 +4707,6 @@ fn build_children_with(
                         if let Some(bg) = doc.get_attribute(child, "bgcolor") {
                             if let Some(c) = donnatella_css::parse_color(&donnatella_css::Tokenizer::tokenize(&bg)) {
                                 b.props.background = Some(c);
-                            }
-                        }
-                    }
-                    if let Some(cp) = doc.get_attribute(child, "cellpadding") {
-                        if let Ok(px) = cp.trim().trim_end_matches("px").parse::<f64>() {
-                            if px >= 0.0 {
-                                b.cell_padding = Some(px);
                             }
                         }
                     }

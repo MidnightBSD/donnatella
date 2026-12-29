@@ -76,7 +76,18 @@ pub(crate) fn for_element(
                 add("white-space", if fixed_width_quirk { "normal" } else { "nowrap" });
             }
             if matches!(doc.element_name(node), Some("td" | "th")) {
-                hints.extend(table_cell_border_hints(doc, node));
+                if let Some(table) = table_for_cell(doc, node) {
+                    hints.extend(table_cell_border_hints(doc, table));
+                    if let Some(padding) = doc.content_attribute(table, "cellpadding").and_then(nonnegative_integer) {
+                        for side in ["top", "right", "bottom", "left"] {
+                            hints.push(Declaration {
+                                name: format!("padding-{side}"),
+                                value: vec![Token::Dimension(padding, "px".into())],
+                                important: false,
+                            });
+                        }
+                    }
+                }
                 hints.extend(table_dimension_hints(doc, node, true, true));
             }
             if matches!(doc.element_name(node), Some("tr" | "thead" | "tbody" | "tfoot")) {
@@ -190,17 +201,19 @@ fn table_border_hints(doc: &Document, table: NodeId) -> Vec<Declaration> {
     hints
 }
 
-fn table_cell_border_hints(doc: &Document, cell: NodeId) -> Vec<Declaration> {
-    let Some(row) = doc.parent(cell).filter(|&node| doc.is_html_element(node, "tr")) else { return Vec::new() };
-    let Some(parent) = doc.parent(row) else { return Vec::new() };
-    let table = if doc.is_html_element(parent, "table") {
+fn table_for_cell(doc: &Document, cell: NodeId) -> Option<NodeId> {
+    let row = doc.parent(cell).filter(|&node| doc.is_html_element(node, "tr"))?;
+    let parent = doc.parent(row)?;
+    if doc.is_html_element(parent, "table") {
         Some(parent)
     } else if ["thead", "tbody", "tfoot"].iter().any(|name| doc.is_html_element(parent, name)) {
         doc.parent(parent).filter(|&node| doc.is_html_element(node, "table"))
     } else {
         None
-    };
-    let Some(table) = table else { return Vec::new() };
+    }
+}
+
+fn table_cell_border_hints(doc: &Document, table: NodeId) -> Vec<Declaration> {
     if table_rules(doc, table) || !table_border_width(doc, table).is_some_and(|width| width > 0.0) {
         return Vec::new();
     }
