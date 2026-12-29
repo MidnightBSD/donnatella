@@ -722,11 +722,13 @@ The vertical flex, text decoration, and label build against `c6110d9` took 0.015
 
 Against `f67fa00`, horizontal ruby alternation kept median CPU and elapsed time within 2% across the table, mixed, and positioned headless workloads in seven runs. Median peak resident memory differed by at most 0.1 MiB.
 
+Against `6a9f9d5`, the iframe overscroll and adjacent frameset divider build changed median CPU time by −0.4% for tables, +0.4% for mixed layout, and +2.2% for positioned layout in seven runs. Median peak resident memory differed by at most 0.1 MiB.
+
 After the HTML tag audit work is complete, repeat the performance comparison with release builds and check browser startup, live page load, and interaction. Review the audited tag paths for security issues, including parsing, form submission, navigation, and embedded document boundaries.
 
 ### Web Platform Tests
 
-`tools/wpt/run_reftests.sh WPT_ROOT DUMP_BIN OUT_DIR 800 [--run-scripts] [dirs…]` renders each `rel=match` reftest and its reference with `donnatella-dump` at the requested width and compares them with ImageMagick (5% fuzz, pass if differing pixels ≤ max(50, 0.2%)). Scripts are off by default. `--run-scripts` gives both documents local file URLs, executes their scripts, and maps `/common/` support files into the checkout. Both modes map `/fonts/` and `/resources/` and skip testharness.js and `rel=mismatch` cases. Local `.xhtml` and `.xht` documents use the XML parser. Earlier runs that used the HTML parser for local XHTML files are not directly comparable. Raw output is `results.tsv` and `failures.txt` in `OUT_DIR`.
+`tools/wpt/run_reftests.sh WPT_ROOT DUMP_BIN OUT_DIR 800 [--run-scripts] [dirs…]` renders each `rel=match` reftest and its reference with `donnatella-dump` at the requested width and compares them with ImageMagick (5% fuzz, pass if differing pixels ≤ max(50, 0.2%)). The runner recognizes quoted and unquoted reference relations and resolves paths beginning with `/` against the WPT root. Scripts are off by default. `--run-scripts` gives both documents local file URLs, executes their scripts, and maps `/common/` support files into the checkout. Both modes map `/fonts/` and `/resources/` and skip testharness.js and `rel=mismatch` cases. Local `.xhtml` and `.xht` documents use the XML parser. Earlier runs that used the HTML parser for local XHTML files are not directly comparable. Raw output is `results.tsv` and `failures.txt` in `OUT_DIR`.
 
 Most recent recorded score per directory. Rows were measured at different times and WPT revisions, so they are not summed. A match can be accidental when test and reference both omit an unsupported feature.
 
@@ -755,10 +757,10 @@ Most recent recorded score per directory. Rows were measured at different times 
 | `css/css-values` | 35/106 |
 | `css/css-variables` | 125/179 |
 | `css/css-writing-modes` | 71/214 |
-| `html/rendering/non-replaced-elements/tables` (scripts on) | 37/37 |
+| `html/rendering/non-replaced-elements/tables` (scripts on) | 40/40 |
 | `shadow-dom` (scripts on) | 7/23 |
 
-With the XML parser selected for local XHTML reftests at WPT revision `078ddfbdf`, 104/188 CSS table references matched (85/188 using the earlier HTML parser default). At the same revision, the HTML table suite matches 35/37 with scripts disabled and 37/37 under `--run-scripts`. Both the dynamic `rules` update and the zero-width `col` match pixel for pixel after their scripts run.
+With the XML parser selected for local XHTML reftests at WPT revision `078ddfbdf`, 104/188 CSS table references matched (85/188 using the earlier HTML parser default). At the same revision, the HTML table suite matches 35/40 with scripts disabled and 40/40 under `--run-scripts`. The dynamic `bgcolor`, `border`, `cellspacing` and `rules` updates and the zero-width `col` match pixel for pixel after their scripts run.
 
 At the same WPT revision, the table row height and percentage width fixes bring the CSS table sweep from 118/188 to 120/188. `percentage-sizing-of-table-cell-children-002.html` and `table-cell-width-0-excess-width-distribution.html` match pixel for pixel, and all previous passes remain.
 

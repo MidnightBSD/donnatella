@@ -44,12 +44,16 @@ FAILS="$OUT/failures.txt"
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
-# extract first rel="match" (or rel='match') href from a file
+reference_links() {
+    grep -Ei "<link[[:space:]]+([^>]*[[:space:]])?rel[[:space:]]*=[[:space:]]*(\"$2\"|'$2'|$2([[:space:]>/]|$))" "$1"
+}
+
 match_href() {
-    sed -n -e 's/.*rel="match"[^>]*href="\([^"]*\)".*/\1/p' \
-           -e 's/.*href="\([^"]*\)"[^>]*rel="match".*/\1/p' \
-           -e "s/.*rel='match'[^>]*href='\([^']*\)'.*/\1/p" \
-           -e "s/.*href='\([^']*\)'[^>]*rel='match'.*/\1/p" "$1" | head -1
+    reference_links "$1" match |
+        sed -nE -e 's/.*[[:space:]]href[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' \
+                -e "s/.*[[:space:]]href[[:space:]]*=[[:space:]]*'([^']+)'.*/\1/p" \
+                -e "s/.*[[:space:]]href[[:space:]]*=[[:space:]]*([^[:space:]\"'>]+).*/\1/p" |
+        head -1
 }
 
 render_case() {
@@ -71,13 +75,15 @@ for d in "$@"; do
     [ -d "$WPT/$d" ] || { echo "SKIP $d (not present)"; continue; }
     for f in $(find "$WPT/$d" -name '*.html' -o -name '*.xhtml' | sort); do
         case "$f" in *-ref.html|*-ref.xhtml|*/support/*|*/resources/*) continue;; esac
-        grep -q 'rel="match"' "$f" 2>/dev/null || grep -q "rel='match'" "$f" 2>/dev/null || continue
         grep -q 'testharness' "$f" && continue
-        grep -q 'rel="mismatch"' "$f" && continue
+        reference_links "$f" mismatch >/dev/null && continue
         href=$(match_href "$f")
         [ -n "$href" ] || continue
-        dir=$(dirname "$f")
-        ref="$dir/$href"
+        case "$href" in
+            //*) continue;;
+            /*) ref="$WPT$href";;
+            *) ref="$(dirname "$f")/$href";;
+        esac
         [ -f "$ref" ] || continue
         total=$((total + 1))
 
