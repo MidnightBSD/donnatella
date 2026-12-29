@@ -4017,6 +4017,24 @@ fn grow_table_span(tracks: &mut [f64], minimum: f64, spacing: f64, empty: EmptyS
     }
 }
 
+fn grow_table_column_span(tracks: &mut [f64], constrained: &[bool], width: f64, spacing: f64) {
+    let free_count = constrained.iter().filter(|&&fixed| !fixed).count();
+    if free_count == 0 || free_count == tracks.len() {
+        grow_table_span(tracks, width, spacing, EmptySpanTracks::Even);
+        return;
+    }
+    let internal_spacing = (tracks.len() - 1) as f64 * spacing;
+    let extra = (width - internal_spacing - tracks.iter().sum::<f64>()).max(0.0);
+    let free_width: f64 = tracks.iter().zip(constrained)
+        .filter(|&(_, &fixed)| !fixed).map(|(&width, _)| width).sum();
+    for (track, &fixed) in tracks.iter_mut().zip(constrained) {
+        if !fixed {
+            let share = if free_width > 0.0 { *track / free_width } else { 1.0 / free_count as f64 };
+            *track += extra * share;
+        }
+    }
+}
+
 struct SideCaption {
     box_node: BoxNode,
     outer_width: f64,
@@ -4526,13 +4544,21 @@ fn layout_table_f(
         let mut minw = vec![0.0f64; ncols];
         let intrinsic_sizing = specified.is_none()
             && (intrinsic_width.is_some() || props.table_layout == TableLayout::Fixed);
+        let mut constrained = vec![false; ncols];
+        for (constrained, &width) in constrained.iter_mut().zip(&column_widths) {
+            *constrained = width != Length::Auto && !width.has_percent();
+        }
+        let mut spanning_cells = Vec::new();
         for (row, placement) in rows.iter().zip(&placements) {
             for (cell, &(col, span, _)) in row.children.iter().zip(placement) {
                 if span != 1 {
+                    spanning_cells.push((span, col, cell));
                     continue;
                 }
                 let mut maximum = max_content_width(cell, l);
-                if fixed_width(&cell.props).is_some() && cell.props.box_sizing != BoxSizing::BorderBox {
+                let definite = fixed_width(&cell.props).is_some();
+                constrained[col] |= definite;
+                if definite && cell.props.box_sizing != BoxSizing::BorderBox {
                     if intrinsic_sizing {
                         maximum += inline_padding_and_border(&cell.props, l);
                     } else if collapse {
@@ -4634,26 +4660,6 @@ fn layout_table_f(
                 *preferred = preferred.max(*minimum);
             }
         }
-        // A spanned width includes its internal gutters. Contribute any
-        // remaining explicit width to the tracks before sizing cell content.
-        if specified.is_none() {
-            for (row, placement) in rows.iter().zip(&placements) {
-                for (cell, &(col, span, _)) in row.children.iter().zip(placement) {
-                    if span < 2 || !cell.props.width.is_some_and(|width| {
-                        width != Length::Auto && !width.has_percent()
-                    }) {
-                        continue;
-                    }
-                    let tracks = &mut pref[col..col + span];
-                    let internal_spacing = (span - 1) as f64 * hs;
-                    let extra = (max_content_width(cell, l) - internal_spacing
-                        - tracks.iter().sum::<f64>()).max(0.0) / span as f64;
-                    for width in tracks {
-                        *width += extra;
-                    }
-                }
-            }
-        }
         if specified.is_none() {
             for ((preferred, minimum), &width) in pref.iter_mut().zip(&mut minw).zip(&column_widths) {
                 if width != Length::Auto && !width.has_percent() {
@@ -4661,6 +4667,22 @@ fn layout_table_f(
                     *preferred = preferred.max(width);
                     *minimum = minimum.max(width);
                 }
+            }
+        }
+        // A spanning cell contributes its outer intrinsic widths to the
+        // combined tracks, including the gutters within its own span.
+        spanning_cells.sort_by_key(|&(span, _, _)| span);
+        for (span, col, cell) in spanning_cells {
+            let margins: f64 = [1, 3].into_iter()
+                .map(|side| l.resolve_len(&cell.props.margin[side], &cell.props, None)).sum();
+            let minimum = outer_min_content_width(cell, l) - margins;
+            let preferred = (outer_max_content_width(cell, l) - margins).max(minimum);
+            let range = col..col + span;
+            let constrained = &constrained[range.clone()];
+            grow_table_column_span(&mut minw[range.clone()], constrained, minimum, hs);
+            grow_table_column_span(&mut pref[range.clone()], constrained, preferred, hs);
+            for (preferred, &minimum) in pref[range.clone()].iter_mut().zip(&minw[range]) {
+                *preferred = preferred.max(minimum);
             }
         }
         let preferred: f64 = pref.iter().sum();
@@ -4990,7 +5012,7 @@ fn layout_table_f(
         let row_y = content_y + row_tracks.offsets[r];
         for (i, cell) in rows[r].children.iter_mut().enumerate() {
             let (col, cs, rs) = placements[r][i];
-            let cx = cell_x_of(col);
+            let cx = content_x + column_tracks.offsets[col];
             let end = (r + rs).min(nrows);
             let spanned = row_h[r..end].iter().sum::<f64>() + vs * (end - r - 1) as f64;
             let row_range = r..end;

@@ -23,6 +23,39 @@ fn geometry(html: &str, css: &str, node: &str) -> (f64, f64) {
 }
 
 #[test]
+fn auto_table_sizing_includes_the_content_of_spanning_cells() {
+    let html = "<!doctype html><table id=table><tr>
+        <td id=span colspan=2><div></div></td><td id=single><div></div></td>
+        </tr></table>";
+    for width in ["auto", "min-content", "max-content", "1px"] {
+        let css = format!("table {{ width:{width}; border-spacing:4px 0 }}
+            td {{ padding:0 }} #span div {{ width:48px }} #single div {{ width:24px }}");
+        assert_eq!(geometry(html, &css, "table").0, 84.0, "{width}");
+        assert_eq!(geometry(html, &css, "span").0, 48.0, "{width}");
+        assert_eq!(geometry(html, &css, "single").0, 24.0, "{width}");
+    }
+}
+
+#[test]
+fn collapsed_columns_do_not_leave_space_before_visible_cells() {
+    let html = "<!doctype html><table>
+        <col><col class=collapsed><col>
+        <tr><td id=first></td><td></td><td id=last></td></tr>
+        <tr><td colspan=3><div></div></td></tr></table>";
+    for direction in ["ltr", "rtl"] {
+        let doc = donnatella_html::parse(html);
+        let css = format!("table {{ direction:{direction}; border-spacing:4px 0 }}
+            col.collapsed {{ visibility:collapse }}
+            #first, #last {{ width:40px; padding:0 }}
+            td div {{ width:200px }}");
+        let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+        let first = element_box(&tree.root, &doc, "first");
+        let last = element_box(&tree.root, &doc, "last");
+        assert_eq!((first.x - last.x).abs(), 44.0, "{direction}");
+    }
+}
+
+#[test]
 fn empty_table_accounts_for_border_and_padding_in_both_axes() {
     let html = "<!doctype html><div id=table></div>";
     let css = "#table { display: table; border: 1px solid; padding: 155px }";
