@@ -46,7 +46,10 @@ pub mod tokenizer;
 pub mod values;
 mod shadows;
 
-pub use cascade::{compute_styles, matches_screen_media, parse_ruby_align, parse_ruby_position, ComputedStyle, StyleEngine};
+pub use cascade::{
+    compute_styles, is_overscroll_behavior, matches_screen_media, parse_overscroll_behavior,
+    parse_ruby_align, parse_ruby_position, ComputedStyle, StyleEngine,
+};
 pub use parse::{
     AspectRatio, parse_aspect_ratio,
     computed_relative_rgb, expand_box, font_from_props, normalize_family_list, parse_color, parse_font_shorthand, parse_length, parse_length_raw,

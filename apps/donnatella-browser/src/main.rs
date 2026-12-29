@@ -434,7 +434,7 @@ fn build_ui(app: &Application) {
             let discrete = controller.unit() == gtk4::gdk::ScrollUnit::Wheel;
             let scale = if discrete { 48.0 } else { 1.0 };
             let wheel = frame_scroll::WheelInput { delta: [dx * scale, dy * scale], discrete };
-            if offer_child_css_wheel(&tab.page, x, y, wheel)
+            if offer_child_wheel(&tab.webview, x, y, wheel)
                 || scroll_child(&tab.webview, x, y, wheel)
                 || scroll_element(&tab.webview, x, y, wheel.delta)
             {
@@ -6711,6 +6711,7 @@ fn scroll_element(widget: &WebView, x: f64, y: f64, delta: [f64; 2]) -> bool {
 }
 
 fn scroll_element_from(widget: &WebView, page: &Rc<RefCell<PageState>>, hit: NodeId, mut delta: [f64; 2]) -> bool {
+    let initial_delta = delta;
     let changed = with_document(page, |doc| {
         if !doc.is_connected(hit) || !doc.dialog_allows_interaction(hit) {
             return false;
@@ -6726,9 +6727,9 @@ fn scroll_element_from(widget: &WebView, page: &Rc<RefCell<PageState>>, hit: Nod
                     state.element_scroll.insert(id, target);
                     state.element_scroll_updates.insert(id, target);
                     changed = true;
-                    if delta == [0.0; 2] {
-                        break;
-                    }
+                }
+                if delta == [0.0; 2] {
+                    break;
                 }
             }
             node = doc.flat_parent(id);
@@ -6737,16 +6738,18 @@ fn scroll_element_from(widget: &WebView, page: &Rc<RefCell<PageState>>, hit: Nod
     }).unwrap_or(false);
     if changed {
         rerender_page(page);
-        if delta != [0.0; 2] {
-            scroll_outer(widget, frame_scroll::Motion::By(delta));
-        }
     }
-    changed
+    let handled = changed || delta != initial_delta;
+    if handled && delta != [0.0; 2] {
+        scroll_outer(widget, frame_scroll::Motion::By(delta));
+    }
+    handled
 }
 
-fn offer_child_css_wheel(page: &Rc<RefCell<PageState>>, x: f64, y: f64, wheel: frame_scroll::WheelInput) -> bool {
-    let Some(node) = page_hit(page, x, y) else { return false };
-    let Some((host, outer_resource)) = with_document(page, |doc| {
+fn offer_child_wheel(widget: &WebView, x: f64, y: f64, wheel: frame_scroll::WheelInput) -> bool {
+    let Some(page) = widget.page() else { return false };
+    let Some(node) = page_hit(&page, x, y) else { return false };
+    let Some((host, outer_resource)) = with_document(&page, |doc| {
         if !doc.is_html_element(node, "iframe") || !doc.dialog_allows_interaction(node) {
             return None;
         }
@@ -6769,14 +6772,26 @@ fn offer_child_css_wheel(page: &Rc<RefCell<PageState>>, x: f64, y: f64, wheel: f
             return false;
         }
         let target = child_events::NestedTarget { outer: target, outer_resource, path: leaf.path };
-        let action = child_events::Action::CssWheel { hit: leaf.node, wheel, viewport: true };
+        let action = child_events::Action::CssWheel { hit: leaf.node, wheel, viewport: Some(true) };
         PageCmd::NestedInteraction(target, action, time, None)
-    } else {
-        let Some(hit) = frame.hit_at(x, y).filter(|&hit| frame.scripted && frame.paint.accepts_wheel(&frame.document, hit, wheel.delta))
-        else { return false };
+    } else if let Some(hit) = frame.hit_at(x, y).filter(|&hit| {
+        frame.scripted && frame.paint.accepts_wheel(&frame.document, hit, wheel.delta)
+    }) {
         // The direct viewport is owned by the GTK retained paint path.
-        let action = child_events::Action::CssWheel { hit, wheel, viewport: false };
+        let action = child_events::Action::CssWheel { hit, wheel, viewport: None };
         PageCmd::ChildInteraction(target, action, time)
+    } else {
+        if !frame.contains(x, y) || !(0..2).any(|axis| {
+            wheel.delta[axis] != 0.0 && frame.tree.root.props.stop_scroll_chain[axis]
+        }) {
+            return false;
+        }
+        // Even a tick that hits blank space must honor viewport containment.
+        // Defer to the matching presented frame when a paint is in flight.
+        drop(frames);
+        drop(state);
+        finish_direct_css_wheel(widget, target, wheel);
+        return true;
     };
     live.sender.send(command).is_ok()
 }
@@ -6854,17 +6869,18 @@ fn scroll_child(widget: &WebView, x: f64, y: f64, mut wheel: frame_scroll::Wheel
         hit.is_none_or(|node| frame.slot.node == node) && frame.contains(x, y)
     }) else { return false };
     let node = frame.slot.node;
+    let initial_delta = wheel.delta;
     let surfaces = if chain {
         frame_scroll::repaint_wheel(&mut state, node, &mut wheel)
     } else {
         frame_scroll::repaint(&mut state, node, frame_scroll::Motion::By(wheel.delta))
     };
     drop(state);
-    let scrolled = show_frame_repaint(widget, surfaces);
-    if scrolled && chain {
+    let handled = show_frame_repaint(widget, surfaces) || wheel.delta != initial_delta;
+    if handled && chain {
         finish_css_wheel(widget, node, wheel.delta);
     }
-    scrolled
+    handled
 }
 
 fn child_scrollbar_at(

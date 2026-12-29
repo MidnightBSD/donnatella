@@ -1521,7 +1521,7 @@ fn apply_logical_box_properties(
     });
     if !has_border_expansion && !matched.iter().any(|m| {
         logical::is_box_property(&m.decl.name) || is_logical_edge_shorthand(&m.decl.name)
-            || m.decl.name == "padding" && m.decl.value.iter()
+            || matches!(m.decl.name.as_str(), "padding" | "overscroll-behavior") && m.decl.value.iter()
                 .any(|token| matches!(token, Token::Function(name) if name.eq_ignore_ascii_case("var")))
     }) {
         return;
@@ -1529,7 +1529,7 @@ fn apply_logical_box_properties(
     let mut lookup = |name: &str| style.custom.get(name).cloned();
     // Expand shorthands after substitution and preserve declaration rank.
     let mut expanded = None;
-    for (index, m) in matched.iter().enumerate().filter(|(_, m)| m.decl.name == "padding"
+    for (index, m) in matched.iter().enumerate().filter(|(_, m)| matches!(m.decl.name.as_str(), "padding" | "overscroll-behavior")
         || is_logical_edge_shorthand(&m.decl.name)
         || has_border_expansion && (borders::is_shorthand(&m.decl.name)
             || borders::initial(&m.decl.name).is_some()
@@ -1544,6 +1544,8 @@ fn apply_logical_box_properties(
         declaration.value = Tokenizer::tokenize(&value);
         let expand = if m.decl.name == "padding" {
             box_declarations
+        } else if m.decl.name == "overscroll-behavior" {
+            cascade_declarations
         } else if is_logical_edge_shorthand(&m.decl.name) {
             logical_edge_declarations
         } else {
@@ -1662,7 +1664,7 @@ fn has_origin_rank(name: &str) -> bool {
     matches!(name, "display" | "color" | "font-family" | "font-size" | "empty-cells" | "visibility" | "width" | "min-width"
         | "contain" | "contain-intrinsic-size" | "border-collapse" | "border-spacing" | "vertical-align" | "text-align" | "white-space"
         | "content-visibility" | "object-fit" | "object-position" | "overflow-x" | "overflow-y" | "box-shadow" | "quotes"
-        | "line-height")
+        | "line-height" | "overscroll-behavior-x" | "overscroll-behavior-y")
         // any author `* { margin: 0 }` beats a more specific built-in rule
         || name.starts_with("margin")
         || name.starts_with("padding")
@@ -1671,6 +1673,28 @@ fn has_origin_rank(name: &str) -> bool {
         || borders::outline_initial(name).is_some()
         || LONGHANDS.iter().any(|(property, _)| name == *property)
         || crate::counters::CounterProperty::from_name(name).is_some()
+}
+
+pub fn is_overscroll_behavior(name: &str) -> bool {
+    matches!(name, "overscroll-behavior" | "overscroll-behavior-x" | "overscroll-behavior-y"
+        | "overscroll-behavior-inline" | "overscroll-behavior-block")
+}
+
+/// Validate and serialize an overscroll-behavior declaration for inline CSSOM.
+pub fn parse_overscroll_behavior(name: &str, value: &str) -> Option<String> {
+    let tokens = Tokenizer::tokenize(value);
+    if tokens.iter().any(|token| matches!(token, Token::Function(name) if name.eq_ignore_ascii_case("var"))) {
+        return Some(value.trim().into());
+    }
+    let longhands = cascade_declarations(Declaration { name: name.into(), value: tokens, important: false });
+    let first = tokens_to_string(&longhands.first()?.value).to_ascii_lowercase();
+    if let Some(second) = longhands.get(1) {
+        let second = tokens_to_string(&second.value).to_ascii_lowercase();
+        if first != second {
+            return Some(format!("{first} {second}"));
+        }
+    }
+    Some(first)
 }
 
 fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
@@ -1708,6 +1732,7 @@ fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
             ("outline-offset", Token::Ident("initial".into())),
             ("box-shadow", Token::Ident("none".into())),
             ("background-clip", Token::Ident("initial".into())),
+            ("overscroll-behavior", Token::Ident("initial".into())),
             ("min-width", Token::Ident("auto".into())),
             ("object-fit", Token::Ident("initial".into())),
             ("object-position", Token::Ident("initial".into())),
@@ -1732,6 +1757,8 @@ fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
     let keywords: &[_] = match declaration.name.as_str() {
         "empty-cells" => &["hide", "show"],
         "overflow-x" | "overflow-y" => &["visible", "hidden", "clip", "scroll", "auto", "overlay"],
+        "overscroll-behavior-x" | "overscroll-behavior-y" | "overscroll-behavior-inline" | "overscroll-behavior-block" =>
+            &["auto", "contain", "none", "chain"],
         "ruby-align" => RUBY_ALIGN_KEYWORDS,
         "background-clip" => BACKGROUND_BOXES,
         "visibility" => &["visible", "hidden", "collapse"],
@@ -1752,13 +1779,20 @@ fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
     if matches!(declaration.name.as_str(), "margin" | "padding") {
         return box_declarations(declaration);
     }
-    if declaration.name == "overflow" {
+    if matches!(declaration.name.as_str(), "overflow" | "overscroll-behavior") {
+        let axes = match declaration.name.as_str() {
+            "overflow" => ["overflow-x", "overflow-y"],
+            _ => ["overscroll-behavior-x", "overscroll-behavior-y"],
+        };
         let parts = split_shorthand(&declaration.value);
-        if !(1..=2).contains(&parts.len()) {
+        if !(1..=2).contains(&parts.len()) || declaration.name == "overscroll-behavior"
+            && parts.len() == 2 && parts.iter().any(|part| matches!(part.as_slice(), [Token::Ident(keyword)]
+                if crate::values::css_wide(&keyword.to_ascii_lowercase())))
+        {
             return Vec::new();
         }
         let mut expanded = Vec::new();
-        for (axis, name) in ["overflow-x", "overflow-y"].into_iter().enumerate() {
+        for (axis, name) in axes.into_iter().enumerate() {
             let value = parts[axis.min(parts.len() - 1)].clone();
             let declarations = cascade_declarations(Declaration {
                 name: name.into(), value, important: declaration.important,
@@ -2198,6 +2232,8 @@ fn resolve_inherited_keywords(style: &mut ComputedStyle, parent: Option<&Compute
         ("vertical-align", "baseline"),
         ("object-fit", "fill"),
         ("object-position", "50% 50%"),
+        ("overscroll-behavior-x", "auto"),
+        ("overscroll-behavior-y", "auto"),
         ("box-shadow", "none"),
         ("grid-template-rows", "none"),
         ("grid-template-columns", "none"),

@@ -127,7 +127,8 @@ or test-run logs; git history and commit messages hold those.
 ### Scrolling
 
 - `scrollTop`/`Left`, `scrollTo`/`By`, `scrollIntoView` (instant), GTK wheel scrolling of CSS scrollports in the top-level document and in presented live iframes, including nested iframes. The wheel moves eligible CSS ancestors in each axis before a viewport. At an iframe boundary the search resumes at the embedding element in its parent document. An iframe with `scrolling=no` can still scroll internal CSS boxes and passes unused movement to the enclosing view. A discrete tick that moves an iframe viewport keeps that axis in the viewport until the next tick. Surface-unit wheel input can pass any unused part of the delta to the embedding document. Scroll ranges use the padding edge inside the scrollport border.
-- Open: smooth scrolling, scroll snap, scroll margins/padding, `overscroll-behavior` and cross-document wheel gesture latching, CSS scrollbar controls, negative offsets for reversed scroll origins, wheel events from native input, and CSS wheel scrolling in static child previews. Offset geometry stays layout-relative.
+- `overscroll-behavior` supports the physical and logical axes. GTK wheel input stops chaining on the axis contained by `contain` or `none`, including at hidden and zero-range CSS scrollports. Live iframe viewport containment comes from the child document’s root element. The embedding iframe and an ordinary body box do not set the viewport policy. Mixed-axis overflow still uses the existing `clip` to `hidden` normalization.
+- Open: smooth scrolling, scroll snap, scroll margins/padding, overscroll containment for keyboard scrolling, overscroll affordances, cross-document wheel gesture latching, CSS scrollbar controls, negative offsets for reversed scroll origins, wheel events from native input, and CSS wheel scrolling in static child previews. Offset geometry stays layout-relative.
 
 ### Forms-related display elements
 

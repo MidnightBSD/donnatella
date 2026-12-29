@@ -1633,7 +1633,7 @@ impl ChildPaint {
         doc.dialog_allows_interaction(hit)
             && std::iter::successors(Some(hit), |&node| doc.flat_parent(node)).any(|node| {
                 self.scrollports.get(&node).is_some_and(|port| {
-                    (0..2).any(|axis| port.user_axes[axis] && delta[axis] != 0.0)
+                    (0..2).any(|axis| delta[axis] != 0.0 && (port.user_axes[axis] || port.stop_scroll_chain[axis]))
                 })
             })
     }

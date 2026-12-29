@@ -287,8 +287,9 @@ impl JsEngine {
 
     /// Apply native CSS scrollport input in this realm, using current geometry
     /// so successive wheel input advances even before the next paint.
+    /// A missing viewport flag leaves all viewport work to the frontend.
     pub fn scroll_child_wheel(
-        &self, hit: NodeId, mut delta: [f64; 2], viewport: bool, discrete: bool,
+        &self, hit: NodeId, mut delta: [f64; 2], viewport: Option<bool>, discrete: bool,
     ) -> Option<[f64; 2]> {
         let doc = self.host.doc.borrow();
         if !doc.is_connected(hit) || !doc.dialog_allows_interaction(hit) {
@@ -310,17 +311,22 @@ impl JsEngine {
                 }
             }
         }
-        if viewport {
-            delta = self.scroll_viewport_wheel(delta, discrete);
+        if let Some(enabled) = viewport {
+            delta = self.scroll_viewport_wheel(delta, discrete, enabled);
         }
         (delta != [0.0; 2]).then_some(delta)
     }
 
-    fn scroll_viewport_wheel(&self, delta: [f64; 2], discrete: bool) -> [f64; 2] {
+    fn scroll_viewport_wheel(&self, delta: [f64; 2], discrete: bool, enabled: bool) -> [f64; 2] {
+        let stop_scroll_chain = self.host.geometry.borrow().viewport_scroll_chain_stop();
         let offset = self.host.scroll_position(DOCUMENT_NODE);
-        let target = self.host.scroll_to(DOCUMENT_NODE, std::array::from_fn(|axis| offset[axis] + delta[axis]));
+        let target = if enabled {
+            self.host.scroll_to(DOCUMENT_NODE, std::array::from_fn(|axis| offset[axis] + delta[axis]))
+        } else {
+            offset
+        };
         std::array::from_fn(|axis| {
-            if discrete && target[axis] != offset[axis] {
+            if stop_scroll_chain[axis] || discrete && target[axis] != offset[axis] {
                 0.0
             } else {
                 delta[axis] - (target[axis] - offset[axis])

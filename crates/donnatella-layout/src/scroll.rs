@@ -11,17 +11,23 @@ pub struct Scrollport {
     pub offset: [f64; 2],
     pub maximum: [f64; 2],
     pub user_axes: [bool; 2],
+    pub stop_scroll_chain: [bool; 2],
 }
 
 impl Scrollport {
     /// Consume the supported part of a wheel delta, leaving the remainder for ancestors.
     pub fn wheel_target(self, offset: [f64; 2], delta: &mut [f64; 2]) -> [f64; 2] {
         std::array::from_fn(|axis| {
-            if !self.user_axes[axis] {
-                return offset[axis];
+            let target = if self.user_axes[axis] {
+                (offset[axis] + delta[axis]).clamp(0.0, self.maximum[axis])
+            } else {
+                offset[axis]
+            };
+            if self.stop_scroll_chain[axis] {
+                delta[axis] = 0.0;
+            } else {
+                delta[axis] -= target - offset[axis];
             }
-            let target = (offset[axis] + delta[axis]).clamp(0.0, self.maximum[axis]);
-            delta[axis] -= target - offset[axis];
             target
         })
     }
@@ -129,7 +135,8 @@ pub fn apply_scroll_offsets(
                         0.0
                     }
                 });
-                if maximum.iter().any(|&limit| limit > 0.0) {
+                let stop_scroll_chain = std::array::from_fn(|axis| scroll_axes[axis] && b.props.stop_scroll_chain[axis]);
+                if maximum.iter().any(|&limit| limit > 0.0) || stop_scroll_chain.contains(&true) {
                     let raw = requested.get(&id).copied().unwrap_or_default();
                     let offset = std::array::from_fn(|axis| raw[axis].clamp(0.0, maximum[axis]));
                     if offset != [0.0; 2] {
@@ -141,6 +148,7 @@ pub fn apply_scroll_offsets(
                             offset,
                             maximum,
                             user_axes: b.props.overflow.map(|mode| mode.user_scrollable()),
+                            stop_scroll_chain,
                         },
                     );
                 }

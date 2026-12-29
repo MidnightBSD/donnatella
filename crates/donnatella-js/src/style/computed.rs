@@ -146,7 +146,9 @@ fn has_trap(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
         .ok_or_else(|| JsNativeError::typ().with_message("Invalid computed style target"))?
         .clone();
     let name = text(key, ctx)?;
-    if matches!(name.as_str(), "length" | "cssText") {
+    if matches!(name.as_str(), "length" | "cssText")
+        || matches!(name.as_str(), "overscroll-behavior" | "overscrollBehavior") && !matches!(view.query, Query::Invalid)
+    {
         return Ok(true.into());
     }
     let names = view.names();
@@ -190,6 +192,10 @@ const INITIAL: &[(&str, &str)] = &[
     ("min-height", "auto"),
     ("min-width", "auto"),
     ("opacity", "1"),
+    ("overscroll-behavior-x", "auto"),
+    ("overscroll-behavior-y", "auto"),
+    ("overscroll-behavior-inline", "auto"),
+    ("overscroll-behavior-block", "auto"),
     ("position", "static"),
     ("text-align", "start"),
     ("transform", "none"),

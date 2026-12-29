@@ -114,8 +114,8 @@ fn interact_in_child(
                 return Some(result);
             }
 
-            if let Action::CssWheel { viewport, .. } = &mut action {
-                *viewport &= child_viewport;
+            if let Action::CssWheel { viewport: Some(enabled), .. } = &mut action {
+                *enabled &= child_viewport;
             }
             let viewport_changed = match &action {
                 Action::TextDrag { id, viewport: Some(offset), .. } => {
@@ -312,7 +312,7 @@ fn scroll_enclosing_document(
     let Some(before) = *wheel else { return false };
     // The embedding element anchors the chain even if the child just scrolled
     // out from under the original pointer coordinates.
-    *wheel = engine.scroll_child_wheel(iframe, before.delta, viewport, before.discrete)
+    *wheel = engine.scroll_child_wheel(iframe, before.delta, Some(viewport), before.discrete)
         .map(|delta| WheelInput { delta, ..before });
     wheel.as_ref().is_none_or(|wheel| wheel.delta != before.delta)
 }
@@ -1140,7 +1140,7 @@ mod tests {
         let mut stale_wheel_target = target.clone();
         stale_wheel_target.path = stale_path.clone();
         let wheel = || Action::CssWheel {
-            hit: entry, wheel: WheelInput { delta: [0.0, 48.0], discrete: true }, viewport: true,
+            hit: entry, wheel: WheelInput { delta: [0.0, 48.0], discrete: true }, viewport: Some(true),
         };
         assert!(children.interact_nested(&stale_wheel_target, wheel(), Instant::now(), &mut engine).is_none(),
             "a replaced leaf token must reject queued wheel input");

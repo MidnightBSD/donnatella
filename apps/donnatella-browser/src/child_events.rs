@@ -102,7 +102,7 @@ pub(crate) enum Action {
     MouseMotion(Option<crate::mouse_motion::Motion>, Option<u64>),
     Focus(Option<NodeId>),
     AccessKey(char),
-    CssWheel { hit: NodeId, wheel: crate::frame_scroll::WheelInput, viewport: bool },
+    CssWheel { hit: NodeId, wheel: crate::frame_scroll::WheelInput, viewport: Option<bool> },
     PointerPress(u64, Box<Action>, Option<NativeFocus>),
     PointerRelease(Option<PointerHit>),
     PointerReleaseOutside { id: u64, input: PointerClick },
@@ -1533,6 +1533,53 @@ mod tests {
     }
 
     #[test]
+    fn child_overscroll_containment_stops_only_its_axis() {
+        let doc = donnatella_html::parse(r#"
+            <!doctype html><style>
+            html {overscroll-behavior: contain auto}
+            body {margin:0;height:650px}
+            #outer {width:160px;height:180px;overflow:auto}
+            #inner {width:80px;height:70px;overflow:auto;overscroll-behavior:auto contain}
+            #hit {width:140px;height:100px}
+            #zero {width:80px;height:40px;overflow:hidden;overscroll-behavior-y:none}
+            #logical {writing-mode:vertical-rl;--policy:contain none;overscroll-behavior:var(--policy);
+                overscroll-behavior-block:auto}
+            </style>
+            <div id=outer>
+              <div id=inner><div id=hit></div></div><div id=zero></div>
+              <div style="width:260px;height:220px"></div>
+            </div><div id=logical></div>
+        "#);
+        let hit = doc.get_element_by_id("hit").unwrap();
+        let zero = doc.get_element_by_id("zero").unwrap();
+        let mut engine = JsEngine::new(doc).unwrap();
+        engine.set_viewport(320.0, Some(240.0));
+        assert!(engine.eval(r#"
+            const inner = document.getElementById('inner'), outer = document.getElementById('outer');
+            const logical = getComputedStyle(document.getElementById('logical'));
+            inner.scrollTo(1000,1000);
+            getComputedStyle(inner).overscrollBehavior === 'auto contain'
+                && logical.overscrollBehaviorX === 'auto'
+                && logical.overscrollBehaviorInline === 'none'
+                && logical.overscrollBehavior === 'auto none'
+        "#).unwrap().to_boolean());
+
+        assert_eq!(engine.scroll_child_wheel(hit, [48.0, 48.0], None, false), None);
+        assert!(engine.eval("inner.scrollTop === 30 && outer.scrollTop === 0 && outer.scrollLeft === 48")
+            .unwrap().to_boolean());
+
+        assert_eq!(engine.scroll_child_wheel(zero, [0.0, 40.0], None, false), None);
+        assert!(engine.eval("outer.scrollTop === 0").unwrap().to_boolean());
+        engine.eval("document.getElementById('zero').style.overflow = 'clip'").unwrap();
+        assert_eq!(engine.scroll_child_wheel(zero, [0.0, 40.0], None, false), None);
+        assert!(engine.eval("outer.scrollTop === 40").unwrap().to_boolean());
+
+        let body = engine.host.doc.borrow().get_elements_by_tag_name("body")[0];
+        assert_eq!(engine.scroll_child_wheel(body, [20.0, 15.0], Some(false), true), Some([0.0, 15.0]));
+        assert_eq!(engine.scroll_child_wheel(body, [20.0, 15.0], None, true), Some([20.0, 15.0]));
+    }
+
+    #[test]
     fn child_css_wheel_visits_scrollports_before_the_viewport() {
         let doc = donnatella_html::parse(r#"
             <!doctype html><style>
@@ -1548,7 +1595,7 @@ mod tests {
         engine.set_viewport(320.0, Some(240.0));
         let mut state = State::default();
         let wheel = |delta, viewport| Action::CssWheel {
-            hit, wheel: crate::frame_scroll::WheelInput { delta, discrete: true }, viewport,
+            hit, wheel: crate::frame_scroll::WheelInput { delta, discrete: true }, viewport: Some(viewport),
         };
         let result = state.interact(&mut engine, wheel([16.0, 50.0], true));
         assert!(matches!(result.effect, Effect::CssWheel(Some(wheel)) if wheel.delta == [16.0, 0.0]));

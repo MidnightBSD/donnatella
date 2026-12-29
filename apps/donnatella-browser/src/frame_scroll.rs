@@ -525,20 +525,23 @@ pub(crate) fn repaint(
 pub(crate) fn repaint_wheel(
     state: &mut FrameState, node: NodeId, wheel: &mut WheelInput,
 ) -> Option<(ImageSurface, Option<ImageSurface>)> {
+    if state.presented != state.generation { return None; }
     let before = state.child(node)?.offset;
-    let surfaces = repaint(state, node, Motion::By(wheel.delta))?;
+    let surfaces = repaint(state, node, Motion::By(wheel.delta));
     let frame = state.child(node)?;
     let scale = wheel_scale(frame);
     for axis in 0..2 {
         let offset = frame.offset[axis] - before[axis];
-        if offset != 0.0 {
+        if frame.tree.root.props.stop_scroll_chain[axis] {
+            wheel.delta[axis] = 0.0;
+        } else if offset != 0.0 {
             let delta = wheel.delta[axis];
             wheel.delta[axis] = if wheel.discrete { 0.0 } else {
                 (delta - offset / scale[axis]).clamp(delta.min(0.0), delta.max(0.0))
             };
         }
     }
-    Some(surfaces)
+    surfaces
 }
 
 /// Commit the document location and its painted geometry together. The
@@ -736,6 +739,10 @@ mod tests {
         let mut next_tick = WheelInput { delta: [0.0, 48.0], discrete: true };
         assert!(repaint_wheel(&mut state, 1, &mut next_tick).is_none());
         assert_eq!(next_tick.delta, [0.0, 48.0], "a tick at the viewport limit remains available");
+        state.content[0].tree.root.props.stop_scroll_chain[1] = true;
+        let mut contained = WheelInput { delta: [12.0, 48.0], discrete: true };
+        assert!(repaint_wheel(&mut state, 1, &mut contained).is_none());
+        assert_eq!(contained.delta, [12.0, 0.0], "the exhausted viewport contains only the y axis");
 
         state.content[0].scrolling = false;
         assert!(destination(&state.content[0], Motion::By([0.0, -20.0])).is_none());

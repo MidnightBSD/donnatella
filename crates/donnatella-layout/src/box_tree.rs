@@ -1138,6 +1138,7 @@ pub struct ResolvedProps {
     pub box_sizing: BoxSizing,
     /// Physical overflow modes, horizontal then vertical.
     pub overflow: [Overflow; 2],
+    pub stop_scroll_chain: [bool; 2],
     /// Whether the box separates its own margins from its children.
     pub separate_margin_context: bool,
     /// `border-radius` per corner: [top-left, top-right, bottom-right, bottom-left]
@@ -1287,6 +1288,7 @@ impl Default for ResolvedProps {
             list_style_image: None,
             box_sizing: BoxSizing::ContentBox,
             overflow: [Overflow::Visible; 2],
+            stop_scroll_chain: [false; 2],
             separate_margin_context: false,
             border_radius: [Length::Px(0.0); 4],
             opacity: 1.0,
@@ -2906,6 +2908,7 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
             _ => value,
         });
     }
+    p.stop_scroll_chain = stop_scroll_chain(style);
     p.separate_margin_context = p.layout_containment || get("display")
         .is_some_and(|value| value.split_ascii_whitespace().any(|word| word.eq_ignore_ascii_case("flow-root")))
         || p.overflow.iter().any(|value| !matches!(value, Overflow::Visible | Overflow::Clip));
@@ -3439,6 +3442,14 @@ fn document_layout_root(doc: &Document, styles: &BTreeMap<NodeId, ComputedStyle>
     document_box.or(body).or(document_element)
 }
 
+fn stop_scroll_chain(style: &ComputedStyle) -> [bool; 2] {
+    ["overscroll-behavior-x", "overscroll-behavior-y"].map(|name| {
+        style.get(name).is_some_and(|value| {
+            value.eq_ignore_ascii_case("contain") || value.eq_ignore_ascii_case("none")
+        })
+    })
+}
+
 pub(crate) fn build_box_tree_full_with_counter_styles(
     doc: &Document,
     styles: &BTreeMap<NodeId, ComputedStyle>,
@@ -3464,6 +3475,7 @@ pub(crate) fn build_box_tree_full_with_counter_styles(
             // The root filter paints the canvas with its contents, but
             // leaves the viewport as the fixed positioning containing block.
             root.props.filter_invert = style.get("filter").and_then(parse_invert_filter);
+            root.props.stop_scroll_chain = stop_scroll_chain(style);
             if let Some(bg) = style
                 .get("background-color")
                 .or_else(|| style.get("background"))

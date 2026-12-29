@@ -72,6 +72,10 @@ impl Axes {
             "padding-block-end" => self.block[1].padding(),
             "padding-inline-start" => self.inline[0].padding(),
             "padding-inline-end" => self.inline[1].padding(),
+            "overscroll-behavior-block" if horizontal => "overscroll-behavior-y",
+            "overscroll-behavior-block" => "overscroll-behavior-x",
+            "overscroll-behavior-inline" if horizontal => "overscroll-behavior-x",
+            "overscroll-behavior-inline" => "overscroll-behavior-y",
             "block-size" if horizontal => "height",
             "block-size" => "width",
             "inline-size" if horizontal => "width",
@@ -89,10 +93,11 @@ impl Axes {
     }
 }
 
-pub(crate) const PHYSICAL_BOX_PROPERTIES: [&str; 14] = [
+pub(crate) const PHYSICAL_BOX_PROPERTIES: [&str; 16] = [
     "width", "height", "min-width", "min-height", "max-width", "max-height",
     "margin-top", "margin-right", "margin-bottom", "margin-left",
     "padding-top", "padding-right", "padding-bottom", "padding-left",
+    "overscroll-behavior-x", "overscroll-behavior-y",
 ];
 
 pub(crate) fn initial(name: &str) -> &'static str {

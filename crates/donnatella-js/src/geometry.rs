@@ -186,6 +186,10 @@ impl Default for Geometry {
 }
 
 impl Geometry {
+    pub(crate) fn viewport_scroll_chain_stop(&self) -> [bool; 2] {
+        self.tree.as_ref().map_or([false; 2], |tree| tree.root.props.stop_scroll_chain)
+    }
+
     /// Whether scripts have to do with the last layout for now.
     fn paused(&self) -> bool {
         self.cache.is_some()

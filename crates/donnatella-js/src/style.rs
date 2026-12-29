@@ -124,6 +124,8 @@ fn value_of(cap: &ElCap, name: &str) -> String {
         .find_map(|(_, value)| match name {
             "ruby-align" => donnatella_css::parse_ruby_align(value),
             "ruby-position" => donnatella_css::parse_ruby_position(value),
+            _ if donnatella_css::is_overscroll_behavior(name) =>
+                donnatella_css::parse_overscroll_behavior(name, value),
             _ => Some(value.to_owned()),
         })
         .unwrap_or_default()
@@ -153,6 +155,10 @@ fn write(cap: &ElCap, name: &str, value: &str, important: bool) {
     };
     let value = if let Some(parse) = ruby_parser.filter(|_| !value.is_empty()) {
         let Some(parsed) = parse(value) else { return };
+        validated = parsed;
+        validated.as_str()
+    } else if donnatella_css::is_overscroll_behavior(name) && !value.is_empty() {
+        let Some(parsed) = donnatella_css::parse_overscroll_behavior(name, value) else { return };
         validated = parsed;
         validated.as_str()
     } else {
@@ -262,6 +268,25 @@ fn computed_value(cap: &ElCap, name: &str) -> String {
             _ if x != y => format!("{x} {y}"),
             _ => x.into(),
         };
+    }
+    if donnatella_css::is_overscroll_behavior(name) {
+        cap.host.element_boxes();
+        let geometry = cap.host.geometry.borrow();
+        let style = geometry.styles.get(&cap.node);
+        let keyword = |property| match style.and_then(|style| style.get(property))
+            .map(str::to_ascii_lowercase).as_deref()
+        {
+            Some("contain") => "contain",
+            Some("none") => "none",
+            Some("chain") => "chain",
+            _ => "auto",
+        };
+        if name == "overscroll-behavior" {
+            let x = keyword("overscroll-behavior-x");
+            let y = keyword("overscroll-behavior-y");
+            return if x == y { x.into() } else { format!("{x} {y}") };
+        }
+        return keyword(name).into();
     }
     let sides = match name {
         "padding" => Some(["padding-top", "padding-right", "padding-bottom", "padding-left"]),
