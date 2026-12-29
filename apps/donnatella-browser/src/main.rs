@@ -3016,6 +3016,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let mut window_loaded = false;
         if use_frameset {
             let mut frame_loads = frame_loading::FrameLoads::default();
+            let mut previous_size = (viewport.width, viewport.height);
             'frameset: loop {
                 let viewport = donnatella_render::ImageViewport {
                     width: request.width,
@@ -3025,6 +3026,11 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 engine.set_viewport(viewport.width, viewport.height);
                 engine.set_frameset_track_overrides(&frame_state.lock().unwrap().track_overrides);
                 engine.set_device_pixel_ratio(viewport.device_pixel_ratio);
+                let size = (viewport.width, viewport.height);
+                if previous_size != size {
+                    previous_size = size;
+                    let _ = engine.dispatch_viewport_resize();
+                }
                 pump_page_frame(&mut engine, tab_id, navigation, &dom_slot);
                 let _ = engine.pump_image_tasks(viewport, &load_image);
                 children.set_visible_images(request.dpr, request.visible_child_lazy_images.clone());
@@ -3680,7 +3686,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         engine.set_pointer_active(pointer_active);
         if size != (width, vh) {
             size = (width, vh);
-            let _ = engine.dispatch_ui_event(donnatella_dom::DOCUMENT_NODE, UiEvent::notification("resize"));
+            let _ = engine.dispatch_viewport_resize();
         }
         viewport = donnatella_render::ImageViewport {
             width,

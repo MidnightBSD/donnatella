@@ -411,6 +411,7 @@ fn register_child_document(
         if !window.belongs_to(owner) || !window.bind_container(node, container, initial_name) {
             return;
         }
+        child.host.has_embedding_element.set(true);
     }
     owner.child_documents.borrow_mut().insert(
         node,
@@ -589,6 +590,57 @@ mod tests {
         let mut document = donnatella_html::parse(markup);
         document.set_url(Some(url.to_owned()));
         document
+    }
+
+    #[test]
+    fn frameset_queries_follow_an_owner_resize_in_the_same_task() {
+        let url = "https://example.test/";
+        let mut engine = JsEngine::new(page(
+            "<iframe id='owner' style='width:320px;height:180px;border:7px solid'></iframe>",
+            url,
+        )).unwrap();
+        let owner = engine.host.doc.borrow().get_element_by_id("owner").unwrap();
+        let initial = engine.take_initial_frame(owner, 0).unwrap().unwrap();
+        let mut frameset = engine.create_window_document_realm(
+            page("<frameset cols='120,*' frameborder=0><frame><frame id='right'></frameset>", url),
+            None, false, None, initial.document.window_proxy().cloned(),
+        ).unwrap();
+        engine.set_frame_document(owner, Some(&frameset));
+        engine.with_document(&mut frameset, |child| child.set_viewport(320.0, Some(180.0)));
+        engine.eval(r#"
+            const owner = document.getElementById('owner');
+            const child = owner.contentWindow;
+            const framesetDoc = child.document;
+            const right = framesetDoc.getElementById('right');
+            let resizeCount = 0, documentResizeCount = 0;
+            child.addEventListener('resize', event => {
+                if (event instanceof child.Event && event.isTrusted && event.target === child &&
+                    event.currentTarget === child && !event.bubbles) resizeCount++;
+            });
+            framesetDoc.addEventListener('resize', () => documentResizeCount++);
+            const bounds = () => {
+                const { x, y, width, height } = right.getBoundingClientRect();
+                return [x, y, width, height].join(',');
+            };
+            if (bounds() !== '120,0,200,180') throw Error(bounds());
+            owner.style.width = '418px';
+            owner.style.height = '264px';
+            if (bounds() !== '120,0,298,264') throw Error(bounds());
+            if (child.innerWidth !== 418 || child.innerHeight !== 264) throw Error('viewport');
+            if (resizeCount || documentResizeCount) throw Error('synchronous resize event');
+        "#).unwrap();
+        engine.with_document(&mut frameset, |child| child.dispatch_viewport_resize()).unwrap();
+        engine.eval(r#"
+            if (resizeCount !== 1 || documentResizeCount) throw Error('resize event target');
+            owner.style.display = 'none';
+            if (right.getClientRects().length !== 0 || bounds() !== '0,0,0,0') throw Error('hidden geometry');
+            if (child.innerWidth !== 418 || owner.contentWindow !== child) throw Error('hidden window');
+            owner.style.display = '';
+            if (bounds() !== '120,0,298,264') throw Error('shown geometry');
+            owner.remove();
+            if (owner.contentWindow !== null || framesetDoc.defaultView !== null ||
+                bounds() !== '0,0,0,0') throw Error('detached geometry');
+        "#).unwrap();
     }
 
     #[test]

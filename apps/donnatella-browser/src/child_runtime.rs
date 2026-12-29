@@ -82,7 +82,7 @@ impl From<[u32; 2]> for ChildViewport {
 impl ChildViewport {
     pub(crate) fn from_box(node: &donnatella_layout::BoxNode) -> Self {
         let zoom = node.props.iframe_zoom;
-        let size = [node.width, node.height].map(|side| (side / zoom).ceil().clamp(1.0, 4096.0) as u32);
+        let size = donnatella_layout::box_tree::embedded_viewport_size([node.width, node.height], zoom);
         Self { size, zoom }
     }
 
@@ -762,8 +762,7 @@ impl Child {
                 engine.set_device_pixel_ratio(image_viewport.device_pixel_ratio);
                 if self.viewport != viewport {
                     engine.set_viewport(f64::from(viewport[0]), Some(f64::from(viewport[1])));
-                    let _ =
-                        engine.dispatch_ui_event(DOCUMENT_NODE, UiEvent::notification("resize"));
+                    let _ = engine.dispatch_viewport_resize();
                 }
                 engine.set_visible_lazy_images(visible.map_or_else(HashMap::new, |requests| requests.images.clone()));
                 if images.is_none() {
@@ -997,7 +996,7 @@ impl ChildDocuments {
 
     pub(crate) fn retained_iframe_viewport(&self, node: NodeId, connection: u64) -> Option<ChildViewport> {
         let child = self.slots.get(&node)?;
-        (child.key.frame_connection == Some(connection) && child.iframe_zoom != 1.0)
+        (child.key.frame_connection == Some(connection))
             .then_some(ChildViewport { size: child.viewport, zoom: child.iframe_zoom })
     }
 

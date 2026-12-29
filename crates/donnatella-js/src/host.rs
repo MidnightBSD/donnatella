@@ -286,6 +286,7 @@ pub struct DomHost {
     pub(crate) requesting_dialog_close: RefCell<HashSet<NodeId>>,
     #[unsafe_ignore_trace]
     pub(crate) has_browsing_context: Cell<bool>,
+    pub(crate) has_embedding_element: Cell<bool>,
     pub(crate) retired: Cell<bool>,
     pub(crate) opaque_origin: Cell<bool>,
     #[unsafe_ignore_trace]
@@ -572,6 +573,7 @@ impl DomHost {
             resetting_forms: RefCell::new(HashSet::new()),
             requesting_dialog_close: RefCell::new(HashSet::new()),
             has_browsing_context: Cell::new(false),
+            has_embedding_element: Cell::new(false),
             retired: Cell::new(false),
             opaque_origin: Cell::new(false),
             allow_local_files: Cell::new(false),

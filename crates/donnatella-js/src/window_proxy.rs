@@ -374,6 +374,18 @@ impl WindowProxy {
         Some((target.owner.as_ref()?.host.upgrade()?, target.container.get()?.0))
     }
 
+    pub(crate) fn current_layout_owner(&self, child: &DomHost) -> Option<(Rc<DomHost>, NodeId)> {
+        let target = self.target.borrow();
+        let target = target.data();
+        if !std::ptr::eq(target.current_window()?.host.as_ptr(), child) {
+            return None;
+        }
+        let owner = target.owner.as_ref()?.host.upgrade()?;
+        let (node, container) = target.container.get()?;
+        let current = owner.doc.try_borrow().is_ok_and(|doc| container.is_current(&doc, node));
+        current.then_some((owner, node))
+    }
+
     pub(crate) fn is_top_level(&self) -> bool {
         self.target.borrow().data().owner.is_none()
     }

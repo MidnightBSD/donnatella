@@ -4183,11 +4183,11 @@ fn abort_controller_ctor(_t: &JsValue, _args: &[JsValue], cap: &Cap, ctx: &mut C
 }
 
 fn inner_width(_: &JsValue, _: &[JsValue], cap: &Cap, _: &mut Context) -> JsResult2<JsValue> {
-    Ok(JsValue::from(cap.host.viewport().0.round()))
+    Ok(JsValue::from(cap.host.window_viewport().0.round()))
 }
 
 fn inner_height(_: &JsValue, _: &[JsValue], cap: &Cap, _: &mut Context) -> JsResult2<JsValue> {
-    Ok(JsValue::from(cap.host.viewport().1.round()))
+    Ok(JsValue::from(cap.host.window_viewport().1.round()))
 }
 
 fn console_with_level(

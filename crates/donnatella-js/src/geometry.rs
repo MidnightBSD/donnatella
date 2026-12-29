@@ -562,6 +562,38 @@ impl DomHost {
         (geometry.width, geometry.height)
     }
 
+    pub(crate) fn window_viewport(&self) -> (f64, f64) {
+        self.refresh_embedded_viewport();
+        self.viewport()
+    }
+
+    /// Child viewport queries can run inside the same task that resized an
+    /// embedding element. Update layout without advancing the paint or event loop.
+    fn refresh_embedded_viewport(&self) -> bool {
+        if !self.has_embedding_element.get() {
+            return true;
+        }
+        let Some(window) = crate::bindings::document_realm(self)
+            .and_then(|realm| crate::WindowProxy::in_realm(&realm)) else { return true };
+        let Some((owner, node)) = window.current_layout_owner(self) else { return false };
+        // Resolve ancestors first. Measuring the owner's box uses its updated
+        // dimensions and does not enter this child or rewalk the ancestors.
+        if !owner.refresh_embedded_viewport() {
+            return false;
+        }
+        let Some(element) = owner.measured_element_box(node) else { return false };
+        let [width, height] = donnatella_layout::box_tree::embedded_viewport_size(
+            [element.width, element.height], element.iframe_zoom.unwrap_or(1.0),
+        ).map(f64::from);
+        let mut geometry = self.geometry.borrow_mut();
+        if [geometry.width, geometry.height] != [width, height] {
+            geometry.width = width;
+            geometry.height = height;
+            geometry.cache = None;
+        }
+        true
+    }
+
     pub(crate) fn image_submit_point_from_client(&self, node: NodeId, [x, y]: [i32; 2]) -> Option<(i32, i32)> {
         if !self.doc.borrow().is_input_type(node, "image") {
             return None;
@@ -576,6 +608,11 @@ impl DomHost {
     }
 
     pub(crate) fn element_box(&self, node: NodeId) -> Option<ElementBox> {
+        if !self.refresh_embedded_viewport() { return None; }
+        self.measured_element_box(node)
+    }
+
+    fn measured_element_box(&self, node: NodeId) -> Option<ElementBox> {
         let mut geometry = self.geometry_for_measurement();
         if self.layout_stale.get() && geometry.paused() {
             let new = node as usize >= geometry.known_nodes;
@@ -591,7 +628,7 @@ impl DomHost {
                 if in_table {
                     let previous_cooldown = geometry.next_layout.take();
                     drop(geometry);
-                    let boxes = self.element_boxes();
+                    let boxes = self.measured_element_boxes();
                     let mut geometry = self.geometry.borrow_mut();
                     geometry.next_table_refresh = previous_cooldown.max(geometry.next_layout);
                     return boxes.get(&node).copied();
@@ -627,15 +664,19 @@ impl DomHost {
             }
         }
         drop(geometry);
-        self.element_boxes().get(&node).copied()
+        self.measured_element_boxes().get(&node).copied()
     }
 
     pub(crate) fn element_box_for_query(&self, node: NodeId) -> Option<ElementBox> {
-        self.element_box(node).or_else(|| self.skipped_details_boxes(node)?.get(&node).copied())
+        if !self.refresh_embedded_viewport() { return None; }
+        self.measured_element_box(node).or_else(|| self.skipped_details_boxes(node)?.get(&node).copied())
     }
 
     pub(crate) fn element_boxes_for_query(&self, node: NodeId) -> Boxes {
-        let boxes = self.element_boxes();
+        if !self.refresh_embedded_viewport() {
+            return Rc::new(HashMap::new());
+        }
+        let boxes = self.measured_element_boxes();
         if boxes.contains_key(&node) {
             boxes
         } else {
@@ -849,6 +890,13 @@ impl DomHost {
     }
 
     pub(crate) fn element_boxes(&self) -> Boxes {
+        if !self.refresh_embedded_viewport() {
+            return Rc::new(HashMap::new());
+        }
+        self.measured_element_boxes()
+    }
+
+    fn measured_element_boxes(&self) -> Boxes {
         let mut geometry = self.geometry_for_measurement();
         let stale = self.layout_stale.replace(false);
         if let Some(cache) = &geometry.cache {

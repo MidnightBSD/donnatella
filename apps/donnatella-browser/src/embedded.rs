@@ -1861,7 +1861,7 @@ pub(crate) fn load_iframe_documents(
         })
         .filter_map(|node| {
             let viewport = used_viewport(node)
-                // A hidden frame has no box. Keep its last zoomed viewport
+                // A hidden frame has no box. Keep its last viewport
                 // instead of resizing the running child to the HTML defaults.
                 .or_else(|| children.retained_iframe_viewport(node, parent.iframe_connection_epoch(node)))
                 .unwrap_or_else(|| [

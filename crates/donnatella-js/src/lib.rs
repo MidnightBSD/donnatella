@@ -1367,6 +1367,13 @@ impl JsEngine {
         Ok(canceled)
     }
 
+    /// Notify the Window after the browser accepts a viewport size change.
+    pub fn dispatch_viewport_resize(&mut self) -> JsResult<()> {
+        let event = bindings::simple_event(&mut self.ctx, &self.host, "resize", false, true)?;
+        events::dispatch_object(&mut self.ctx, &self.host, hashchange::WINDOW_TARGET, &event)?;
+        self.ctx.run_jobs()
+    }
+
     /// Dispatch a native reset event before the front end restores controls.
     /// Returns whether the reset was canceled.
     pub fn dispatch_reset_event(&mut self, form: NodeId) -> JsResult<bool> {

@@ -13,6 +13,11 @@ use donnatella_dom::{Document, MeterRegion, NodeId, NodeKind, TemporalInputKind,
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+/// CSS pixel dimensions used by a replaced box's child browsing context.
+pub fn embedded_viewport_size(size: [f64; 2], zoom: f64) -> [u32; 2] {
+    size.map(|side| (side / zoom).ceil().clamp(1.0, 4096.0) as u32)
+}
+
 /// Styles for generated pseudo-elements, keyed by (element, pseudo).
 pub type PseudoStyles = BTreeMap<(NodeId, PseudoElement), ComputedStyle>;
 
