@@ -83,7 +83,9 @@ fn collapsed_span_interiors_suppress_row_and_column_borders() {
         .filter(|s| s.horizontal)
         .collect();
     assert_eq!(green.len(), 1);
-    assert_eq!(green[0].start, first.children[1].x - table.x);
+    // The interior stays suppressed up to the far edge of the 6px
+    // through border, underneath the wider 8px stem at the junction.
+    assert_eq!(green[0].start, first.children[1].x - table.x - 3.0);
     assert_eq!(green[0].center, second.y - table.y);
     let blue: Vec<_> = table
         .collapsed_borders

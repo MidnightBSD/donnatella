@@ -70,3 +70,57 @@ fn collapsed_bottom_border_follows_the_end_of_a_row_span() {
     assert_eq!(cell("middle").props.border_width[0], Length::Px(0.0));
     assert_eq!(cell("below").props.border_width[0], Length::Px(3.0));
 }
+
+#[test]
+fn wider_collapsed_border_stems_paint_across_the_through_border() {
+    let doc = donnatella_html::parse(
+        "<!doctype html><table><col><col>
+           <tr><td id=first><td class=near>
+           <tr class=removed><td><td>
+           <tr><td id=last><td class=far>
+         </table>",
+    );
+    for (mode, block_side, inline_side) in [
+        ("horizontal-tb", "bottom", "left"),
+        ("vertical-lr", "right", "top"),
+    ] {
+        for stem_on_start in [true, false] {
+            let (stem, side) = match (mode, stem_on_start) {
+                (_, true) => ("first", block_side),
+                ("horizontal-tb", false) => ("last", "top"),
+                (_, false) => ("last", "left"),
+            };
+            for stem_width in [24, 4] {
+                let css = format!(
+                    "body {{margin:0}}
+                     table {{writing-mode:{mode};border-collapse:collapse}}
+                     td {{inline-size:50px;block-size:50px;padding:0}}
+                     .removed {{visibility:collapse}}
+                     .near {{border-{inline_side}:8px solid lime}}
+                     .far {{border-{inline_side}:12px solid lime}}
+                     #{stem} {{border-{side}:{stem_width}px solid red}}"
+                );
+                let tree = build_and_layout(&doc, &css, 180.0, &MockMetrics);
+                let first = find(&tree.root, doc.get_element_by_id("first").unwrap());
+                let x = (first.x + first.width) as usize;
+                let y = (first.y + first.height) as usize;
+                let mut surface = donnatella_render::render_to_surface(180, 180, &tree).unwrap();
+                let stride = surface.stride() as usize;
+                let data = surface.data().unwrap();
+                let pixel = |inline, block| {
+                    let (x, y) = if mode == "horizontal-tb" {
+                        (x + inline, y + block)
+                    } else {
+                        (x + block, y + inline)
+                    };
+                    let offset = y * stride + x * 4;
+                    u32::from_ne_bytes(data[offset..offset + 4].try_into().unwrap()) & 0x00ff_ffff
+                };
+                let expected = if stem_width == 24 { 0xff0000 } else { 0x00ff00 };
+                assert_eq!(pixel(5, 1), expected, "{mode} {stem} {stem_width}");
+                assert_eq!(pixel(3, 16), 0x00ff00, "{mode} {stem} {stem_width}");
+                assert_eq!(pixel(7, 1), 0xffffff, "{mode} {stem} {stem_width}");
+            }
+        }
+    }
+}

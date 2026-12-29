@@ -324,9 +324,9 @@ impl CollapsedGrid {
                         end += 1;
                     }
                     let (start, start_join) =
-                        self.corner(along, line_index, start, true, horizontal, winner);
+                        self.segment_end(along, line_index, start, true, horizontal, winner);
                     let (end, end_join) =
-                        self.corner(along, line_index, end, false, horizontal, winner);
+                        self.segment_end(along, line_index, end, false, horizontal, winner);
                     segments.push((
                         winner,
                         CollapsedBorderSegment {
@@ -350,7 +350,7 @@ impl CollapsedGrid {
         segments.into_iter().map(|(_, segment)| segment).collect()
     }
 
-    fn corner(
+    fn segment_end(
         &self,
         along: &[f64],
         line: usize,
@@ -385,7 +385,20 @@ impl CollapsedGrid {
         let (neighbor, far) = match (before.filter(painted), after.filter(painted)) {
             (Some(border), None) => (border, true),
             (None, Some(border)) => (border, false),
-            _ => return (center, 0.0),
+            (Some(before), Some(after)) => {
+                let across_width = before.width.max(after.width);
+                if border.style == BorderStyle::Solid && border.color.a == 1.0
+                    && before.style == BorderStyle::Solid && after.style == BorderStyle::Solid
+                    && border.width > across_width
+                {
+                    // The stronger stem owns the full width of the weaker
+                    // through border at a T-junction.
+                    let extension = across_width / 2.0;
+                    return (if start { center - extension } else { center + extension }, 0.0);
+                }
+                return (center, 0.0);
+            }
+            (None, None) => return (center, 0.0),
         };
         let half = neighbor.paint_width() / 2.0;
         if border.style == BorderStyle::Solid
