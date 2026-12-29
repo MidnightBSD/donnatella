@@ -8299,8 +8299,12 @@ fn flatten_inline(
                     let (width, height) = inline_table_size(&mut b, avail, l, cb);
                     (width, height.max(line_height))
                 } else if !vertical && vertical_block::supported(&b, l) {
-                    let measured = l.measure_trial(&b, avail.max(0.0), cb, None);
-                    (measured.width, measured.height.max(line_height))
+                    let available = avail.max(0.0);
+                    let [width, height] = vertical_block::definite_border_box(&b, available, l).unwrap_or_else(|| {
+                        let measured = l.measure_trial(&b, available, cb, None);
+                        [measured.width, measured.height]
+                    });
+                    (width, height.max(line_height))
                 } else if b.ruby_base_row.is_some() {
                     (max_content_width(&b, l), line_height)
                 } else if b.props.display == Display::InlineGrid && b.fieldset.is_some()

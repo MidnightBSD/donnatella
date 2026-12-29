@@ -80,6 +80,36 @@ fn used_width(preferred: f64, p: &ResolvedProps, l: &Layout, basis: Option<f64>)
     preferred.min(maximum).max(minimum)
 }
 
+fn content_width_from_size(size: f64, inset: f64, p: &ResolvedProps, l: &Layout, basis: Option<f64>) -> f64 {
+    let used = used_width(size, p, l, basis);
+    if p.box_sizing == BoxSizing::BorderBox {
+        (used - inset).max(0.0)
+    } else {
+        used.max(0.0)
+    }
+}
+
+/// Avoid formatting the contents twice when both dimensions are known.
+pub(super) fn definite_border_box(b: &BoxNode, available: f64, l: &Layout) -> Option<[f64; 2]> {
+    if b.fieldset.is_some() {
+        return None;
+    }
+    let p = &b.props;
+    let width = resolve_size(p.width, p, l, Some(available))?;
+    let height = resolve_size(p.height, p, l, l.containing_height)?;
+    let (_, padding, border) = edges(p, l, Some(available));
+    let horizontal = (padding[1] + border[1]) + (padding[3] + border[3]);
+    let vertical = (padding[0] + border[0]) + (padding[2] + border[2]);
+    let width = content_width_from_size(width, horizontal, p, l, Some(available));
+    let height = if p.box_sizing == BoxSizing::BorderBox {
+        (height - vertical).max(0.0)
+    } else {
+        height.max(0.0)
+    };
+    let height = l.clamp_content_height(height, p, l.containing_height, vertical);
+    Some([width + horizontal, height + vertical])
+}
+
 fn layout_vertical_block(
     b: &mut BoxNode,
     [x, y]: [f64; 2],
@@ -93,15 +123,14 @@ fn layout_vertical_block(
     let horizontal_edges = inset[1] + inset[3];
     let vertical_edges = inset[0] + inset[2];
     let border_box = p.box_sizing == BoxSizing::BorderBox;
-    let width_inset = if border_box { 0.0 } else { horizontal_edges };
     let height_inset = if border_box { 0.0 } else { vertical_edges };
     let available_width = containing.width.unwrap_or_else(|| l.viewport_width.get());
     let content_width = |preferred: f64| {
         let sized = preferred + if border_box { horizontal_edges } else { 0.0 };
-        (used_width(sized, &p, l, containing.width) + width_inset - horizontal_edges).max(0.0)
+        content_width_from_size(sized, horizontal_edges, &p, l, containing.width)
     };
     let width = resolve_size(p.width, &p, l, containing.width)
-        .map(|width| (used_width(width, &p, l, containing.width) + width_inset - horizontal_edges).max(0.0));
+        .map(|width| content_width_from_size(width, horizontal_edges, &p, l, containing.width));
     let height = resolve_size(p.height, &p, l, containing.height)
         .map(|height| height + height_inset)
         .or_else(|| containing.height.filter(|_| containing.vertical).map(|height| height - margin[0] - margin[2]));

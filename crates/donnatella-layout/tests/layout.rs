@@ -6545,18 +6545,20 @@ fn ordinary_vertical_inline_blocks_measure_and_place_their_block_children() {
         ("vertical-lr", 0.0, 64.0), ("vertical-rl", 64.0, 0.0),
         ("sideways-lr", 0.0, 64.0), ("sideways-rl", 64.0, 0.0),
     ] {
-        let css = format!(
-            "body {{ margin:0 }} article {{ display:inline-block; writing-mode:{mode} }}
-             section {{ width:32px; height:160px; border:16px solid }}"
-        );
-        let tree = build_and_layout(&doc, &css, 800.0, &MockMetrics);
-        let rect = |id| {
-            let b = find(&tree.root, &|b| b.element == doc.get_element_by_id(id)).unwrap();
-            [b.x, b.y, b.width, b.height]
-        };
-        assert_eq!(rect("outer"), [0.0, 0.0, 128.0, 192.0], "{mode}");
-        assert_eq!(rect("first"), [first_x, 0.0, 64.0, 192.0], "{mode}");
-        assert_eq!(rect("second"), [second_x, 0.0, 64.0, 192.0], "{mode}");
+        for size in ["", "box-sizing:border-box;width:120px;min-width:128px;height:200px;max-height:192px"] {
+            let css = format!(
+                "body {{ margin:0 }} article {{ display:inline-block; writing-mode:{mode}; {size} }}
+                 section {{ width:32px; height:160px; border:16px solid }}"
+            );
+            let tree = build_and_layout(&doc, &css, 800.0, &MockMetrics);
+            let rect = |id| {
+                let b = find(&tree.root, &|b| b.element == doc.get_element_by_id(id)).unwrap();
+                [b.x, b.y, b.width, b.height]
+            };
+            assert_eq!(rect("outer"), [0.0, 0.0, 128.0, 192.0], "{mode}, {size}");
+            assert_eq!(rect("first"), [first_x, 0.0, 64.0, 192.0], "{mode}, {size}");
+            assert_eq!(rect("second"), [second_x, 0.0, 64.0, 192.0], "{mode}, {size}");
+        }
     }
 }
 
