@@ -257,10 +257,7 @@ impl Document {
         else {
             return false;
         };
-        let base = kind.step_base(self, node);
-        let exponent = value.exponent.min(base.exponent).min(step.exponent);
-        let delta = value.at_exponent(exponent) - base.at_exponent(exponent);
-        (delta % step.at_exponent(exponent)).sign() != Sign::NoSign
+        !matches_step(&value, &kind.step_base(self, node), &step)
     }
 
     pub fn numeric_input_as_number(&self, node: NodeId) -> Option<f64> {
@@ -330,14 +327,35 @@ impl Document {
         }
         let value = self.numeric_input_as_number(node)?;
         let (min, max) = range_bounds(self, node);
-        Some(if min == max {
-            0.0
-        } else if (max - min).is_finite() {
-            (value - min) / (max - min)
-        } else {
-            // Scale wide intervals before subtracting their endpoints.
-            (value / 2.0 - min / 2.0) / (max / 2.0 - min / 2.0)
-        })
+        Some(range_fraction(value, min, max))
+    }
+
+    /// Distinct, allowed datalist values as positions along a range track.
+    pub fn input_range_tick_fractions(&self, node: NodeId) -> Vec<f64> {
+        let kind = NumericType::Range;
+        if self.numeric_input_type(node) != Some(kind) {
+            return Vec::new();
+        }
+        let Some(list) = self.input_datalist(node) else { return Vec::new() };
+        let (min, max) = range_bounds(self, node);
+        let step = kind.allowed_step(self.get_attribute(node, "step").unwrap_or_default())
+            .map(|step| (kind.step_base(self, node), step));
+        let mut fractions: Vec<_> = self.datalist_options(list).into_iter()
+            .filter(|&option| !self.form_control_disabled(option))
+            .filter_map(|option| {
+                let text = self.content_attribute(option, "value")
+                    .map_or_else(|| Cow::Owned(self.option_text(option)), Cow::Borrowed);
+                let value = kind.parse(&text)?;
+                if value < min || value > max
+                    || step.as_ref().is_some_and(|(base, step)| !matches_step(&Decimal::number(value), base, step))
+                {
+                    return None;
+                }
+                Some(range_fraction(value, min, max))
+            }).collect();
+        fractions.sort_unstable_by(f64::total_cmp);
+        fractions.dedup();
+        fractions
     }
 
     pub fn set_input_range_fraction(&mut self, node: NodeId, fraction: f64) -> bool {
@@ -435,6 +453,23 @@ impl Document {
             return Some(false);
         };
         Some(self.set_numeric_input_value(node, &value))
+    }
+}
+
+fn matches_step(value: &Decimal, base: &Decimal, step: &Decimal) -> bool {
+    let exponent = value.exponent.min(base.exponent).min(step.exponent);
+    let delta = value.at_exponent(exponent) - base.at_exponent(exponent);
+    (delta % step.at_exponent(exponent)).sign() == Sign::NoSign
+}
+
+fn range_fraction(value: f64, min: f64, max: f64) -> f64 {
+    if min == max {
+        0.0
+    } else if (max - min).is_finite() {
+        (value - min) / (max - min)
+    } else {
+        // Scale wide intervals before subtracting their endpoints.
+        (value / 2.0 - min / 2.0) / (max / 2.0 - min / 2.0)
     }
 }
 

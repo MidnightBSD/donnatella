@@ -783,6 +783,7 @@ fn paint_form_control(
     label: &str,
     layout_for: &dyn Fn(&str) -> pango::Layout,
 ) {
+    use donnatella_css::logical::PhysicalSide;
     use donnatella_layout::box_tree::ControlKind;
 
     let (x, y, w, h) = (control.x, control.y, control.width, control.height);
@@ -819,8 +820,7 @@ fn paint_form_control(
         let [start_x, start_y] = track.start;
         let [end_x, end_y] = track.end;
         let radius = track.radius;
-        let thumb_x = start_x + (end_x - start_x) * appearance.range_fraction;
-        let thumb_y = start_y + (end_y - start_y) * appearance.range_fraction;
+        let [thumb_x, thumb_y] = track.point(appearance.range_fraction);
         cr.set_line_width(radius.min(4.0));
         cr.set_source_rgb(0.74, 0.74, 0.74);
         cr.move_to(start_x, start_y);
@@ -830,6 +830,26 @@ fn paint_form_control(
         cr.move_to(start_x, start_y);
         cr.line_to(thumb_x, thumb_y);
         cr.stroke().unwrap();
+
+        let ticks = control.range_tick_fractions();
+        if !ticks.is_empty() {
+            let horizontal = matches!(appearance.range_start, Some(PhysicalSide::Left | PhysicalSide::Right));
+            let length = radius * 1.5;
+            let width = radius.min(1.0);
+            let (tick_width, tick_height) = if horizontal { (width, length) } else { (length, width) };
+            cr.save().unwrap();
+            cr.rectangle(x, y, w, h);
+            cr.clip();
+            let gray = if disabled { 0.53 } else { 0.28 };
+            cr.set_source_rgb(gray, gray, gray);
+            for &fraction in ticks {
+                let [tick_x, tick_y] = track.point(fraction);
+                cr.rectangle(tick_x - tick_width / 2.0, tick_y - tick_height / 2.0, tick_width, tick_height);
+            }
+            cr.fill().unwrap();
+            cr.restore().unwrap();
+        }
+
         cr.arc(thumb_x, thumb_y, radius, 0.0, std::f64::consts::TAU);
         cr.fill().unwrap();
         if focused {

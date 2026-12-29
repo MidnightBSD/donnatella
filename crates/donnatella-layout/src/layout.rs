@@ -6617,6 +6617,7 @@ fn layout_modal_dialog(dialog: &mut BoxNode, width: f64, height: f64, l: &Layout
 struct InlineControl {
     label: String,
     appearance: ControlAppearance,
+    range_ticks: Option<std::sync::Arc<Vec<f64>>>,
     focused: bool,
     selection: Option<[usize; 2]>,
     placeholder_style: Option<Box<ControlPlaceholderStyle>>,
@@ -6896,6 +6897,7 @@ fn flatten_inline_with_shift(
                     control: b.control_label.map(|label| InlineControl {
                         label,
                         appearance: b.control_appearance,
+                        range_ticks: b.range_ticks,
                         focused: b.focused,
                         selection: b.control_text_selection,
                         placeholder_style: b.control_placeholder_style,
@@ -7816,6 +7818,7 @@ impl<'f> LineBuilder<'f> {
                     b.control_label = Some(control.label);
                     b.control_text_selection = control.selection;
                     b.control_appearance = control.appearance;
+                    b.range_ticks = control.range_ticks;
                     b.control_placeholder_style = control.placeholder_style;
                     b.focused = control.focused;
                 }

@@ -1364,6 +1364,11 @@ pub struct RangeTrack {
 }
 
 impl RangeTrack {
+    /// A value position in the same coordinates used by the slider thumb.
+    pub fn point(self, fraction: f64) -> [f64; 2] {
+        std::array::from_fn(|axis| self.start[axis] + (self.end[axis] - self.start[axis]) * fraction)
+    }
+
     /// Returns the position and thumb radius in units of the track's length.
     pub fn position(self, point: [f64; 2]) -> Option<(f64, f64)> {
         let axis = usize::from(self.start[0] == self.end[0]);
@@ -1571,6 +1576,7 @@ pub struct BoxNode {
     /// Focused text selection as UTF-8 byte offsets in the painted label.
     pub control_text_selection: Option<[usize; 2]>,
     pub control_appearance: ControlAppearance,
+    pub(crate) range_ticks: Option<Arc<Vec<f64>>>,
     pub(crate) base_select_sizing: Option<BaseSelectSizing>,
     pub custom_select_picker: bool,
     pub control_placeholder_style: Option<Box<ControlPlaceholderStyle>>,
@@ -1672,6 +1678,11 @@ impl BoxNode {
             (self.height - top - bottom).max(0.0)])
     }
 
+    /// Positions of allowed datalist values along this control's range track.
+    pub fn range_tick_fractions(&self) -> &[f64] {
+        self.range_ticks.as_deref().map_or(&[], Vec::as_slice)
+    }
+
     pub fn range_track(&self) -> Option<RangeTrack> {
         let side = self.control_appearance.range_start?;
         if self.width <= 0.0 || self.height <= 0.0 {
@@ -1736,6 +1747,7 @@ impl BoxNode {
             control_label: None,
             control_text_selection: None,
             control_appearance: ControlAppearance::default(),
+            range_ticks: None,
             base_select_sizing: None,
             custom_select_picker: false,
             control_placeholder_style: None,
@@ -3775,6 +3787,12 @@ fn apply_control_appearance(doc: &Document, node: NodeId, name: &str, b: &mut Bo
         }
     }
     b.control_label = Some(label);
+    if kind == ControlKind::Range {
+        let ticks = doc.input_range_tick_fractions(node);
+        if !ticks.is_empty() {
+            b.range_ticks = Some(Arc::new(ticks));
+        }
+    }
     b.control_appearance = ControlAppearance {
         kind,
         disabled,

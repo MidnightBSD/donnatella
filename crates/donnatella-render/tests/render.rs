@@ -5,6 +5,69 @@ use donnatella_layout::{BoxNode, FontMetrics};
 use donnatella_render::{render_to_png, PangoMetrics};
 
 #[test]
+fn range_datalist_ticks_filter_values_follow_the_track_and_respect_clipping() {
+    fn range_box(node: &BoxNode) -> Option<&BoxNode> {
+        if node.range_track().is_some() {
+            return Some(node);
+        }
+        node.children.iter().find_map(range_box)
+    }
+
+    fn paint(doc: &donnatella_dom::Document, css: &str) -> ([f64; 2], Vec<f64>, Vec<u8>) {
+        let tree = donnatella_layout::build_and_layout(doc, css, 180.0, &PangoMetrics::new());
+        let control = range_box(&tree.root).unwrap();
+        let location = control.range_track().unwrap().point(0.25);
+        let fractions = control.range_tick_fractions().to_vec();
+        let mut surface = donnatella_render::render_to_surface(180, 180, &tree).unwrap();
+        let pixels = surface.data().unwrap().to_vec();
+        (location, fractions, pixels)
+    }
+
+    let markup = "<!doctype html><div id=clip>
+        <input id=range type=range min=0 max=100 step=5 value=0 list=values>
+        </div><datalist id=values><option value=25><option value=75>
+        <option>25</option><option value=50 disabled><option value=33>
+        <option value=-5><option value=105><option value='n/a'></datalist>";
+    let mut doc = donnatella_html::parse(markup);
+    let range = doc.get_element_by_id("range").unwrap();
+    for (mode, direction, offset) in [
+        ("horizontal-tb", "ltr", [0.0, 4.0]),
+        ("horizontal-tb", "rtl", [0.0, 4.0]),
+        ("vertical-rl", "ltr", [4.0, 0.0]),
+        ("vertical-lr", "rtl", [4.0, 0.0]),
+    ] {
+        let (width, height) = if mode == "horizontal-tb" { (128, 16) } else { (16, 128) };
+        let css = format!("body {{ margin: 0 }} input {{ width:{width}px; height:{height}px;
+                          writing-mode:{mode}; direction:{direction} }}");
+        let (point, fractions, with_ticks) = paint(&doc, &css);
+        assert_eq!(fractions, [0.25, 0.75]);
+        doc.remove_attribute(range, "list");
+        let (_, fractions, without_ticks) = paint(&doc, &css);
+        assert!(fractions.is_empty());
+        let x = (point[0] + offset[0]).floor() as usize;
+        let y = (point[1] + offset[1]).floor() as usize;
+        let index = (y * 180 + x) * 4;
+        assert_ne!(&with_ticks[index..index + 4], &without_ticks[index..index + 4], "{mode} {direction}");
+        doc.set_attribute(range, "list", "values");
+    }
+
+    let css = "body { margin: 0 } #clip { width: 56px; overflow: hidden }
+               input { width: 128px; height: 16px }";
+    let (_, _, with_ticks) = paint(&doc, css);
+    let list = doc.get_element_by_id("values").unwrap();
+    let first = doc.datalist_options(list)[0];
+    doc.set_attribute(first, "value", "80");
+    let duplicates = doc.datalist_options(list)[2];
+    doc.detach(duplicates);
+    let (_, fractions, clipped_ticks) = paint(&doc, css);
+    assert_eq!(fractions, [0.75, 0.8]);
+    doc.remove_attribute(range, "list");
+    let (_, _, without_ticks) = paint(&doc, css);
+    assert!(with_ticks != without_ticks, "the visible tick affects the rendering");
+    assert!(clipped_ticks == without_ticks, "ticks beyond the ancestor clip do not paint");
+}
+
+#[test]
 fn gauges_follow_the_inline_axis_and_keep_their_native_dimensions() {
     let cases = [
         ("horizontal-tb", "ltr", false, false),
