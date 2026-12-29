@@ -493,7 +493,7 @@ impl DomHost {
     }
 
     /// The topmost element at a viewport point, `None` outside the viewport.
-    pub(crate) fn element_at(&self, x: f64, y: f64) -> Option<NodeId> {
+    pub(crate) fn element_at(&self, x: f64, y: f64, resolve_image_map: bool) -> Option<NodeId> {
         self.element_boxes();
         let [left, top] = self.scroll_position(donnatella_dom::DOCUMENT_NODE);
         let geometry = self.geometry.borrow();
@@ -501,7 +501,19 @@ impl DomHost {
             return None;
         }
         let tree = geometry.tree.as_ref()?;
-        donnatella_layout::hit_test_visible_overflow(&tree.root, x + left, y + top)
+        let point = (x + left, y + top);
+        let hit = donnatella_layout::hit_test_visible_overflow(&tree.root, point.0, point.1)?;
+        if !resolve_image_map {
+            return Some(hit);
+        }
+        use donnatella_layout::image_map;
+        let doc = self.doc.borrow();
+        if !image_map::has_map(&doc, hit) {
+            return Some(hit);
+        }
+        image_map::image_box(&doc, &tree.root, hit)
+            .and_then(|image| image_map::area_at(&doc, hit, point, image_map::image_rect(image)))
+            .or(Some(hit))
     }
 
     pub(crate) fn viewport_contains(&self, x: f64, y: f64) -> bool {

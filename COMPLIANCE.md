@@ -274,6 +274,7 @@ Gaps:
 
 - Image, frame, and iframe `longDesc` reflect the description URL. GTK opens these descriptions in a fresh tab from the right-click menu, the browser’s Page descriptions menu, or the page’s Menu key / Shift+F10 shortcut. Descriptions resolve in the declaring document, including in presented child frames.
 - Client-side `usemap` on images (rect, circle, poly, default), hover preview, click, Tab/Enter; clicks dispatch to the matched `area` (also without `href`) and cancellation is honored; server-side `ismap` (in child documents too). HTML 4 / XHTML also support `usemap` on image objects, with shaped links in block content. HTML5 ignores `usemap` on `object`.
+- `document.elementFromPoint()` resolves matching image-map regions using the displayed image and the current map attributes. Areas continue to have empty CSSOM rectangles. Pinned WPT (`078ddfbdf`) now passes all 66 assertions in the coordinate, shape, processing and offset fixtures, up from 24.
 - Maps work in iframes, frames, objects and retained nested object/embed documents. Live nested hover previews use the leaf document's viewport, base URL and navigation restrictions. Tab and Shift+Tab reach nested map regions, with Enter dispatched to the focused region. Keyboard focus outlines follow the region's shape and are clipped to its displayed image and embedded viewports.
 
 ## Audio and video
@@ -340,7 +341,7 @@ The browser keeps each page's script engine and live document until navigation. 
 | Cancellation | `AbortController`, `AbortSignal` (`abort`, `timeout`, `any`) | An aborted `fetch` rejects but its request still completes |
 | `navigator` | Firefox's shape: a `Navigator` interface with identity strings, `languages`, `sendBeacon`, `javaEnabled`, empty `plugins`/`mimeTypes`, `permissions` and `geolocation` (both always refuse) | No `serviceWorker`, `clipboard`, `mediaDevices`, `storage`, `locks`, `credentials`, `mediaSession` or `mediaCapabilities`; `sendBeacon` is same-origin text only |
 | `window` | `name`, `status`, `length`, `clientInformation`, `visualViewport`, screen position and scroll limits | `open()` returns `null`; `focus`, `blur`, `close`, `stop`, `print` and move/resize do nothing; no `on…` handler properties beyond the events raised |
-| `document` | Node members, `compareDocumentPosition`, `children`, `anchors`, `embeds`, body color and `dir` reflection, `lastModified`, `fonts` | `fonts` always reports loaded; `execCommand` and full screen refuse; no `elementFromPoint` or `evaluate` (XPath) |
+| `document` | Node members, `compareDocumentPosition`, `children`, `anchors`, `embeds`, body color and `dir` reflection, `lastModified`, `fonts` | `fonts` always reports loaded; `execCommand` and full screen refuse; no `evaluate` (XPath) |
 | Traversal and files | `TreeWalker`, `NodeIterator`, `NodeFilter`, `FileReader`, `DOMRect`, `DOMPoint` | |
 | Ranges | `Range`, `StaticRange`, `createRange`, `getSelection()`/`Selection`, `selectionchange`, `splitText`, `wholeText` | Ranges follow insertions, removals and text edits, but only the 64 most recently created ones; a script selection is not painted and page text cannot be selected with the pointer |
 

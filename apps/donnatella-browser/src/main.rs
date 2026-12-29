@@ -64,6 +64,7 @@ use gtk4::prelude::*;
 use gtk4::{glib, Application, ApplicationWindow, Button, Entry, Label, Notebook, ScrolledWindow};
 use donnatella_css::logical::PhysicalSide;
 use donnatella_dom::{Document, NodeId, TemporalInputKind};
+use donnatella_layout::image_map::image_rect;
 use form_state::{disclosure_visible, hit_control, hit_disclosure, input_type, labelable, node_path, path_to_node, text_like, FormState, NodePath};
 use forms::{build_submission_with_files, dialog_submission, enter_submits, form_owner, is_disabled, is_submit_button, options, Submission, Submitter};
 use webview::{PageState, WebView};
@@ -5002,10 +5003,6 @@ fn image_submit_coordinates(control: &donnatella_layout::BoxNode, [x, y]: [f64; 
 
 fn box_rect(node: &donnatella_layout::BoxNode) -> (f64, f64, f64, f64) {
     (node.x, node.y, node.width, node.height)
-}
-
-fn image_rect(node: &donnatella_layout::BoxNode) -> (f64, f64, f64, f64) {
-    node.image_content_rect().map_or_else(|| box_rect(node), |[x, y, width, height]| (x, y, width, height))
 }
 
 fn with_image_box<T>(page: &Rc<RefCell<PageState>>, doc: &Document, node: NodeId, action: impl FnOnce(&donnatella_layout::BoxNode) -> T) -> Option<T> {

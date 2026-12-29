@@ -445,7 +445,7 @@ fn from_point(args: &[JsValue], cap: &Cap, all: bool, ctx: &mut Context) -> JsRe
     if !x.is_finite() || !y.is_finite() {
         return Err(boa_engine::JsNativeError::typ().with_message("The point must be finite").into());
     }
-    let hit = cap.host.element_at(x, y);
+    let hit = cap.host.element_at(x, y, !all);
     let elements = {
         let doc = cap.host.doc.borrow();
         let root = doc.document_element();

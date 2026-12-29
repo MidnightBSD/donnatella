@@ -50,6 +50,29 @@ fn cssom_scroll_preserves_offset_geometry_and_dispatches_one_event_per_target() 
 }
 
 #[test]
+fn element_from_point_resolves_live_image_map_regions() {
+    let mut engine = engine_with(
+        "<!doctype html><style>body{margin:0} img{display:block;border:2px solid;padding:4px}</style>
+         <img id=image width=60 height=60 usemap='#map'
+              src='data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw=='>
+         <map name=map><area id=first coords='0,0,15,15'>
+           <area id=second coords='8,8,20,20' href='#link'></map>",
+    );
+    engine.eval(r#"
+        const image = document.getElementById('image');
+        const first = document.getElementById('first');
+        const second = document.getElementById('second');
+        const hit = (x, y) => document.elementFromPoint(x, y);
+        if (hit(4, 4) !== image) throw Error('padding is outside the map');
+        if (hit(15, 15) !== first) throw Error('the first region wins without href');
+        if (hit(45, 45) !== image) throw Error('unmapped pixels hit the image');
+        first.coords = '0,0,5,5';
+        if (hit(15, 15) !== second) throw Error('coordinate changes take effect immediately');
+        if (first.getBoundingClientRect().width !== 0) throw Error('the area generates no box');
+    "#).unwrap();
+}
+
+#[test]
 fn cssom_offsets_use_static_table_cells_and_preserve_positioned_ancestors() {
     let mut engine = engine_with(r#"
         <!doctype html><style>
