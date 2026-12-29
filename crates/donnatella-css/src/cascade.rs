@@ -689,6 +689,7 @@ impl StyleEngine {
             if doc.is_html_element(el, "marquee") {
                 for (name, value, important) in [
                     ("display", "inline-block", false),
+                    ("width", "stretch", false),
                     ("text-align", "initial", false),
                     ("overflow-x", "hidden", true),
                     ("overflow-y", "hidden", true),
@@ -1561,7 +1562,7 @@ fn apply_table_alignment_defaults(
 }
 
 fn has_origin_rank(name: &str) -> bool {
-    matches!(name, "display" | "color" | "font-family" | "font-size" | "empty-cells" | "visibility" | "min-width"
+    matches!(name, "display" | "color" | "font-family" | "font-size" | "empty-cells" | "visibility" | "width" | "min-width"
         | "contain" | "contain-intrinsic-size" | "border-collapse" | "vertical-align" | "text-align" | "white-space"
         | "content-visibility" | "object-fit" | "object-position" | "overflow-x" | "overflow-y")
         // any author `* { margin: 0 }` beats a more specific built-in rule
@@ -2153,6 +2154,7 @@ fn resolve_inherited_keywords(style: &mut ComputedStyle, parent: Option<&Compute
     // parent's computed value, while `unset` and the revert keywords use the
     // initial value when there is no lower-priority declaration to recover.
     for (name, initial) in [
+        ("width", "auto"),
         ("vertical-align", "baseline"),
         ("object-fit", "fill"),
         ("object-position", "50% 50%"),

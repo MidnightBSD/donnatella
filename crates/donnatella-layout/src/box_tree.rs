@@ -963,6 +963,7 @@ pub struct ResolvedProps {
     /// `width: auto` or `height: auto` was specified.
     pub width_auto: bool,
     pub height_auto: bool,
+    pub(crate) marquee_viewport: bool,
     /// Preferred aspect ratio of replaced content.
     pub aspect_ratio: Option<donnatella_css::AspectRatio>,
     /// Physical content insets for an HTML image or image-backed object.
@@ -1135,6 +1136,7 @@ impl Default for ResolvedProps {
             height: None,
             width_auto: false,
             height_auto: false,
+            marquee_viewport: false,
             aspect_ratio: None,
             image_insets: None,
             is_html_image: false,
@@ -4124,6 +4126,7 @@ fn build_children_with(
                 let style = styles.get(&child).cloned().unwrap_or_default();
                 let style = legacy_basefont_style(style, legacy_basefonts.get(&child));
                 let mut props = resolve_props_inherited(&style, parent);
+                props.marquee_viewport = doc.is_html_element(child, "marquee");
                 if props.height.is_none_or(|height| height == Length::Auto)
                     && doc.marquee(child).is_some_and(|marquee| marquee.direction.is_vertical())
                 {

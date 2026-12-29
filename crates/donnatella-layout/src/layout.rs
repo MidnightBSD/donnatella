@@ -3427,6 +3427,11 @@ fn side_caption_intrinsic_width(table: &BoxNode, l: &Layout, minimum: bool) -> f
 
 /// Minimum content width: the widest unbreakable word (plus padding/border).
 fn min_content_width(b: &BoxNode, l: &Layout) -> f64 {
+    // A marquee can clip all of its moving contents. Its text sets a
+    // preferred size for shrink-to-fit ancestors, but no minimum size.
+    if b.props.marquee_viewport {
+        return inline_padding_and_border(&b.props, l);
+    }
     if matches!(b.props.display, Display::Table | Display::InlineTable) {
         let side = side_caption_intrinsic_width(b, l, true);
         if side > 0.0 {
@@ -6116,9 +6121,17 @@ impl PreferredInlineWidth {
                     self.measure(child, l);
                 }
             }
+            _ if b.props.marquee_viewport && !self.minimum => {
+                self.push(outer_max_content_width(b, l));
+            }
             _ if self.minimum => {
                 self.end_line();
-                self.push(min_content_width(b, l) + horizontal_margins(b, l));
+                let width = if b.props.marquee_viewport {
+                    outer_min_content_width(b, l)
+                } else {
+                    min_content_width(b, l) + horizontal_margins(b, l)
+                };
+                self.push(width);
                 self.end_line();
             }
             _ => self.push(max_content_width(b, l) + horizontal_margins(b, l)),
@@ -6946,6 +6959,22 @@ fn flatten_inline_with_shift(
                     (width, height.max(line_height))
                 } else if b.ruby_base_row.is_some() {
                     (max_content_width(&b, l), line_height)
+                } else if b.props.intrinsic_width.is_some()
+                    || b.props.marquee_viewport && !b.props.width_auto
+                {
+                    // The default marquee size stretches its margin box to
+                    // the containing block, independently of earlier items.
+                    // An explicit width, including zero, can clip its text.
+                    (block_geometry(&b, avail.max(0.0), l).width.max(0.0), line_height)
+                } else if b.props.marquee_viewport {
+                    let available = avail.max(0.0);
+                    let edges = horizontal_edges(&b, Some(available), l);
+                    let margin = inline_block_margins(&b, Some(available), l);
+                    let preferred = max_content_width(&b, l) - inline_padding_and_border(&b.props, l) + edges;
+                    let width = preferred.min(available - margin[1] - margin[3]).max(edges);
+                    let insets = if b.props.box_sizing == BoxSizing::ContentBox { edges } else { 0.0 };
+                    let width = l.clamp_width(width - insets, &b.props, available) + insets;
+                    (width.max(edges), line_height)
                 } else {
                     let available = avail.max(0.0);
                     let min_content = min_content_width(&b, l).min(available);
@@ -7765,11 +7794,9 @@ impl<'f> LineBuilder<'f> {
                 } else {
                     // lay out the inline-block's contents shrink-to-fit inside its margins
                     let inner = w - left - right;
+                    let base = if ib.props.marquee_viewport { self.width } else { inner };
                     let p = ib.props.clone();
-                    let hpb = l.resolve_len(&p.padding[3], &p, Some(inner))
-                        + l.resolve_len(&p.padding[1], &p, Some(inner))
-                        + l.resolve_len(&p.border_width[3], &p, None)
-                        + l.resolve_len(&p.border_width[1], &p, None);
+                    let hpb = horizontal_edges(&ib, Some(base), l);
                     ib.props.margin = [Length::Px(0.0); 4];
                     let border_box = p.box_sizing == BoxSizing::BorderBox;
                     ib.props.width = Some(Length::Px((if border_box { inner } else { inner - hpb }).max(0.0)));
@@ -7777,7 +7804,7 @@ impl<'f> LineBuilder<'f> {
                         ib.props.height = Some(Length::Px(l.resolve_len(&height, &p, l.containing_height)));
                     }
                     let mut tmp_floats = Vec::new();
-                    layout_block_f(&mut ib, cx + left, self.line_y + top, inner, l, &mut tmp_floats, cb);
+                    layout_block_f(&mut ib, cx + left, self.line_y + top, base, l, &mut tmp_floats, cb);
                     let margin = [top, right, bottom, left];
                     ib.used_inline_margin = (margin != [0.0; 4]).then(|| Box::new(margin));
                     if ib.props.inline_embedded_alignment {

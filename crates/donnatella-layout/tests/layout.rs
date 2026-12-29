@@ -4971,6 +4971,67 @@ fn inline_block_margins_take_room_on_the_line() {
 }
 
 #[test]
+fn marquee_viewport_stretches_and_preserves_cascaded_widths() {
+    let doc = donnatella_html::parse(
+        "<div><span id='before'>before</span><marquee id='stretch'>x</marquee><span id='after'>after</span></div>
+         <div><marquee id='vertical' direction='up'>x</marquee></div>
+         <div><marquee id='explicit-auto' width='50%'>x</marquee></div>
+         <div><marquee id='legacy' width='50%'>unbreakable-text</marquee></div>
+         <div><marquee id='author' width='50%'>unbreakable-text</marquee></div>
+         <div><marquee id='zero'>unbreakable-text</marquee></div>
+         <div><marquee id='limited'>x</marquee></div>",
+    );
+    let tree = build_and_layout(
+        &doc,
+        "body { margin:0 } div { width:200px }
+         marquee { border: 1px solid; padding: 0 2%; margin: 0 7px }
+         #explicit-auto { width: auto } #author { width: 30% }
+         #zero { width: 0 } #limited { max-width:60% }",
+        400.0,
+        &MockMetrics,
+    );
+    let by_id = |id| {
+        let node = doc.get_element_by_id(id).unwrap();
+        find(&tree.root, &|b| b.element == Some(node)).unwrap()
+    };
+    for (id, width) in [
+        ("stretch", 186.0), ("vertical", 186.0), ("explicit-auto", 10.0 + 8.0),
+        ("legacy", 110.0), ("author", 70.0), ("zero", 10.0), ("limited", 130.0),
+    ] {
+        assert_eq!(by_id(id).width, width, "{id}");
+    }
+    assert_eq!(by_id("stretch").x, 7.0);
+    assert!(by_id("stretch").y > by_id("before").y);
+    assert!(by_id("after").y > by_id("stretch").y);
+}
+
+#[test]
+fn nested_marquee_keeps_max_content_but_drops_its_text_minimum() {
+    let doc = donnatella_html::parse(
+        "<section><div id='short'><marquee id='short-marquee'>x</marquee></div></section>
+         <section><div id='long'><marquee id='long-marquee'>aVeryLongUnbreakableWord more words</marquee></div></section>
+         <section><div id='min-content'><marquee id='min-marquee'>unbreakable-text</marquee></div></section>
+         <section><div id='percentage'><marquee id='percent-marquee' width='50%'>four words</marquee></div></section>",
+    );
+    let tree = build_and_layout(
+        &doc,
+        "body { margin: 0 } section { width: 150px }
+         div { display: inline-block } #min-content { width: min-content }
+         marquee { border: 1px solid }",
+        400.0,
+        &MockMetrics,
+    );
+    let width = |id| {
+        let node = doc.get_element_by_id(id).unwrap();
+        find(&tree.root, &|b| b.element == Some(node)).unwrap().width
+    };
+    assert_eq!((width("short"), width("short-marquee")), (10.0, 10.0));
+    assert_eq!((width("long"), width("long-marquee")), (150.0, 150.0));
+    assert_eq!((width("min-content"), width("min-marquee")), (2.0, 2.0));
+    assert_eq!((width("percentage"), width("percent-marquee")), (82.0, 43.0));
+}
+
+#[test]
 fn textareas_honor_size_limits_and_a_declared_zero_border() {
     let tree = layout(
         "<textarea id=a></textarea><textarea id=b></textarea>",
