@@ -276,6 +276,44 @@ mod identity_tests {
     use super::*;
 
     #[test]
+    fn javascript_base_uri_uses_only_the_first_connected_html_base() {
+        let mut doc = donnatella_html::parse("<p><a id=link href=page>page</a>");
+        doc.url = Some("https://example.test/index.html".into());
+        let mut engine = crate::JsEngine::new(doc).unwrap();
+        let result = engine.eval(r#"
+            const foreign = document.createElementNS("http://www.w3.org/2000/svg", "base");
+            foreign.setAttribute("href", "mailto:foreign@example.test");
+            document.head.append(foreign);
+            const link = document.getElementById("link");
+            const bases = [document.baseURI, link.baseURI, link.href];
+
+            const html = document.createElement("base");
+            html.href = "/assets/";
+            document.head.append(html);
+            bases.push(document.baseURI, link.baseURI, link.href);
+
+            const later = document.createElement("base");
+            later.href = "mailto:html@example.test";
+            document.head.append(later);
+            bases.push(document.baseURI);
+            html.remove();
+            bases.push(document.baseURI, link.baseURI);
+            later.remove();
+            bases.push(document.baseURI);
+            bases.join("|");
+        "#).unwrap();
+        assert_eq!(
+            result.as_string().unwrap().to_std_string_escaped(),
+            concat!(
+                "https://example.test/index.html|https://example.test/index.html|https://example.test/page|",
+                "https://example.test/assets/|https://example.test/assets/|https://example.test/assets/page|",
+                "https://example.test/assets/|mailto:html@example.test|mailto:html@example.test|",
+                "https://example.test/index.html",
+            )
+        );
+    }
+
+    #[test]
     fn template_contents_have_their_own_owner_document() {
         let mut engine = crate::JsEngine::new(donnatella_html::parse(
             "<base href='https://active.example/root/'><template id=one><span id=inside></span><template id=nested><b id=deep></b></template></template><template id=two><i id=other></i></template>",
@@ -2389,9 +2427,8 @@ fn base_uri(doc: &Document) -> String {
     let parsed = donnatella_net::Url::parse(fallback).ok();
     // the engine's own URLs are for what it can fetch; `<base>` may still set
     // one such as `mailto:x` or `sc://host/path`, which scripts resolve against
-    let other = doc.get_elements_by_tag_name("base").into_iter()
-        .find_map(|node| doc.content_attribute(node, "href"))
-        .and_then(|href| url::Url::parse(href).ok())
+    let other = doc.first_base_href()
+        .and_then(|(_, href)| url::Url::parse(href).ok())
         .filter(|url| !matches!(url.scheme(), "data" | "javascript" | "http" | "https" | "file" | "ftp" | "ws" | "wss"));
     if let Some(url) = other {
         return url.to_string();
