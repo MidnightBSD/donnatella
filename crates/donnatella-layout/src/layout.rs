@@ -5869,10 +5869,24 @@ fn vertical_atomic_size(node: &BoxNode, l: &Layout) -> Option<[f64; 2]> {
     }
 }
 
+fn vertical_ruby_edges(row: &BoxNode, l: &Layout) -> ([f64; 4], [f64; 4]) {
+    let p = &row.props;
+    let basis = l.containing_width.or(Some(l.viewport_width.get()));
+    let margin = p.margin.map(|length| l.resolve_len(&length, p, basis));
+    let inset = std::array::from_fn(|side| {
+        l.resolve_len(&p.padding[side], p, basis) + l.resolve_len(&p.border_width[side], p, None)
+    });
+    (margin, inset)
+}
+
 fn vertical_ruby_inline_extent(ruby: &BoxNode, l: &Layout) -> f64 {
     ruby.ruby_source_rows.as_deref().unwrap_or(&ruby.children)
         .iter()
-        .map(|row| measure_inline_width_on_axis(&row.children, l, false, true))
+        .map(|row| {
+            let (margin, inset) = vertical_ruby_edges(row, l);
+            measure_inline_width_on_axis(&row.children, l, false, true)
+                + margin[0] + margin[2] + inset[0] + inset[2]
+        })
         .fold(0.0, f64::max)
 }
 
@@ -5890,22 +5904,32 @@ fn vertical_ruby_layout(
     let inline = vertical_ruby_inline_extent(ruby, l);
     let mut rows = Vec::with_capacity(source_rows.len());
     let mut block_extent = 0.0;
-    for mut row in source_rows.to_vec() {
+    for mut row in source_rows.iter().cloned() {
+        let (margin, inset) = vertical_ruby_edges(&row, l);
+        let row_inline = (inline - margin[0] - margin[2] - inset[0] - inset[2]).max(0.0);
         let props = row.props.clone();
-        let (row_block, _) = measure_vertical_inline(&mut row, &props, inline, l, cb);
-        place_vertical_inline_lines(&mut row, mode, [0.0, 0.0], inline, row_block);
-        block_extent += row_block;
+        let (row_block, _) = measure_vertical_inline(&mut row, &props, row_inline, l, cb);
+        place_vertical_inline_lines(
+            &mut row, mode, [inset[3], margin[0] + inset[0]], row_inline, row_block,
+        );
+        row.width = row_block + inset[1] + inset[3];
+        row.height = row_inline + inset[0] + inset[2];
+        row.x = margin[3];
+        row.y = margin[0];
+        block_extent += margin[1] + row.width + margin[3];
         rows.push(row);
     }
+    let block_extent = block_extent.max(0.0);
     let mut cursor = 0.0;
     for row in &mut rows {
+        let (margin, _) = vertical_ruby_edges(row, l);
         let row_x = if mode.block_reversed() {
-            block_extent - cursor - row.width
+            block_extent - cursor - margin[1] - row.width
         } else {
-            cursor
+            cursor + margin[3]
         };
-        translate(row, row_x - row.x, -row.y);
-        cursor += row.width;
+        translate(row, row_x - row.x, 0.0);
+        cursor += margin[3] + row.width + margin[1];
     }
     ruby.children = rows;
     ruby.x = 0.0;

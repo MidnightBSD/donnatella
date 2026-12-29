@@ -4271,6 +4271,44 @@ fn vertical_ruby_places_over_right_and_under_left_in_both_modes() {
 }
 
 #[test]
+fn vertical_ruby_annotation_margins_use_inline_edges_in_both_modes() {
+    for mode in ["vertical-rl", "vertical-lr"] {
+        let plain = layout(
+            "<div><ruby><span>AB</span><rt>xy</rt></ruby></div>",
+            &format!("body {{ margin: 0 }} div {{ writing-mode: {mode}; font: 20px/1 sans-serif }} rt {{ font-size: 20px }}"),
+            200.0,
+        );
+        let tree = layout(
+            "<div><ruby><span>AB</span><rt style='margin-top:10px'>xy</rt></ruby></div>",
+            &format!("body {{ margin: 0 }} div {{ writing-mode: {mode}; font: 20px/1 sans-serif }} rt {{ font-size: 20px }}"),
+            200.0,
+        );
+        let bottom = layout(
+            "<div><ruby><span>AB</span><rt style='margin-bottom:10px'>xy</rt></ruby></div>",
+            &format!("body {{ margin: 0 }} div {{ writing-mode: {mode}; font: 20px/1 sans-serif }} rt {{ font-size: 20px }}"),
+            200.0,
+        );
+        let negative = layout(
+            "<div><ruby><span>AB</span><rt style='margin-top:-10px'>xy</rt></ruby></div>",
+            &format!("body {{ margin: 0 }} div {{ writing-mode: {mode}; font: 20px/1 sans-serif }} rt {{ font-size: 20px }}"),
+            200.0,
+        );
+        let base = find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == "AB").unwrap();
+        let annotation = find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == "xy").unwrap();
+        let plain_annotation = find(&plain.root, &|b| b.kind == BoxKind::TextRun && b.text == "xy").unwrap();
+        let bottom_annotation = find(&bottom.root, &|b| b.kind == BoxKind::TextRun && b.text == "xy").unwrap();
+        let negative_annotation = find(&negative.root, &|b| b.kind == BoxKind::TextRun && b.text == "xy").unwrap();
+        assert!(annotation.y > plain_annotation.y + 1.0,
+            "{mode}: annotation top margin advances its inline-start edge: plain {}, margined {}", plain_annotation.y, annotation.y);
+        assert!((bottom_annotation.y - plain_annotation.y).abs() < 0.01,
+            "{mode}: annotation bottom margin stays after the glyph: plain {}, margined {}", plain_annotation.y, bottom_annotation.y);
+        assert!(negative_annotation.y < plain_annotation.y - 1.0,
+            "{mode}: negative annotation top margin pulls its inline-start edge backward: plain {}, margined {}", plain_annotation.y, negative_annotation.y);
+        assert!(base.vertical_text && annotation.vertical_text, "{mode}: ruby rows stay vertical");
+    }
+}
+
+#[test]
 fn ruby_supports_legacy_annotation_levels_and_under_position() {
     let tree = layout(
         "<p><ruby><rb>AA<rb>BB<rtc><rt>one<rt>two<rtc class=under><rt>red<rt>blue</ruby></p>",

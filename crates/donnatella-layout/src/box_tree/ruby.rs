@@ -87,8 +87,18 @@ impl Annotation {
         under: bool,
     ) -> Self {
         let text = original_text(doc, &content);
+        let mut row = row(content, props, align);
+        row.props.margin = props.margin;
+        if props.writing_mode.is_vertical() {
+            row.props.padding = props.padding;
+            row.props.border_width = props.border_width;
+            row.props.border_style = props.border_style;
+            row.props.border_color = props.border_color;
+            row.props.border_radius = props.border_radius;
+            row.props.background = props.background;
+        }
         Self {
-            row: row(content, props, align),
+            row,
             text,
             under,
             hidden: props.visibility == Visibility::Collapse,
