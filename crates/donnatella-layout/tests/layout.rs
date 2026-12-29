@@ -1380,6 +1380,34 @@ fn collect<'a>(b: &'a BoxNode, pred: &dyn Fn(&BoxNode) -> bool, out: &mut Vec<&'
 }
 
 #[test]
+fn html_tables_suppress_direct_forms_without_changing_form_ownership() {
+    let source = r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+        <table><form id="table-form"></form><tbody><tr><td>
+            <input id="control" form="table-form"/>
+            <form id="cell-form">Visible form</form>
+        </td></tr></tbody></table></body></html>"#;
+    for doc in [
+        donnatella_html::parse(source),
+        donnatella_xml::parse(source).unwrap(),
+    ] {
+        let table_form = doc.get_element_by_id("table-form").unwrap();
+        let cell_form = doc.get_element_by_id("cell-form").unwrap();
+        let control = doc.get_element_by_id("control").unwrap();
+        let css = "form { display: block !important; height: 20px }";
+        let expected_display = if doc.is_xml { "block" } else { "none" };
+        let styles = donnatella_layout::style_document(&doc, css);
+        assert_eq!(styles[&table_form].get("display"), Some(expected_display));
+        assert_eq!(styles[&cell_form].get("display"), Some("block"));
+        assert_eq!(doc.form_owner(control), Some(table_form));
+
+        let tree = build_and_layout(&doc, css, 400.0, &MockMetrics);
+        assert_eq!(find(&tree.root, &|b| b.element == Some(table_form)).is_some(), doc.is_xml);
+        assert!(find(&tree.root, &|b| b.element == Some(cell_form)).is_some());
+        assert!(find(&tree.root, &|b| b.element == Some(control)).is_some());
+    }
+}
+
+#[test]
 fn table_cells_side_by_side_same_row() {
     let doc = donnatella_html::parse("<body><table><tr><td>aa</td><td>bb</td></tr></table></body>");
     let tree = donnatella_layout::build_and_layout(&doc, "", 400.0, &donnatella_layout::MockMetrics);

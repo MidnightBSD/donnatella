@@ -842,6 +842,12 @@ impl StyleEngine {
             if doc.hides_noscript(el) {
                 cs.props.insert("display".into(), "none".into());
             }
+            // The UA-important table form rule is specific to HTML documents.
+            if !doc.is_xml && doc.is_html_element(el, "form") && doc.parent(el).is_some_and(|parent| {
+                ["table", "thead", "tbody", "tfoot", "tr"].iter().any(|tag| doc.is_html_element(parent, tag))
+            }) {
+                cs.props.insert("display".into(), "none".into());
+            }
             if doc.element_namespace(el) == Some(&Namespace::Html) {
                 if cs.get("direction").is_none() {
                     if let Some(direction) = doc.directionality_hint(el) {
