@@ -792,6 +792,11 @@ impl InlineTarget {
     pub(crate) fn is_object(&self) -> bool {
         self.kind == "object"
     }
+
+    fn same_iframe_name_source(&self, doc: &Document, node: NodeId) -> bool {
+        self.kind == "iframe" && self.connection_revision == doc.frame_connection_epoch(node)
+            && self.attributes[0].as_deref() == doc.get_attribute(node, "name")
+    }
 }
 
 #[derive(Default)]
@@ -979,7 +984,13 @@ impl FrameState {
         let target = target_from(name, Target::Top, |name| {
             doc.get_elements_by_tag_name("*").into_iter().find(|&node| {
                 if doc.is_html_element(node, "iframe") {
-                    return doc.frame_target_name(node) == Some(name)
+                    // FrameNames updates rendered slots even when a child’s
+                    // Window.name has not reached the parent DOM snapshot.
+                    let live_slot = self.inline_posts.target(node)
+                        .filter(|target| target.same_iframe_name_source(doc, node))
+                        .and_then(|_| self.slots.iter().find(|slot| slot.node == node));
+                    let frame_name = live_slot.map_or_else(|| doc.frame_target_name(node), |slot| slot.name.as_deref());
+                    return frame_name == Some(name)
                         && !doc.in_dormant_object_declaration(node)
                         && !std::iter::successors(doc.parent(node), |&node| doc.parent(node))
                             .any(|ancestor| doc.is_html_element(ancestor, "object") && self.child(ancestor).is_some());
@@ -997,6 +1008,11 @@ impl FrameState {
                     }
                 }
                 if let Some(identity) = InlineTarget::from_document(doc, node) {
+                    if !self.inline_posts.target(node).is_some_and(|target| target.same_iframe_name_source(doc, node)) {
+                        if let Some(slot) = self.slots.iter_mut().find(|slot| slot.node == node) {
+                            slot.name = doc.frame_target_name(node).map(str::to_owned);
+                        }
+                    }
                     self.inline_posts.targets.insert(node, identity);
                 }
             }
@@ -2334,6 +2350,28 @@ mod inline_post_tests {
         assert_eq!(state.start_post(iframe), None);
         assert_eq!(state.form_target(&doc, Some("receipt")), Target::Frame(iframe));
         assert!(state.start_post(iframe).is_some());
+    }
+
+    #[test]
+    fn live_form_lookup_uses_the_rendered_window_name_for_the_same_connection() {
+        let mut doc = donnatella_html::parse("<iframe name=attribute></iframe>");
+        let iframe = doc.get_elements_by_tag_name("iframe")[0];
+        let mut state = FrameState::default();
+        state.slots.push(FrameSlot {
+            node: iframe, name: Some("scripted".into()), src: None, bounds: [0.0; 4],
+        });
+        state.inline_posts.update_targets(&doc, &state.slots);
+
+        assert_eq!(state.form_target(&doc, Some("scripted")), Target::Frame(iframe));
+        assert_eq!(state.form_target(&doc, Some("attribute")), Target::New(Some("attribute".into())));
+
+        doc.set_attribute(iframe, "src", "updated.html");
+        assert_eq!(state.form_target(&doc, Some("scripted")), Target::Frame(iframe));
+
+        doc.set_attribute(iframe, "name", "new-attribute");
+        assert_eq!(state.form_target(&doc, Some("scripted")), Target::New(Some("scripted".into())));
+        assert_eq!(state.form_target(&doc, Some("new-attribute")), Target::Frame(iframe));
+        assert_eq!(state.form_target(&doc, Some("scripted")), Target::New(Some("scripted".into())));
     }
 
     #[test]
