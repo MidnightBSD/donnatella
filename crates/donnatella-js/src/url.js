@@ -36,7 +36,10 @@
 
     constructor(init = '') {
       if (typeof init === 'object' && init !== null) {
-        const pairs = typeof init[Symbol.iterator] === 'function' ? init : Object.entries(init);
+        // the iterator method is read once, as WebIDL has it
+        const method = init[Symbol.iterator];
+        const pairs = typeof method === 'function'
+          ? { [Symbol.iterator]: () => method.call(init) } : Object.entries(init);
         for (const pair of pairs) {
           const [name, value, ...rest] = pair;
           if (value === undefined || rest.length) throw new TypeError('Expected name and value pairs');

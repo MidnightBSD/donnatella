@@ -478,3 +478,29 @@ fn closed_disclosures_report_descendant_geometry_without_revealing_content() {
     "#).unwrap();
     assert_eq!(result.as_boolean(), Some(true));
 }
+
+#[test]
+fn engine_internals_survive_a_patched_iterator() {
+    let mut engine = JsEngine::new(donnatella_html::parse("<p>x</p>")).unwrap();
+    engine.eval(
+        r#"
+        let reads = 0;
+        const pairs = {};
+        Object.defineProperty(pairs, Symbol.iterator, {
+            get() { ++reads; return function* () { yield ['a', 'b']; }; },
+        });
+        const query = new URLSearchParams(pairs).toString();
+
+        const controller = new AbortController();
+        const follower = AbortSignal.any([controller.signal]);
+        const iterator = Object.getPrototypeOf([][Symbol.iterator]());
+        const next = iterator.next;
+        let calls = 0;
+        iterator.next = () => (calls++ ? { done: true } : { done: false, value: 8 });
+        controller.abort();
+        iterator.next = next;
+        document.title = `${query} ${reads} ${follower.aborted}`;
+        "#,
+    ).unwrap();
+    assert_eq!(engine.eval("document.title").unwrap().as_string().unwrap().to_std_string_lossy(), "a=b 1 true");
+}

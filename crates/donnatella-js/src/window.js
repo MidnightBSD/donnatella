@@ -72,13 +72,18 @@
       if (signal.#aborted) return;
       signal.#aborted = true;
       signal.#reason = reason === undefined ? abortError('AbortError', 'The operation was aborted.') : reason;
-      // every follower is aborted before any listener hears of it
-      const followers = signal.#dependents.filter((follower) => !follower.#aborted);
-      for (const follower of followers) {
+      // every follower is aborted before any listener hears of it. Counted
+      // loops: a page may have replaced how arrays are iterated.
+      const followers = [];
+      for (let at = 0; at < signal.#dependents.length; at++) {
+        const follower = signal.#dependents[at];
+        if (follower.#aborted) continue;
         follower.#aborted = true;
         follower.#reason = signal.#reason;
+        followers[followers.length] = follower;
       }
-      for (const each of [signal, ...followers]) AbortSignal.#announce(each);
+      AbortSignal.#announce(signal);
+      for (let at = 0; at < followers.length; at++) AbortSignal.#announce(followers[at]);
     }
     static #announce(signal) {
       const made = new global.Event('abort');
