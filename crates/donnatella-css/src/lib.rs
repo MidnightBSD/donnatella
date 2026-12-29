@@ -24,7 +24,10 @@ mod condition;
 pub use condition::supports_condition;
 pub mod cursor;
 mod grid;
-pub use grid::parse_grid_template_areas;
+pub use grid::{
+    GRID_TEMPLATE_LONGHANDS, grid_template_longhand, grid_template_longhands, grid_template_pending,
+    parse_grid_template_areas, serialize_grid_template,
+};
 pub mod math;
 mod media_query;
 pub use media_query::serialize_media_queries;

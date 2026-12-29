@@ -173,3 +173,10 @@ fn invalid_grid_template_does_not_reset_prior_longhands() {
         assert_eq!(cs.get("grid-template-rows"), Some("33px"), "{value}");
     }
 }
+
+#[test]
+fn grid_template_keeps_each_subgrid_line_name_set() {
+    let cs = style("#t { grid-template: subgrid [] [next] / subgrid [start] [] }");
+    assert_eq!(norm(cs.get("grid-template-rows")), "subgrid [] [next]");
+    assert_eq!(norm(cs.get("grid-template-columns")), "subgrid [start] []");
+}

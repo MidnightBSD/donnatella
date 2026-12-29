@@ -10,6 +10,7 @@ use boa_engine::{Context, JsArgs, JsData, JsResult, JsString, JsSymbol, JsValue,
 use donnatella_layout::box_tree::Display;
 
 mod computed;
+mod grid_template;
 pub(crate) use computed::computed;
 
 #[derive(Trace, Finalize, JsData)]
@@ -40,6 +41,7 @@ pub(crate) fn object(element: &JsObject, cap: &ElCap, ctx: &mut Context) -> JsRe
     for (name, method) in [
         ("setProperty", set_property as Method),
         ("getPropertyValue", get_property),
+        ("getPropertyPriority", get_property_priority),
         ("removeProperty", remove_property),
     ] {
         let function = crate::bindings::element_native(method, cap);
@@ -111,6 +113,9 @@ fn attribute(cap: &ElCap) -> String {
 
 fn value_of(cap: &ElCap, name: &str) -> String {
     let style = attribute(cap);
+    if grid_template::handles(name) {
+        return grid_template::read(&style, name).map(|(value, _)| value).unwrap_or_default();
+    }
     declarations(&style)
         .into_iter()
         .rev()
@@ -125,10 +130,18 @@ fn value_of(cap: &ElCap, name: &str) -> String {
 
 /// Replace (or with an empty value, remove) one declaration. Invalid names,
 /// and values that would add further declarations, are ignored.
-fn write(cap: &ElCap, name: &str, value: &str) {
+fn write(cap: &ElCap, name: &str, value: &str, important: bool) {
     let value = value.trim();
     let valid_name = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
     if !valid_name || declarations(value).len() > 1 || value.ends_with(';') {
+        return;
+    }
+    if grid_template::handles(name) {
+        let old = attribute(cap);
+        if let Some(style) = grid_template::write(&old, name, value, important).filter(|style| style != &old) {
+            cap.host.doc.borrow_mut().set_attribute(cap.node, "style", &style);
+            cap.host.mark_dirty();
+        }
         return;
     }
     let validated;
@@ -165,7 +178,11 @@ fn text(value: &JsValue, ctx: &mut Context) -> JsResult<String> {
 fn set_property(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult<JsValue> {
     let name = text(args.get_or_undefined(0), ctx)?.to_ascii_lowercase();
     let value = text(args.get_or_undefined(1), ctx)?;
-    write(cap, &name, &value);
+    let priority = if grid_template::handles(&name) { text(args.get_or_undefined(2), ctx)? } else { String::new() };
+    let important = priority.eq_ignore_ascii_case("important");
+    if value.trim().is_empty() || priority.is_empty() || important {
+        write(cap, &name, &value, important);
+    }
     Ok(JsValue::undefined())
 }
 
@@ -174,10 +191,22 @@ fn get_property(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -
     Ok(JsValue::from(JsString::from(value_of(cap, &name))))
 }
 
+fn get_property_priority(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult<JsValue> {
+    let name = text(args.get_or_undefined(0), ctx)?.to_ascii_lowercase();
+    let style = attribute(cap);
+    let important = if grid_template::handles(&name) {
+        grid_template::read(&style, &name).is_some_and(|(_, important)| important)
+    } else {
+        donnatella_css::parser::parse_declarations(&style).iter()
+            .any(|declaration| declaration.name == name && declaration.important)
+    };
+    Ok(if important { js_string!("important") } else { js_string!("") }.into())
+}
+
 fn remove_property(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult<JsValue> {
     let name = text(args.get_or_undefined(0), ctx)?.to_ascii_lowercase();
     let old = value_of(cap, &name);
-    write(cap, &name, "");
+    write(cap, &name, "", false);
     Ok(JsValue::from(JsString::from(old)))
 }
 
@@ -455,7 +484,7 @@ fn set_trap(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
         cap.host.doc.borrow_mut().set_attribute(cap.node, "style", &value);
         cap.host.mark_dirty();
     } else {
-        write(&cap, &css_name(&key), &value);
+        write(&cap, &css_name(&key), &value, false);
     }
     crate::bindings::finish_dom_operation(&cap.host, ctx);
     Ok(JsValue::from(true))

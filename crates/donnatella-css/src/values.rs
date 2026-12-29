@@ -140,18 +140,32 @@ pub(crate) fn top_level_components(tokens: &[Token]) -> Option<Vec<Range<usize>>
 
 /// Render a token run back to CSS text (lossy but stable).
 pub fn tokens_to_string(tokens: &[Token]) -> String {
-    serialize_tokens(tokens, false)
+    serialize_tokens(tokens, false, false)
 }
 
 /// Serialize URL tokens in their quoted CSSOM form.
 pub fn tokens_to_string_with_quoted_urls(tokens: &[Token]) -> String {
-    serialize_tokens(tokens, true)
+    serialize_tokens(tokens, true, false)
 }
 
-fn serialize_tokens(tokens: &[Token], quote_urls: bool) -> String {
+pub(crate) fn canonical_value(tokens: &[Token]) -> String {
+    serialize_tokens(tokens, false, true)
+}
+
+fn serialize_tokens(tokens: &[Token], quote_urls: bool, canonical_spaces: bool) -> String {
     let mut out = String::new();
     let mut prev_needs_space = false;
+    let mut explicit_space = false;
     for t in tokens {
+        if canonical_spaces && *t == Token::WhiteSpace {
+            if !out.is_empty() && !explicit_space {
+                out.push(' ');
+            }
+            explicit_space = true;
+            prev_needs_space = false;
+            continue;
+        }
+        explicit_space = false;
         let (s, needs_space) = match t {
             Token::WhiteSpace => (" ".to_string(), true),
             Token::Ident(s) => (serialize_ident(s), true),

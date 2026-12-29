@@ -137,6 +137,13 @@ pub(crate) fn supports(prelude: &[Token]) -> bool {
 /// Features that pages test for and that would change what they do.
 fn known_unsupported(property: &str, value: &[Token]) -> bool {
     let property = property.to_ascii_lowercase();
+    if property == "grid-template" {
+        return value.iter().position(|token| *token == Token::Delim(':')).is_none_or(|colon| {
+            let tokens = &value[colon + 1..];
+            crate::grid::expand_grid_template(tokens).is_none()
+                && crate::grid::grid_template_pending(tokens).is_none()
+        });
+    }
     ["-moz-", "-ms-", "-o-", "-apple-", "-webkit-touch-callout", "-webkit-hyphens", "animation-timeline",
         "scroll-timeline", "view-timeline", "anchor-name", "position-anchor", "backdrop-filter", "-webkit-backdrop-filter"]
         .iter().any(|prefix| property.starts_with(prefix))
