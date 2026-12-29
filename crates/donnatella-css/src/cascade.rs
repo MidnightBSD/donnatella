@@ -686,6 +686,9 @@ impl StyleEngine {
             let hints = crate::presentational::for_element(
                 doc, el, self.viewport_width.get().unwrap_or(800.0), self.viewport_height.get(),
             );
+            let table_background_hint = matches!(doc.element_name(el),
+                Some("table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th"))
+                && hints.iter().any(|hint| hint.name == "background-color");
             let image_attr_size = if doc.is_html_element(el, "img") || doc.is_input_type(el, "image") {
                 let pixels = |name| hints.iter().find_map(|hint| {
                     match hint.value.as_slice() {
@@ -921,6 +924,9 @@ impl StyleEngine {
                     .is_none_or(|declaration| declaration.user_agent || is_revert(declaration))
             {
                 cs.props.insert("display".into(), "inline-flex".into());
+            }
+            if table_background_hint {
+                resolve_table_background_color(&mut cs, &matched, parent_style);
             }
             compute_line_height(&mut cs, root_px);
             apply_table_alignment_defaults(doc, el, parent_style, &mut cs);
@@ -1380,6 +1386,54 @@ fn apply_logical_box_properties(
         }).collect();
     style.props.retain(|name, _| !logical::is_box_property(name));
     style.props.extend(values);
+}
+
+/// A background shorthand competes with the HTML color hint at its own
+/// cascade rank, even when the shorthand resets the color to transparent.
+fn resolve_table_background_color(
+    style: &mut ComputedStyle, matched: &[MatchedDeclaration], parent: Option<&ComputedStyle>,
+) {
+    let candidates = || matched.iter()
+        .filter(|entry| matches!(entry.decl.name.as_str(), "background" | "background-color"));
+    let mut winner = candidates().max_by_key(|entry| entry.rank_for(true));
+    if winner.is_some_and(is_revert) {
+        winner = candidates().filter(|entry| entry.user_agent && !is_revert(entry))
+            .max_by_key(|entry| entry.rank_for(true));
+    }
+    let raw = winner.map(|entry| tokens_to_string(&entry.decl.value)).unwrap_or_default();
+    let color = substitute_vars(&raw, &mut |name| style.custom.get(name).cloned()).unwrap_or_default();
+    let color = match color.trim().to_ascii_lowercase().as_str() {
+        "inherit" => parent.and_then(|parent| parent.get("background-color")).unwrap_or("transparent").to_owned(),
+        "" | "initial" | "unset" => "transparent".to_owned(),
+        _ if winner.is_some_and(|entry| entry.decl.name == "background") => {
+            shorthand_background_color(&color).unwrap_or_else(|| "transparent".to_owned())
+        }
+        _ => color,
+    };
+    let color = if color.eq_ignore_ascii_case("currentcolor") {
+        style.get("color").unwrap_or("CanvasText").to_owned()
+    } else {
+        color
+    };
+    style.props.insert("background-color".into(), color);
+}
+
+/// Only the final layer of a background shorthand can carry the color.
+fn shorthand_background_color(value: &str) -> Option<String> {
+    let tokens = Tokenizer::tokenize(value);
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (index, token) in tokens.iter().enumerate() {
+        match token {
+            Token::Function(_) | Token::Delim('(') => depth += 1,
+            Token::Delim(')') => depth = depth.saturating_sub(1),
+            Token::Delim(',') if depth == 0 => start = index + 1,
+            _ => {}
+        }
+    }
+    split_shorthand(&tokens[start..]).iter()
+        .find(|part| crate::parse::parse_color(part).is_some())
+        .map(|part| tokens_to_string(part))
 }
 
 fn apply_table_alignment_defaults(

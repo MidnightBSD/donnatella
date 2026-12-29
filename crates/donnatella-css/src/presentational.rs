@@ -35,6 +35,7 @@ pub(crate) fn for_element(
         Some(tag @ ("ol" | "ul" | "li")) => return list_hints(doc, node, tag),
         Some("table") => {
             let mut hints = table_border_hints(doc, node);
+            hints.extend(table_background_color_hint(doc, node));
             hints.extend(table_dimension_hints(doc, node, true, false));
             if let Some(spacing) = doc.content_attribute(node, "cellspacing").and_then(nonnegative_integer) {
                 hints.push(Declaration {
@@ -75,6 +76,7 @@ pub(crate) fn for_element(
                         .is_some_and(|value| matches!(value, Token::Dimension(width, _) if width > 0.0));
                 add("white-space", if fixed_width_quirk { "normal" } else { "nowrap" });
             }
+            hints.extend(table_background_color_hint(doc, node));
             if matches!(doc.element_name(node), Some("td" | "th")) {
                 if let Some(table) = table_for_cell(doc, node) {
                     hints.extend(table_cell_border_hints(doc, table));
@@ -161,6 +163,15 @@ fn table_dimension_hints(doc: &Document, node: NodeId, zero_width_is_auto: bool,
         hints.push(Declaration { name: name.into(), value: vec![value], important: false });
     }
     hints
+}
+
+fn table_background_color_hint(doc: &Document, node: NodeId) -> Option<Declaration> {
+    let color = doc.content_attribute(node, "bgcolor").and_then(parse_legacy_color)?;
+    Some(Declaration {
+        name: "background-color".into(),
+        value: vec![color_token(color)],
+        important: false,
+    })
 }
 
 fn table_border_width(doc: &Document, table: NodeId) -> Option<f64> {
@@ -643,6 +654,31 @@ mod image_hint_tests {
         let explicit_zero = crate::compute_styles(&doc, "#t, #c {width:0}");
         assert_eq!(explicit_zero[&doc.get_element_by_id("t").unwrap()].get("width"), Some("0"));
         assert_eq!(explicit_zero[&doc.get_element_by_id("c").unwrap()].get("width"), Some("0"));
+    }
+
+    #[test]
+    fn table_background_color_hints_and_shorthands_follow_the_cascade() {
+        let doc = donnatella_html::parse(concat!(
+            "<!doctype html><table id=table bgcolor=red>",
+            "<thead id=head bgcolor=red><tr><th id=th bgcolor=red></th></tr></thead>",
+            "<tbody id=bodygroup bgcolor=red><tr id=row bgcolor=red><td id=td bgcolor=red></td></tr></tbody>",
+            "<tfoot id=foot bgcolor=red><tr><td></td></tr></tfoot></table>",
+        ));
+        let css = "#head { background-color: blue } #th { background-color: blue; background: lime }
+                   #bodygroup { background:none } #row { --paint: rgb(1, 2, 3); background: var(--paint) }
+                   #td { background: linear-gradient(white, black), yellow }
+                   #foot { background-color: purple !important; background: orange }";
+        let styles = crate::compute_styles(&doc, css);
+        for (id, expected) in [
+            ("table", "#ff0000"), ("head", "blue"), ("th", "lime"), ("bodygroup", "transparent"),
+            ("row", "rgb(1, 2, 3)"), ("td", "yellow"), ("foot", "purple"),
+        ] {
+            let style = &styles[&doc.get_element_by_id(id).unwrap()];
+            let color = style.get("background-color").unwrap();
+            let parse = |value| crate::parse_color(&Tokenizer::tokenize(value));
+            assert!(parse(color).is_some(), "{id} must have a valid computed color");
+            assert_eq!(parse(color), parse(expected), "{id} computed color {color}");
+        }
     }
 
     #[test]

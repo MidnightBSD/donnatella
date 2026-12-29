@@ -4299,7 +4299,6 @@ fn build_children_with(
                 let is_img = kind == BoxKind::Replaced && name == "img";
                 let is_cell = kind == BoxKind::TableCell;
                 let is_table = matches!(props.display, Display::Table | Display::InlineTable);
-                let is_row = kind == BoxKind::TableRow;
                 let mut b = BoxNode::new(kind, Some(child), props.clone());
                 b.rendered_legend = rendered_legend;
                 b.base_select_sizing = if let Some(rows) = base_rows {
@@ -4398,13 +4397,6 @@ fn build_children_with(
                     }
                     if let Some(rs) = doc.get_attribute(child, "rowspan") {
                         b.rowspan = parse_table_span(rs, 65534);
-                    }
-                    if style.get("background-color").is_none() && style.get("background").is_none() {
-                        if let Some(bg) = doc.get_attribute(child, "bgcolor") {
-                            if let Some(c) = donnatella_css::parse_color(&donnatella_css::Tokenizer::tokenize(&bg)) {
-                                b.props.background = Some(c);
-                            }
-                        }
                     }
                 }
                 let image_button = b.kind == BoxKind::Replaced && doc.is_input_type(child, "image");
@@ -4654,16 +4646,6 @@ fn build_children_with(
                     b.kind = BoxKind::Block;
                     b.props.display = Display::Block;
                 }
-                if is_row {
-                    // HTML4 presentational attributes on rows (CSS wins).
-                    if style.get("background-color").is_none() && style.get("background").is_none() {
-                        if let Some(bg) = doc.get_attribute(child, "bgcolor") {
-                            if let Some(c) = donnatella_css::parse_color(&donnatella_css::Tokenizer::tokenize(&bg)) {
-                                b.props.background = Some(c);
-                            }
-                        }
-                    }
-                }
                 if name == "caption"
                     && doc.element_namespace(child) == Some(&donnatella_dom::Namespace::Html)
                     && style.get("caption-side").is_none()
@@ -4701,13 +4683,6 @@ fn build_children_with(
                                 b.props.margin = [b.props.margin[0], Length::Auto, b.props.margin[2], Length::Auto];
                             }
                             _ => {}
-                        }
-                    }
-                    if style.get("background-color").is_none() && style.get("background").is_none() {
-                        if let Some(bg) = doc.get_attribute(child, "bgcolor") {
-                            if let Some(c) = donnatella_css::parse_color(&donnatella_css::Tokenizer::tokenize(&bg)) {
-                                b.props.background = Some(c);
-                            }
                         }
                     }
                 }
