@@ -1,6 +1,7 @@
 //! HTML image requests, including lazy eligibility and preload links.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use donnatella_dom::{Document, NodeId};
 use donnatella_render::{ImageViewport, SelectedImage};
@@ -26,6 +27,12 @@ struct ImageInputs {
 }
 
 impl ImageInputs {
+    fn has_source(&self) -> bool {
+        let nonempty = |value: &Option<String>| value.as_deref().is_some_and(|value| !value.trim().is_empty());
+        self.attributes[..2].iter().any(nonempty)
+            || self.picture.iter().any(|(_, attributes)| nonempty(&attributes[0]))
+    }
+
     fn read(doc: &Document, node: NodeId) -> Self {
         let attributes = [
             "src",
@@ -521,19 +528,48 @@ enum DecodeSelection {
     Changed,
 }
 
-/// A decode is associated with the request selected from the image inputs
-/// captured at the next microtask checkpoint.
+/// A queued decode retains configured image inputs even before its
+/// microtask runs, since the loader selects from the latest DOM snapshot.
 #[derive(boa_engine::gc::Trace, boa_engine::gc::Finalize)]
 pub(crate) struct DecodeTask {
     #[unsafe_ignore_trace]
     node: NodeId,
     #[unsafe_ignore_trace]
-    inputs: ImageInputs,
+    request: Option<(ImageInputs, String)>,
     #[unsafe_ignore_trace]
-    base: String,
+    checkpoint: Option<Rc<()>>,
     #[unsafe_ignore_trace]
     selection: DecodeSelection,
     resolver: boa_engine::builtins::promise::ResolvingFunctions,
+}
+
+impl DecodeTask {
+    fn matches_request(&self, doc: &Document, base: &str) -> bool {
+        doc.is_live_node(self.node) && self.request.as_ref().is_none_or(|(inputs, captured_base)| {
+            captured_base == base && *inputs == ImageInputs::read(doc, self.node)
+        })
+    }
+}
+
+/// Track superseded inputs even when script changes them back before the
+/// next image task. Reassigning the same input leaves the decode intact.
+pub(crate) fn invalidate_decodes(host: &crate::DomHost, doc: &Document, node: NodeId) {
+    let mut decodes = host.image_decodes.borrow_mut();
+    if decodes.is_empty() {
+        return;
+    }
+    let picture = doc.is_html_element(node, "source").then(|| doc.parent(node)).flatten()
+        .filter(|&parent| doc.is_html_element(parent, "picture"));
+    let base = decode_base(doc);
+    for task in decodes.iter_mut().filter(|task| {
+        task.node == node || picture.is_some_and(|picture| {
+            doc.is_live_node(task.node) && doc.parent(task.node) == Some(picture)
+        })
+    }) {
+        if !task.matches_request(doc, &base) {
+            task.selection = DecodeSelection::Changed;
+        }
+    }
 }
 
 pub(crate) fn decode(
@@ -542,30 +578,51 @@ pub(crate) fn decode(
     cap: &crate::bindings::ElCap,
     ctx: &mut boa_engine::Context,
 ) -> boa_engine::JsResult<boa_engine::JsValue> {
+    let cap = cap.current();
     let image = cap.capture();
+    let host = cap.host.clone();
+    let node = cap.node;
+    let checkpoint = Rc::new(());
+    let request = {
+        let doc = host.doc.borrow();
+        let inputs = ImageInputs::read(&doc, node);
+        inputs.has_source().then(|| (inputs, decode_base(&doc)))
+    };
     let (promise, resolver) = boa_engine::object::builtins::JsPromise::new_pending(ctx);
+    host.image_decodes.borrow_mut().push(DecodeTask {
+        node, request, checkpoint: Some(checkpoint.clone()), selection: DecodeSelection::Pending, resolver,
+    });
     ctx.enqueue_job(boa_engine::job::PromiseJob::with_realm(move |ctx| {
         let cap = image.resolved();
-        let broken = cap.host.image_requests.borrow().get(&cap.node)
-            .is_some_and(|request| request.bitmap.is_none());
-        let inputs = {
-            let doc = cap.host.doc.borrow();
-            (cap.host.has_browsing_context.get() && doc.is_live_node(cap.node) && !broken)
-                .then(|| (ImageInputs::read(&doc, cap.node), decode_base(&doc)))
+        let resolver = {
+            let mut decodes = host.image_decodes.borrow_mut();
+            let Some(index) = decodes.iter().position(|task| {
+                task.checkpoint.as_ref().is_some_and(|waiting| Rc::ptr_eq(waiting, &checkpoint))
+            }) else { return Ok(boa_engine::JsValue::undefined()) };
+            let doc = host.doc.borrow();
+            let active = Rc::ptr_eq(&cap.host, &host) && cap.node == node
+                && host.has_browsing_context.get() && doc.is_live_node(node);
+            let task = &mut decodes[index];
+            if active {
+                let base = decode_base(&doc);
+                if !task.matches_request(&doc, &base) {
+                    task.selection = DecodeSelection::Changed;
+                }
+                let broken = task.selection != DecodeSelection::Changed && host.image_requests.borrow()
+                    .get(&node).is_some_and(|request| request.bitmap.is_none());
+                if !broken {
+                    task.request.get_or_insert_with(|| (ImageInputs::read(&doc, node), base));
+                    task.checkpoint = None;
+                    host.script_images.borrow_mut().insert(node);
+                    host.mark_dirty();
+                    return Ok(boa_engine::JsValue::undefined());
+                }
+            }
+            let resolver = decodes[index].resolver.clone();
+            decodes.remove(index);
+            resolver
         };
-        if let Some((inputs, base)) = inputs {
-            cap.host.script_images.borrow_mut().insert(cap.node);
-            cap.host.image_decodes.borrow_mut().push(DecodeTask {
-                node: cap.node,
-                inputs,
-                base,
-                selection: DecodeSelection::Pending,
-                resolver,
-            });
-            cap.host.mark_dirty();
-        } else {
-            reject_decode(&resolver, ctx)?;
-        }
+        reject_decode(&resolver, ctx)?;
         Ok(boa_engine::JsValue::undefined())
     }, ctx.realm().clone()).into());
     Ok(promise.into())
@@ -584,7 +641,7 @@ pub(crate) fn prepare_decodes(
     host: &crate::DomHost,
     selected: &HashMap<NodeId, SelectedImage>,
 ) {
-    for task in host.image_decodes.borrow_mut().iter_mut() {
+    for task in host.image_decodes.borrow_mut().iter_mut().filter(|task| task.checkpoint.is_none()) {
         let url = selected.get(&task.node).map(|source| &source.url);
         match &task.selection {
             DecodeSelection::Pending => {
@@ -606,11 +663,13 @@ pub(crate) fn settle_decodes(host: &crate::DomHost, ctx: &mut boa_engine::Contex
         let mut decodes = host.image_decodes.borrow_mut();
         let base = (!decodes.is_empty()).then(|| decode_base(&doc));
         decodes.retain(|task| {
+            if task.checkpoint.is_some() {
+                return true;
+            }
             let result = match &task.selection {
                 DecodeSelection::Pending => return true,
                 DecodeSelection::Selected(url) if host.has_browsing_context.get()
-                    && doc.is_live_node(task.node) && task.inputs == ImageInputs::read(&doc, task.node)
-                    && Some(&task.base) == base.as_ref() =>
+                    && base.as_deref().is_some_and(|base| task.matches_request(&doc, base)) =>
                 {
                     requests.get(&task.node).and_then(|request| {
                         (request.url == *url).then_some(request.bitmap.is_some())
@@ -676,5 +735,48 @@ mod decode_tests {
         engine.host.doc.borrow_mut().set_attribute(a, "src", "other.png");
         settle_decodes(&engine.host, &mut engine.ctx).unwrap();
         assert!(matches!(changed.state(), PromiseState::Rejected(_)));
+    }
+
+    #[test]
+    fn decode_rejects_superseded_src_srcset_and_picture_requests() {
+        let mut engine = JsEngine::new(donnatella_html::parse_document("<body>")).unwrap();
+        let image = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        let viewport = ImageViewport { width: 800.0, height: Some(600.0), device_pixel_ratio: 1.0 };
+        let client = donnatella_net::Client::default();
+        // The image request being decoded can be replaced and restored
+        // without the loader observing the intervening URL.
+        for (element, attribute) in [
+            ("var img = new Image(), owner = img;", "src"),
+            ("var img = new Image(), owner = img;", "srcset"),
+            (concat!(
+                "var img = new Image(), owner = document.createElement('source');",
+                "var picture = document.createElement('picture');",
+                "picture.appendChild(owner); picture.appendChild(img);",
+            ), "srcset"),
+        ] {
+            let promises = engine.eval(&format!(r#"
+                (() => {{
+                    {element}
+                    owner.{attribute} = {image:?};
+                    var first = img.decode();
+                    owner.{attribute} = 'replacement.png';
+                    owner.{attribute} = {image:?};
+                    return [first, img.decode()];
+                }})()
+            "#)).unwrap().as_object().unwrap();
+            let promise = |index: u32, engine: &mut JsEngine| {
+                let object = promises.get(index, &mut engine.ctx).unwrap().as_object().unwrap();
+                JsPromise::from_object(object).unwrap()
+            };
+            let first = promise(0, &mut engine);
+            let second = promise(1, &mut engine);
+            assert!(matches!(first.state(), PromiseState::Pending));
+            assert!(matches!(second.state(), PromiseState::Pending));
+            engine.pump_image_tasks(viewport, &|url| {
+                donnatella_render::fetch_decoded_image(&client, url, false)
+            }).unwrap();
+            assert!(matches!(first.state(), PromiseState::Rejected(_)), "{attribute}");
+            assert!(matches!(second.state(), PromiseState::Fulfilled(_)), "{attribute}");
+        }
     }
 }

@@ -2635,8 +2635,10 @@ fn invalidate_image_request(cap: &ElCap, attr: &str) {
     }
     let doc = cap.host.doc.borrow();
     if doc.is_html_element(cap.node, "img") || doc.is_html_element(cap.node, "input") {
+        crate::image_loading::invalidate_decodes(&cap.host, &doc, cap.node);
         cap.host.image_requests.borrow_mut().remove(&cap.node);
     } else if doc.is_html_element(cap.node, "source") {
+        crate::image_loading::invalidate_decodes(&cap.host, &doc, cap.node);
         if let Some(picture) = doc.parent(cap.node).filter(|&parent| doc.is_html_element(parent, "picture")) {
             let mut requests = cap.host.image_requests.borrow_mut();
             for child in doc.children(picture) {
