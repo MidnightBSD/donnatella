@@ -2864,9 +2864,40 @@ fn layout_grid_f(
             crate::box_tree::AlignSelf::Auto => align_items,
             crate::box_tree::AlignSelf::Items(align) => align,
         } == AlignItems::Stretch;
-        let auto_height = it.b.props.height;
+        let original_height = it.b.props.height;
+        let original_width = it.b.props.width;
+        let table_grid_item = it.b.kind == BoxKind::Table
+            && !it.b.props.writing_mode.is_vertical()
+            && !it.b.children.iter().any(|child| child.props.display == Display::TableCaption);
+        if table_grid_item {
+            // Give table layout the stretched size so it can apply min/max
+            // in its own box-sizing mode and distribute height to its rows.
+            let p = &it.b.props;
+            let size = |extent: f64, sides: [usize; 2]| {
+                let outside: f64 = sides.iter().map(|&side| {
+                    let margin = l.resolve_len(&p.margin[side], p, Some(area_w));
+                    if p.box_sizing == BoxSizing::BorderBox {
+                        return margin;
+                    }
+                    let padding = if p.border_collapse { 0.0 }
+                        else { l.resolve_len(&p.padding[side], p, Some(area_w)) };
+                    margin + padding + l.resolve_len(&p.border_width[side], p, None)
+                }).sum();
+                Length::Px((extent - outside).max(0.0))
+            };
+            let no_auto_margin = |sides: [usize; 2]| sides.iter().all(|&side| p.margin[side] != Length::Auto);
+            let stretch_width = p.justify_self.unwrap_or(justify_items) == JustifyItems::Stretch
+                && original_width.is_none_or(|width| width == Length::Auto)
+                && p.intrinsic_width.is_none() && no_auto_margin([1, 3]);
+            let stretch_height = stretches && original_height.is_none_or(|height| height == Length::Auto)
+                && no_auto_margin([0, 2]);
+            let new_width = stretch_width.then(|| size(area_w, [1, 3]));
+            let new_height = stretch_height.then(|| size(area_h, [0, 2]));
+            it.b.props.width = new_width.or(original_width);
+            it.b.props.height = new_height.or(original_height);
+        }
         if stretches
-            && auto_height.is_none()
+            && original_height.is_none()
             && it.b.props.aspect_ratio.is_none()
             && !item_subgrid_row
             && it.b.kind == BoxKind::Block
@@ -2885,7 +2916,8 @@ fn layout_grid_f(
         } else {
             layout_block_f(&mut it.b, ax, ay, width, l, &mut Vec::new(), cb);
         }
-        it.b.props.height = auto_height;
+        it.b.props.width = original_width;
+        it.b.props.height = original_height;
         let p = it.b.props.clone();
         let ml = l.resolve_len(&p.margin[3], &p, Some(area_w));
         let mr = l.resolve_len(&p.margin[1], &p, Some(area_w));
@@ -2926,7 +2958,7 @@ fn layout_grid_f(
         } else {
             match self_align {
                 AlignItems::Stretch => {
-                    if p.height.is_none() {
+                    if p.height.is_none() && !table_grid_item {
                         (0.0, Some((area_h - mt - mb).max(0.0)))
                     } else {
                         (0.0, None)
@@ -2942,7 +2974,11 @@ fn layout_grid_f(
             translate(&mut it.b, dx, dy);
         }
         if let Some(h) = stretch_h {
-            it.b.height = h;
+            let edges: f64 = [0, 2].iter().map(|&side| {
+                l.resolve_len(&p.padding[side], &p, Some(area_w))
+                    + l.resolve_len(&p.border_width[side], &p, None)
+            }).sum();
+            it.b.height = l.clamp_content_height((h - edges).max(0.0), &p, Some(area_h), edges) + edges;
         }
         if it.b.props.position == Position::Relative {
             let (rdx, rdy) = relative_offset(&it.b.props, l, area_w);

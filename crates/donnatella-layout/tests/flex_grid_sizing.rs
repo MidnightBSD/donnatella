@@ -154,3 +154,25 @@ fn grid_fieldset_stretches_automatic_template_rows() {
     ));
     assert_eq!(boxes, [[0.0, 0.0, 100.0, 100.0], [0.0, 100.0, 100.0, 0.0]]);
 }
+
+#[test]
+fn stretched_table_grid_items_size_their_cells_within_content_box_limits() {
+    let style = "display:grid;width:75px;height:75px";
+    let border = "box-sizing:content-box;border:3px solid;padding:5px;border-spacing:0";
+    let boxes = rects(&format!(
+        "<div style='{style}'><table id=a style='{border};max-height:50px'><tr><td id=b></td></tr></table></div>         <div style='{style}'><table id=c style='{border};max-width:50px'><tr><td id=d></td></tr></table></div>"
+    ));
+    assert_eq!(
+        boxes,
+        [[0.0, 0.0, 75.0, 66.0], [8.0, 8.0, 59.0, 50.0],
+         [0.0, 75.0, 66.0, 75.0], [8.0, 83.0, 50.0, 59.0]],
+    );
+}
+
+#[test]
+fn stretched_grid_item_respects_max_height_with_padding_and_borders() {
+    let style = "display:grid;width:75px;height:75px";
+    let child = "box-sizing:content-box;border:3px solid;padding:5px;max-height:50px";
+    let boxes = rects(&format!("<div style='{style}'><div id=a style='{child}'></div></div>"));
+    assert_eq!(boxes, [[0.0, 0.0, 75.0, 66.0]]);
+}
