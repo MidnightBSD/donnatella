@@ -513,34 +513,52 @@ pub fn hit_test_visible_overflow(b: &BoxNode, x: f64, y: f64) -> Option<NodeId> 
     hit_test_box(b, x, y, true)
 }
 
-/// The children of a box from bottom to top: by stack level, then tree order.
+/// The children of a box from bottom to top.
 pub fn paint_order(b: &BoxNode) -> Vec<&BoxNode> {
     let mut order: Vec<&BoxNode> = b.children.iter().collect();
-    let item_container = b.fieldset.is_none() && matches!(
-        b.props.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid,
-    );
+    let item_container = flex_or_grid_container(b);
     order.sort_by_cached_key(|child| {
-        let top_layer = matches!(child.dialog_box, Some(
+        if matches!(child.dialog_box, Some(
             box_tree::DialogBox::Modal | box_tree::DialogBox::Popover
                 | box_tree::DialogBox::SelectPicker | box_tree::DialogBox::Backdrop,
-        ));
-        let positioned = !item_container && child.props.position != Position::Static;
-        // Block layout appends out-of-flow children after laying out the
-        // in-flow children. The pre-layout index restores their tree order.
-        let source_index = if positioned && !top_layer { child.measure_id } else { 0 };
-        (top_layer, stack_level(child), positioned, source_index)
+        )) {
+            // The top layer is already in entry order, including backdrops.
+            return (true, 0, false, 0, 0);
+        }
+        let item = participates_in_item_order(child, item_container);
+        let positioned = child.props.position != Position::Static
+            || (item && child.props.z_index.is_some());
+        let order = if item { child.props.order } else { 0 };
+        // Layout appends out-of-flow children after laying out the in-flow
+        // children. Use their source indexes within each stacking band.
+        let source_index = if positioned { child.measure_id } else { 0 };
+        (false, stack_level(child, item), positioned, order, source_index)
     });
     order
 }
 
-/// Where a box sorts among its siblings. A positioned box with a `z-index`
-/// uses it. Any other box rises with its highest descendant, so that one
-/// nested `z-index` still wins over a lower sibling of an ancestor. (A full
-/// implementation would paint that descendant alone, not its whole subtree.)
-fn stack_level(b: &BoxNode) -> i32 {
+fn flex_or_grid_container(b: &BoxNode) -> bool {
+    b.fieldset.is_none() && matches!(
+        b.props.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid,
+    )
+}
+
+fn participates_in_item_order(b: &BoxNode, item_container: bool) -> bool {
+    item_container && !matches!(b.props.position, Position::Absolute | Position::Fixed)
+}
+
+/// An explicit stack level on a positioned box or flex/grid item also
+/// contains its descendants' levels. Other boxes rise with their highest
+/// descendant until those descendants can be painted independently.
+fn stack_level(b: &BoxNode, item: bool) -> i32 {
     match b.props.z_index {
-        Some(z) if b.props.position != Position::Static => z,
-        _ => b.children.iter().map(stack_level).fold(0, i32::max),
+        Some(z) if item || b.props.position != Position::Static => z,
+        _ => {
+            let item_container = flex_or_grid_container(b);
+            b.children.iter()
+                .map(|child| stack_level(child, participates_in_item_order(child, item_container)))
+                .fold(0, i32::max)
+        }
     }
 }
 
