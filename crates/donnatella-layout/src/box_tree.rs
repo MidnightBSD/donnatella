@@ -1553,6 +1553,9 @@ pub struct BoxNode {
     /// Margins applied by the inline formatter before it lays out the box
     /// contents with zero margins.
     pub used_inline_margin: Option<Box<[f64; 4]>>,
+    /// Lay out horizontal marquee content to its natural width inside the
+    /// fixed, clipped marquee viewport.
+    pub(crate) horizontal_marquee: bool,
     /// Text content for TextRun boxes.
     pub text: String,
     /// Baseline displacement accumulated from inline ancestor boxes.
@@ -1738,6 +1741,7 @@ impl BoxNode {
             height: 0.0,
             props,
             used_inline_margin: None,
+            horizontal_marquee: false,
             text: String::new(),
             inline_baseline_shift: 0.0,
             forced_break: false,
@@ -4327,6 +4331,9 @@ fn build_children_with(
                 let is_cell = kind == BoxKind::TableCell;
                 let is_table = matches!(props.display, Display::Table | Display::InlineTable);
                 let mut b = BoxNode::new(kind, Some(child), props.clone());
+                b.horizontal_marquee = doc.marquee(child).is_some_and(|settings| {
+                    !settings.direction.is_vertical()
+                });
                 b.rendered_legend = rendered_legend;
                 b.base_select_sizing = if let Some(rows) = base_rows {
                     b.focused = doc.has_attribute(child, "focused") && !doc.form_control_disabled(child);

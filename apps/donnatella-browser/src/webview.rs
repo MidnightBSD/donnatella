@@ -446,10 +446,12 @@ impl WebView {
             BlinkFrame { texture: texture(pixels), started, hidden }
         });
         drop(blink);
-        self.imp().content_height.set(height);
-        self.imp().content_width.set(width);
-        self.set_size_request(width, height);
-        self.queue_resize();
+        let changed_height = self.imp().content_height.replace(height) != height;
+        let changed_width = self.imp().content_width.replace(width) != width;
+        if changed_height || changed_width {
+            self.set_size_request(width, height);
+            self.queue_resize();
+        }
         self.queue_draw();
     }
 

@@ -130,6 +130,7 @@ pub(crate) struct Geometry {
     stale_reads: HashMap<NodeId, StaleRead>,
     pub(crate) element_scroll: HashMap<NodeId, [f64; 2]>,
     pub(crate) scrollports: HashMap<NodeId, donnatella_layout::Scrollport>,
+    marquee_offsets: HashMap<NodeId, [f64; 2]>,
     /// The last layout, scrolled as shown, for hit testing.
     tree: Option<BoxTree>,
     pub(crate) viewport_scroll: [f64; 2],
@@ -165,6 +166,7 @@ impl Default for Geometry {
             stale_reads: HashMap::new(),
             element_scroll: HashMap::new(),
             scrollports: HashMap::new(),
+            marquee_offsets: HashMap::new(),
             tree: None,
             viewport_scroll: [0.0; 2],
             viewport_limit: [0.0; 2],
@@ -255,6 +257,11 @@ impl crate::JsEngine {
             geometry.embed_sizes = sizes;
             geometry.cache = None;
         }
+    }
+
+    /// Publish paint-time movement without invalidating the layout cache.
+    pub fn set_marquee_offsets(&self, offsets: &HashMap<NodeId, [f64; 2]>) {
+        self.host.geometry.borrow_mut().marquee_offsets.clone_from(offsets);
     }
 
     pub fn set_stylesheet_loader(&self, loader: Loader) {
@@ -522,6 +529,15 @@ impl DomHost {
             return None;
         }
         let tree = geometry.tree.as_ref()?;
+        let shifted;
+        let tree = if geometry.marquee_offsets.is_empty() {
+            tree
+        } else {
+            let mut adjusted = BoxTree { root: tree.root.clone() };
+            donnatella_layout::marquee::apply_offsets(&mut adjusted, &geometry.marquee_offsets);
+            shifted = adjusted;
+            &shifted
+        };
         let point = (x + left, y + top);
         let hit = donnatella_layout::hit_test_visible_overflow(&tree.root, point.0, point.1)?;
         if !resolve_image_map {
@@ -535,6 +551,18 @@ impl DomHost {
         image_map::image_box(&doc, &tree.root, hit)
             .and_then(|image| image_map::area_at(&doc, hit, point, image_map::image_rect(image)))
             .or(Some(hit))
+    }
+
+    pub(crate) fn marquee_content_offset(&self, node: NodeId) -> [f64; 2] {
+        let geometry = self.geometry.borrow();
+        if geometry.marquee_offsets.is_empty() {
+            return [0.0; 2];
+        }
+        let doc = self.doc.borrow();
+        let parent = |node: NodeId| doc.flat_parent(node).or_else(|| doc.parent(node));
+        std::iter::successors(parent(node), |&node| parent(node))
+            .filter_map(|node| geometry.marquee_offsets.get(&node))
+            .fold([0.0, 0.0], |[x, y], &[dx, dy]| [x + dx, y + dy])
     }
 
     pub(crate) fn viewport_contains(&self, x: f64, y: f64) -> bool {

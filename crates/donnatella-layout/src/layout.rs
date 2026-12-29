@@ -774,6 +774,14 @@ fn layout_block_with_child_height_context(
 
     let mut content_x = b.x + border[3] + padding[3];
     let mut content_width = geometry.content_width();
+    if b.horizontal_marquee {
+        let natural = if has_only_inline_children(b) {
+            measure_inline_width(&b.children, l, false)
+        } else {
+            block_max_content_width(b, l)
+        };
+        content_width = content_width.max(natural);
+    }
     let mut legend = None;
     let mut legend_extra = 0.0;
     let mut legend_at_bottom = false;

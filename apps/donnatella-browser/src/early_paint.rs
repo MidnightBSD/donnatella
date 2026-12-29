@@ -133,6 +133,7 @@ impl Snapshot {
             height,
             dividers: Vec::new(),
             page: Some(frame_scroll::PagePaint {
+                marquee_offsets: Default::default(),
                 tree: Arc::new(tree),
                 blink: None,
                 images,

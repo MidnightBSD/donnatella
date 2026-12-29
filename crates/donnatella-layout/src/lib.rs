@@ -17,6 +17,7 @@ mod counter_style;
 mod counters;
 pub mod image_map;
 pub mod layout;
+pub mod marquee;
 mod scroll;
 mod table_border;
 mod table_axes;

@@ -220,8 +220,9 @@ pub(super) fn bounding_client_rect(
 fn client_box(cap: &ElCap) -> Option<ElementBox> {
     let mut rect = measured(cap)?;
     let [x, y] = cap.host.scroll_position(DOCUMENT_NODE);
-    rect.x -= x;
-    rect.y -= y;
+    let [dx, dy] = cap.host.marquee_content_offset(cap.node);
+    rect.x += dx - x;
+    rect.y += dy - y;
     Some(rect)
 }
 

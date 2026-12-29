@@ -258,12 +258,24 @@ pub(crate) struct Scene {
 pub(crate) struct PagePaint {
     pub(crate) tree: Arc<BoxTree>,
     pub(crate) blink: Option<BoxTree>,
+    pub(crate) marquee_offsets: HashMap<NodeId, [f64; 2]>,
     pub(crate) images: HashMap<NodeId, Image>,
     pub(crate) markers: MarkerImages,
     pub(crate) posters: HashMap<NodeId, Image>,
     pub(crate) text_ink: HashMap<NodeId, donnatella_css::Color>,
     pub(crate) focus: Vec<crate::image_map::FocusOutline>,
     pub(crate) blink_focus: Vec<crate::image_map::FocusOutline>,
+}
+
+impl PagePaint {
+    pub(crate) fn visual_tree(&self) -> Arc<BoxTree> {
+        if self.marquee_offsets.is_empty() {
+            return Arc::clone(&self.tree);
+        }
+        let mut tree = BoxTree { root: self.tree.root.clone() };
+        donnatella_layout::marquee::apply_offsets(&mut tree, &self.marquee_offsets);
+        Arc::new(tree)
+    }
 }
 
 impl Scene {
@@ -325,10 +337,20 @@ impl Scene {
             for (child, image) in children {
                 images.insert(child.slot.node, image_with_scrollbars(child, image)?);
             }
-            let (tree, focus) = if let Some(tree) = page.blink.as_ref().filter(|_| hidden) {
-                (tree, &page.blink_focus)
-            } else {
-                (page.tree.as_ref(), &page.focus)
+            let shifted;
+            let unshifted = page.blink.as_ref().filter(|_| hidden);
+            let (tree, focus) = match (unshifted, page.marquee_offsets.is_empty()) {
+                (Some(tree), true) => (tree, &page.blink_focus),
+                (Some(tree), false) => {
+                    let mut tree = BoxTree { root: tree.root.clone() };
+                    donnatella_layout::marquee::apply_offsets(&mut tree, &page.marquee_offsets);
+                    shifted = Arc::new(tree);
+                    (shifted.as_ref(), &page.blink_focus)
+                }
+                (None, _) => {
+                    shifted = page.visual_tree();
+                    (shifted.as_ref(), &page.focus)
+                }
             };
             let resources = ImageResources {
                 elements: &images, markers: &page.markers, posters: &page.posters,

@@ -42,6 +42,7 @@ mod frame_scroll;
 mod frame_loading;
 mod nested_iframes;
 mod mouse_motion;
+mod marquee_animation;
 mod image_map;
 mod lazy_images;
 mod link_focus;
@@ -229,6 +230,14 @@ enum InboxMsg {
     },
     /// A picture of the page to look at while its scripts load and run.
     EarlyPaint { tab_id: usize, navigation: u64, paint: early_paint::EarlyPaint },
+    MarqueePaint {
+        tab_id: usize,
+        seq: u64,
+        tree: Arc<donnatella_layout::BoxTree>,
+        pixels: Vec<u8>,
+        blink_pixels: Option<Vec<u8>>,
+        size: [i32; 2],
+    },
     /// Timers or requests changed a page.
     Rerender { tab_id: usize, navigation: u64 },
     /// A page's handlers have run for the user's action.
@@ -1493,6 +1502,14 @@ fn build_ui(app: &Application) {
                         }
                         if !paint.title.is_empty() {
                             tab.tab_title.set_text(&paint.title);
+                        }
+                    }
+                    InboxMsg::MarqueePaint { tab_id, seq, tree, pixels, blink_pixels, size } => {
+                        if let Some(tab) = tabs.borrow().iter().find(|tab| {
+                            tab.id == tab_id && tab.page.borrow().render_seq.get() == seq
+                        }) {
+                            *tab.page.borrow().tree.lock().unwrap() = Some(tree);
+                            tab.webview.show_pixels(pixels, size[0], size[1], blink_pixels);
                         }
                     }
                     InboxMsg::Rendered {
@@ -2997,6 +3014,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let mut viewport = viewport;
         const FRAME_INTERVAL: Duration = Duration::from_millis(16);
         let mut frame_due = Instant::now() + FRAME_INTERVAL;
+        let mut marquees = marquee_animation::Animations::default();
         let mut shown = seq;
         let mut load_repaints = 0;
         let mut mouse = mouse_motion::State::default();
@@ -3046,6 +3064,10 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     .min().map(|d| d.max(Duration::from_millis(10)));
                 if engine.has_animation_frames() {
                     let due = frame_due.saturating_duration_since(Instant::now());
+                    wait = Some(wait.map_or(due, |wait| wait.min(due)));
+                }
+                if let Some(next) = marquees.next_frame() {
+                    let due = next.saturating_duration_since(Instant::now());
                     wait = Some(wait.map_or(due, |wait| wait.min(due)));
                 }
                 if repaint {
@@ -3351,6 +3373,18 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         continue;
                     }
                     Err(RecvTimeoutError::Timeout) => {
+                        let now = Instant::now();
+                        if marquees.next_frame().is_some_and(|due| now >= due)
+                            && marquees.sample(&engine.host.doc.borrow(), now)
+                        {
+                            engine.set_marquee_offsets(marquees.offsets());
+                            repaint_marquees(tab_id, shown, &iframe_state, marquees.offsets(),
+                                page_metrics.get_or_insert_with(donnatella_render::PangoMetrics::new));
+                            // Avoid saturating the worker if the retained page
+                            // takes longer than a frame to paint.
+                            let painted = Instant::now();
+                            marquees.delay_next_frame(painted + painted.duration_since(now));
+                        }
                         if engine.has_animation_frames() && Instant::now() >= frame_due {
                             pump_page_frame(&mut engine, tab_id, navigation, &dom_slot);
                             frame_due = Instant::now() + FRAME_INTERVAL;
@@ -3749,6 +3783,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let deferred_images = lazy_images::laid_out_loads(&tree.root, &mut deferred);
         let deferred_iframes = lazy_images::laid_out_loads(&tree.root, iframe_loads.deferred());
         let tree = Arc::new(tree);
+        marquees.prepare(&doc, &tree, Instant::now());
+        engine.set_marquee_offsets(marquees.offsets());
         let blink = blink::hidden_phase(&doc, &tree);
         let focus = focus_outlines(&forms, &doc, &tree);
         let blink_focus = blink.as_ref().map_or_else(Vec::new, |tree| focus_outlines(&forms, &doc, tree));
@@ -3761,7 +3797,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             height,
             dividers: Vec::new(),
             page: Some(frame_scroll::PagePaint {
-                tree: tree.clone(), blink, images, markers, posters, text_ink, focus, blink_focus,
+                tree: tree.clone(), blink, marquee_offsets: marquees.offsets().clone(),
+                images, markers, posters, text_ink, focus, blink_focus,
             }),
         };
         let (surface, blink_surface) = match scene.render(&child_content, metrics) {
@@ -3776,6 +3813,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let pixels = packed_pixels(surface);
         let blink_pixels = blink_surface.map(packed_pixels);
         let title = doc.document_title();
+        let visual_tree = scene.page.as_ref().map_or_else(|| tree.clone(), |page| page.visual_tree());
         eprintln!("[donnatella] render tab={} phase=painted {}x{}", tab_id, w, height);
         let tables = table_accessibility::tables(&doc, &tree);
         let gauges = gauge_accessibility::gauges(&doc, &tree);
@@ -3795,11 +3833,11 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             state.publish_history(&child_content);
             state.slots = child_slots;
             state.reset_on_render.clear();
-            state.scene = (!child_content.is_empty()).then_some(scene);
+            state.scene = (!child_content.is_empty() || marquees.next_frame().is_some()).then_some(scene);
             state.content = child_content;
             restarted_objects.clear();
             *dom_slot.lock().unwrap() = (seq, Some(doc));
-            *tree_slot.lock().unwrap() = Some(tree);
+            *tree_slot.lock().unwrap() = Some(visual_tree);
         }
         if let Some((navigation, candidates)) = candidates {
             if !candidates.is_empty() {
@@ -3847,6 +3885,30 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         repaint_interval = REPAINT_INTERVAL.max(3 * started.elapsed());
         }
     });
+}
+
+fn repaint_marquees(
+    tab_id: usize, seq: u64, iframe_state: &Mutex<frames::FrameState>,
+    offsets: &HashMap<NodeId, [f64; 2]>,
+    metrics: &donnatella_render::PangoMetrics,
+) {
+    let mut state = iframe_state.lock().unwrap();
+    if state.generation != seq {
+        return;
+    }
+    let frames::FrameState { scene, content, .. } = &mut *state;
+    let Some(scene) = scene else { return };
+    let Some(page) = &mut scene.page else { return };
+    page.marquee_offsets.clone_from(offsets);
+    let tree = page.visual_tree();
+    if let Ok((surface, blink)) = scene.render(content, metrics) {
+        let size = [surface.width(), surface.height()];
+        let mut messages = inbox().lock().unwrap();
+        messages.retain(|message| !matches!(message, InboxMsg::MarqueePaint { tab_id: id, .. } if *id == tab_id));
+        messages.push(InboxMsg::MarqueePaint {
+            tab_id, seq, tree, pixels: packed_pixels(surface), blink_pixels: blink.map(packed_pixels), size,
+        });
+    }
 }
 
 fn focus_outlines(forms: &FormState, doc: &Document, tree: &donnatella_layout::BoxTree) -> Vec<image_map::FocusOutline> {
