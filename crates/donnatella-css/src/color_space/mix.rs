@@ -14,7 +14,27 @@ enum Space {
 }
 
 /// `args` are the tokens between the function's parentheses.
+/// The deepest nesting of functions and parentheses accepted: each level of
+/// `color-mix()` recurses, and stylesheets are not to be trusted.
+const MAX_DEPTH: usize = 32;
+
+fn too_deep(tokens: &[Token]) -> bool {
+    let mut depth = 0usize;
+    tokens.iter().any(|token| {
+        match token {
+            Token::Function(_) | Token::Delim('(') => depth += 1,
+            Token::Delim(')') => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth > MAX_DEPTH
+    })
+}
+
 pub(super) fn parse(args: &[Token]) -> Option<RgbColor> {
+    // a nested mix is checked again, which is cheap: it is shallower still
+    if too_deep(args) {
+        return None;
+    }
     let parts = split(args);
     let [method, first, second] = parts.as_slice() else {
         return None;

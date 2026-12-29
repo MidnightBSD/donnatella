@@ -1317,3 +1317,9 @@ fn registered_properties_have_initial_values() {
     assert_eq!(value("inner", "width"), "1px");
     assert_eq!(value("inner", "height"), "5px");
 }
+
+#[test]
+fn deeply_nested_color_mixes_are_refused() {
+    let text = format!("{}red{}", "color-mix(in srgb, ".repeat(100_000), ", blue)".repeat(100_000));
+    assert!(donnatella_css::parse_color(&donnatella_css::Tokenizer::tokenize(&text)).is_none());
+}
