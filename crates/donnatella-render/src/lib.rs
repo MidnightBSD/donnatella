@@ -29,6 +29,7 @@ use pango::{FontDescription, SCALE};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+mod joined_text;
 pub mod webvtt;
 mod control_text;
 pub use control_text::{ControlTextDrag, TextareaGeometry, control_text_drag_at, control_text_offset_at};
@@ -74,6 +75,13 @@ struct FontCache {
     widths: HashMap<WidthKind, HashMap<Box<str>, f64>>,
     baselines: HashMap<Box<str>, f64>,
     line_height: Option<f64>,
+    joined_advances: HashMap<JoinedText, Option<Vec<f64>>>,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct JoinedText {
+    text: String,
+    fragment_lengths: Vec<usize>,
 }
 
 /// Letter spacing, word spacing and direction handling of a measured width.
@@ -90,6 +98,8 @@ enum Shaping {
 const MAX_CACHED_TEXT: usize = 128;
 /// Start over beyond this many entries for one font and kind.
 const MAX_CACHED_ENTRIES: usize = 50_000;
+/// A joined measurement retains fragment boundaries and several advances.
+const MAX_CACHED_JOINS: usize = 1_024;
 
 fn cached(entries: &mut HashMap<Box<str>, f64>, text: &str, measure: impl FnOnce() -> f64) -> f64 {
     if text.len() > MAX_CACHED_TEXT {
@@ -185,6 +195,28 @@ pub fn font_description(font: &FontSpec) -> FontDescription {
 }
 
 impl FontMetrics for PangoMetrics {
+    fn joined_text_advances(&self, fragments: &[&str], font: &FontSpec) -> Option<Vec<f64>> {
+        let text = fragments.concat();
+        if text.len() > MAX_CACHED_TEXT {
+            return joined_text::advances(self, &text, fragments, font);
+        }
+        let key = JoinedText {
+            text,
+            fragment_lengths: fragments.iter().map(|fragment| fragment.len()).collect(),
+        };
+        self.with_cache(font, |cache| {
+            if let Some(value) = cache.joined_advances.get(&key) {
+                return value.clone();
+            }
+            let value = joined_text::advances(self, &key.text, fragments, font);
+            if cache.joined_advances.len() >= MAX_CACHED_JOINS {
+                cache.joined_advances.clear();
+            }
+            cache.joined_advances.insert(key, value.clone());
+            value
+        })
+    }
+
     #[allow(deprecated)]
     fn text_has_rtl(&self, text: &str) -> bool {
         use pango::BidiType;

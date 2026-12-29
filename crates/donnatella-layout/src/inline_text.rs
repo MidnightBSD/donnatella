@@ -100,6 +100,15 @@ pub(crate) struct TextMeasurement<'a> {
 }
 
 impl TextMeasurement<'_> {
+    pub(crate) fn can_join(&self) -> bool {
+        self.letter_spacing == 0.0
+            && self.word_spacing == 0.0
+            && matches!(
+                self.shaping,
+                TextShaping::Plain | TextShaping::Override(None)
+            )
+    }
+
     pub(crate) fn width(&self, text: &str, metrics: &dyn FontMetrics) -> f64 {
         let (font, letter, word) = (self.font, self.letter_spacing, self.word_spacing);
         match self.shaping {
@@ -112,6 +121,28 @@ impl TextMeasurement<'_> {
             }
         }
     }
+}
+
+pub(crate) const MAX_JOINED_FRAGMENTS: usize = 32;
+pub(crate) const MAX_JOINED_BYTES: usize = 256;
+
+/// Limit the first advance-only backend to short horizontal words. Separators
+/// and controls can change line breaking or shaping independent of the font.
+pub(crate) fn joined_advances(
+    metrics: &dyn FontMetrics,
+    fragments: &[&str],
+    font: &FontSpec,
+) -> Option<Vec<f64>> {
+    if fragments.len() < 2
+        || fragments.len() > MAX_JOINED_FRAGMENTS
+        || fragments.iter().map(|text| text.len()).sum::<usize>() > MAX_JOINED_BYTES
+        || fragments.iter().any(|text| {
+            text.is_empty() || text.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+        })
+    {
+        return None;
+    }
+    metrics.joined_text_advances(fragments, font)
 }
 
 #[cfg(test)]

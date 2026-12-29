@@ -109,6 +109,13 @@ pub trait FontMetrics {
             total - width
         } else { width }
     }
+    /// Shape consecutive fragments together when each fragment can still be
+    /// painted independently at its joined origin. Returns their advances in
+    /// logical order; changed glyphs or interior positions require shared paint.
+    fn joined_text_advances(&self, _fragments: &[&str], _font: &FontSpec) -> Option<Vec<f64>> {
+        None
+    }
+
     /// Whether text contains a right-to-left letter, mark, or Arabic number.
     fn text_has_rtl(&self, _text: &str) -> bool { false }
 
@@ -7901,16 +7908,120 @@ fn horizontal_margins(b: &BoxNode, l: &Layout) -> f64 {
     margin[1] + margin[3]
 }
 
+fn inline_shaping_scope_barrier(props: &ResolvedProps) -> bool {
+    props.vertical_align != VAlign::Baseline
+        || props.writing_mode.is_vertical()
+        || props.position != Position::Static
+        || !props.transform.is_empty()
+}
+
+fn inline_shaping_edge(props: &ResolvedProps, side: usize) -> bool {
+    inline_shaping_scope_barrier(props)
+        || !matches!(props.margin[side], Length::Px(0.0) | Length::Auto)
+        || props.padding[side] != Length::Px(0.0)
+        || props.border_width[side] != Length::Px(0.0)
+}
+
+fn joinable_inline_fragment(node: &BoxNode) -> bool {
+    !inline_shaping_scope_barrier(&node.props)
+        && !node.props.white_space_pre
+        // A nowrap descendant may place its collapsed spaces inside one
+        // fragment, while preferred width measures those as separate pieces.
+        && !(node.props.white_space == crate::box_tree::WhiteSpace::Nowrap
+            && node.text.chars().any(crate::box_tree::is_collapsible_space))
+}
+
+fn text_needs_bidi_shaping(text: &str, l: &Layout) -> bool {
+    !text.is_ascii() && (l.metrics.text_has_rtl(text)
+        || text.chars().any(|ch| matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')))
+}
+
+/// Both intrinsic sizing and line fitting use the advance-only path for
+/// simple LTR inline streams. Leave reordered, per-character, and wrapped
+/// bidi fragments to the existing formatting and paint path.
+fn inline_run_supports_joining(boxes: &[BoxNode], l: &Layout) -> bool {
+    boxes.iter().all(|node| {
+        let p = &node.props;
+        p.direction == crate::box_tree::Direction::Ltr && !p.bidi_plaintext
+            && p.bidi_scopes.is_empty() && p.bidi_overrides.is_empty()
+            && p.word_break != crate::box_tree::WordBreak::BreakAll
+            && p.line_break != crate::box_tree::LineBreak::Anywhere
+            && match node.kind {
+                BoxKind::TextRun | BoxKind::Marker => !text_needs_bidi_shaping(&node.text, l),
+                BoxKind::Inline | BoxKind::AnonymousBlock => inline_run_supports_joining(&node.children, l),
+                _ => true,
+            }
+    })
+}
+
 #[derive(Default)]
-struct PreferredInlineWidth {
+struct PreferredInlineWidth<'a> {
     minimum: bool,
     vertical: bool,
     line: f64,
     widest_line: f64,
     pending_space: Option<f64>,
+    shaping_word: Option<PreferredShapingWord<'a>>,
+    join_text: bool,
 }
 
-impl PreferredInlineWidth {
+struct PreferredShapingWord<'a> {
+    font: &'a FontSpec,
+    wraps: bool,
+    fragments: Vec<Box<str>>,
+    measured: f64,
+    bytes: usize,
+}
+
+impl<'a> PreferredInlineWidth<'a> {
+    fn flush_shaping_word(&mut self, l: &Layout) {
+        if let Some(word) = self.shaping_word.take() {
+            let width = if word.fragments.len() < 2 {
+                word.measured
+            } else {
+                let fragments: Vec<_> = word.fragments.iter().map(AsRef::as_ref).collect();
+                inline_text::joined_advances(l.metrics, &fragments, word.font)
+                    .map_or(word.measured, |widths| widths.into_iter().sum())
+            };
+            self.push(width);
+        }
+    }
+
+    fn push_shaping_text(&mut self, text: &str, width: f64, last_piece: bool,
+        measurement: &TextMeasurement<'a>, wraps: bool, enabled: bool, l: &Layout) {
+        if !enabled || !measurement.can_join() {
+            self.flush_shaping_word(l);
+            self.push(width);
+            return;
+        }
+        if self.shaping_word.as_ref().is_some_and(|word| word.font != measurement.font || word.wraps != wraps) {
+            self.flush_shaping_word(l);
+        }
+        if self.shaping_word.is_none() && !last_piece {
+            self.push(width);
+            return;
+        }
+        let word = self.shaping_word.get_or_insert_with(|| PreferredShapingWord {
+            font: measurement.font,
+            wraps,
+            fragments: Vec::new(),
+            measured: 0.0,
+            bytes: 0,
+        });
+        if word.bytes <= inline_text::MAX_JOINED_BYTES {
+            word.bytes += text.len();
+            if word.fragments.len() >= inline_text::MAX_JOINED_FRAGMENTS
+                || word.bytes > inline_text::MAX_JOINED_BYTES
+            {
+                word.fragments.clear();
+                word.bytes = inline_text::MAX_JOINED_BYTES + 1;
+            } else {
+                word.fragments.push(text.into());
+            }
+        }
+        word.measured += width;
+    }
+
     fn push(&mut self, width: f64) {
         let space = self.pending_space.take().unwrap_or(0.0);
         self.line += if self.line > 0.0 { space + width } else { width };
@@ -7922,7 +8033,12 @@ impl PreferredInlineWidth {
         self.pending_space = None;
     }
 
-    fn measure(&mut self, b: &BoxNode, l: &Layout) {
+    fn measure(&mut self, b: &'a BoxNode, l: &Layout) {
+        let traversable = matches!(b.kind, BoxKind::Inline | BoxKind::AnonymousBlock)
+            && b.props.width.is_none() && inline_padding_and_border(&b.props, l) == 0.0;
+        if inline_shaping_edge(&b.props, 3) || !traversable && b.kind != BoxKind::TextRun || b.forced_break || b.soft_break {
+            self.flush_shaping_word(l);
+        }
         if self.vertical {
             let inline = if is_vertical_ruby_atom(b) {
                 vertical_atomic_dimensions(&b.props).map(|_| vertical_ruby_inline_extent(b, l))
@@ -7953,10 +8069,12 @@ impl PreferredInlineWidth {
                 };
                 let width = |text: &str| measurement.width(text, l.metrics);
                 let wrap = self.minimum && b.props.white_space.wraps();
+                let joinable = self.join_text && joinable_inline_fragment(b);
                 for LineSegment { text, forced_break } in
                     inline_text::line_segments(&b.text, b.props.white_space.preserves_newlines())
                 {
                     if b.props.white_space_pre {
+                        self.flush_shaping_word(l);
                         if wrap {
                             for piece in inline_text::word_pieces(text, WordSeparators::Preserved) {
                                 let text = piece.text();
@@ -7984,9 +8102,11 @@ impl PreferredInlineWidth {
                         for piece in inline_text::word_pieces(&text, WordSeparators::Collapsed) {
                             let text = piece.text();
                             if !text.is_empty() {
-                                self.push(width(text));
+                                self.push_shaping_text(text, width(text), piece.separator.is_none(), &measurement,
+                                    b.props.white_space.wraps(), joinable, l);
                             }
                             if piece.separator.is_some() {
+                                self.flush_shaping_word(l);
                                 if wrap {
                                     self.end_line();
                                 } else {
@@ -7996,15 +8116,19 @@ impl PreferredInlineWidth {
                         }
                     }
                     if forced_break {
+                        self.flush_shaping_word(l);
                         self.end_line();
                     }
                 }
             }
             BoxKind::Inline | BoxKind::AnonymousBlock
-                if b.props.width.is_none() && inline_padding_and_border(&b.props, l) == 0.0 =>
+                if traversable =>
             {
                 for child in &b.children {
                     self.measure(child, l);
+                }
+                if inline_shaping_edge(&b.props, 1) {
+                    self.flush_shaping_word(l);
                 }
             }
             _ if b.props.marquee_viewport && !self.minimum => {
@@ -8043,18 +8167,20 @@ fn measure_inline_width(boxes: &[BoxNode], l: &Layout, minimum: bool) -> f64 {
 }
 
 fn measure_inline_width_on_axis(boxes: &[BoxNode], l: &Layout, minimum: bool, vertical: bool) -> f64 {
-    let mut measure = PreferredInlineWidth { minimum, vertical, ..Default::default() };
+    let join_text = !vertical && inline_run_supports_joining(boxes, l);
+    let mut measure = PreferredInlineWidth { minimum, vertical, join_text, ..Default::default() };
     let mut has_ruby_overhang = false;
     for b in boxes {
         has_ruby_overhang |= b.ruby_overhang_subtree;
         measure.measure(b, l);
     }
+    measure.flush_shaping_word(l);
     let width = measure.widest_line.max(measure.line);
     if minimum || vertical || !has_ruby_overhang { return width; }
-    ruby_overhang_max_content_width(boxes, l, width)
+    ruby_overhang_max_content_width(boxes, l, width, join_text)
 }
 
-fn ruby_overhang_max_content_width(boxes: &[BoxNode], l: &Layout, fallback: f64) -> f64 {
+fn ruby_overhang_max_content_width(boxes: &[BoxNode], l: &Layout, fallback: f64, join_text: bool) -> f64 {
     if !boxes.iter().any(|item| item.forced_break) {
         let overlap = ruby_overhang_intrinsic(boxes, l);
         return (fallback - overlap).max(0.0);
@@ -8066,19 +8192,20 @@ fn ruby_overhang_max_content_width(boxes: &[BoxNode], l: &Layout, fallback: f64)
     let mut start = 0;
     for (index, item) in boxes.iter().enumerate() {
         if item.forced_break {
-            widest = widest.max(ruby_intrinsic_line_width(&boxes[start..=index], l));
+            widest = widest.max(ruby_intrinsic_line_width(&boxes[start..=index], l, join_text));
             start = index + 1;
         }
     }
     if start < boxes.len() {
-        widest = widest.max(ruby_intrinsic_line_width(&boxes[start..], l));
+        widest = widest.max(ruby_intrinsic_line_width(&boxes[start..], l, join_text));
     }
     widest
 }
 
-fn ruby_intrinsic_line_width(items: &[BoxNode], l: &Layout) -> f64 {
-    let mut measure = PreferredInlineWidth::default();
+fn ruby_intrinsic_line_width(items: &[BoxNode], l: &Layout, join_text: bool) -> f64 {
+    let mut measure = PreferredInlineWidth { join_text, ..Default::default() };
     for item in items { measure.measure(item, l); }
+    measure.flush_shaping_word(l);
     let width = measure.widest_line.max(measure.line);
     if !items.iter().any(|item| item.ruby_overhang_subtree) { return width; }
     (width - ruby_overhang_intrinsic(items, l)).max(0.0)
@@ -8906,6 +9033,7 @@ struct InlineItem {
     bidi_scopes: Vec<crate::box_tree::BidiScope>,
     resolved_bidi_level: Option<u8>,
     bidi_ghost: bool,
+    shaping_group: Option<usize>,
 }
 
 impl InlineItem {
@@ -8947,6 +9075,7 @@ impl InlineItem {
             bidi_scopes: p.bidi_scopes.clone(),
             resolved_bidi_level: None,
             bidi_ghost: false,
+            shaping_group: None,
             ibox: Some(node),
         }
     }
@@ -8989,6 +9118,7 @@ impl InlineItem {
             bidi_scopes: self.bidi_scopes.clone(),
             resolved_bidi_level: self.resolved_bidi_level,
             bidi_ghost: self.bidi_ghost,
+            shaping_group: self.shaping_group,
         }
     }
 
@@ -9048,7 +9178,7 @@ fn inline_table_size(
 fn flatten_inline(
     boxes: Vec<BoxNode>, l: &Layout, avail: f64, cb: Cb, parent_shift: f64,
     parent_background: Option<donnatella_css::Color>, inline_parent: Option<&ResolvedProps>,
-    vertical: bool, out: &mut Vec<InlineItem>,
+    vertical: bool, out: &mut Vec<InlineItem>, shaping_group: &mut usize,
 ) {
     for mut b in boxes {
         if b.ruby_inter_character {
@@ -9152,6 +9282,7 @@ fn flatten_inline(
                         bidi_scopes: b.props.bidi_scopes.clone(),
                         resolved_bidi_level: None,
                         bidi_ghost: false,
+                        shaping_group: None,
                     });
                     continue;
                 }
@@ -9200,7 +9331,13 @@ fn flatten_inline(
                     bidi_scopes: b.props.bidi_scopes.clone(),
                     resolved_bidi_level: None,
                     bidi_ghost: false,
+                    shaping_group: (!vertical && joinable_inline_fragment(&b)
+                        && spacing == (0.0, 0.0) && !inside_marker)
+                        .then_some(*shaping_group),
                 };
+                if b.soft_break {
+                    *shaping_group += 1;
+                }
                 if item.line_break.is_some() || item.soft_break && b.props.white_space.wraps() {
                     out.push(item);
                 } else if b.props.white_space.preserves_newlines() && !inside_marker {
@@ -9286,6 +9423,7 @@ fn flatten_inline(
                     bidi_scopes: b.props.bidi_scopes.clone(),
                     resolved_bidi_level: None,
                     bidi_ghost: false,
+                    shaping_group: None,
                 });
             }
             BoxKind::InlineBlock => {
@@ -9365,13 +9503,19 @@ fn flatten_inline(
                     VAlign::Super => -b.props.font.size_px * 0.35,
                     _ => 0.0,
                 };
+                if inline_shaping_edge(&b.props, 3) {
+                    *shaping_group += 1;
+                }
                 flatten_inline(
                     b.children, l, avail, cb, parent_shift + own_shift,
                     b.props.background.filter(|color| color.a > 0.0).or(parent_background),
-                    Some(&b.props), vertical, out,
+                    Some(&b.props), vertical, out, shaping_group,
                 );
+                if inline_shaping_edge(&b.props, 1) {
+                    *shaping_group += 1;
+                }
             }
-            _ => {}
+            _ => *shaping_group += 1,
         }
     }
 }
@@ -9433,10 +9577,7 @@ fn resolve_bidi_paragraph(
     use crate::box_tree::{BidiScope, BidiScopeKind, Direction};
     if !plaintext && !force && *base != Direction::Rtl && !original.iter().any(|item| {
         !item.bidi_scopes.is_empty()
-            || item.text.as_ref().is_some_and(|text| {
-                !text.is_ascii() && (l.metrics.text_has_rtl(text) || text.chars()
-                    .any(|ch| matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')))
-            })
+            || item.text.as_ref().is_some_and(|text| text_needs_bidi_shaping(text, l))
     }) {
         return false;
     }
@@ -9997,6 +10138,7 @@ struct LineBuilder<'f> {
     align_last: Option<TextAlign>,
     direction: crate::box_tree::Direction,
     paragraph_bidi: bool,
+    join_text: bool,
     /// break inside words when they don't fit (`word-break: break-all`,
     /// `line-break: anywhere`)
     break_all: bool,
@@ -10048,6 +10190,30 @@ fn mark_first_letter(items: &mut [(InlineItem, f64)]) {
     }
 }
 
+fn measure_joined_word(word: &mut [(InlineItem, f64)], l: &Layout) {
+    let mut remaining = word;
+    while let Some((first, _)) = remaining.first() {
+        let Some(group) = first.shaping_group else {
+            remaining = &mut remaining[1..];
+            continue;
+        };
+        let count = remaining.iter().take_while(|(item, _)| {
+            item.shaping_group == Some(group) && item.can_wrap == first.can_wrap && item.font == first.font
+        }).count();
+        let (pieces, rest) = remaining.split_at_mut(count);
+        if (2..=inline_text::MAX_JOINED_FRAGMENTS).contains(&pieces.len()) {
+            if let Some(fragments) = pieces.iter().map(|(item, _)| item.text.as_deref()).collect::<Option<Vec<_>>>() {
+                if let Some(advances) = inline_text::joined_advances(l.metrics, &fragments, &pieces[0].0.font) {
+                    for ((_, width), advance) in pieces.iter_mut().zip(advances) {
+                        *width = advance;
+                    }
+                }
+            }
+        }
+        remaining = rest;
+    }
+}
+
 impl<'f> LineBuilder<'f> {
     fn new(
         x: f64,
@@ -10074,6 +10240,7 @@ impl<'f> LineBuilder<'f> {
             align_last,
             direction,
             paragraph_bidi: false,
+            join_text: false,
             break_all,
             can_wrap,
             floats,
@@ -10564,6 +10731,9 @@ impl<'f> LineBuilder<'f> {
             self.cur.extend(self.word.drain(..));
             return;
         }
+        if self.join_text && !self.paragraph_bidi {
+            measure_joined_word(&mut self.word, l);
+        }
         let width = self.word.iter().map(|(_, width)| width).sum();
         let height = self.word.iter().map(|(item, _)| item.line_height).fold(0.0, f64::max);
         self.prepare_item(width, height, pending, l, cb);
@@ -10699,8 +10869,12 @@ fn layout_inline_run_f(
     flow: InlineFlow<'_>,
     line_colors: InitialLineColors,
 ) -> (Vec<BoxNode>, f64, Option<f64>) {
+    let join_text = matches!(flow, InlineFlow::Horizontal(_))
+        && !matches!(align, TextAlign::RubyJustify { .. }) && !break_all && !plaintext
+        && direction == crate::box_tree::Direction::Ltr && inline_run_supports_joining(&run, l);
     let mut items = Vec::new();
-    flatten_inline(run, l, width, cb, 0.0, None, None, matches!(flow, InlineFlow::Vertical(_)), &mut items);
+    let mut shaping_group = 0;
+    flatten_inline(run, l, width, cb, 0.0, None, None, matches!(flow, InlineFlow::Vertical(_)), &mut items, &mut shaping_group);
     // A non-wrapping line context (for example a synthetic ruby row) already
     // prevents soft wraps at the line-builder level. Do not reinterpret its
     // inherited white-space as an inline nowrap boundary: ruby rows split
@@ -10733,6 +10907,7 @@ fn layout_inline_run_f(
     let can_wrap = white_space.wraps();
     let mut lb = LineBuilder::new(x, y, width, align, align_last, direction, break_all, can_wrap, floats, first_indent);
     lb.line_colors = line_colors;
+    lb.join_text = join_text;
     match flow {
         InlineFlow::Horizontal(parent) => lb.horizontal_parent = parent,
         InlineFlow::Vertical(p) => {

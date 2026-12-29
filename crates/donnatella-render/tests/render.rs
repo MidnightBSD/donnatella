@@ -5,6 +5,74 @@ use donnatella_layout::{BoxNode, FontMetrics};
 use donnatella_render::{render_to_png, PangoMetrics};
 
 #[test]
+fn inline_kerning_keeps_paint_and_hit_targets_at_the_joined_positions() {
+    use donnatella_layout::box_tree::BoxKind;
+    use donnatella_css::FontSpec;
+
+    fn runs(node: &BoxNode) -> impl Iterator<Item = &BoxNode> {
+        let mut pending = vec![node];
+        std::iter::from_fn(move || loop {
+            let next = pending.pop()?;
+            pending.extend(next.children.iter().rev());
+            if next.kind == BoxKind::TextRun && !next.text.is_empty() {
+                return Some(next);
+            }
+        })
+    }
+
+    let metrics = PangoMetrics::new();
+    let font = FontSpec { family: "DejaVu Serif".into(), size_px: 64.0, ..FontSpec::default() };
+    for (first, second) in [("A", "V"), ("T", "o")] {
+        let literal = format!("{first}{second}");
+        let separate = metrics.text_width(first, &font) + metrics.text_width(second, &font);
+        let joined = metrics.text_width(&literal, &font);
+        assert!(joined < separate, "{literal} must exercise kerning");
+        let build = |content: &str, extra: &str| {
+            let doc = donnatella_html::parse(&format!("<!doctype html><p><i>{content}</i></p>"));
+            let css = format!("body,p {{ margin:0; font:64px/1 'DejaVu Serif' }}
+                i {{ display:inline-block; font-style:normal; }} a {{ color:black; text-decoration:none }} {extra}");
+            donnatella_layout::build_and_layout(&doc, &css, 360.0, &metrics)
+        };
+        let split = format!("<a href=a>{first}</a><a href=b>{second}</a>");
+        for extra in ["", "i {width:min-content}", "i {width:max-content}"] {
+            let actual = build(&split, extra);
+            let expected = build(&literal, extra);
+            let expected_run = runs(&expected.root).next().unwrap();
+            let parts: Vec<_> = runs(&actual.root).collect();
+            assert_eq!(parts.len(), 2);
+            assert_eq!(parts[0].x, expected_run.x);
+            assert_eq!(parts[0].x + parts[0].width, parts[1].x);
+            assert_eq!(parts[1].x + parts[1].width, expected_run.x + joined);
+            assert_ne!(parts[0].element, parts[1].element);
+            for part in parts {
+                assert_eq!(donnatella_layout::hit_test(
+                    &actual.root, part.x + part.width / 2.0, part.y + part.height / 2.0,
+                ), part.element);
+            }
+            let mut expected = donnatella_render::render_to_surface(360, 100, &expected).unwrap();
+            let mut actual = donnatella_render::render_to_surface(360, 100, &actual).unwrap();
+            assert!(actual.data().unwrap().as_ref() == expected.data().unwrap().as_ref());
+        }
+        let extra = format!("i {{width:{}px}} a:first-child {{color:red}}", 2.0 * joined + metrics.text_width(" ", &font));
+        let result = build(&format!("{split} {split}"), &extra);
+        let parts: Vec<_> = runs(&result.root).collect();
+        assert_eq!(parts[0].y, parts.last().unwrap().y, "{literal} must fit at its joined width");
+        assert_ne!(parts[0].props.color, parts[1].props.color);
+        let result = build(&format!("<a href=a>{first}</a><wbr><a href=b>{second}</a>"), "");
+        let parts: Vec<_> = runs(&result.root).collect();
+        assert_eq!(parts[0].width + parts[1].width, separate);
+        for extra in ["a:first-child {vertical-align:super}", "a:first-child {margin-right:2px}",
+            "a:first-child {padding-right:2px}", "a:first-child {unicode-bidi:isolate}"] {
+            let result = build(&split, extra);
+            let parts: Vec<_> = runs(&result.root).collect();
+            assert_eq!(parts[0].width + parts[1].width, separate, "{extra}");
+        }
+    }
+    assert!(metrics.joined_text_advances(&["f", "i"], &font).is_none());
+    assert!(metrics.joined_text_advances(&["e", "\u{301}"], &font).is_none());
+}
+
+#[test]
 fn first_letter_color_preserves_shaping_and_wrap_boundaries() {
     fn runs(node: &BoxNode, out: &mut Vec<(String, [f64; 4])>) {
         if node.kind == donnatella_layout::box_tree::BoxKind::TextRun {

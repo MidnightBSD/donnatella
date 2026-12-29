@@ -77,7 +77,7 @@ or test-run logs; git history and commit messages hold those.
 - `search` and `hgroup` use `HTMLElement` with UA defaults of `display: block` and `unicode-bidi: isolate`.
 - `font` hints work in all modes. In HTML4 and XHTML Transitional/Frameset, `basefont` supplies document-order defaults for layout and for the color, font family and font size returned by `getComputedStyle()`. Updates to connected elements take effect on subsequent reads.
 - `title` tooltips (hover, Shift+F1; Escape dismisses), including embedded documents.
-- `q` and CSS generated quotes use Unicode CLDR 48.2 locale delimiters, including script and region variants, with English quotation marks as the fallback. German for Switzerland and Liechtenstein keeps the established guillemets. At WPT revision `078ddfbdf`, 44/46 quote reftests match pixel for pixel, including all five first-letter quote cases and the first-line color case. The remaining differences involve inline spacing.
+- `q` and CSS generated quotes use Unicode CLDR 48.2 locale delimiters, including script and region variants, with English quotation marks as the fallback. German for Switzerland and Liechtenstein keeps the established guillemets. At WPT revision `078ddfbdf`, all 46 quote reftests match pixel for pixel, including the first-letter and first-line cases.
 - `blink` alternates about every 500 ms (dump keeps the visible phase).
 - `marquee` has an inline-block viewport with forced overflow clipping and supports legacy size, spacing, and color attributes. Its default width fills the containing block, while the clipped contents contribute no min-content width. GTK pages animate marquees in the main document, live embedded browsing contexts, and retained scriptless previews for `scroll`, `slide`, and `alternate` in all four directions. `start()` and `stop()` resume and freeze playback in live documents. Visual geometry and hit testing follow the moving contents while offset geometry and surrounding layout stay fixed. Scroll and slide endpoints follow Firefox and Chromium.
 - `wbr` is an optional break point. The pinned WPT reference matches pixel for pixel with Ahem loaded.
@@ -475,6 +475,7 @@ Supported: `text-indent` (first line), `letter-spacing`, `word-spacing`, `text-t
 - Horizontal text lines in standards mode use the containing block's font and line height for their minimum height and baseline. In quirks and limited-quirks modes, text controls line height and a `<br>` only adds its own height to an empty line, following Chromium's blank-line behavior. All four assertions in the pinned `blocks-ignore-line-height.html` fixture pass, up from zero. A comparison of 303 static CSS2 line-box and CSS Ruby references retains all 93 pixel-exact matches. Ten existing mismatches shrink and 25 grow, with a maximum increase of 109 pixels.
 
 - `word-spacing` affects layout widths but is not applied to glyph painting.
+- Short left-to-right words can kern across compatible inline text fragments with unchanged glyphs, cluster ownership and interior positions. The resulting advances drive both intrinsic sizing and line fitting, while paint and hit testing retain each text fragment. Spacing and inline geometry boundaries stop joining. Cross-fragment ligatures, combining clusters, bidi and vertical shaping, and preserved whitespace still use separately shaped fragments.
 - Unicode break opportunities across styled runs, and some whitespace modes, are partial.
 - Adjacent ordinary baseline-aligned inline blocks on a line of their own use their last in-flow baseline or their bottom margin edge. The pinned `legend-position-relative.html` reference matches pixel for pixel. Lines mixing visible text with inline blocks, parent-strut behavior, and non-baseline inline `vertical-align` values remain incomplete.
 - `text-box-trim` is unsupported.
@@ -764,6 +765,8 @@ Three debug runs per workload comparing `a7f6f6d` and `b59628f` kept median CPU 
 A GTK loopback test used four independent same-origin module entries with two dependencies each and added 150 ms to every script response. Across three debug runs per build, median completion was 2.518 s before the CORS changes, 2.965 s with speculative module loads disabled, and 2.627 s after restoring prefetch with CORS checks in `a7f6f6d`. The four entry requests started within 3 ms of one another in an independent run of that commit.
 
 Against `05c4ed5`, horizontal ruby overhang kept median CPU and elapsed time within 1.8% across all four headless workloads in three debug runs. Median peak resident memory differed by at most 0.4 MiB.
+
+A synthetic page with 72 articles and repeated split inline words measured 2.299 s of median debug CPU time before cross-fragment kerning and 2.344 s with the bounded joined-measurement cache, across three runs per build. All 141 static Ruby reference results retained the same pixel differences.
 
 After the HTML tag audit work is complete, repeat the performance comparison with release builds and check browser startup, live page load, and interaction. Review the audited tag paths for security issues, including parsing, form submission, navigation, and embedded document boundaries.
 
