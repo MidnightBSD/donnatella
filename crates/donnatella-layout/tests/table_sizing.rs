@@ -649,6 +649,57 @@ fn vertical_auto_tables_use_row_block_size_before_cyclic_cell_percentages() {
 }
 
 #[test]
+fn vertical_tables_resolve_definite_sizes_on_their_logical_axes() {
+    let doc = donnatella_html::parse("<!doctype html><div id=wrapper><table id=table><tr>
+        <td id=cell><div id=content></div></td></tr></table></div>");
+    for mode in ["vertical-lr", "vertical-rl"] {
+        for (table, cell, content, expected) in [
+            ("width:50px", "width:100px", "width:20px", [108.0, 8.0, 20.0, 0.0]),
+            ("block-size:50px;inline-size:80px", "block-size:100px", "block-size:20px",
+                [108.0, 80.0, 20.0, 72.0]),
+            ("height:50px", "height:100px", "height:20px", [8.0, 50.0, 0.0, 20.0]),
+            ("inline-size:50px", "inline-size:100px", "inline-size:80px", [8.0, 88.0, 0.0, 80.0]),
+            ("max-inline-size:50px", "inline-size:100px", "inline-size:20px", [8.0, 50.0, 0.0, 20.0]),
+        ] {
+            for position in ["static", "absolute"] {
+                let css = format!("
+                    #wrapper {{ position:relative; width:200px; height:200px }}
+                    #table {{ writing-mode:{mode}; position:{position}; right:0; bottom:0; {table} }}
+                    #cell {{ border:1px solid green; {cell} }}
+                    #content {{ {content} }}
+                ");
+                let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+                let node = |id| element_box(&tree.root, &doc, id);
+                let table_box = node("table");
+                let content_box = node("content");
+                assert_eq!([table_box.width, table_box.height, content_box.width, content_box.height],
+                    expected, "{mode}, {position}, {table}");
+                assert_eq!([node("cell").width, node("cell").height],
+                    [table_box.width - 4.0, table_box.height - 4.0]);
+                if position == "absolute" {
+                    assert_eq!([table_box.x + table_box.width, table_box.y + table_box.height],
+                        [node("wrapper").x + 200.0, node("wrapper").y + 200.0]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn definite_vertical_inline_size_distributes_space_above_content_minimums() {
+    let doc = donnatella_html::parse("<!doctype html><table id=table>
+        <tr><td colspan=2><div style='height:35px'></div></td></tr>
+        <tr><td id=first style='height:100px'><div style='height:20px'></div></td>
+            <td id=second style='height:50px'><div style='height:30px'></div></td></tr></table>");
+    let css = "#table { writing-mode:vertical-rl; height:100px } td {border:1px solid green}";
+    let tree = build_and_layout_vh(&doc, css, 640.0, Some(480.0), &MockMetrics);
+    let node = |id| element_box(&tree.root, &doc, id);
+    assert_eq!(node("table").height, 100.0);
+    assert!((node("first").height - 52.8).abs() < 0.001);
+    assert!((node("second").height - 41.2).abs() < 0.001);
+}
+
+#[test]
 fn vertical_fixed_layout_uses_first_row_inline_hints_and_spacing() {
     let html = "<!doctype html><table id=table><tr><td id=a colspan=2></td><td id=b></td></tr>
                 <tr><td id=c></td><td id=d></td><td id=e></td></tr></table>";

@@ -5367,10 +5367,14 @@ fn vertical_simple_intrinsic(cell: &BoxNode) -> Option<[f64; 2]> {
         || p.min_height.is_some() || p.max_height.is_some()
         || !zero(&p.margin) || !zero(&p.padding) || !zero(&p.border_width)
     { return None; }
-    match (p.width, p.height) {
-        (Some(Length::Px(width)), Some(Length::Px(height))) => Some([width.max(0.0), height.max(0.0)]),
+    // An empty block contributes zero intrinsic size in an automatic
+    // dimension, even though its used inline size may later fill the cell.
+    let intrinsic = |length| match length {
+        Some(Length::Px(value)) => Some(value.max(0.0)),
+        None | Some(Length::Auto) => Some(0.0),
         _ => None,
-    }
+    };
+    Some([intrinsic(p.width)?, intrinsic(p.height)?])
 }
 
 #[derive(Clone, Copy)]
@@ -5622,6 +5626,8 @@ fn layout_vertical_measured_grid(
     } else {
         vec![0.0; ncols]
     };
+    let mut min_col_heights = vec![0.0_f64; ncols];
+    let mut constrained_cols = vec![false; ncols];
     let mut column_spans = Vec::new();
     let mut intrinsic_content: Vec<Vec<Option<VerticalIntrinsic>>> = Vec::with_capacity(nrows);
     let mut context = l.with_containing_height(None);
@@ -5651,18 +5657,17 @@ fn layout_vertical_measured_grid(
                 .map_or(0.0, |height| {
                     if cell.props.box_sizing == BoxSizing::BorderBox { height.max(edges) } else { height + edges }
                 });
-            let natural = intrinsic.map_or(0.0, |content| content.size[1] + edges);
-            // A block image or zero-strut inline image has no inline text
-            // strut. Ignore the temporary horizontal line metrics.
-            let height = if intrinsic.is_some_and(|content| content.image_node.is_some()) {
-                specified.max(natural)
-            } else {
-                specified.max(natural).max(cell.height)
-            };
+            // In vertical writing the cell's physical height is its inline
+            // size hint, not a row minimum. A definite table height can
+            // shrink the track toward the content's intrinsic minimum.
+            let minimum = intrinsic.map_or(cell.height.max(edges), |content| content.size[1] + edges);
+            let preferred = specified.max(minimum);
             if cs == 1 {
-                col_heights[column] = col_heights[column].max(height);
+                constrained_cols[column] |= !auto(cell.props.height);
+                min_col_heights[column] = min_col_heights[column].max(minimum);
+                col_heights[column] = col_heights[column].max(preferred);
             } else {
-                column_spans.push((column, cs, height));
+                column_spans.push((column, cs, [minimum, preferred]));
             }
         }
         intrinsic_content.push(intrinsic_row);
@@ -5673,19 +5678,44 @@ fn layout_vertical_measured_grid(
         while first < column_spans.len() {
             let span = column_spans[first].1;
             let end = first + column_spans[first..].partition_point(|&(_, size, _)| size == span);
-            // Equal-length column spans contribute from the same earlier sizing
-            // stage; combine their per-track maximums before the next span size.
-            let previous = col_heights.clone();
-            for &(column, _, minimum) in &column_spans[first..end] {
-                let mut contribution = previous[column..column + span].to_vec();
-                grow_table_span(&mut contribution, minimum, vs, EmptySpanTracks::Even);
-                for (track, value) in col_heights[column..column + span].iter_mut().zip(contribution) {
+            // Equal-length spans contribute from the same earlier stage.
+            let previous_minimum = min_col_heights.clone();
+            let previous_preferred = col_heights.clone();
+            for &(column, _, [minimum, preferred]) in &column_spans[first..end] {
+                let range = column..column + span;
+                let mut min_track_sizes = previous_minimum[range.clone()].to_vec();
+                let mut preferred_track_sizes = previous_preferred[range.clone()].to_vec();
+                grow_table_column_minimums(&mut min_track_sizes, &preferred_track_sizes,
+                    &constrained_cols[range.clone()], minimum, vs);
+                grow_table_span(&mut preferred_track_sizes, preferred, vs, EmptySpanTracks::Even);
+                for (track, value) in min_col_heights[range.clone()].iter_mut().zip(min_track_sizes) {
+                    *track = track.max(value);
+                }
+                for (track, value) in col_heights[range].iter_mut().zip(preferred_track_sizes) {
                     *track = track.max(value);
                 }
             }
+            for (preferred, &minimum) in col_heights.iter_mut().zip(&min_col_heights) {
+                *preferred = preferred.max(minimum);
+            }
             first = end;
         }
-        grow_table_span(&mut col_heights, inline_minimum, vs, EmptySpanTracks::Even);
+        let track_gutters = vs * (ncols - 1) as f64;
+        let preferred = col_heights.iter().sum::<f64>();
+        let minimum = min_col_heights.iter().sum::<f64>();
+        let preferred_box = preferred + track_gutters + inline_edges - inline_inset;
+        let available = l.clamp_height(table_inline_size.unwrap_or(preferred_box), &p, l.containing_height)
+            + inline_inset - inline_edges - track_gutters;
+        if available <= minimum {
+            col_heights = min_col_heights;
+        } else if available < preferred {
+            let fraction = (available - minimum) / (preferred - minimum);
+            for (track, minimum) in col_heights.iter_mut().zip(min_col_heights) {
+                *track = minimum + (*track - minimum) * fraction;
+            }
+        } else {
+            grow_table_span(&mut col_heights, available + track_gutters, vs, EmptySpanTracks::Even);
+        }
     }
     let block_size = row_widths.iter().sum::<f64>() + hs * rows.len().saturating_sub(1) as f64;
     let inline_size = col_heights.iter().sum::<f64>() + vs * ncols.saturating_sub(1) as f64;
@@ -5719,7 +5749,8 @@ fn layout_vertical_measured_grid(
             if let Some(content) = intrinsic_content[row_index][i] {
                 let [content_width, content_height] = content.size;
                 let block_extra = (cw - horizontal_edges(cell, None, l) - content_width).max(0.0);
-                let inline_extra = (ch - cell_vertical_edges(cell, l) - content_height).max(0.0);
+                let cell_inline_content = (ch - cell_vertical_edges(cell, l)).max(0.0);
+                let inline_extra = (cell_inline_content - content_height).max(0.0);
                 let dy = if cell.props.direction_rtl { inline_extra } else { 0.0 };
                 if let Some(id) = content.image_node {
                     let left = l.resolve_len(&cell.props.padding[3], &cell.props, Some(cw))
@@ -5741,7 +5772,17 @@ fn layout_vertical_measured_grid(
                         if reverse_block { block_extra - offset } else { offset }
                     } else if cell.props.vertical_align == VAlign::Middle { block_extra / 2.0 }
                         else if reverse_block { block_extra } else { 0.0 };
-                    for child in &mut cell.children { translate(child, dx, dy); }
+                    if let [child] = cell.children.as_mut_slice() {
+                        // The measured empty block uses its content width
+                        // on the block axis and stretches on the inline axis.
+                        child.width = content_width;
+                        if auto(child.props.height) {
+                            child.height = cell_inline_content;
+                            translate(child, dx, 0.0);
+                        } else {
+                            translate(child, dx, dy);
+                        }
+                    }
                 }
             }
         }
