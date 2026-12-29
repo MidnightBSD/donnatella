@@ -1,9 +1,9 @@
 //! Physical measurement and self-alignment for items in a vertical grid.
 
 use super::{
-    AlignItems, AlignSelf, BoxKind, BoxNode, BoxSizing, Cb, JustifyItems, Layout, Length, Position,
-    ResolvedProps, TableAxes, TrialSize, layout_block_f, max_content_width, min_content_width,
-    relative_offset, translate, vertical_block,
+    AlignItems, AlignSelf, BoxKind, BoxNode, BoxSizing, Cb, FlexAxes, JustifyItems, Layout, Length,
+    Position, ResolvedProps, TableAxes, TrialSize, layout_block_f, max_content_width,
+    min_content_width, relative_offset, translate, vertical_block,
 };
 
 fn explicit(value: Option<Length>) -> Option<Length> {
@@ -173,31 +173,40 @@ pub(super) fn place_item(
     item.props.height = p.height;
     item.props.margin = p.margin;
 
-    let offset = |extent: f64, size: f64, [start, end]: [usize; 2], alignment: f64| {
-        let free = (extent - size - margin[start] - margin[end]).max(0.0);
-        let share = match (
+    let offset = |extent: f64, size: f64, [start, end]: [usize; 2], alignment: f64, safe: bool| {
+        let free = extent - size - margin[start] - margin[end];
+        let adjustment = match (
             p.margin[start] == Length::Auto,
             p.margin[end] == Length::Auto,
         ) {
-            (true, true) => 0.5,
-            (true, false) => 1.0,
+            (true, true) => free.max(0.0) / 2.0,
+            (true, false) => free.max(0.0),
             (false, true) => 0.0,
-            (false, false) => alignment,
+            (false, false) if safe => free.max(0.0) * alignment,
+            (false, false) => free * alignment,
         };
-        margin[start] + free * share
+        margin[start] + adjustment
     };
+    let item_inline_reverse = FlexAxes::axis_reversed(&p, false);
     let inline_align = match justify {
         JustifyItems::End => 1.0,
         JustifyItems::Center => 0.5,
-        _ => 0.0,
+        JustifyItems::Left => u8::from(grid.direction_rtl) as f64,
+        JustifyItems::Right => u8::from(!grid.direction_rtl) as f64,
+        JustifyItems::SelfStart => u8::from(item_inline_reverse != inline_reverse) as f64,
+        JustifyItems::SelfEnd => u8::from(item_inline_reverse == inline_reverse) as f64,
+        JustifyItems::Start | JustifyItems::Stretch => 0.0,
     };
     let block_align = match align {
         AlignItems::FlexEnd => 1.0,
         AlignItems::Center => 0.5,
         _ => 0.0,
     };
-    let inline_offset = offset(height, item.height, inline_sides, inline_align);
-    let block_offset = offset(width, item.width, block_sides, block_align);
+    let inline_safe = p
+        .justify_self
+        .map_or(grid.justify_items_safe, |_| p.justify_self_safe);
+    let inline_offset = offset(height, item.height, inline_sides, inline_align, inline_safe);
+    let block_offset = offset(width, item.width, block_sides, block_align, true);
     let axes = TableAxes::new(grid.writing_mode, grid.direction_rtl);
     let [left, top, ..] = axes.rect(
         [x, y],

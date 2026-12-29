@@ -3419,6 +3419,36 @@ fn vertical_grid_places_items_on_logical_tracks_in_both_directions() {
 }
 
 #[test]
+fn vertical_grid_justification_respects_line_edges_self_direction_and_overflow() {
+    let cases = [
+        ("vertical-rl", "ltr", "rtl", "self-start", 20, 30.0),
+        ("vertical-rl", "rtl", "ltr", "self-start", 20, 80.0),
+        ("vertical-rl", "rtl", "ltr", "left", 20, 80.0),
+        ("sideways-lr", "ltr", "rtl", "right", 20, 80.0),
+        ("vertical-rl", "ltr", "ltr", "safe center", 70, 5.0),
+        ("vertical-rl", "ltr", "ltr", "unsafe center", 70, -7.5),
+        ("vertical-rl", "rtl", "rtl", "safe end", 70, 55.0),
+        ("vertical-rl", "rtl", "rtl", "unsafe end", 70, 80.0),
+    ];
+    for (mode, direction, item_direction, alignment, height, expected) in cases {
+        let doc = donnatella_html::parse("<!doctype html><div id=grid><i id=item></i></div>");
+        let css = format!(
+            "#grid {{ display:grid; writing-mode:{mode}; direction:{direction};
+                      width:90px; height:120px; border:2px solid; padding:3px 5px;
+                      grid-template-columns:45px; grid-template-rows:70px; align-items:start }}
+             #item {{ display:block; width:25px; height:{height}px;
+                      direction:{item_direction}; justify-self:{alignment} }}",
+        );
+        let tree = build_and_layout(&doc, &css, 480.0, &MockMetrics);
+        let element = |id| {
+            let node = doc.get_element_by_id(id).unwrap();
+            find(&tree.root, &|b| b.element == Some(node)).unwrap()
+        };
+        assert_eq!(element("item").y - element("grid").y, expected, "{mode} {direction} {alignment}");
+    }
+}
+
+#[test]
 fn vertical_grid_fieldset_reserves_the_legend_and_keeps_grid_inline_minimum() {
     let doc = donnatella_html::parse(
         "<!doctype html><fieldset id=field>

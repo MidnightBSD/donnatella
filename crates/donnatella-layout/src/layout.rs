@@ -2999,9 +2999,10 @@ fn layout_grid_f_with_inline_size(
     let grid_justify = match props.static_justify_content.position {
         FlexStaticAlign::Start => JustifyContent::FlexStart,
         FlexStaticAlign::End => JustifyContent::FlexEnd,
-        FlexStaticAlign::Left | FlexStaticAlign::Right if vertical => JustifyContent::FlexStart,
-        FlexStaticAlign::Left => if rtl_inline { JustifyContent::FlexEnd } else { JustifyContent::FlexStart },
-        FlexStaticAlign::Right => if rtl_inline { JustifyContent::FlexStart } else { JustifyContent::FlexEnd },
+        // Line-left and line-right are independent of paragraph direction.
+        // The writing-mode mapping sets which physical edge they represent.
+        FlexStaticAlign::Left => if props.direction_rtl { JustifyContent::FlexEnd } else { JustifyContent::FlexStart },
+        FlexStaticAlign::Right => if props.direction_rtl { JustifyContent::FlexStart } else { JustifyContent::FlexEnd },
         _ => props.justify_content,
     };
     let (jc_off, jc_gap) = if inherited_column.is_some() {
