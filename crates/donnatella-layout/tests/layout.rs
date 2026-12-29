@@ -2078,6 +2078,30 @@ fn table_caption_minimum_grows_auto_and_fixed_grids() {
 }
 
 #[test]
+fn orthogonal_table_caption_uses_its_vertical_min_content_height() {
+    let doc = donnatella_html::parse(
+        "<table id=t><caption id=c><div>inside</div> more caption words</caption>
+         <tr><td id=cell>cell</td></tr></table>",
+    );
+    for (mode, side) in [("vertical-rl", "top"), ("vertical-lr", "bottom")] {
+        let css = format!("body {{ margin:0 }} table {{ width:180px; border-spacing:0 }}
+            caption {{ writing-mode:{mode}; caption-side:{side}; height:min-content }}
+            caption div {{ display:inline-block; height:100px }}
+            td {{ padding:0 }}");
+        let tree = build_and_layout(&doc, &css, 260.0, &MockMetrics);
+        let locate = |id| find(&tree.root, &|b| b.element == doc.get_element_by_id(id)).unwrap();
+        let (table, caption, cell) = (locate("t"), locate("c"), locate("cell"));
+        assert_eq!((caption.width, caption.height), (180.0, 100.0), "{mode}");
+        if side == "top" {
+            assert_eq!(cell.y, table.y + caption.height, "{mode}");
+        } else {
+            assert_eq!(caption.y, cell.y + cell.height, "{mode}");
+        }
+        assert!(find(caption, &|b| b.text == "inside").unwrap().vertical_text, "{mode}");
+    }
+}
+
+#[test]
 fn legacy_side_captions_share_a_wrapper_and_respect_css_override() {
     for (side, dir) in [("left", "ltr"), ("left", "rtl"), ("right", "ltr"), ("right", "rtl")] {
         let markup = format!("<table id='t' dir='{dir}'><caption id='cap' align='{side}'>CAP</caption><tr><td id='cell'>X</td></tr></table><p id='after'>after</p>");

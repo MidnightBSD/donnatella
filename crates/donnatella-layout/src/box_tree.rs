@@ -730,9 +730,9 @@ pub enum TableLayout {
     Fixed,
 }
 
-/// Intrinsic width keyword for the preferred size.
+/// Intrinsic sizing keyword for a preferred dimension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum IntrinsicWidth {
+pub(crate) enum IntrinsicSize {
     MinContent,
     MaxContent,
     FitContent,
@@ -1107,7 +1107,8 @@ pub struct ResolvedProps {
     pub(crate) table_vertical_align: Option<VAlign>,
     /// `table-layout` (table boxes)
     pub table_layout: TableLayout,
-    pub(crate) intrinsic_width: Option<IntrinsicWidth>,
+    pub(crate) intrinsic_width: Option<IntrinsicSize>,
+    pub(crate) intrinsic_height: Option<IntrinsicSize>,
     /// `caption-side` (caption boxes)
     pub caption_side: CaptionSide,
     /// `text-decoration` flags
@@ -1273,6 +1274,7 @@ impl Default for ResolvedProps {
             table_vertical_align: None,
             table_layout: TableLayout::Auto,
             intrinsic_width: None,
+            intrinsic_height: None,
             caption_side: CaptionSide::Top,
             text_decoration: TextDecoration::default(),
             text_indent: Length::Px(0.0),
@@ -2589,14 +2591,16 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
     p.width_auto = width == Some(Length::Auto);
     p.height_auto = height == Some(Length::Auto);
     p.width = width.filter(|width| *width != Length::Auto);
-    p.intrinsic_width = get("width").and_then(|value| {
+    let intrinsic = |name| get(name).and_then(|value| {
         match value.to_ascii_lowercase().as_str() {
-            "min-content" => Some(IntrinsicWidth::MinContent),
-            "max-content" => Some(IntrinsicWidth::MaxContent),
-            "fit-content" => Some(IntrinsicWidth::FitContent),
+            "min-content" => Some(IntrinsicSize::MinContent),
+            "max-content" => Some(IntrinsicSize::MaxContent),
+            "fit-content" => Some(IntrinsicSize::FitContent),
             _ => None,
         }
     });
+    p.intrinsic_width = intrinsic("width");
+    p.intrinsic_height = intrinsic("height");
     p.height = height.filter(|height| *height != Length::Auto);
     p.aspect_ratio = get("aspect-ratio")
         .and_then(|value| donnatella_css::parse_aspect_ratio(&Tokenizer::tokenize(value)));

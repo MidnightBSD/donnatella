@@ -1,5 +1,7 @@
 //! Ordinary block and inline flow in vertical writing modes.
 
+use crate::box_tree::IntrinsicSize;
+
 use super::{
     BoxKind, BoxNode, BoxSizing, Cb, ClearSide, Display, FlexAxes, FlexWrap, FloatSide, Layout, Length,
     GridIntrinsicWidth, MarginStrut, Position, ResolvedProps, TableAxes, grid_intrinsic_width,
@@ -20,7 +22,7 @@ pub(super) fn supported(b: &BoxNode, l: &Layout) -> bool {
     if !p.writing_mode.is_vertical() || l.inside_table_cell || legacy_legend
         || !(p.mixed_vertical_text || p.writing_mode.is_sideways())
         || !matches!(b.kind, BoxKind::Block | BoxKind::InlineBlock | BoxKind::AnonymousBlock)
-        || !(matches!(p.display, Display::Block | Display::InlineBlock) || formatted_fieldset)
+        || !(matches!(p.display, Display::Block | Display::InlineBlock | Display::TableCaption) || formatted_fieldset)
         || p.float != FloatSide::None || p.clear != ClearSide::None
         || p.aspect_ratio.is_some() || p.intrinsic_width.is_some()
     {
@@ -269,12 +271,17 @@ fn layout_vertical_block(
         .map(|width| content_width_from_size(width, horizontal_edges, &p, l, containing.width));
     let height = resolve_size(p.height, &p, l, containing.height)
         .map(|height| height + height_inset)
-        .or_else(|| containing.height.filter(|_| containing.inline_sizing == InlineSizing::Fill).map(|height| height - margin[0] - margin[2]));
+        .or_else(|| containing.height.filter(|_| {
+            p.intrinsic_height.is_none() && containing.inline_sizing == InlineSizing::Fill
+        }).map(|height| height - margin[0] - margin[2]));
     let inline_only = has_only_inline_children(b);
     let mut child_context = l.with_containing_height(None);
     child_context.containing_width = width;
     let inline = height.map_or_else(
         || {
+            if p.intrinsic_height == Some(IntrinsicSize::MinContent) {
+                return min_inline_content(b, l);
+            }
             let preferred = if inline_only {
                 measure_inline_width_on_axis(&b.children, l, false, true)
             } else {
@@ -289,7 +296,9 @@ fn layout_vertical_block(
         },
         |height| (height - vertical_edges).max(0.0),
     );
-    let inline = if height.is_none() && containing.inline_sizing == InlineSizing::FitContent {
+    let fit = p.intrinsic_height == Some(IntrinsicSize::FitContent)
+        || p.intrinsic_height.is_none() && containing.inline_sizing == InlineSizing::FitContent;
+    let inline = if height.is_none() && fit {
         let available = containing.height.unwrap_or(inline + vertical_edges)
             - margin[0] - margin[2] - vertical_edges;
         inline.min(available.max(min_inline_content(b, l)))

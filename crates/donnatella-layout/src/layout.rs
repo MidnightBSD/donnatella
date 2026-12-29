@@ -7,7 +7,7 @@
 //! static/relative/absolute/fixed, table layout, and partial adjoining block
 //! margin collapse (remaining deviations are documented in COMPLIANCE.md).
 
-use crate::box_tree::IntrinsicWidth::{FitContent, MaxContent, MinContent};
+use crate::box_tree::IntrinsicSize::{FitContent, MaxContent, MinContent};
 use crate::box_tree::DialogBox;
 use crate::box_tree::{
     is_collapsible_space,
@@ -4747,6 +4747,42 @@ fn offset_table_caption(caption: &mut BoxNode, basis: [Option<f64>; 2], l: &Layo
 /// resolution (§17.6.2.1), `border-spacing`, `caption-side`, and the HTML
 /// `cellpadding`/`rules` attributes. Returns the margin-box height like
 /// [`layout_block_f`].
+fn horizontal_caption_minimum(caption: &BoxNode, l: &Layout, cb: Cb) -> f64 {
+    if !vertical_block::supported(caption, l) {
+        return outer_min_content_width(caption, l);
+    }
+    let props = &caption.props;
+    let width = fixed_width(props).map(|width| l.resolve_len(&width, props, None));
+    let measure = l.with_containing_height(None);
+    let trial = measure.measure_trial(caption, 0.0, cb, Some(TrialSize { width, height: None }));
+    trial.width + l.resolve_len(&props.margin[1], props, None)
+        + l.resolve_len(&props.margin[3], props, None)
+}
+
+fn layout_horizontal_caption(
+    caption: &mut BoxNode, x: f64, y: f64, grid_width: f64, l: &Layout,
+    floats: &mut Vec<FloatRect>, cb: Cb,
+) -> f64 {
+    if !vertical_block::supported(caption, l) || !floats.is_empty() {
+        return layout_block_f(caption, x, y, grid_width, l, floats, cb);
+    }
+    let geometry = block_geometry(caption, grid_width, l);
+    let props = &mut caption.props;
+    let width = if props.box_sizing == BoxSizing::BorderBox {
+        geometry.width
+    } else {
+        geometry.content_width()
+    };
+    let authored_width = props.width.replace(Length::Px(width));
+    let context = l.with_containing_height(None);
+    let outer_height = vertical_block::layout(
+        caption, [x + geometry.margin_left - geometry.margin[3], y], grid_width,
+        None, None, &context, cb,
+    );
+    caption.props.width = authored_width;
+    outer_height
+}
+
 fn layout_table_f(
     b: &mut BoxNode,
     x: f64,
@@ -4832,7 +4868,7 @@ fn layout_table_f(
         }
     }
     let captions = ordinary_captions;
-    let caption_min = captions.iter().map(|caption| outer_min_content_width(caption, l))
+    let caption_min = captions.iter().map(|caption| horizontal_caption_minimum(caption, l, cb))
         .fold(0.0, f64::max);
     let group_starts: Vec<_> = groups.iter().map(|group| group.start).collect();
     if collapse {
@@ -4877,7 +4913,7 @@ fn layout_table_f(
             if cap.props.caption_side == CaptionSide::Bottom {
                 bottom.push(cap);
             } else {
-                cursor_y += layout_block_f(&mut cap, grid_x, cursor_y, grid_width, l, floats, cb);
+                cursor_y += layout_horizontal_caption(&mut cap, grid_x, cursor_y, grid_width, l, floats, cb);
                 top.push(cap);
             }
         }
@@ -4891,7 +4927,7 @@ fn layout_table_f(
         let (side, side_end) = layout_side_captions(side_captions, b.x, grid_x, grid_width, grid_y, containing_width, l, cb);
         cursor_y = (cursor_y + grid_height).max(side_end);
         for cap in &mut bottom {
-            cursor_y += layout_block_f(cap, grid_x, cursor_y, grid_width, l, floats, cb);
+            cursor_y += layout_horizontal_caption(cap, grid_x, cursor_y, grid_width, l, floats, cb);
         }
         b.height = cursor_y - b.y;
         let basis = [Some(b.width), resolve_table_height(props.height).map(|_| b.height)];
@@ -5615,7 +5651,7 @@ fn layout_table_f(
         if cap.props.caption_side == CaptionSide::Bottom {
             cap_bottom.push(cap);
         } else {
-            let h = layout_block_f(&mut cap, grid_x, cursor_y, grid_width, l, floats, cb);
+            let h = layout_horizontal_caption(&mut cap, grid_x, cursor_y, grid_width, l, floats, cb);
             cursor_y += h;
             cap_top.push(cap);
         }
@@ -5695,7 +5731,7 @@ fn layout_table_f(
     let (side, side_end) = layout_side_captions(side_captions, b.x, grid_x, grid_width, grid_y, containing_width, l, cb);
     let mut cap_end = grid_bottom.max(side_end);
     for cap in &mut cap_bottom {
-        let h = layout_block_f(cap, grid_x, cap_end, grid_width, l, floats, cb);
+        let h = layout_horizontal_caption(cap, grid_x, cap_end, grid_width, l, floats, cb);
         cap_end += h;
     }
     b.table_cell_backgrounds = table_cell_backgrounds(
@@ -5837,17 +5873,12 @@ fn vertical_atomic_size(node: &BoxNode, l: &Layout) -> Option<[f64; 2]> {
             && p.aspect_ratio.is_none() && p.intrinsic_width.is_none() => {
             if !node.children.is_empty() {
                 if p.writing_mode.is_vertical() {
-                    // With no in-flow line boxes, the atom can keep the
-                    // existing synthesized baseline. Its ordinary blocks
-                    // still determine its automatic physical dimensions.
-                    if !supports_vertical_inline(p) || !node.children.iter().all(|child| {
-                        child.children.is_empty() && supports_parallel_vertical_block(child, p.writing_mode)
-                    }) {
-                        return None;
-                    }
                     let mut context = l.with_containing_height(None);
                     context.inside_table_cell = false;
                     context.containing_width = None;
+                    if !vertical_block::supported(node, &context) {
+                        return None;
+                    }
                     let trial = context.measure_trial(node, l.viewport_width.get(), (0.0, 0.0, 0.0, 0.0), None);
                     return Some([trial.width, trial.height]);
                 }
