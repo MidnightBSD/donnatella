@@ -616,6 +616,42 @@ fn vertical_table_wraps_on_assigned_inline_size_without_breaking_nbsp() {
 }
 
 #[test]
+fn sideways_table_axes_follow_writing_mode_and_direction() {
+    use donnatella_layout::WritingMode;
+    let doc = donnatella_html::parse("<!doctype html><table id=table>
+        <tr><td id=a>AAA</td><td id=b>B</td></tr><tr><td id=c>CCC</td><td>D</td></tr></table>");
+    for (mode, writing_mode) in [("sideways-rl", WritingMode::SidewaysRl), ("sideways-lr", WritingMode::SidewaysLr)] {
+        for direction in ["ltr", "rtl"] {
+            let css = format!("table {{writing-mode:{mode}; direction:{direction}; border-spacing:0;
+                font-size:20px; line-height:20px; text-orientation:upright}} td {{padding:0}}");
+            let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+            let node = |id| element_box(&tree.root, &doc, id);
+            let a = node("a");
+            let run = &a.children[0].children[0].children[0];
+            assert_eq!((node("table").width, node("table").height), (40.0, 40.0), "{mode} {direction}");
+            assert_eq!(a.x > node("c").x, mode == "sideways-rl");
+            assert_eq!(a.y > node("b").y, (mode == "sideways-lr") != (direction == "rtl"));
+            assert!(run.vertical_text);
+            assert_eq!(run.props.writing_mode, writing_mode);
+        }
+    }
+}
+
+#[test]
+fn sideways_table_text_uses_the_alphabetic_baseline() {
+    let doc = donnatella_html::parse("<!doctype html><table id=table><tr><td id=a>X</td><td>Y</td></tr></table>");
+    for mode in ["sideways-lr", "sideways-rl"] {
+        let css = format!("table {{writing-mode:{mode};border-spacing:0}}
+            td {{padding:0;vertical-align:baseline;font-size:40px;line-height:40px}}
+            #a {{font-size:20px;line-height:20px;padding-block-start:14px}}");
+        let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+        let table = element_box(&tree.root, &doc, "table");
+        assert!((table.width - 40.0).abs() < 0.001, "{mode}: {}", table.width);
+        assert_eq!(table.height, 30.0);
+    }
+}
+
+#[test]
 fn vertical_table_baseline_aligns_plain_text_line_centers() {
     for mode in ["vertical-lr", "vertical-rl"] {
         for (text, table_size, second_font, lines, expected) in [

@@ -6,9 +6,10 @@ use donnatella_render::{render_to_png, PangoMetrics};
 
 #[test]
 fn simple_vertical_table_text_rotates_glyph_ink() {
-    let doc = donnatella_html::parse("<!doctype html><table><tr><td>HHHH</td></tr></table>");
+    let doc = donnatella_html::parse("<!doctype html><table><tr><td>LLLL</td></tr></table>");
     let mut extents = Vec::new();
-    for mode in ["horizontal-tb", "vertical-rl", "vertical-lr"] {
+    let mut horizontal_ink_bias = Vec::new();
+    for mode in ["horizontal-tb", "vertical-rl", "vertical-lr", "sideways-rl", "sideways-lr"] {
         let css = format!("body {{margin:0}}
             table {{writing-mode:{mode};border-spacing:0}}
             td {{padding:0;font:24px monospace;line-height:28px;color:red}}");
@@ -17,6 +18,7 @@ fn simple_vertical_table_text_rotates_glyph_ink() {
         let stride = surface.stride() as usize;
         let pixels = surface.data().unwrap();
         let (mut left, mut right, mut top, mut bottom) = (150, 0, 150, 0);
+        let (mut total_x, mut ink_pixels) = (0, 0);
         for y in 0..150 {
             for x in 0..150 {
                 let pixel = &pixels[y * stride + x * 4..][..4];
@@ -25,16 +27,21 @@ fn simple_vertical_table_text_rotates_glyph_ink() {
                     right = right.max(x);
                     top = top.min(y);
                     bottom = bottom.max(y);
+                    total_x += x;
+                    ink_pixels += 1;
                 }
             }
         }
         assert!(right > left && bottom > top, "missing ink for {mode}");
         extents.push((right - left, bottom - top));
+        horizontal_ink_bias.push(2.0 * total_x as f64 / ink_pixels as f64 - (left + right) as f64);
     }
     assert!(extents[0].0 > extents[0].1 * 2);
     for &(width, height) in &extents[1..] {
         assert!(width.abs_diff(extents[0].1) <= 2 && height.abs_diff(extents[0].0) <= 2);
     }
+    assert!(horizontal_ink_bias[3] * horizontal_ink_bias[1] > 0.0);
+    assert!(horizontal_ink_bias[4] * horizontal_ink_bias[1] < 0.0);
 }
 
 #[test]

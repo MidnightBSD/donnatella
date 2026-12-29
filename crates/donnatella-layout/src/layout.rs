@@ -5387,7 +5387,7 @@ struct VerticalIntrinsic {
 enum VerticalCellContent {
     Block,
     Image(NodeId),
-    Text { min_inline: f64, first_line: f64 },
+    Text { min_inline: f64, first_baseline: f64 },
 }
 
 impl VerticalIntrinsic {
@@ -5398,7 +5398,7 @@ impl VerticalIntrinsic {
 
 fn vertical_cell_text_intrinsic(cell: &BoxNode, l: &Layout) -> Option<VerticalIntrinsic> {
     use crate::box_tree::WhiteSpace;
-    if !cell.props.mixed_vertical_text || cell.props.bidi_plaintext
+    if (!cell.props.mixed_vertical_text && !cell.props.writing_mode.is_sideways()) || cell.props.bidi_plaintext
         || cell.props.word_break == crate::box_tree::WordBreak::BreakAll
         || cell.props.line_break == crate::box_tree::LineBreak::Anywhere
         || !matches!(cell.props.white_space, WhiteSpace::Normal | WhiteSpace::Nowrap)
@@ -5420,7 +5420,7 @@ fn vertical_cell_text_intrinsic(cell: &BoxNode, l: &Layout) -> Option<VerticalIn
     let first_line = l.line_height_px(&run.props);
     Some(VerticalIntrinsic {
         size: [first_line, preferred],
-        content: VerticalCellContent::Text { min_inline: minimum, first_line },
+        content: VerticalCellContent::Text { min_inline: minimum, first_baseline: first_line / 2.0 },
     })
 }
 
@@ -5469,9 +5469,15 @@ fn measure_vertical_table_text(cell: &mut BoxNode, inline: f64, l: &Layout, cb: 
         0.0, 0.0, inline, l, p.text_align, p.text_align_last, p.direction,
         false, false, p.white_space, &[], 0.0, cb,
     );
-    let first_line = lines.first().map_or(0.0, |line| line.height);
+    let first_baseline = lines.first().map_or(0.0, |line| {
+        if p.writing_mode.is_sideways() {
+            first_in_flow_baseline(line, l).map_or(line.height, |baseline| baseline - line.y)
+        } else {
+            line.height / 2.0
+        }
+    });
     wrapper.children = lines;
-    (block_size, first_line)
+    (block_size, first_baseline)
 }
 
 fn place_vertical_table_text(
@@ -5486,13 +5492,19 @@ fn place_vertical_table_text(
     let left = cell.x + edge(3) + block_offset;
     let top = cell.y + edge(0);
     let inline = (cell.height - edge(0) - edge(2)).max(0.0);
-    let reverse_block = p.writing_mode == WritingMode::VerticalRl;
+    let reverse_block = p.writing_mode.block_reversed();
     let wrapper = &mut cell.children[0];
     for line in &mut wrapper.children {
         let x = left + if reverse_block { block_extent - line.y - line.height } else { line.y };
         for run in &mut line.children {
-            (run.x, run.y, run.width, run.height) =
-                (x + line.height - (run.y - line.y) - run.height, top + run.x, run.height, run.width);
+            let run_block = run.y - line.y;
+            let (physical_x, physical_y) = if p.writing_mode == WritingMode::SidewaysLr {
+                (x + run_block, top + inline - run.x - run.width)
+            } else {
+                (x + line.height - run_block - run.height, top + run.x)
+            };
+            (run.x, run.y, run.width, run.height) = (physical_x, physical_y, run.height, run.width);
+            run.props.writing_mode = p.writing_mode;
             run.vertical_text = true;
         }
         (line.x, line.y, line.width, line.height) = (x, top, line.height, inline);
@@ -5521,7 +5533,6 @@ fn layout_vertical_measured_grid(
     l: &Layout,
     cb: Cb,
 ) -> Option<f64> {
-    use crate::box_tree::WritingMode;
     let p = table.props.clone();
     let auto = |v: Option<Length>| v.is_none_or(|v| v == Length::Auto);
     let table_inline_size = table_height_value(p.height, &p, l.containing_height, l);
@@ -5539,7 +5550,7 @@ fn layout_vertical_measured_grid(
             && p.background.is_none_or(|c| c.a == 0.0)
             && p.background_image.is_none() && p.background_gradient.is_none()
     };
-    if !matches!(p.writing_mode, WritingMode::VerticalRl | WritingMode::VerticalLr)
+    if !p.writing_mode.is_vertical()
         || p.intrinsic_width.is_some()
         || p.clear != ClearSide::None || !table.table_columns.is_empty() || !table.col_widths.is_empty()
         || p.html_align_hint.is_some() || p.html_align_char
@@ -5593,13 +5604,14 @@ fn layout_vertical_measured_grid(
         }
     }
     if ncols == 0 { return None; }
-    let reverse_block = p.writing_mode == WritingMode::VerticalRl;
+    let reverse_block = p.writing_mode.block_reversed();
+    let reverse_inline = p.writing_mode.inline_reversed(p.direction_rtl);
     let nrows = rows.len();
     let physical_columns = |start: usize, end: usize| {
         if reverse_block { nrows - end..nrows - start } else { start..end }
     };
     let physical_rows = |start: usize, end: usize| {
-        if p.direction_rtl { ncols - end..ncols - start } else { start..end }
+        if reverse_inline { ncols - end..ncols - start } else { start..end }
     };
     // Rows of the physical border grid are logical columns, and its columns
     // are logical rows. Offer physical sides without rotating their styles.
@@ -5607,7 +5619,7 @@ fn layout_vertical_measured_grid(
         CollapsedGrid::restore(cell);
     }
     let collapsed = if p.border_collapse {
-        let mut grid = CollapsedGrid::new_with_row_direction(ncols, nrows, reverse_block, p.direction_rtl);
+        let mut grid = CollapsedGrid::new_with_row_direction(ncols, nrows, reverse_block, reverse_inline);
         let resolve = |width: &Length, style: &ResolvedProps| l.resolve_len(width, style, None);
         grid.offer(0..ncols, 0..nrows, BorderOrigin::Table, &p, resolve);
         for group in &groups {
@@ -5655,9 +5667,8 @@ fn layout_vertical_measured_grid(
         let edge = |side: usize| l.resolve_len(&cell.props.padding[side], &cell.props, None)
             + l.resolve_len(&cell.props.border_width[side], &cell.props, None);
         let intrinsic = intrinsic?;
-        if let VerticalCellContent::Text { first_line, .. } = intrinsic.content {
-            let half_line = first_line / 2.0;
-            return Some([edge(start) + half_line, edge(end) + intrinsic.size[0] - half_line]);
+        if let VerticalCellContent::Text { first_baseline, .. } = intrinsic.content {
+            return Some([edge(start) + first_baseline, edge(end) + intrinsic.size[0] - first_baseline]);
         }
         // Without a line box the baseline is the block-end content edge.
         Some([edge(start) + intrinsic.size[0], edge(end)])
@@ -5846,9 +5857,9 @@ fn layout_vertical_measured_grid(
         for (r, row) in rows.iter_mut().enumerate() {
             for ((cell, &(column, span, _)), intrinsic) in row.children.iter_mut().zip(&placements[r]).zip(&mut intrinsic_content[r]) {
                 if let Some(VerticalIntrinsic {
-                    size, content: VerticalCellContent::Text { first_line, .. },
+                    size, content: VerticalCellContent::Text { first_baseline, .. },
                 }) = intrinsic {
-                    (size[0], *first_line) = measure_vertical_table_text(cell, inline_extent(column, span), l, cb);
+                    (size[0], *first_baseline) = measure_vertical_table_text(cell, inline_extent(column, span), l, cb);
                 }
             }
         }
@@ -5898,7 +5909,7 @@ fn layout_vertical_measured_grid(
                 let block_extra = (cw - horizontal_edges(cell, None, l) - content_width).max(0.0);
                 let cell_inline_content = (ch - cell_vertical_edges(cell, l)).max(0.0);
                 let inline_extra = (cell_inline_content - content_height).max(0.0);
-                let dy = if cell.props.direction_rtl { inline_extra } else { 0.0 };
+                let dy = if cell.props.writing_mode.inline_reversed(cell.props.direction_rtl) { inline_extra } else { 0.0 };
                 if let VerticalCellContent::Image(id) = content.content {
                     let left = l.resolve_len(&cell.props.padding[3], &cell.props, Some(cw))
                         + l.resolve_len(&cell.props.border_width[3], &cell.props, None);
@@ -5941,7 +5952,7 @@ fn layout_vertical_measured_grid(
         let mut physical_widths = row_widths.clone();
         if reverse_block { physical_widths.reverse(); }
         let mut physical_heights = col_heights.clone();
-        if p.direction_rtl { physical_heights.reverse(); }
+        if reverse_inline { physical_heights.reverse(); }
         table.collapsed_borders = grid.paint_segments(
             &physical_widths, &physical_heights, origin[0] - table.x, origin[1] - table.y,
         );

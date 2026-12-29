@@ -1384,8 +1384,13 @@ fn paint_box_inner(
             }
             let (x, y) = if b.vertical_text {
                 cr.save().unwrap();
-                cr.translate(b.x + b.width, b.y);
-                cr.rotate(std::f64::consts::FRAC_PI_2);
+                if b.props.writing_mode == WritingMode::SidewaysLr {
+                    cr.translate(b.x, b.y + b.height);
+                    cr.rotate(-std::f64::consts::FRAC_PI_2);
+                } else {
+                    cr.translate(b.x + b.width, b.y);
+                    cr.rotate(std::f64::consts::FRAC_PI_2);
+                }
                 (0.0, 0.0)
             } else {
                 (b.x, b.y)

@@ -646,6 +646,18 @@ impl WritingMode {
     pub fn is_vertical(self) -> bool {
         self != Self::HorizontalTb
     }
+
+    pub(crate) fn is_sideways(self) -> bool {
+        matches!(self, Self::SidewaysRl | Self::SidewaysLr)
+    }
+
+    pub(crate) fn inline_reversed(self, direction_rtl: bool) -> bool {
+        direction_rtl ^ (self == Self::SidewaysLr)
+    }
+
+    pub(crate) fn block_reversed(self) -> bool {
+        matches!(self, Self::VerticalRl | Self::SidewaysRl)
+    }
 }
 
 /// CSS `float` (basic left/right support).
@@ -1652,7 +1664,7 @@ pub struct BoxNode {
     pub(crate) horizontal_marquee: bool,
     /// Text content for TextRun boxes.
     pub text: String,
-    /// The text run's rect is physical, and the glyphs rotate clockwise within it.
+    /// The text run's rect is physical, and `writing_mode` determines its rotation.
     pub vertical_text: bool,
     /// Baseline displacement accumulated from inline ancestor boxes.
     pub inline_baseline_shift: f64,

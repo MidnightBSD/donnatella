@@ -26,9 +26,9 @@ impl TableAxes {
         logical: [f64; 4],
     ) -> [f64; 4] {
         let [inline, block, inline_size, block_size] = logical;
-        let reverse_inline = self.direction_rtl ^ (self.writing_mode == WritingMode::SidewaysLr);
+        let reverse_inline = self.writing_mode.inline_reversed(self.direction_rtl);
         let inline = if reverse_inline { grid[0] - inline - inline_size } else { inline };
-        let reverse_block = matches!(self.writing_mode, WritingMode::VerticalRl | WritingMode::SidewaysRl);
+        let reverse_block = self.writing_mode.block_reversed();
         let block = if reverse_block { grid[1] - block - block_size } else { block };
         if self.writing_mode.is_vertical() {
             [origin[0] + block, origin[1] + inline, block_size, inline_size]
