@@ -28,7 +28,9 @@ import urllib.parse
 
 # a test that never finishes is given up after 40% of testharness's own limit,
 # so that the subtests that did run are still reported
-REPORT = b"""setup({timeout_multiplier: 0.4});
+# `output: false`, as WPT's own runner sets: the harness's report in the page
+# gets in the way of tests that replace the document
+REPORT = b"""setup({timeout_multiplier: 0.4, output: false});
 add_completion_callback(function (tests, status) {
   var pass = 0, fail = [];
   for (var t of tests) {
