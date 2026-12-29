@@ -246,6 +246,7 @@ Gaps:
 
 - Rendered nested iframes in live child documents have live browsing contexts, including `srcdoc`, sandboxed scripts and origin settings, controls, and child history. Native and scripted forms submit to the same context, live named siblings, or the immediate parent, subject to sandbox restrictions. History traversal restores POST responses without resubmission.
 - Lazy nested iframe navigations resume near the viewport without delaying the containing document’s load. Script-disabled parents load their nested frames eagerly and pass their script restrictions to descendants. Same-origin ancestors can read the committed descendant documents.
+- In headless script runs with `--wait`, the frame task pump runs timers in initial iframe windows, including frame windows that stay on their initial `about:blank` document.
 
 Gaps:
 

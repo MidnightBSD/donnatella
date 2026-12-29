@@ -303,20 +303,38 @@ impl Frames {
 
     /// Run due timers in every frame; returns how long until the next one.
     fn pump(&mut self, engine: &mut donnatella_js::JsEngine, images: &ImageTasks) -> Option<Duration> {
-        let mut next: Option<Duration> = None;
+        let mut next = Self::pump_initial_frames(engine, images);
         for realm in &mut self.realms {
             let delay = engine.with_document(realm, |engine| {
-                let _ = engine.pump_timers();
-                images.pump(engine);
-                let _ = engine.pump_stylesheet_tasks();
-                engine.next_timer_delay()
+                Self::pump_frame_tasks(engine, images).into_iter()
+                    .chain(Self::pump_initial_frames(engine, images))
+                    .min()
             });
-            next = match (next, delay) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
+            next = next.into_iter().chain(delay).min();
         }
         next
+    }
+
+    fn pump_initial_frames(
+        engine: &mut donnatella_js::JsEngine, images: &ImageTasks,
+    ) -> Option<Duration> {
+        let frames: Vec<_> = {
+            let doc = engine.host.doc.borrow();
+            doc.document_tree_navigable_containers()
+                .filter(|&node| doc.is_frame_element(node))
+                .map(|node| (node, doc.frame_connection_epoch(node)))
+                .collect()
+        };
+        frames.into_iter().filter_map(|(node, epoch)| {
+            engine.with_initial_frame(node, epoch, |engine| Self::pump_frame_tasks(engine, images)).flatten()
+        }).min()
+    }
+
+    fn pump_frame_tasks(engine: &mut donnatella_js::JsEngine, images: &ImageTasks) -> Option<Duration> {
+        let _ = engine.pump_timers();
+        images.pump(engine);
+        let _ = engine.pump_stylesheet_tasks();
+        engine.next_timer_delay()
     }
 }
 
