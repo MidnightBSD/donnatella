@@ -160,6 +160,14 @@ struct Child {
     nested_iframes: crate::nested_iframes::NestedIframes,
     live_iframes: crate::frame_loading::FrameLoads,
     image_cache: HashMap<String, Option<DecodedImageResource>>,
+    marquees: crate::marquee_animation::Animations,
+}
+
+pub(crate) struct MarqueeUpdate {
+    pub(crate) node: NodeId,
+    pub(crate) token: Arc<()>,
+    pub(crate) offsets: Option<HashMap<NodeId, [f64; 2]>>,
+    pub(crate) nested: Vec<MarqueeUpdate>,
 }
 
 enum ChildDocument {
@@ -611,6 +619,7 @@ impl Child {
             nested_iframes: crate::nested_iframes::NestedIframes::default(),
             live_iframes: crate::frame_loading::FrameLoads::default(),
             image_cache,
+            marquees: Default::default(),
         })
     }
 
@@ -1031,6 +1040,40 @@ impl ChildDocuments {
                 current.into_iter().chain(next_frame).chain(nested).chain(pending_post).chain(preview_refresh).min()
             }).unwrap_or_else(|| child.static_refresh.next_delay().into_iter().chain(pending_post).chain(preview_refresh).min())
         }).min()
+    }
+
+    pub(crate) fn next_marquee_frame(&self) -> Option<Instant> {
+        self.slots.values().flat_map(|child| [
+            child.marquees.next_frame(), child.embedded_objects.next_marquee_frame(),
+        ]).flatten().min()
+    }
+
+    pub(crate) fn sample_marquees(&mut self, now: Instant, mut agent: Option<&mut JsEngine>) -> Vec<MarqueeUpdate> {
+        self.slots.iter_mut().filter_map(|(&node, child)| {
+            let due = child.marquees.next_frame().is_some_and(|deadline| now >= deadline);
+            let marquees = &mut child.marquees;
+            let descendants = &mut child.embedded_objects;
+            let (changed, nested) = match &mut child.document {
+                ChildDocument::Scripted(runtime) => runtime.with_engine(agent.as_deref_mut(), |engine| {
+                    let changed = due && marquees.sample(&engine.host.doc.borrow(), now);
+                    if changed { engine.set_marquee_offsets(marquees.offsets()); }
+                    (changed, descendants.sample_marquees(now, Some(engine)))
+                }),
+                ChildDocument::Static(doc) => (
+                    due && marquees.sample(doc, now), descendants.sample_marquees(now, None),
+                ),
+            };
+            (changed || !nested.is_empty()).then(|| MarqueeUpdate {
+                node, token: child.token.clone(), offsets: changed.then(|| marquees.offsets().clone()), nested,
+            })
+        }).collect()
+    }
+
+    pub(crate) fn delay_marquee_frames(&mut self, next: Instant) {
+        for child in self.slots.values_mut() {
+            child.marquees.delay_next_frame(next);
+            child.embedded_objects.delay_marquee_frames(next);
+        }
     }
 
     pub(crate) fn pump_timers(&mut self, mut agent: Option<&mut JsEngine>) -> bool {
@@ -1629,6 +1672,17 @@ impl ChildDocuments {
             preview_wake.as_ref(),
             embedded::PreviewPolicy { allow_meta_refresh: scripts.meta_refresh_allowed, opaque_origin: scripts.opaque_origin },
         )?;
+        child.marquees.prepare(&snapshot.document, &snapshot.tree, Instant::now());
+        if !child.marquees.offsets().is_empty() {
+            let offset = snapshot.viewport_offset();
+            snapshot.paint.update_marquee_frame(
+                &mut snapshot.tree, &mut snapshot.image, offset,
+                child.marquees.offsets(), &donnatella_render::PangoMetrics::new(),
+            );
+        }
+        child.document.with_engine(agent.as_deref_mut(), |engine| {
+            engine.set_marquee_offsets(child.marquees.offsets());
+        });
         snapshot.paint.lazy_live_iframes.deferred =
             crate::lazy_images::laid_out_loads(&snapshot.tree.root, live_iframes.deferred());
         snapshot.load_pending |= live_iframes.child_load_pending;

@@ -383,7 +383,7 @@ impl EmbeddedDocument {
             self.offset = self.paint.constrain_to(self.offset, extent);
             self.paint.set_extent(extent);
             self.paint.element_scroll = positions;
-            self.tree = tree;
+            (self.tree, self.paint.marquee_base) = self.paint.marquee_layout(tree);
         } else {
             return false;
         }
@@ -446,7 +446,9 @@ impl EmbeddedDocument {
         let y = crate::fragment::scroll_y(&self.document, &tree.root, fragment).unwrap_or(0.0);
         let offset = self.paint.constrain_to([self.offset[0], y], extent);
         self.paint.set_extent(extent);
+        let (tree, marquee_base) = self.paint.marquee_layout(tree);
         let Some(image) = self.paint.render(&tree, offset, metrics) else { return false };
+        self.paint.marquee_base = marquee_base;
         self.tree = tree;
         self.image = image;
         self.offset = offset;
@@ -1209,6 +1211,8 @@ fn paint_embedded_document_bounded(
     let mut paint = ChildPaint {
         viewport: [width, height],
         extent: ChildPaint::extent(&tree),
+        marquee_base: None,
+        marquee_offsets: HashMap::new(),
         images,
         markers,
         posters,
@@ -1497,6 +1501,8 @@ fn layout_child_scrollports(
 pub(crate) struct ChildPaint {
     viewport: [u32; 2],
     extent: [f64; 2],
+    pub(crate) marquee_base: Option<BoxTree>,
+    marquee_offsets: HashMap<NodeId, [f64; 2]>,
     images: HashMap<NodeId, Image>,
     markers: donnatella_render::MarkerImages,
     posters: HashMap<NodeId, Image>,
@@ -1513,6 +1519,61 @@ pub(crate) struct ChildPaint {
 }
 
 impl ChildPaint {
+    pub(crate) fn marquee_layout(&self, mut tree: BoxTree) -> (BoxTree, Option<BoxTree>) {
+        if self.marquee_offsets.is_empty() {
+            return (tree, None);
+        }
+        let base = BoxTree { root: tree.root.clone() };
+        donnatella_layout::marquee::apply_offsets(&mut tree, &self.marquee_offsets);
+        (tree, Some(base))
+    }
+
+    pub(crate) fn update_marquee_frame(
+        &mut self, tree: &mut BoxTree, image: &mut Image, offset: [f64; 2],
+        offsets: &HashMap<NodeId, [f64; 2]>, metrics: &PangoMetrics,
+    ) -> bool {
+        let base = self.marquee_base.as_ref().unwrap_or(tree);
+        let mut visual = BoxTree { root: base.root.clone() };
+        donnatella_layout::marquee::apply_offsets(&mut visual, offsets);
+        let Some(next_image) = self.render(&visual, offset, metrics) else { return false };
+        let previous = std::mem::replace(tree, visual);
+        if offsets.is_empty() {
+            self.marquee_base = None;
+        } else if self.marquee_base.is_none() {
+            self.marquee_base = Some(previous);
+        }
+        self.marquee_offsets.clone_from(offsets);
+        *image = next_image;
+        true
+    }
+
+    pub(crate) fn update_nested_marquees(
+        &mut self, nested: &mut HashMap<NodeId, EmbeddedDocument>,
+        updates: &[crate::child_runtime::MarqueeUpdate], metrics: &PangoMetrics,
+    ) -> bool {
+        let mut changed = false;
+        for update in updates {
+            let Some(child) = nested.get_mut(&update.node) else { continue };
+            if !Arc::ptr_eq(&child.document_token, &update.token) { continue; }
+            let descendants = child.paint.update_nested_marquees(&mut child.nested, &update.nested, metrics);
+            let painted = if let Some(offsets) = &update.offsets {
+                child.paint.update_marquee_frame(&mut child.tree, &mut child.image, child.offset, offsets, metrics)
+            } else if descendants {
+                child.paint.render(&child.tree, child.offset, metrics).is_some_and(|image| {
+                    child.image = image;
+                    true
+                })
+            } else {
+                false
+            };
+            if painted {
+                self.set_image(update.node, child.image.clone());
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub(crate) fn set_image(&mut self, node: NodeId, image: Image) {
         self.images.insert(node, image);
     }

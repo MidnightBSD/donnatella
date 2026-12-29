@@ -233,7 +233,7 @@ enum InboxMsg {
     MarqueePaint {
         tab_id: usize,
         seq: u64,
-        tree: Arc<donnatella_layout::BoxTree>,
+        tree: Option<Arc<donnatella_layout::BoxTree>>,
         pixels: Vec<u8>,
         blink_pixels: Option<Vec<u8>>,
         size: [i32; 2],
@@ -1508,7 +1508,7 @@ fn build_ui(app: &Application) {
                         if let Some(tab) = tabs.borrow().iter().find(|tab| {
                             tab.id == tab_id && tab.page.borrow().render_seq.get() == seq
                         }) {
-                            *tab.page.borrow().tree.lock().unwrap() = Some(tree);
+                            *tab.page.borrow().tree.lock().unwrap() = tree;
                             tab.webview.show_pixels(pixels, size[0], size[1], blink_pixels);
                         }
                     }
@@ -2910,9 +2910,13 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 if repaint_requested {
                     inbox().lock().unwrap().push(InboxMsg::Rerender { tab_id, navigation });
                 }
+                let mut marquee_metrics = None;
                 loop {
+                    let child_frame = children.next_marquee_frame()
+                        .map(|next| next.saturating_duration_since(Instant::now()));
                     let wait = engine.next_timer_delay().into_iter()
                         .chain(children.next_timer_delay(Some(&mut engine)))
+                        .chain(child_frame)
                         .chain(engine.has_animation_frames().then_some(Duration::from_millis(16)))
                         .min().map(|delay| delay.max(Duration::from_millis(10)));
                     let command = match wait {
@@ -2960,6 +2964,16 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                                 &mut children, target, action, time, pointer);
                         }
                         Err(RecvTimeoutError::Timeout) => {
+                            let now = Instant::now();
+                            if children.next_marquee_frame().is_some_and(|due| now >= due) {
+                                let updates = children.sample_marquees(now, Some(&mut engine));
+                                if !updates.is_empty() {
+                                    repaint_marquees(tab_id, request.seq, &frame_state, None, &updates,
+                                        marquee_metrics.get_or_insert_with(donnatella_render::PangoMetrics::new));
+                                    let painted = Instant::now();
+                                    children.delay_marquee_frames(painted + painted.duration_since(now));
+                                }
+                            }
                             pump_page_frame(&mut engine, tab_id, navigation, &dom_slot);
                             let _ = engine.pump_timers();
                             let _ = engine.pump_image_tasks(viewport, &load_image);
@@ -3066,7 +3080,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     let due = frame_due.saturating_duration_since(Instant::now());
                     wait = Some(wait.map_or(due, |wait| wait.min(due)));
                 }
-                if let Some(next) = marquees.next_frame() {
+                if let Some(next) = marquees.next_frame().into_iter().chain(children.next_marquee_frame()).min() {
                     let due = next.saturating_duration_since(Instant::now());
                     wait = Some(wait.map_or(due, |wait| wait.min(due)));
                 }
@@ -3374,16 +3388,25 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     }
                     Err(RecvTimeoutError::Timeout) => {
                         let now = Instant::now();
-                        if marquees.next_frame().is_some_and(|due| now >= due)
-                            && marquees.sample(&engine.host.doc.borrow(), now)
-                        {
+                        let page_changed = marquees.next_frame().is_some_and(|due| now >= due)
+                            && marquees.sample(&engine.host.doc.borrow(), now);
+                        if page_changed {
                             engine.set_marquee_offsets(marquees.offsets());
-                            repaint_marquees(tab_id, shown, &iframe_state, marquees.offsets(),
+                        }
+                        let updates = if children.next_marquee_frame().is_some_and(|due| now >= due) {
+                            children.sample_marquees(now, Some(&mut engine))
+                        } else {
+                            Vec::new()
+                        };
+                        if page_changed || !updates.is_empty() {
+                            repaint_marquees(tab_id, shown, &iframe_state, page_changed.then(|| marquees.offsets()), &updates,
                                 page_metrics.get_or_insert_with(donnatella_render::PangoMetrics::new));
                             // Avoid saturating the worker if the retained page
                             // takes longer than a frame to paint.
                             let painted = Instant::now();
-                            marquees.delay_next_frame(painted + painted.duration_since(now));
+                            let next = painted + painted.duration_since(now);
+                            marquees.delay_next_frame(next);
+                            children.delay_marquee_frames(next);
                         }
                         if engine.has_animation_frames() && Instant::now() >= frame_due {
                             pump_page_frame(&mut engine, tab_id, navigation, &dom_slot);
@@ -3814,6 +3837,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let blink_pixels = blink_surface.map(packed_pixels);
         let title = doc.document_title();
         let visual_tree = scene.page.as_ref().map_or_else(|| tree.clone(), |page| page.visual_tree());
+        if !marquees.offsets().is_empty() {
+            sync_marquee_slots(&mut child_slots, &mut child_content, &visual_tree);
+        }
         eprintln!("[donnatella] render tab={} phase=painted {}x{}", tab_id, w, height);
         let tables = table_accessibility::tables(&doc, &tree);
         let gauges = gauge_accessibility::gauges(&doc, &tree);
@@ -3889,18 +3915,34 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
 
 fn repaint_marquees(
     tab_id: usize, seq: u64, iframe_state: &Mutex<frames::FrameState>,
-    offsets: &HashMap<NodeId, [f64; 2]>,
+    offsets: Option<&HashMap<NodeId, [f64; 2]>>,
+    updates: &[child_runtime::MarqueeUpdate],
     metrics: &donnatella_render::PangoMetrics,
 ) {
     let mut state = iframe_state.lock().unwrap();
     if state.generation != seq {
         return;
     }
-    let frames::FrameState { scene, content, .. } = &mut *state;
+    let frames::FrameState { scene, slots, content, reset_on_render, .. } = &mut *state;
     let Some(scene) = scene else { return };
-    let Some(page) = &mut scene.page else { return };
-    page.marquee_offsets.clone_from(offsets);
-    let tree = page.visual_tree();
+    let mut changed = false;
+    for update in updates {
+        if reset_on_render.contains(&update.node) { continue; }
+        if let Some(frame) = content.iter_mut().find(|frame| frame.slot.node == update.node) {
+            changed |= frame.update_marquees(update, metrics);
+        }
+    }
+    if let Some((page, offsets)) = scene.page.as_mut().zip(offsets) {
+        page.marquee_offsets.clone_from(offsets);
+        changed = true;
+    }
+    if !changed { return; }
+    let tree = scene.page.as_ref().map(frame_scroll::PagePaint::visual_tree);
+    if offsets.is_some() {
+        if let Some(tree) = &tree {
+            sync_marquee_slots(slots, content, tree);
+        }
+    }
     if let Ok((surface, blink)) = scene.render(content, metrics) {
         let size = [surface.width(), surface.height()];
         let mut messages = inbox().lock().unwrap();
@@ -3909,6 +3951,19 @@ fn repaint_marquees(
             tab_id, seq, tree, pixels: packed_pixels(surface), blink_pixels: blink.map(packed_pixels), size,
         });
     }
+}
+
+fn sync_marquee_slots(
+    slots: &mut [frames::FrameSlot], content: &mut [frames::FrameContent],
+    tree: &donnatella_layout::BoxTree,
+) {
+    let update = |slot: &mut frames::FrameSlot| {
+        if let Some(bounds) = embedded_box_bounds(&tree.root, slot.node) {
+            slot.bounds = bounds;
+        }
+    };
+    slots.iter_mut().for_each(update);
+    content.iter_mut().for_each(|frame| update(&mut frame.slot));
 }
 
 fn focus_outlines(forms: &FormState, doc: &Document, tree: &donnatella_layout::BoxTree) -> Vec<image_map::FocusOutline> {

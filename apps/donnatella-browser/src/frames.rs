@@ -1435,6 +1435,7 @@ pub(crate) struct ChildSnapshot {
 
 pub(crate) struct FormPaint {
     tree: donnatella_layout::BoxTree,
+    marquee_base: Option<donnatella_layout::BoxTree>,
     targets: Vec<ChildFocusTarget>,
     pub image: donnatella_render::Image,
     pub(crate) blink_image: Option<donnatella_render::Image>,
@@ -1444,6 +1445,27 @@ pub(crate) struct FormPaint {
 }
 
 impl FrameContent {
+    pub(crate) fn update_marquees(
+        &mut self, update: &crate::child_runtime::MarqueeUpdate, metrics: &donnatella_render::PangoMetrics,
+    ) -> bool {
+        if !Arc::ptr_eq(&self.document_token, &update.token) { return false; }
+        let nested = self.paint.update_nested_marquees(&mut self.nested, &update.nested, metrics);
+        if let Some(offsets) = &update.offsets {
+            if !self.paint.update_marquee_frame(&mut self.tree, &mut self.image, self.offset, offsets, metrics) {
+                return false;
+            }
+            self.targets = child_focus_targets(&self.document, &self.tree);
+            true
+        } else if nested {
+            self.paint.render(&self.tree, self.offset, metrics).is_some_and(|image| {
+                self.image = image;
+                true
+            })
+        } else {
+            false
+        }
+    }
+
     /// Install feedback state only if no later script change has been published.
     pub(crate) fn install_validation_snapshot(
         &mut self, revision: u64, mut document: Document, stamp: &donnatella_js::ValidationStamp,
@@ -1776,14 +1798,16 @@ impl FrameContent {
             offset
         });
         let offset = self.paint.constrain_to(offset, extent);
+        let (tree, marquee_base) = self.paint.marquee_layout(tree);
         let image = self.paint.render(&tree, offset, metrics)?;
         let blink_image = self.paint.render_blink_phase(&doc, &tree, &self.nested, offset, metrics);
         let targets = child_focus_targets(&doc, &tree);
-        Some(FormPaint { tree, targets, image, blink_image, offset, extent, element_scroll })
+        Some(FormPaint { tree, marquee_base, targets, image, blink_image, offset, extent, element_scroll })
     }
 
     pub(crate) fn install_form_paint(&mut self, paint: FormPaint) {
         self.tree = paint.tree;
+        self.paint.marquee_base = paint.marquee_base;
         self.targets = paint.targets;
         self.image = paint.image;
         self.offset = paint.offset;
@@ -1882,6 +1906,36 @@ impl FrameContent {
 #[cfg(test)]
 mod navigation_tests {
     use super::*;
+
+    #[test]
+    fn child_marquee_repaints_use_the_current_token_and_unshifted_layout() {
+        let source = "<!doctype html><style>body{margin:0} a{display:inline-block;width:18px;height:18px}</style>
+            <marquee id=m width=150 height=30><a id=link href='/next'>x</a></marquee>";
+        let slot = FrameSlot { node: 9, name: None, src: None, bounds: [0., 0., 180., 50.] };
+        let mut frame = crate::embedded::render_embedded_document(
+            source, "https://example.test/child", "text/html", 180, 50, &|_| None,
+        ).unwrap().into_frame(slot);
+        let marquee = frame.document.get_element_by_id("m").unwrap();
+        let link = frame.document.get_element_by_id("link").unwrap();
+        let metrics = donnatella_render::PangoMetrics::new();
+        let mut update = crate::child_runtime::MarqueeUpdate {
+            node: frame.slot.node, token: Arc::new(()),
+            offsets: Some(HashMap::from([(marquee, [42.0, 0.0])])),
+            nested: Vec::new(),
+        };
+        assert_eq!(frame.hit_at(8.0, 8.0), Some(link));
+        assert!(!frame.update_marquees(&update, &metrics));
+        update.token = frame.document_token.clone();
+        assert!(frame.update_marquees(&update, &metrics));
+        assert_eq!(frame.hit_at(50.0, 8.0), Some(link));
+        let paint = frame.paint_controls(&metrics).unwrap();
+        frame.install_form_paint(paint);
+        assert_eq!(frame.hit_at(50.0, 8.0), Some(link));
+        update.offsets = Some(HashMap::from([(marquee, [64.0, 0.0])]));
+        assert!(frame.update_marquees(&update, &metrics));
+        assert_eq!(frame.hit_at(72.0, 8.0), Some(link));
+        assert_ne!(frame.hit_at(50.0, 8.0), Some(link));
+    }
 
     #[test]
     fn child_server_map_click_uses_child_image_coordinates() {
