@@ -2158,6 +2158,43 @@ fn vertical_table_cell_places_multiple_blocks_along_the_block_axis() {
 }
 
 #[test]
+fn vertical_table_inline_blocks_lay_out_their_children_in_physical_coordinates() {
+    let doc = donnatella_html::parse(
+        "<!doctype html><table><tr>
+         <td><span id=fixed><div id=fixed_first></div><div id=fixed_second></div></span></td>
+         <td class=peer></td></tr></table>
+         <table><tr><td><span id=auto><div id=auto_first></div><div id=auto_second></div></span></td>
+         <td class=peer></td></tr></table>",
+    );
+    let css = "
+        body { margin:0; line-height:0 }
+        table { writing-mode:vertical-rl; border-spacing:0; margin:0 }
+        td { padding:0 }
+        td.peer { width:44px; height:28px }
+        span { display:inline-block; vertical-align:baseline }
+        #fixed { width:40px; height:50px }
+        span div { width:10px; height:15px }
+        span div + div { width:20px; height:25px }
+    ";
+    let tree = build_and_layout(&doc, css, 800.0, &MockMetrics);
+    let item = |id| {
+        let node = doc.get_element_by_id(id).unwrap();
+        find(&tree.root, &|b| b.element == Some(node)).unwrap()
+    };
+    let relative_to = |child, atom| {
+        let child = item(child);
+        let atom = item(atom);
+        (child.x - atom.x, child.y - atom.y, child.width, child.height)
+    };
+    assert_eq!((item("fixed").width, item("fixed").height), (40.0, 50.0));
+    assert_eq!(relative_to("fixed_first", "fixed"), (30.0, 0.0, 10.0, 15.0));
+    assert_eq!(relative_to("fixed_second", "fixed"), (10.0, 0.0, 20.0, 25.0));
+    assert_eq!((item("auto").width, item("auto").height), (30.0, 25.0));
+    assert_eq!(relative_to("auto_first", "auto"), (20.0, 0.0, 10.0, 15.0));
+    assert_eq!(relative_to("auto_second", "auto"), (0.0, 0.0, 20.0, 25.0));
+}
+
+#[test]
 fn vertical_table_cell_wraps_text_inside_block_children_before_sizing_rows() {
     let doc = donnatella_html::parse(
         "<!doctype html><table id=table><tr><td><div id=first>AA AA</div><div id=second>BB</div></td>

@@ -5716,8 +5716,22 @@ impl VerticalIntrinsic {
     }
 }
 
-/// Physical border-box dimensions for the atomic inline content the vertical
-/// table formatter can place without formatting a nested writing-mode context.
+fn supports_parallel_vertical_block(child: &BoxNode, mode: WritingMode) -> bool {
+    let p = &child.props;
+    let simple = |length: Option<Length>| {
+        length.is_none_or(|length| matches!(length, Length::Px(_) | Length::Auto))
+    };
+    child.kind == BoxKind::Block && p.display == Display::Block
+        && child.fieldset.is_none() && child.outside_marker.is_none()
+        && p.writing_mode == mode
+        && p.position == Position::Static && p.float == FloatSide::None && p.clear == ClearSide::None
+        && p.transform.is_empty() && p.aspect_ratio.is_none() && p.intrinsic_width.is_none()
+        && [p.width, p.height, p.min_width, p.max_width, p.min_height, p.max_height].into_iter().all(simple)
+        && !p.margin.iter().chain(&p.padding).chain(&p.border_width).any(Length::has_percent)
+        && supports_vertical_inline(p)
+}
+
+/// Physical border-box dimensions for supported atoms in vertical lines.
 fn vertical_atomic_size(node: &BoxNode, l: &Layout) -> Option<[f64; 2]> {
     let p = &node.props;
     let pixel_or_auto = |size: Option<Length>| match size {
@@ -5746,10 +5760,27 @@ fn vertical_atomic_size(node: &BoxNode, l: &Layout) -> Option<[f64; 2]> {
         }
         BoxKind::InlineBlock if p.display == Display::InlineBlock && !node.button
             && node.outside_marker.is_none() && node.ruby_base_row.is_none() && !p.marquee_viewport
-            && p.aspect_ratio.is_none() && p.intrinsic_width.is_none()
-            && (node.children.is_empty() || (p.writing_mode == WritingMode::HorizontalTb
-                && matches!(p.width, Some(Length::Px(_))) && matches!(p.height, Some(Length::Px(_))))) =>
-        {
+            && p.aspect_ratio.is_none() && p.intrinsic_width.is_none() => {
+            if !node.children.is_empty() {
+                if p.writing_mode.is_vertical() {
+                    // With no in-flow line boxes, the atom can keep the
+                    // existing synthesized baseline. Its ordinary blocks
+                    // still determine its automatic physical dimensions.
+                    if !supports_vertical_inline(p) || !node.children.iter().all(|child| {
+                        child.children.is_empty() && supports_parallel_vertical_block(child, p.writing_mode)
+                    }) {
+                        return None;
+                    }
+                    let mut context = l.with_containing_height(None);
+                    context.inside_table_cell = false;
+                    context.containing_width = None;
+                    let trial = context.measure_trial(node, l.viewport_width.get(), (0.0, 0.0, 0.0, 0.0), None);
+                    return Some([trial.width, trial.height]);
+                }
+                if !matches!(p.width, Some(Length::Px(_))) || !matches!(p.height, Some(Length::Px(_))) {
+                    return None;
+                }
+            }
             let insets = |sides: [usize; 2]| sides.into_iter()
                 .map(|side| l.resolve_len(&p.padding[side], p, None) + l.resolve_len(&p.border_width[side], p, None))
                 .sum::<f64>();
@@ -5840,16 +5871,7 @@ fn vertical_cell_block_intrinsic(cell: &BoxNode, l: &Layout) -> Option<VerticalI
     let mut inline: [f64; 2] = [0.0; 2];
     for child in children {
         let p = &child.props;
-        let simple = |length: Option<Length>| length.is_none_or(|length| matches!(length, Length::Px(_) | Length::Auto));
-        if child.kind != BoxKind::Block || p.display != Display::Block
-            || child.fieldset.is_some() || child.outside_marker.is_some()
-            || p.writing_mode != cell.props.writing_mode
-            || p.position != Position::Static || p.float != FloatSide::None || p.clear != ClearSide::None
-            || !p.transform.is_empty() || p.aspect_ratio.is_some() || p.intrinsic_width.is_some()
-            || ![p.width, p.height, p.min_width, p.max_width, p.min_height, p.max_height].into_iter().all(simple)
-            || p.margin.iter().chain(&p.padding).chain(&p.border_width).any(Length::has_percent)
-            || !supports_vertical_inline(p)
-        {
+        if !supports_parallel_vertical_block(child, cell.props.writing_mode) {
             return None;
         }
         let content = match child.children.as_slice() {
@@ -8406,7 +8428,11 @@ fn flatten_inline(
                     resolve_replaced_edges(&mut b, None, l);
                 } else if !b.children.is_empty() {
                     b.props.margin = [Length::Px(0.0); 4];
-                    let context = l.with_containing_height(Some(inline));
+                    let mut context = l.with_containing_height(Some(inline));
+                    if b.props.writing_mode.is_vertical() {
+                        // The atom is a separate vertical formatting context.
+                        context.inside_table_cell = false;
+                    }
                     layout_block_f(&mut b, 0.0, 0.0, block, &context, &mut Vec::new(), cb);
                 }
                 b.width = inline;
