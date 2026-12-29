@@ -180,6 +180,11 @@ fn interact_in_child(
                             scripted_link.user_activation,
                         );
                     }
+                    Effect::Control(action @ (ControlAction::FollowLink(_) | ControlAction::Navigate { .. }))
+                        if scripted =>
+                    {
+                        output.action = Some(action);
+                    }
                     Effect::Control(
                         action @ ControlAction::Navigate {
                             request: Submission::Post { .. },
@@ -228,24 +233,11 @@ fn interact_in_child(
                                 require_focus,
                             })
                         });
-                        output.request = if scripted {
-                            leaf.document
-                                .with_engine(Some(engine), |leaf_engine| {
-                                    default_request(
-                                        &effect,
-                                        &leaf_engine.host,
-                                        leaf_engine.navigation_initiator(),
-                                        &leaf.security_url,
-                                        leaf.scripts.forms_allowed,
-                                        context_name.as_deref(),
-                                    )
-                                })
-                                .flatten()
-                        } else {
+                        if !scripted {
                             output.action = targeted_get;
                             link = native_link;
-                            request
-                        };
+                            output.request = request;
+                        }
                     }
                 }
             }
