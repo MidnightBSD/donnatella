@@ -1715,9 +1715,14 @@ impl Document {
 
     /// The first connected HTML base element with an href, in tree order.
     pub fn first_base_href(&self) -> Option<(NodeId, &str)> {
+        self.first_base_href_before(None)
+    }
+
+    /// Ignore base elements created at or after the given parser node.
+    pub fn first_base_href_before(&self, before: Option<NodeId>) -> Option<(NodeId, &str)> {
         let mut pending = vec![DOCUMENT_NODE];
         while let Some(node) = pending.pop() {
-            if self.is_html_element(node, "base") {
+            if before.is_none_or(|limit| node < limit) && self.is_html_element(node, "base") {
                 if let Some(href) = self.content_attribute(node, "href") {
                     return Some((node, href));
                 }

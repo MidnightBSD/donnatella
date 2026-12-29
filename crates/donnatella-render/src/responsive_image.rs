@@ -239,10 +239,18 @@ mod tests {
 /// Resolve the first HTML base href, or keep the caller's fallback URL.
 /// A rejected href does not allow a later base element to take its place.
 pub fn resolve_document_base(doc: &Document, fallback: Option<&Url>) -> Option<Url> {
-    let stored = doc.frozen_base_fallback().or(doc.inherited_base_url.as_deref())
+    resolve_document_base_before(doc, fallback, None)
+}
+
+/// Resolve the document base as of a parser-created node's insertion.
+pub fn resolve_document_base_before(doc: &Document, fallback: Option<&Url>, before: Option<NodeId>) -> Option<Url> {
+    let base = doc.first_base_href_before(before);
+    let stored = doc.frozen_base_fallback()
+        .filter(|_| before.is_none() || doc.first_base_href() == base)
+        .or(doc.inherited_base_url.as_deref())
         .and_then(|url| Url::parse(url).ok());
     let fallback = stored.as_ref().or(fallback);
-    doc.first_base_href()
+    base
         .and_then(|(_, href)| Url::parse_with_base_and_encoding(href, fallback, doc.character_encoding).ok())
         .filter(|url| !matches!(url.scheme(), "data" | "javascript"))
         .or_else(|| fallback.cloned())

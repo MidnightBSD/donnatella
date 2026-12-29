@@ -19,17 +19,23 @@ struct Pending {
     delay: Duration,
 }
 
+enum Source {
+    Header,
+    Meta { parsed_before: Option<NodeId> },
+}
+
 impl DeclarativeRefresh {
     pub(crate) fn with_meta(allow_meta: bool) -> Self {
         Self { deny_meta: !allow_meta, ..Self::default() }
     }
 
     pub fn observe_header(&mut self, doc: &Document, header: &str) {
-        self.accept(doc, header, false);
+        self.accept(doc, header, Source::Header);
     }
 
+    /// Observe the refresh elements of an already parsed document.
     pub fn observe_document(&mut self, doc: &Document) {
-        self.observe_subtree(doc, DOCUMENT_NODE);
+        self.observe_parser_nodes(doc, 0);
     }
 
     pub(crate) fn observe_subtree(&mut self, doc: &Document, root: NodeId) {
@@ -47,6 +53,10 @@ impl DeclarativeRefresh {
     }
 
     pub(crate) fn observe_meta(&mut self, doc: &Document, node: NodeId) {
+        self.observe_meta_with_base(doc, node, None);
+    }
+
+    fn observe_meta_with_base(&mut self, doc: &Document, node: NodeId, parsed_before: Option<NodeId>) {
         if !self.deny_meta && !self.accepted
             && doc.is_html_element(node, "meta")
             && doc.tree_root(node) == DOCUMENT_NODE
@@ -55,7 +65,7 @@ impl DeclarativeRefresh {
                 .is_some_and(|value| value.eq_ignore_ascii_case("refresh"))
         {
             if let Some(content) = doc.get_attribute(node, "content") {
-                self.accept(doc, content, true);
+                self.accept(doc, content, Source::Meta { parsed_before });
             }
         }
     }
@@ -64,15 +74,17 @@ impl DeclarativeRefresh {
         if self.deny_meta || self.accepted {
             return;
         }
+        // A parser segment may have inserted a later base already. The arena
+        // IDs of parser-created nodes reflect their creation order.
         for node in first_node as NodeId..doc.node_count() as NodeId {
-            self.observe_meta(doc, node);
+            self.observe_meta_with_base(doc, node, Some(node));
             if self.accepted {
                 break;
             }
         }
     }
 
-    fn accept(&mut self, doc: &Document, input: &str, from_meta: bool) {
+    fn accept(&mut self, doc: &Document, input: &str, directive: Source) {
         if self.accepted {
             return;
         }
@@ -80,14 +92,14 @@ impl DeclarativeRefresh {
             return;
         };
         let source = doc.url.as_deref().and_then(|url| Url::parse(url).ok());
-        let url = match target {
-            Some(target) if from_meta => {
-                let base = donnatella_render::resolve_document_base(doc, source.as_ref());
+        let url = match (target, directive) {
+            (Some(target), Source::Meta { parsed_before }) => {
+                let base = donnatella_render::resolve_document_base_before(doc, source.as_ref(), parsed_before);
                 Url::parse_with_base_and_encoding(target, base.as_ref(), doc.character_encoding).ok()
             }
             // The response header is processed before any <base> element.
-            Some(target) => Url::parse_with_base(target, source.as_ref()).ok(),
-            None => source.clone(),
+            (Some(target), Source::Header) => Url::parse_with_base(target, source.as_ref()).ok(),
+            (None, _) => source.clone(),
         };
         let Some(url) = url else { return };
         if url.scheme() == "javascript"
@@ -233,6 +245,31 @@ mod tests {
                 Some(format!("https://example.test/other/%C3%BF?q={query}#%C3%BF"))
             );
         }
+    }
+
+    #[test]
+    fn parser_refresh_keeps_the_base_available_when_the_meta_was_inserted() {
+        let markup = r#"<meta http-equiv="refresh" content="0; url=target"><base href="/later/">"#;
+        let mut doc = donnatella_html::parse_document(markup);
+        doc.set_url(Some("https://example.test/current/start".into()));
+        let mut refresh = DeclarativeRefresh::default();
+        refresh.observe_document(&doc);
+        refresh.document_loaded();
+        assert_eq!(refresh.take_due().as_deref(), Some("https://example.test/current/target"));
+
+        let (parser, mut doc) = donnatella_html::ScriptedParser::new(
+            r#"<base href="/earlier/"><script>
+                document.querySelector('base').remove();
+                document.write('<meta http-equiv=refresh content="0;url=target"><base href="/later/">');
+            </script>"#,
+            donnatella_html::ParserMode::Html5,
+        );
+        doc.set_url(Some("https://example.test/current/start".into()));
+        let mut engine = crate::JsEngine::new(doc).unwrap();
+        engine.enable_declarative_refresh(None);
+        engine.run_html_parser(parser).unwrap();
+        engine.refresh_document_loaded();
+        assert_eq!(engine.take_due_refresh().as_deref(), Some("https://example.test/current/target"));
     }
 
     #[test]
