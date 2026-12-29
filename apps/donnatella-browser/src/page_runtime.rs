@@ -78,8 +78,7 @@ fn scripted_link(
     doc: &Document, node: NodeId, user_activation: bool, allow_local_files: bool, policy: LinkPolicy,
 ) -> Option<ScriptedLink> {
     let href = doc.content_attribute(node, "href")?;
-    let base = donnatella_net::Url::parse(&crate::embedded::document_base_url(doc)).ok();
-    let url = donnatella_net::Url::parse_with_base(href, base.as_ref()).ok()?.to_string();
+    let url = crate::image_map::resolved_link_url(doc, href)?.to_string();
     let source = if allow_local_files { "file:///" } else { "about:blank" };
     if !crate::embedded::allowed_from(source, &url) {
         return None;

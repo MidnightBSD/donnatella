@@ -368,6 +368,9 @@ pub struct ImageResources<'a> {
     pub elements: &'a HashMap<donnatella_dom::NodeId, Image>,
     pub markers: &'a MarkerImages,
     pub posters: &'a HashMap<donnatella_dom::NodeId, Image>,
+    /// A foreground-only overlay selected by browser history. Layout and
+    /// resource selection always use the normal styles in the box tree.
+    pub text_ink: Option<&'a HashMap<donnatella_dom::NodeId, Color>>,
 }
 
 /// Paint the whole tree into a cairo context. Origin is the context origin.
@@ -378,7 +381,7 @@ pub fn render_tree(cr: &Context, tree: &BoxTree) {
 /// Paint the tree, drawing decoded images for `<img>` replaced boxes.
 /// `images` maps element `NodeId` -> decoded image (see [`collect_images`]).
 pub fn render_tree_with(cr: &Context, tree: &BoxTree, images: &HashMap<donnatella_dom::NodeId, Image>) {
-    let resources = ImageResources { elements: images, markers: &HashMap::new(), posters: &HashMap::new() };
+    let resources = ImageResources { elements: images, markers: &HashMap::new(), posters: &HashMap::new(), text_ink: None };
     paint_box(cr, &tree.root, tree.root.width, &resources, None);
 }
 
@@ -390,7 +393,7 @@ pub fn render_tree_with_metrics(
     images: &HashMap<donnatella_dom::NodeId, Image>,
     metrics: &PangoMetrics,
 ) {
-    let resources = ImageResources { elements: images, markers: &HashMap::new(), posters: &HashMap::new() };
+    let resources = ImageResources { elements: images, markers: &HashMap::new(), posters: &HashMap::new(), text_ink: None };
     paint_box(cr, &tree.root, tree.root.width, &resources, Some(metrics));
 }
 
@@ -1311,7 +1314,15 @@ fn paint_box_inner(
             if let Some(text) = directional.as_deref().filter(|_| ls != 0.0) {
                 set_override_letter_spacing(&layout, text, ls);
             }
-            set_color(cr, b.props.color);
+            let mut ink = b.props.color;
+            if b.kind == BoxKind::TextRun && b.paints_dom_text() {
+                if let Some(visited) = images.text_ink.zip(b.element).and_then(|(colors, node)| colors.get(&node)) {
+                    ink.r = visited.r;
+                    ink.g = visited.g;
+                    ink.b = visited.b;
+                }
+            }
+            set_color(cr, ink);
             let baseline_offset = if directional.is_some() {
                 let logical = make_layout(cr, &b.text, &b.props.font, ls, ws);
                 f64::from(logical.baseline() - layout.baseline()) / f64::from(SCALE)
@@ -1535,7 +1546,7 @@ pub fn render_to_surface_with_metrics(
     metrics: &PangoMetrics,
 ) -> Result<ImageSurface, cairo::Error> {
     render_to_surface_with_resources(
-        width, height, tree, ImageResources { elements: images, markers: &HashMap::new(), posters: &HashMap::new() }, metrics,
+        width, height, tree, ImageResources { elements: images, markers: &HashMap::new(), posters: &HashMap::new(), text_ink: None }, metrics,
     )
 }
 
@@ -1578,7 +1589,7 @@ pub fn render_to_png_with_metrics<P: AsRef<std::path::Path>>(
     metrics: &PangoMetrics,
 ) -> std::io::Result<()> {
     render_to_png_with_resources(
-        path, width, height, tree, ImageResources { elements: images, markers: &HashMap::new(), posters: &HashMap::new() }, metrics,
+        path, width, height, tree, ImageResources { elements: images, markers: &HashMap::new(), posters: &HashMap::new(), text_ink: None }, metrics,
     )
 }
 

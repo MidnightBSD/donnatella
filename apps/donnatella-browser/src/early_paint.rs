@@ -138,6 +138,7 @@ impl Snapshot {
                 images,
                 markers,
                 posters: HashMap::new(),
+                text_ink: HashMap::new(),
                 focus: Vec::new(),
                 blink_focus: Vec::new(),
             }),

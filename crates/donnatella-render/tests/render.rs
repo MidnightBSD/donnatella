@@ -384,7 +384,7 @@ fn list_marker_images_use_distinct_resources_and_fall_back() {
         assert!(find(&tree.root, &|b| b.kind == BoxKind::Marker && b.text == text).is_some());
     }
 
-    let resources = ImageResources { elements: &element_images, markers: &markers, posters: &std::collections::HashMap::new() };
+    let resources = ImageResources { elements: &element_images, markers: &markers, posters: &std::collections::HashMap::new(), text_ink: None };
     let mut surface = donnatella_render::render_to_surface_with_resources(
         240, 100, &tree, resources, &metrics,
     ).unwrap();
@@ -436,7 +436,7 @@ fn size_less_gradient_and_svg_markers_use_marker_font_size() {
     collect_markers(&tree.root, &mut boxes);
     assert_eq!(boxes.iter().map(|b| (b.width, b.height)).collect::<Vec<_>>(),
                [(30.0, 30.0), (30.0, 30.0), (20.0, 10.0)]);
-    let resources = ImageResources { elements: &elements, markers: &markers, posters: &std::collections::HashMap::new() };
+    let resources = ImageResources { elements: &elements, markers: &markers, posters: &std::collections::HashMap::new(), text_ink: None };
     let mut surface = donnatella_render::render_to_surface_with_resources(
         240, 160, &tree, resources, &metrics,
     ).unwrap();
@@ -1479,4 +1479,37 @@ fn trailing_definite_table_columns_extend_painted_table_background() {
     };
     assert_eq!(pixel(440), 0xff0000, "table background reaches the trailing definite columns");
     assert_eq!(pixel(460), 0xffffff, "the table still ends after its fourth column");
+}
+
+#[test]
+fn visited_text_paint_reuses_unvisited_alpha_and_background() {
+    use std::collections::HashMap;
+
+    let doc = donnatella_html::parse("<a id=link href='/visited'>████</a>");
+    let metrics = PangoMetrics::new();
+    let tree = donnatella_layout::build_and_layout(&doc,
+        "html,body{margin:0;background:white}a{font:32px monospace;color:rgba(0,0,255,.5)}",
+        160.0, &metrics);
+    let link = doc.get_element_by_id("link").unwrap();
+    let text = doc.children(link)[0];
+    let colors = HashMap::from([(text, donnatella_css::Color { r: 0, g: 255, b: 0, a: 0.0 })]);
+    let raster = |text_ink| {
+        let images = HashMap::new();
+        let resources = donnatella_render::ImageResources {
+            elements: &images, markers: &HashMap::new(), posters: &images, text_ink,
+        };
+        let mut surface = donnatella_render::render_to_surface_with_resources(160, 40, &tree, resources, &metrics).unwrap();
+        let pixels = surface.data().unwrap().to_vec();
+        pixels
+    };
+    let normal = raster(None);
+    let visited = raster(Some(&colors));
+    assert!(normal.chunks_exact(4).zip(visited.chunks_exact(4)).any(|(base, ink)| {
+        // Cairo ARGB32 is native-endian: read a pixel as 0xAARRGGBB.
+        let base = u32::from_ne_bytes(base.try_into().unwrap());
+        let ink = u32::from_ne_bytes(ink.try_into().unwrap());
+        base & 0xff == 0xff && (base >> 16) & 0xff < 0x90
+            && (ink >> 8) & 0xff == 0xff && (ink >> 16) & 0xff == (base >> 16) & 0xff
+    }));
+    assert_eq!(&normal[159 * 4..160 * 4], &visited[159 * 4..160 * 4]);
 }

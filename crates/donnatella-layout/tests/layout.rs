@@ -5757,3 +5757,43 @@ fn custom_select_dropdown_anchors_the_real_option_boxes_above_page_content() {
     assert_eq!(donnatella_layout::hit_test_visible_overflow(&open.root, second_box.x + 1.0, second_box.y + second_box.height / 2.0), Some(second));
     assert!(find(picker, &|b| b.element == Some(button)).is_none());
 }
+
+#[test]
+fn visited_foregrounds_use_the_link_cascade_without_changing_normal_styles() {
+    let mut doc = donnatella_html::parse(concat!(
+        "<body link='#0000ff' vlink='#008000' alink='#ff0000'>",
+        "<a id=legacy href='/one'><span id=inherited>Legacy</span></a>",
+        "<a id=author href='/two'><span id=override style='color: orange'>Author</span></a>",
+        "<span id=peer>Unrelated</span><a id=named>Named</a>",
+    ));
+    let css = concat!(
+        "a:link#author { color: blue; }",
+        "a:visited#author { color: purple; background-image: url(/probe); display: block; }",
+        "a:visited#author + #peer { color: lime; }",
+    );
+    let [legacy, inherited, author, overridden, peer, named] =
+        ["legacy", "inherited", "author", "override", "peer", "named"]
+            .map(|id| doc.get_element_by_id(id).unwrap());
+    let mut styler = donnatella_layout::PageStyler::default();
+    let normal = styler.style(&doc, css, 200.0, None, &MockMetrics);
+    let ink = styler.link_paint_colors(&doc, &normal);
+    let rgb = |node| {
+        let (anchor, color) = ink[&node];
+        (anchor, [color.r, color.g, color.b])
+    };
+    assert_eq!(rgb(legacy), (legacy, [0, 128, 0]));
+    assert_eq!(rgb(inherited), (legacy, [0, 128, 0]));
+    assert_eq!(rgb(author), (author, [128, 0, 128]));
+    assert_eq!(rgb(overridden), (author, [255, 165, 0]));
+    assert!(!ink.contains_key(&peer));
+    assert!(!ink.contains_key(&named));
+    assert_eq!(normal.elements[&legacy].get("color"), Some("#0000ff"));
+    assert_eq!(normal.elements[&author].get("color"), Some("blue"));
+    assert!(normal.elements[&author].get("background-image").is_none());
+    assert_ne!(normal.elements[&author].get("display"), Some("block"));
+
+    assert!(doc.set_pointer_active(Some(inherited)));
+    let normal = styler.style(&doc, css, 200.0, None, &MockMetrics);
+    let active = styler.link_paint_colors(&doc, &normal)[&legacy].1;
+    assert_eq!([active.r, active.g, active.b], [255, 0, 0]);
+}

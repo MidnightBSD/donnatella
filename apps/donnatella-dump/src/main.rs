@@ -645,7 +645,7 @@ fn main() -> ExitCode {
                     .max(8)
                     .min(32000)
             });
-        let resources = donnatella_render::ImageResources { elements: &images, markers: &markers, posters: &posters };
+        let resources = donnatella_render::ImageResources { elements: &images, markers: &markers, posters: &posters, text_ink: None };
         match donnatella_render::render_to_png_with_resources(&png, width as i32, height, &tree, resources, &metrics) {
             Ok(()) => eprintln!(
                 "[rendered {}x{} -> {} ({} bytes of layout, quirks {:?})]",

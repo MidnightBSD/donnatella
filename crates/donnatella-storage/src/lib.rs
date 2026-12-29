@@ -57,19 +57,22 @@ fn split_url(url: &str) -> Option<(String, String, u16, String)> {
     Some((scheme, host, port, path))
 }
 
+/// Registrable host for a schemeful site. Callers with a parsed URL can
+/// retain its exact origin separately. IP addresses have no registrable part.
+pub fn registrable_site_host(host: &str) -> Option<&str> {
+    if host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    psl::domain_str(host)
+}
+
 /// Compare the schemeful sites used as cookie boundaries.
 pub fn same_cookie_site(first: &str, second: &str) -> bool {
-    let site = |host: &str| {
-        if host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok() {
-            return None;
-        }
-        psl::domain_str(host).map(str::to_owned)
-    };
     let first = split_url(first);
     let second = split_url(second);
     first.zip(second).is_some_and(|((scheme, host, _, _), (other_scheme, other_host, _, _))| {
         scheme == other_scheme
-            && (host == other_host || site(&host).zip(site(&other_host))
+            && (host == other_host || registrable_site_host(&host).zip(registrable_site_host(&other_host))
                 .is_some_and(|(domain, other_domain)| domain == other_domain))
     })
 }

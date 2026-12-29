@@ -213,7 +213,7 @@ fn fitted_picture_paints_in_the_content_box_using_css_natural_size() {
         let target = find(&tree.root, node).unwrap();
         assert_eq!(target.image_content_rect(), Some([5.0, 5.0, 40.0, 40.0]));
         let resources = donnatella_render::ImageResources {
-            elements: &images, markers: &markers, posters: &Default::default(),
+            elements: &images, markers: &markers, posters: &Default::default(), text_ink: None,
         };
         let mut surface = donnatella_render::render_to_surface_with_resources(
             100, 70, &tree, resources, &metrics,
@@ -261,7 +261,7 @@ fn svg_picture_uses_the_object_viewport_and_its_own_viewbox_alignment() {
             &doc, &css, 120.0, None, &metrics, &natural, &Default::default(), &|_| None,
         );
         let resources = donnatella_render::ImageResources {
-            elements: &images, markers: &markers, posters: &Default::default(),
+            elements: &images, markers: &markers, posters: &Default::default(), text_ink: None,
         };
         let mut surface = donnatella_render::render_to_surface_with_resources(
             120, 105, &tree, resources, &metrics,

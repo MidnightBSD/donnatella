@@ -926,7 +926,7 @@ pub struct PseudoState<'a> {
     pub hover: bool,
     pub active: bool,
     pub focus: bool,
-    pub visited: bool,
+    pub visited_link: Option<NodeId>,
     pub cue_timing: Option<&'a HashMap<NodeId, CueTiming>>,
 }
 
@@ -1258,9 +1258,9 @@ fn match_pseudo(doc: &Document, el: NodeId, pc: &PseudoClass, state: &PseudoStat
         PseudoClass::Target => doc.fragment_target() == Some(el),
         PseudoClass::Link => {
             matches!(doc.element_name(el), Some("a") | Some("area"))
-                && doc.has_attribute(el, "href")
+                && doc.has_attribute(el, "href") && state.visited_link != Some(el)
         }
-        PseudoClass::Visited => state.visited,
+        PseudoClass::Visited => state.visited_link == Some(el),
         PseudoClass::Default => {
             doc.is_html_element(el, "option") && doc.has_attribute(el, "selected")
                 || (doc.is_input_type(el, "checkbox") || doc.is_input_type(el, "radio"))

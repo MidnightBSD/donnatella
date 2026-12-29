@@ -133,11 +133,14 @@ fn replaced_box(root: &BoxNode, image: NodeId) -> Option<&BoxNode> {
         .find_map(|child| replaced_box(child, image))
 }
 
-pub(crate) fn link_url(doc: &Document, href: &str) -> String {
+pub(crate) fn resolved_link_url(doc: &Document, href: &str) -> Option<Url> {
     let document_url = doc.url.as_deref().and_then(|url| Url::parse(url).ok());
     let base = donnatella_render::resolve_document_base(doc, document_url.as_ref());
-    Url::parse_with_base(href, base.as_ref())
-        .map_or_else(|_| href.to_owned(), |url| url.to_string())
+    Url::parse_with_base_and_encoding(href, base.as_ref(), doc.character_encoding).ok()
+}
+
+pub(crate) fn link_url(doc: &Document, href: &str) -> String {
+    resolved_link_url(doc, href).map_or_else(|| href.to_owned(), |url| url.to_string())
 }
 
 type Rect = (f64, f64, f64, f64);

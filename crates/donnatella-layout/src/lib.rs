@@ -189,7 +189,8 @@ mark { background-color: yellow; color: black }
 u, ins { text-decoration: underline }
 s, strike, del { text-decoration: line-through }
 a:link, area:link { color: LinkText }
-a:link:active, area:link:active { color: ActiveText }
+a:visited, area:visited { color: VisitedText }
+a:link:active, area:link:active, a:visited:active, area:visited:active { color: ActiveText }
 "#;
 
 const QUIRKS_LIST_RULES: &str = r#"
@@ -355,6 +356,16 @@ impl PageStyler {
         }
         let counter_styles = counter_style::CounterStyles::from_rules(engine.active_counter_style_rules());
         PageStyles { elements, pseudo, counter_styles }
+    }
+
+    /// Foregrounds for the optional visited-link text paint pass. The
+    /// normal cascade computed by `style` remains the source for layout.
+    pub fn link_paint_colors(
+        &self, doc: &Document, normal: &PageStyles,
+    ) -> std::collections::HashMap<NodeId, (NodeId, donnatella_css::Color)> {
+        self.engine.as_ref().map_or_else(Default::default, |(_, _, _, engine)| {
+            engine.link_paint_colors(doc, &normal.elements)
+        })
     }
 
     pub fn style(

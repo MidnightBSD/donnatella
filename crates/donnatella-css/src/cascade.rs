@@ -604,11 +604,49 @@ impl StyleEngine {
         BTreeMap<NodeId, ComputedStyle>,
         BTreeMap<(NodeId, selector::PseudoElement), ComputedStyle>,
     ) {
+        self.compute_elements_inner(doc, order, None)
+    }
+
+    /// Calculate hypothetical foregrounds for links and their descendants.
+    /// The caller supplies ordinary styles, never a visit-history snapshot.
+    /// Only a text-paint color and its associated anchor leave this pass.
+    pub fn link_paint_colors(
+        &self, doc: &Document, normal: &BTreeMap<NodeId, ComputedStyle>,
+    ) -> HashMap<NodeId, (NodeId, crate::Color)> {
+        let mut links = HashMap::new();
+        let order: Vec<_> = doc.style_order().into_iter().filter(|&node| {
+            if doc.tree_root(node) != donnatella_dom::DOCUMENT_NODE {
+                return false;
+            }
+            let link = if doc.is_html_element(node, "a") && doc.has_attribute(node, "href") {
+                Some(node)
+            } else {
+                doc.flat_parent(node).and_then(|parent| links.get(&parent).copied())
+            };
+            if let Some(link) = link {
+                links.insert(node, link);
+            }
+            link.is_some()
+        }).collect();
+        let (inks, _) = self.compute_elements_inner(doc, order, Some((normal, &links)));
+        inks.into_iter().filter_map(|(node, style)| {
+            let value = style.get("color")?;
+            let color = crate::parse::parse_color(&Tokenizer::tokenize(value))?;
+            Some((node, (links[&node], color)))
+        }).collect()
+    }
+
+    fn compute_elements_inner(
+        &self, doc: &Document, order: Vec<NodeId>,
+        ink: Option<(&BTreeMap<NodeId, ComputedStyle>, &HashMap<NodeId, NodeId>)>,
+    ) -> (
+        BTreeMap<NodeId, ComputedStyle>,
+        BTreeMap<(NodeId, selector::PseudoElement), ComputedStyle>,
+    ) {
         let mut out: BTreeMap<NodeId, ComputedStyle> = BTreeMap::new();
         let mut ruby_inline_flows = BTreeSet::new();
         let mut custom_properties = CustomPropertyCache::default();
         let mut pseudo_out: BTreeMap<(NodeId, selector::PseudoElement), ComputedStyle> = BTreeMap::new();
-        let state = PseudoState::default();
         let body_link_colors = crate::presentational::BodyLinkColors::new(doc);
         let shadow_dom = doc.has_shadow_roots();
         let shadow_rules = if shadow_dom {
@@ -622,6 +660,7 @@ impl StyleEngine {
         // can reach across shadow boundaries, so shadow trees do without.
         let mut filters = HashMap::<NodeId, NameFilter>::new();
         for el in order {
+            let state = PseudoState { visited_link: ink.map(|(_, links)| links[&el]), ..Default::default() };
             let scope = shadow_dom.then(|| doc.tree_root(el));
             let depth = scope.map(|root| doc.shadow_depth(root));
             let mut shadow_scopes = Vec::new();
@@ -671,14 +710,16 @@ impl StyleEngine {
                 }
             }));
             let mut order: u64 = 1;
-            let ancestors = (!shadow_dom).then(|| {
+            let ancestors = (!shadow_dom && ink.is_none()).then(|| {
                 let above = doc.parent(el).and_then(|parent| filters.get(&parent)).copied().unwrap_or_default();
                 let mut own = above;
                 own.add_element(doc, el);
                 filters.insert(el, own);
                 above
             });
-            let known = self.matches.borrow().as_ref().and_then(|matches| matches.get(&el).cloned());
+            let known = ink.is_none().then(|| {
+                self.matches.borrow().as_ref().and_then(|matches| matches.get(&el).cloned())
+            }).flatten();
             let mut found = Vec::new();
             let rules = index.candidates(doc, el, &mut positions)
                 .filter(|(_, rule)| rule.user_agent || depth.unwrap_or(0) == 0)
@@ -687,6 +728,9 @@ impl StyleEngine {
                 shadow_rules.get(root).map(|rules| (*root, rules))
             }).flat_map(|(root, rules)| rules.iter().map(move |rule| (Some(root), None, rule)));
             for (root, position, rule) in rules.chain(scoped_rules) {
+                if ink.is_some() && (rule.pseudo.is_some() || !rule.declarations.iter().any(|d| d.name == "color")) {
+                    continue;
+                }
                 // The index has already dropped rules for other viewports.
                 if root.is_some()
                     && !media_all_match(&rule.conditions, self.viewport_width.get(), self.viewport_height.get())
@@ -716,7 +760,8 @@ impl StyleEngine {
                 if let Some(specificity) = specificity {
                     // The element itself can be the container of its
                     // pseudo-elements; those are checked once it has a style.
-                    if rule.pseudo.is_none() && !self.containers_match(doc, rule, flat_parent, &out) {
+                    let container_styles = ink.map_or(&out, |(normal, _)| normal);
+                    if rule.pseudo.is_none() && !self.containers_match(doc, rule, flat_parent, container_styles) {
                         continue;
                     }
                     let encapsulation_depth = root.map(|root| doc.shadow_depth(root)).or(scoped_cascade.then_some(0));
@@ -738,7 +783,7 @@ impl StyleEngine {
                     }
                 }
             }
-            if known.is_none() {
+            if known.is_none() && ink.is_none() {
                 if let Some(matches) = self.matches.borrow_mut().as_mut() {
                     matches.insert(el, found);
                 }
@@ -760,6 +805,24 @@ impl StyleEngine {
                         encapsulation_depth: depth,
                     });
                 }
+            }
+            if let Some((normal, _)) = ink {
+                matched.retain(|declaration| declaration.decl.name == "color");
+                let mut style = ComputedStyle { props: resolve_winners(&matched), ..Default::default() };
+                let value = style.props.remove("color").and_then(|value| {
+                    substitute_vars(&value, &mut |name| normal.get(&el)?.custom.get(name).cloned())
+                });
+                let parent_color = flat_parent.and_then(|parent| out.get(&parent).or_else(|| normal.get(&parent)))
+                    .and_then(|style| style.get("color")).unwrap_or("CanvasText");
+                let color = match value.as_deref().map(str::to_ascii_lowercase).as_deref() {
+                    None | Some("inherit" | "unset" | "currentcolor") => parent_color.to_owned(),
+                    Some("initial") => "CanvasText".to_owned(),
+                    Some(_) => value.unwrap(),
+                };
+                style.props.insert("color".to_owned(), color);
+                body_link_colors.resolve(&mut style);
+                out.insert(el, style);
+                continue;
             }
             let mut cs = ComputedStyle {
                 props: resolve_winners(&matched),

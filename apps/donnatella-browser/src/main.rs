@@ -53,6 +53,7 @@ mod tab_history;
 mod history_regions;
 mod title_tooltip;
 mod text_edit;
+mod visited_links;
 mod webview;
 
 use std::cell::{Cell, RefCell};
@@ -129,6 +130,8 @@ enum InboxMsg {
         requested_url: String,
         history: HistoryAction,
         network_get: bool,
+        private: bool,
+        visit: Option<visited_links::Visit>,
         url: String,
         html: String,
         character_encoding: &'static str,
@@ -702,10 +705,14 @@ fn build_ui(app: &Application) {
     mi_private.connect_toggled({
         let private_mode = private_mode.clone();
         let status = status.clone();
+        let tabs = tabs.clone();
         move |b| {
             let on = b.is_active();
             private_mode.set(on);
             PRIVATE_MODE.store(on, std::sync::atomic::Ordering::Relaxed);
+            for tab in tabs.borrow().iter() {
+                rerender_page(&tab.page);
+            }
             status.set_label(if on { "private mode on" } else { "private mode off" });
         }
     });
@@ -860,6 +867,8 @@ fn build_ui(app: &Application) {
                         requested_url,
                         history,
                         network_get,
+                        private,
+                        visit,
                         url,
                         html,
                         character_encoding,
@@ -874,9 +883,14 @@ fn build_ui(app: &Application) {
                             if tab.page.borrow().navigation_seq != seq {
                                 continue;
                             }
+                            if let Some(visit) = visit {
+                                visited_links::record(visit);
+                            }
                             close_datalist(&tab.page);
                             let url = {
                                 let mut p = tab.page.borrow_mut();
+                                p.visited_partition = (!private && !visited_links::is_private())
+                                    .then(|| visited_links::Partition::top_level(&url)).flatten();
                                 let url = p.history.loaded(url, history, seq, network_get);
                                 p.url = url.clone();
                                 p.title.clear();
@@ -1672,6 +1686,7 @@ fn make_tab(
         url: url.to_string(),
         title: String::new(),
         history: Default::default(),
+        visited_partition: None,
         loading_document: false,
         download_pending: false,
         pending_navigation_scroll: None,
@@ -1931,6 +1946,20 @@ fn load_request_with_history(
     status: &Label,
     regions: Option<Arc<history_regions::ScrollRegions>>,
 ) {
+    load_request_with_visit(tab_id, page, request, history, url_entry, status, regions, None);
+}
+
+fn load_request_with_visit(
+    tab_id: usize,
+    page: &Rc<RefCell<PageState>>,
+    request: Submission,
+    history: HistoryAction,
+    url_entry: &Entry,
+    status: &Label,
+    regions: Option<Arc<history_regions::ScrollRegions>>,
+    visit: Option<visited_links::Visit>,
+) {
+    let private = visited_links::is_private();
     let url = request.url();
     let regions = regions.or_else(|| {
         let (navigation, offsets) = {
@@ -2007,7 +2036,8 @@ fn load_request_with_history(
             Submission::Get { url } if url == "about:home" || url == "about:blank" => {
                 let html = if url == "about:home" { HOME_HTML } else { "<html><body></body></html>" };
                 inbox().lock().unwrap().push(InboxMsg::Loaded {
-                    tab_id, seq, requested_url, history, network_get, url, html: html.into(), content_type: "text/html".into(),
+                    tab_id, seq, requested_url, history, network_get, private, visit: None, url,
+                    html: html.into(), content_type: "text/html".into(),
                     character_encoding: "UTF-8",
                     refresh_header: None,
                     default_style: None,
@@ -2038,6 +2068,9 @@ fn load_request_with_history(
             requested_url,
             history,
             network_get,
+            private,
+            visit: (!private && network_get && (200..300).contains(&response.status)
+                && embedded::is_http_url(&url)).then_some(visit).flatten(),
             url,
             html: decoded.text,
             character_encoding: decoded.encoding,
@@ -2529,6 +2562,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
     let tree_slot = page.borrow().tree.clone();
     let frame_state = page.borrow().frames.clone();
     let iframe_state = page.borrow().iframe_frames.clone();
+    let visited_partition = page.borrow().visited_partition.clone();
 
     spawn_worker(move || {
         // Subresource fetches in this render (CSS, fonts, images, scripts)
@@ -3664,12 +3698,16 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let blink = blink::hidden_phase(&doc, &tree);
         let focus = focus_outlines(&forms, &doc, &tree);
         let blink_focus = blink.as_ref().map_or_else(Vec::new, |tree| focus_outlines(&forms, &doc, tree));
+        let text_ink = visited_partition.as_ref().filter(|_| !visited_links::is_private())
+            .map_or_else(HashMap::new, |partition| visited_links::text_ink(
+                &doc, partition, page_styler.link_paint_colors(&doc, &page_styles),
+            ));
         let scene = frame_scroll::Scene {
             width: paint_width,
             height,
             dividers: Vec::new(),
             page: Some(frame_scroll::PagePaint {
-                tree: tree.clone(), blink, images, markers, posters, focus, blink_focus,
+                tree: tree.clone(), blink, images, markers, posters, text_ink, focus, blink_focus,
             }),
         };
         let (surface, blink_surface) = match scene.render(&child_content, metrics) {
@@ -5137,9 +5175,9 @@ fn perform_control_action(
                 widget.queue_draw();
             }
         },
-        ControlAction::Navigate { request, target } => follow_target(page, request, target, entry, status),
+        ControlAction::Navigate { request, target } => follow_target(page, request, target, entry, status, false),
         ControlAction::FollowLink(link) => {
-            follow_target(page, Submission::Get { url: link.url }, link.target, entry, status);
+            follow_target(page, Submission::Get { url: link.url }, link.target, entry, status, link.user_activation);
         }
         ControlAction::Download(download) => begin_download(page, download, status),
         ControlAction::Refresh => rerender_page(page),
@@ -5531,7 +5569,13 @@ fn link_action(doc: &Document, node: NodeId, url: String) -> ControlAction {
     if let Some(download) = downloads::Request::from_link(doc, node, &url) {
         return ControlAction::Download(download);
     }
-    navigation_action(Submission::Get { url }, frames::link_target(doc, node), allows_local_navigation(doc))
+    if !allows_local_navigation(doc) && donnatella_net::Url::parse(&url).is_ok_and(|url| url.scheme() == "file") {
+        return ControlAction::None;
+    }
+    ControlAction::FollowLink(page_runtime::ScriptedLink {
+        url, target: frames::link_target(doc, node).map(str::to_owned),
+        user_activation: true, policy: page_runtime::LinkPolicy::Unrestricted,
+    })
 }
 
 fn begin_download(page: &Rc<RefCell<PageState>>, download: downloads::Request, status: &Label) {
@@ -5582,6 +5626,7 @@ fn follow_target(
     target: Option<String>,
     entry: &Entry,
     status: &Label,
+    from_link: bool,
 ) {
     let destination = {
         let state = page.borrow().iframe_frames.clone();
@@ -5591,8 +5636,14 @@ fn follow_target(
     };
     match destination {
         frames::Target::Top => {
-            let id = page.borrow().tab_id;
-            load_request(id, page, request, entry, status);
+            let (id, visit) = {
+                let page = page.borrow();
+                let visit = (from_link && !visited_links::is_private()).then(|| {
+                    visited_links::Visit::new(page.visited_partition.clone()?, request.url())
+                }).flatten();
+                (page.tab_id, visit)
+            };
+            load_request_with_visit(id, page, request, HistoryAction::Push, entry, status, None, visit);
         }
         frames::Target::Frame(node) => {
             navigate_child_request(page, frames::Focus::Inline(node), request, status, None, None);

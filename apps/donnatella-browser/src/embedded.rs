@@ -1604,7 +1604,7 @@ impl ChildPaint {
         metrics: &PangoMetrics,
     ) -> Option<Image> {
         let [width, height] = self.viewport;
-        let resources = ImageResources { elements: images, markers: &self.markers, posters: &self.posters };
+        let resources = ImageResources { elements: images, markers: &self.markers, posters: &self.posters, text_ink: None };
         let surface = donnatella_render::render_viewport_with_resources(
             width as i32, height as i32, tree, offset, resources, metrics,
         ).ok()?;

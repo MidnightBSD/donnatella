@@ -261,6 +261,7 @@ pub(crate) struct PagePaint {
     pub(crate) images: HashMap<NodeId, Image>,
     pub(crate) markers: MarkerImages,
     pub(crate) posters: HashMap<NodeId, Image>,
+    pub(crate) text_ink: HashMap<NodeId, donnatella_css::Color>,
     pub(crate) focus: Vec<crate::image_map::FocusOutline>,
     pub(crate) blink_focus: Vec<crate::image_map::FocusOutline>,
 }
@@ -331,6 +332,7 @@ impl Scene {
             };
             let resources = ImageResources {
                 elements: &images, markers: &page.markers, posters: &page.posters,
+                text_ink: (!crate::visited_links::is_private()).then_some(&page.text_ink),
             };
             let surface = donnatella_render::render_to_surface_with_resources(
                 self.width, self.height, tree, resources, metrics,

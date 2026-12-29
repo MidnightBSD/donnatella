@@ -21,6 +21,7 @@ pub struct PageState {
     pub url: String,
     pub title: String,
     pub(crate) history: crate::tab_history::TabHistory,
+    pub(crate) visited_partition: Option<crate::visited_links::Partition>,
     pub(crate) loading_document: bool,
     pub(crate) download_pending: bool,
     pub(crate) pending_navigation_scroll: Option<crate::NavigationScroll>,

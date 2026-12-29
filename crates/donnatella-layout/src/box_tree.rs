@@ -1625,6 +1625,10 @@ pub struct BoxNode {
 }
 
 impl BoxNode {
+    pub fn paints_dom_text(&self) -> bool {
+        self.kind == BoxKind::TextRun && self.generated_from.is_none()
+    }
+
     /// The `[x, y, width, height]` left visible by `clip-path: inset(...)`.
     pub fn clip_path_rect(&self) -> Option<[f64; 4]> {
         let inset = self.props.clip_inset?;
