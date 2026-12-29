@@ -2926,7 +2926,7 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
         "wrap-reverse" => FlexWrap::WrapReverse,
         _ => FlexWrap::Nowrap,
     };
-    let justify = get("justify-content").unwrap_or("flex-start");
+    let justify = get("justify-content").unwrap_or("normal");
     p.static_justify_content = FlexStaticAlignment::parse(justify);
     p.justify_content = match justify {
         // `start` and `end` follow the writing direction, not the flex one

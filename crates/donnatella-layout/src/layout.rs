@@ -26,6 +26,7 @@ use std::rc::Rc;
 use unicode_segmentation::UnicodeSegmentation;
 
 mod vertical_block;
+mod vertical_grid;
 
 /// A placed float rectangle (absolute coords).
 #[derive(Clone, Copy, Debug)]
@@ -2290,6 +2291,11 @@ fn grid_container(b: &BoxNode) -> bool {
         && matches!(b.kind, BoxKind::Block | BoxKind::InlineBlock)
 }
 
+fn is_vertical_grid(b: &BoxNode) -> bool {
+    b.props.writing_mode.is_vertical()
+        && matches!(b.props.display, Display::Grid | Display::InlineGrid)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GridIntrinsicWidth {
     MinContent,
@@ -2300,7 +2306,8 @@ enum GridIntrinsicWidth {
 /// The min-content or max-content width of a grid's tracks and gaps.
 fn grid_intrinsic_width(b: &BoxNode, l: &Layout, mode: GridIntrinsicWidth) -> f64 {
     let min = mode != GridIntrinsicWidth::MaxContent;
-    let mut probe = GridProbe::new(false);
+    let vertical_width = b.props.writing_mode.is_vertical() && mode != GridIntrinsicWidth::FieldsetMinContent;
+    let mut probe = GridProbe::new(vertical_width);
     probe.fieldset_min_width = mode == GridIntrinsicWidth::FieldsetMinContent;
     layout_grid_f(
         &mut b.clone(), 0.0, 0.0, 0.0, l, &mut Vec::new(), (0.0, 0.0, 0.0, 0.0), None, Some(&mut probe),
@@ -2451,6 +2458,7 @@ fn layout_grid_f(
 ) -> f64 {
     use crate::box_tree::AlignItems;
     let props = b.props.clone();
+    let vertical = props.writing_mode.is_vertical();
     let inherited_column = if props.grid_template_columns.is_subgrid() {
         subgrid.as_ref().and_then(|context| context.column.clone())
     } else {
@@ -2482,7 +2490,8 @@ fn layout_grid_f(
     let specified_width = if inherited_column.is_some() {
         None
     } else {
-        props.width.map(|w| l.clamp_width(l.resolve_len(&w, &props, Some(containing_width)), &props, containing_width))
+        props.width.filter(|width| !vertical || *width != Length::Auto)
+            .map(|w| l.clamp_width(l.resolve_len(&w, &props, Some(containing_width)), &props, containing_width))
     };
     let (width, ml, _mr) = match specified_width {
         Some(w) => {
@@ -2537,10 +2546,17 @@ fn layout_grid_f(
             }
         })
     };
+    // Columns follow the inline axis and rows the block axis. An
+    // orthogonal grid's automatic physical width depends on its rows.
+    let (inline_available, block_available) = if vertical {
+        (specified_content_height, specified_width.map(|_| content_width))
+    } else {
+        (Some(content_width), specified_content_height)
+    };
     let gap_c = inherited_column.as_ref()
-        .map_or_else(|| l.resolve_len(&props.gap[1], &props, Some(content_width)), |axis| axis.gap);
+        .map_or_else(|| l.resolve_len(&props.gap[1], &props, inline_available), |axis| axis.gap);
     let gap_r = inherited_row.as_ref()
-        .map_or_else(|| l.resolve_len(&props.gap[0], &props, Some(content_width)), |axis| axis.gap);
+        .map_or_else(|| l.resolve_len(&props.gap[0], &props, if vertical { block_available } else { Some(content_width) }), |axis| axis.gap);
     let probing_rows = probe.as_ref().is_some_and(|probe| probe.rows);
     let probing_columns = probe.as_ref().is_some_and(|probe| !probe.rows);
     let fieldset_min_width = probe.as_ref().is_some_and(|probe| probe.fieldset_min_width);
@@ -2610,7 +2626,7 @@ fn layout_grid_f(
         merge_local_line_names(&mut template, &local);
         template
     } else {
-        expand_grid_template(&props.grid_template_columns, Some(content_width), gap_c, l, &props)
+        expand_grid_template(&props.grid_template_columns, inline_available, gap_c, l, &props)
     };
     let row_template = if let Some(axis) = &inherited_row {
         let mut template = axis.template.clone();
@@ -2618,7 +2634,7 @@ fn layout_grid_f(
         merge_local_line_names(&mut template, &local);
         template
     } else {
-        expand_grid_template(&props.grid_template_rows, specified_content_height, gap_r, l, &props)
+        expand_grid_template(&props.grid_template_rows, block_available, gap_r, l, &props)
     };
     let mut col_area_lines = inherited_column.as_ref().map(|axis| axis.area_lines.clone()).unwrap_or_default();
     let mut row_area_lines = inherited_row.as_ref().map(|axis| axis.area_lines.clone()).unwrap_or_default();
@@ -2852,7 +2868,9 @@ fn layout_grid_f(
                     continue;
                 }
             }
-            let size = if fieldset_min_width {
+            let size = if vertical {
+                vertical_grid::inline_contribution(&it.b, content_width, l, cb)
+            } else if fieldset_min_width {
                 let definite_width = fixed_width(&it.b.props).filter(|width| *width != Length::Auto);
                 let min = outer_min_content_width_with_width(&it.b, l, definite_width);
                 let max = if definite_width.is_some() { min } else { outer_max_content_width(&it.b, l).max(min) };
@@ -2869,7 +2887,7 @@ fn layout_grid_f(
                 content[it.col] = (content[it.col].0.max(size.0), content[it.col].1.max(size.1));
             }
         }
-        let avail = (!probing_columns).then_some(content_width);
+        let avail = inline_available.filter(|_| !probing_columns);
         spread_spanning_items(&mut content, &col_tracks, spanning, gap_c, avail, l, &props);
         content
     };
@@ -2881,11 +2899,15 @@ fn layout_grid_f(
         return 0.0;
     }
     let mut col_sizes = inherited_column.as_ref().map_or_else(
-        || size_axis_tracks(col_tracks.clone(), Some(content_width), gap_c, &col_content, l, &props),
+        || size_axis_tracks(col_tracks.clone(), inline_available, gap_c, &col_content, l, &props),
         |axis| axis.sizes.clone(),
     );
-    if inherited_column.is_none() && props.justify_content == crate::box_tree::JustifyContent::FlexStart {
-        stretch_auto_tracks(&col_tracks, &mut col_sizes, &col_content, content_width, gap_c);
+    if inherited_column.is_none() && props.justify_content == JustifyContent::FlexStart
+        && (!vertical || props.static_justify_content.position == FlexStaticAlign::Flex)
+    {
+        if let Some(inline) = inline_available {
+            stretch_auto_tracks(&col_tracks, &mut col_sizes, &col_content, inline, gap_c);
+        }
     }
     let col_offsets = inherited_column.as_ref().map_or_else(
         || track_offsets(&col_sizes, gap_c),
@@ -2926,6 +2948,8 @@ fn layout_grid_f(
                     &mut it.b.clone(), 0.0, 0.0, area_w, &unsized_row, &mut Vec::new(), cb,
                     SubgridContext { column, row: None },
                 )
+            } else if vertical {
+                vertical_grid::block_contribution(&it.b, &props, area_w, content_width, l, cb)
             } else {
                 let width = grid_item_width(&it.b, area_w, justify_items, l);
                 unsized_row.measure_trial(&it.b, width, cb, None).outer_height
@@ -2936,7 +2960,7 @@ fn layout_grid_f(
                 *track = (track.0.max(height), track.1.max(height));
             }
         }
-        spread_spanning_items(&mut row_content, &row_tracks, spanning, gap_r, specified_content_height, l, &props);
+        spread_spanning_items(&mut row_content, &row_tracks, spanning, gap_r, block_available, l, &props);
         if let Some(probe) = probe.filter(|_| probing_rows) {
             probe.content = row_content;
             probe.tracks = row_tracks.clone();
@@ -2944,10 +2968,10 @@ fn layout_grid_f(
             b.children = items.into_iter().map(|it| it.b).collect();
             return 0.0;
         }
-        let mut sizes = size_axis_tracks(row_tracks.clone(), specified_content_height, gap_r, &row_content, l, &props);
+        let mut sizes = size_axis_tracks(row_tracks.clone(), block_available, gap_r, &row_content, l, &props);
         if matches!(props.align_content, AlignContent::Normal | AlignContent::Stretch) {
-            if let Some(height) = specified_content_height {
-                stretch_auto_tracks(&row_tracks, &mut sizes, &row_content, height, gap_r);
+            if let Some(block) = block_available {
+                stretch_auto_tracks(&row_tracks, &mut sizes, &row_content, block, gap_r);
             }
         }
         let offsets = track_offsets(&sizes, gap_r);
@@ -2960,23 +2984,35 @@ fn layout_grid_f(
     let grid_justify = match props.static_justify_content.position {
         FlexStaticAlign::Start => JustifyContent::FlexStart,
         FlexStaticAlign::End => JustifyContent::FlexEnd,
+        FlexStaticAlign::Left | FlexStaticAlign::Right if vertical => JustifyContent::FlexStart,
         FlexStaticAlign::Left => if rtl_inline { JustifyContent::FlexEnd } else { JustifyContent::FlexStart },
         FlexStaticAlign::Right => if rtl_inline { JustifyContent::FlexStart } else { JustifyContent::FlexEnd },
         _ => props.justify_content,
     };
     let (jc_off, jc_gap) = if inherited_column.is_some() {
         (0.0, 0.0)
+    } else if let Some(inline) = inline_available {
+        grid_align(grid_justify, props.align_content, false, inline - total_col, col_sizes.len())
     } else {
-        grid_align(grid_justify, props.align_content, false, content_width - total_col, col_sizes.len())
+        (0.0, 0.0)
     };
     let total_row: f64 = row_sizes.iter().sum::<f64>() + gap_r * row_sizes.len().saturating_sub(1) as f64;
     let (ac_off, ac_gap) = if inherited_row.is_some() {
         (0.0, 0.0)
-    } else if specified_content_height.is_some() {
-        grid_align(props.justify_content, props.align_content, true, specified_content_height.unwrap() - total_row, row_sizes.len())
+    } else if let Some(block) = block_available {
+        grid_align(props.justify_content, props.align_content, true, block - total_row, row_sizes.len())
     } else {
         (0.0, 0.0)
     };
+
+    let width_edges = padding[1] + padding[3] + border[1] + border[3];
+    let height_edges = padding[0] + padding[2] + border[0] + border[2];
+    let inline_size = inline_available.unwrap_or(total_col);
+    let block_size = block_available.unwrap_or_else(|| {
+        let outside = if props.box_sizing == BoxSizing::BorderBox { width_edges } else { 0.0 };
+        (l.clamp_width(total_row + outside, &props, containing_width) - outside).max(0.0)
+    });
+    let axes = TableAxes::new(props.writing_mode, props.direction_rtl);
 
     // ---- final placement of items ----
     let align_items = props.align_items;
@@ -2993,6 +3029,14 @@ fn layout_grid_f(
         let area_h = area_size(&row_sizes, &row_offsets, it.row, it.row_span, gap_r + ac_gap);
         let area_w = if jc_gap > 0.0 { area_size(&col_sizes, &used_col_offsets, it.col, it.col_span, 0.0) } else { area_w };
         let area_h = if ac_gap > 0.0 { area_size(&row_sizes, &used_row_offsets, it.row, it.row_span, 0.0) } else { area_h };
+        if vertical {
+            let area = axes.rect(
+                [content_x, content_y], [inline_size, block_size],
+                [inline_offset, ay - content_y, area_w, area_h],
+            );
+            vertical_grid::place_item(&mut it.b, &props, area, l, cb);
+            continue;
+        }
         let ax = content_x + if rtl_inline { content_width - inline_offset - area_w } else { inline_offset };
         // Only a direct item receives parent-axis state.
         let item_context = SubgridContext {
@@ -3153,6 +3197,11 @@ fn layout_grid_f(
     // Position out-of-flow children after the container's final height exists.
     b.children.extend(abs);
 
+    if vertical {
+        b.width = block_size + width_edges;
+        b.height = l.clamp_content_height(inline_size, &props, l.percentage_height(), height_edges) + height_edges;
+        return (b.y - y) + b.height + margin[2];
+    }
     let content_height = if specified_content_height.is_some() {
         specified_content_height.unwrap()
     } else {
@@ -8416,7 +8465,9 @@ fn flatten_inline(
                 let (w, lh) = if b.props.display == Display::InlineTable {
                     let (width, height) = inline_table_size(&mut b, avail, l, cb);
                     (width, height.max(line_height))
-                } else if !vertical && (vertical_block::supported(&b, l) || is_vertical_flex(&b)) {
+                } else if !vertical && (vertical_block::supported(&b, l)
+                    || is_vertical_flex(&b) || is_vertical_grid(&b))
+                {
                     let available = avail.max(0.0);
                     let [width, height] = vertical_block::definite_border_box(&b, available, l).unwrap_or_else(|| {
                         let measured = l.measure_trial(&b, available, cb, None);
@@ -9257,7 +9308,7 @@ impl<'f> LineBuilder<'f> {
                     continue;
                 }
                 let [top, right, bottom, left] = inline_block_margins(&ib, Some(self.width), l);
-                if vertical_block::supported(&ib, l) || is_vertical_flex(&ib) {
+                if vertical_block::supported(&ib, l) || is_vertical_flex(&ib) || is_vertical_grid(&ib) {
                     ib.props.margin = [Length::Px(0.0); 4];
                     layout_block_f(&mut ib, cx + left, self.line_y + top, self.width, l, &mut Vec::new(), cb);
                     let margin = [top, right, bottom, left];

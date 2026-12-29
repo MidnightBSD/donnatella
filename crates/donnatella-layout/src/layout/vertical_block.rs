@@ -139,7 +139,7 @@ fn min_inline_content(b: &BoxNode, l: &Layout) -> f64 {
     }
 }
 
-fn min_outer_inline_content(b: &BoxNode, l: &Layout) -> f64 {
+pub(super) fn min_outer_inline_content(b: &BoxNode, l: &Layout) -> f64 {
     let (margin, padding, border) = edges(&b.props, l, None);
     let insets = padding[0] + padding[2] + border[0] + border[2];
     let offset = if b.props.box_sizing == BoxSizing::BorderBox { 0.0 } else { insets };

@@ -3390,6 +3390,35 @@ fn grid_basic_2x2_positions_and_fr() {
 }
 
 #[test]
+fn vertical_grid_places_items_on_logical_tracks_in_both_directions() {
+    let items = "<i></i><i></i><i></i>";
+    let cases = [
+        ("vertical-lr", "ltr", [(16.0, 10.0), (16.0, 59.0), (59.0, 10.0)]),
+        ("vertical-rl", "rtl", [(114.0, 140.0), (111.0, 86.0), (65.0, 130.0)]),
+        ("sideways-lr", "ltr", [(16.0, 140.0), (16.0, 86.0), (59.0, 130.0)]),
+        ("sideways-rl", "ltr", [(114.0, 10.0), (111.0, 59.0), (65.0, 10.0)]),
+    ];
+    for (mode, direction, expected) in cases {
+        let doc = donnatella_html::parse(&format!("<!doctype html><div id=grid>{items}</div>"));
+        let css = format!(
+            "#grid {{ display:grid; writing-mode:{mode}; direction:{direction}; width:120px; height:160px;
+                      border:4px solid; padding:6px 8px 10px 12px; gap:7px 9px;
+                      align-content:start; justify-content:start; align-items:start; justify-items:start;
+                      grid-template-columns:40px 50px; grid-template-rows:36px 44px }}
+             i {{ display:block; width:22px; height:30px }}
+             i + i {{ width:25px; height:35px }}
+             i + i + i {{ width:28px; height:40px }}",
+        );
+        let tree = build_and_layout(&doc, &css, 480.0, &MockMetrics);
+        let grid = find(&tree.root, &|b| b.element == doc.get_element_by_id("grid")).unwrap();
+        assert_eq!((grid.width, grid.height), (148.0, 184.0));
+        let positions: Vec<_> = grid.children.iter()
+            .map(|item| (item.x - grid.x, item.y - grid.y)).collect();
+        assert_eq!(positions, expected, "{mode} {direction}");
+    }
+}
+
+#[test]
 fn grid_span_and_auto_placement() {
     let doc = donnatella_html::parse(
         "<body><div id=g><div id=a>A</div><div id=b>B</div><div id=c>C</div><div id=d>D</div><div id=e>E</div></div></body>",
