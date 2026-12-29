@@ -5733,7 +5733,7 @@ enum VerticalCellContent {
     Block,
     Image(NodeId),
     Inline { min_inline: f64, first_baseline: f64 },
-    BlockFlow { min_inline: f64 },
+    BlockFlow { min_inline: f64, first_baseline: Option<f64> },
 }
 
 impl VerticalIntrinsic {
@@ -5904,10 +5904,7 @@ fn vertical_cell_block_intrinsic(cell: &BoxNode, l: &Layout) -> Option<VerticalI
             [wrapper] if wrapper.kind == BoxKind::AnonymousBlock => wrapper.children.as_slice(),
             contents => contents,
         };
-        let has_inline = vertical_inline_children(content, p.writing_mode, l, true)?;
-        if baseline && has_inline {
-            return None;
-        }
+        vertical_inline_children(content, p.writing_mode, l, true)?;
         let edge = |side: usize| l.resolve_len(&p.padding[side], p, None)
             + l.resolve_len(&p.border_width[side], p, None);
         let outside = l.resolve_len(&p.margin[0], p, None) + l.resolve_len(&p.margin[2], p, None);
@@ -5926,7 +5923,7 @@ fn vertical_cell_block_intrinsic(cell: &BoxNode, l: &Layout) -> Option<VerticalI
     }
     Some(VerticalIntrinsic {
         size: [0.0, inline[1]],
-        content: VerticalCellContent::BlockFlow { min_inline: inline[0] },
+        content: VerticalCellContent::BlockFlow { min_inline: inline[0], first_baseline: None },
     })
 }
 
@@ -5970,19 +5967,20 @@ fn vertical_cell_intrinsic(cell: &BoxNode, l: &Layout) -> Option<VerticalIntrins
 
 fn measure_vertical_inline(
     wrapper: &mut BoxNode, p: &ResolvedProps, inline: f64, l: &Layout, cb: Cb,
-) -> (f64, f64) {
+) -> (f64, Option<f64>) {
     let (lines, block_size, first_baseline) = layout_inline_run_f(
         std::mem::take(&mut wrapper.children),
         0.0, 0.0, inline, l, p.text_align, p.text_align_last, p.direction,
         false, false, p.white_space, &[], 0.0, cb, InlineFlow::Vertical(p),
     );
     wrapper.children = lines;
-    (block_size, first_baseline.unwrap_or_default())
+    (block_size, first_baseline)
 }
 
 fn measure_vertical_table_inline(cell: &mut BoxNode, inline: f64, l: &Layout, cb: Cb) -> (f64, f64) {
     let inline = (inline - cell_vertical_edges(cell, l)).max(0.0);
-    measure_vertical_inline(&mut cell.children[0], &cell.props, inline, l, cb)
+    let (size, first_baseline) = measure_vertical_inline(&mut cell.children[0], &cell.props, inline, l, cb);
+    (size, first_baseline.unwrap_or_default())
 }
 
 fn place_vertical_table_inline(
@@ -6533,11 +6531,13 @@ fn layout_vertical_measured_grid(
         let edge = |side: usize| l.resolve_len(&cell.props.padding[side], &cell.props, None)
             + l.resolve_len(&cell.props.border_width[side], &cell.props, None);
         let intrinsic = intrinsic?;
-        if let VerticalCellContent::Inline { first_baseline, .. } = intrinsic.content {
-            return Some([edge(start) + first_baseline, edge(end) + intrinsic.size[0] - first_baseline]);
-        }
         // Without a line box the baseline is the block-end content edge.
-        Some([edge(start) + intrinsic.size[0], edge(end)])
+        let baseline = match intrinsic.content {
+            VerticalCellContent::Inline { first_baseline, .. } => first_baseline,
+            VerticalCellContent::BlockFlow { first_baseline: Some(baseline), .. } => baseline,
+            _ => intrinsic.size[0],
+        };
+        Some([edge(start) + baseline, edge(end) + intrinsic.size[0] - baseline])
     };
     let outer_width = |cell: &BoxNode, intrinsic: Option<VerticalIntrinsic>| {
         let edges = horizontal_edges(cell, None, l);
@@ -6668,7 +6668,7 @@ fn layout_vertical_measured_grid(
                 || (fallback.max(edges), fallback.max(edges)),
                 |content| {
                     let min = match content.content {
-                        VerticalCellContent::Inline { min_inline, .. } | VerticalCellContent::BlockFlow { min_inline } => min_inline,
+                        VerticalCellContent::Inline { min_inline, .. } | VerticalCellContent::BlockFlow { min_inline, .. } => min_inline,
                         _ => content.size[1],
                     };
                     (min + edges, content.size[1] + edges)
@@ -6767,9 +6767,9 @@ fn layout_vertical_measured_grid(
                         VerticalCellContent::Inline { first_baseline, .. } => {
                             (content.size[0], *first_baseline) = measure_vertical_table_inline(cell, assigned, l, cb);
                         }
-                        VerticalCellContent::BlockFlow { .. } => {
+                        VerticalCellContent::BlockFlow { first_baseline, .. } => {
                             let inline = (assigned - cell_vertical_edges(cell, l)).max(0.0);
-                            content.size[0] = vertical_block::layout_table_cell_blocks(cell, inline, l, cb);
+                            (content.size[0], *first_baseline) = vertical_block::layout_table_cell_blocks(cell, inline, l, cb);
                         }
                         _ => {}
                     }

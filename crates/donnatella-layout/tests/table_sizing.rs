@@ -911,6 +911,39 @@ fn vertical_table_baseline_aligns_plain_text_line_centers() {
 }
 
 #[test]
+fn vertical_table_uses_the_first_in_flow_text_line_inside_cell_blocks() {
+    for mode in ["vertical-lr", "vertical-rl", "sideways-lr", "sideways-rl"] {
+        for direction in ["ltr", "rtl"] {
+            for property in ["vertical-align", "align-content"] {
+                let html = "<!doctype html><table id=table><tr>
+                    <td id=direct>AAA<br>YYY</td>
+                    <td><div id=before></div><div id=wrapped>BBB<br>ZZZ</div><div id=after>CCC</div></td>
+                    </tr></table>";
+                let doc = donnatella_html::parse(html);
+                let css = format!("table {{writing-mode:{mode};direction:{direction};border-spacing:0}}
+                    td {{padding:0;{property}:baseline;font:20px/30px monospace}}
+                    #direct, #wrapped {{padding-block:4px 8px}}
+                    #before {{block-size:12px}} #wrapped {{margin-block-start:6px}}");
+                let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+                let node = |id| element_box(&tree.root, &doc, id);
+                let table = node("table");
+                assert_eq!((table.width, table.height), (120.0, 60.0), "{mode} {direction} {property}");
+                let direct = &node("direct").children[0].children;
+                let wrapped = &node("wrapped").children[0].children;
+                assert_eq!((direct.len(), wrapped.len()), (2, 2));
+                let reverse = matches!(mode, "vertical-rl" | "sideways-rl");
+                let expected_first = if reverse { 68.0 } else { 22.0 };
+                assert_eq!(direct[0].x - table.x, expected_first, "{mode} {direction} {property}");
+                assert_eq!(direct[0].x, wrapped[0].x, "{mode} {direction} {property}");
+                assert_eq!(direct[1].x, wrapped[1].x, "{mode} {direction} {property}");
+                assert_eq!(node("before").width, 12.0);
+                assert_eq!(node("after").width, 30.0);
+            }
+        }
+    }
+}
+
+#[test]
 fn vertical_simple_cells_align_their_synthesized_block_end_baselines() {
     let html = "<!doctype html><table id=table><tr><td id=first><div id=a></div></td>
                 <td id=second><div id=b></div></td></tr></table>";

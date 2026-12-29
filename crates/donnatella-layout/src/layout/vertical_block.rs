@@ -67,7 +67,7 @@ pub(super) fn layout(
         inline_size: Some(width),
         inline_sizing: InlineSizing::Intrinsic,
     };
-    let margin = layout_vertical_block(b, origin, containing, l, cb);
+    let (margin, _) = layout_vertical_block(b, origin, containing, l, cb);
     if let Some(top) = margin_top {
         translate(b, 0.0, top - margin[0]);
     }
@@ -155,7 +155,7 @@ pub(super) fn min_outer_inline_content(b: &BoxNode, l: &Layout) -> f64 {
 /// Format the ordinary, parallel block children of a vertical table cell once
 /// the grid has assigned its inline size. The caller checks the subtree first
 /// so it cannot enter the horizontal fallback during this pass.
-pub(super) fn layout_table_cell_blocks(cell: &mut BoxNode, inline: f64, l: &Layout, cb: Cb) -> f64 {
+pub(super) fn layout_table_cell_blocks(cell: &mut BoxNode, inline: f64, l: &Layout, cb: Cb) -> (f64, Option<f64>) {
     let mut context = l.with_containing_height(Some(inline));
     context.inside_table_cell = false;
     context.containing_width = None;
@@ -165,13 +165,13 @@ pub(super) fn layout_table_cell_blocks(cell: &mut BoxNode, inline: f64, l: &Layo
         inline_size: Some(inline),
         inline_sizing: InlineSizing::Fill,
     };
-    let (extent, positions) = measure_block_children(
+    let (extent, first_baseline, positions) = measure_block_children(
         &mut cell.children, &cell.props, containing, l.viewport_width.get(), &context, cb,
     );
     let extent = extent.max(0.0);
     let axes = TableAxes::new(cell.props.writing_mode, cell.props.direction_rtl);
     place_block_children(&mut cell.children, positions, axes, [0.0; 2], [inline, extent], &context);
-    extent
+    (extent, first_baseline)
 }
 
 fn measure_block_children(
@@ -181,7 +181,7 @@ fn measure_block_children(
     available_width: f64,
     l: &Layout,
     cb: Cb,
-) -> (f64, Vec<[f64; 4]>) {
+) -> (f64, Option<f64>, Vec<[f64; 4]>) {
     let block_start = if p.writing_mode.block_reversed() { 1 } else { 3 };
     let block_end = 4 - block_start;
     let inline_start = usize::from(p.writing_mode.inline_reversed(p.direction_rtl)) * 2;
@@ -190,15 +190,19 @@ fn measure_block_children(
     let mut cursor = 0.0;
     let mut previous_margin = None;
     let mut positions = Vec::with_capacity(children.len());
+    let mut first_baseline = None;
     for child in children {
-        let margins = if supported(child, l) {
+        let (margins, child_baseline) = if supported(child, l) {
             layout_vertical_block(child, [0.0; 2], containing, l, cb)
         } else {
             layout_block_f(child, 0.0, 0.0, containing.width.unwrap_or(available_width), l, &mut Vec::new(), cb);
-            edges(&child.props, l, Some(inline)).0
+            (edges(&child.props, l, Some(inline)).0, None)
         };
         let before = MarginStrut::from_value(margins[block_start]);
         cursor += previous_margin.map_or(before.value(), |previous: MarginStrut| previous.merge(before).value());
+        if first_baseline.is_none() && child.props.writing_mode == p.writing_mode {
+            first_baseline = child_baseline.map(|baseline| cursor + baseline);
+        }
         let free = (inline - child.height - margins[inline_start] - margins[inline_end]).max(0.0);
         let start_auto = child.props.margin[inline_start] == Length::Auto;
         let end_auto = child.props.margin[inline_end] == Length::Auto;
@@ -209,7 +213,7 @@ fn measure_block_children(
         cursor += child.width;
         previous_margin = Some(MarginStrut::from_value(margins[block_end]));
     }
-    (cursor + previous_margin.map_or(0.0, MarginStrut::value), positions)
+    (cursor + previous_margin.map_or(0.0, MarginStrut::value), first_baseline, positions)
 }
 
 fn place_block_children(
@@ -235,7 +239,7 @@ fn layout_vertical_block(
     containing: ContainingBlock,
     l: &Layout,
     cb: Cb,
-) -> [f64; 4] {
+) -> ([f64; 4], Option<f64>) {
     let p = b.props.clone();
     let (margin, padding, border) = edges(&p, l, containing.inline_size);
     let inset = std::array::from_fn::<_, 4, _>(|side| padding[side] + border[side]);
@@ -302,7 +306,7 @@ fn layout_vertical_block(
             inline_sizing: InlineSizing::FitContent,
         };
         let margins = if supported(legend, &child_context) {
-            layout_vertical_block(legend, [0.0; 2], containing, &child_context, cb)
+            layout_vertical_block(legend, [0.0; 2], containing, &child_context, cb).0
         } else {
             layout_block_f(legend, 0.0, 0.0, width.unwrap_or(available_width), &child_context, &mut Vec::new(), cb);
             edges(&legend.props, l, Some(inline)).0
@@ -322,7 +326,7 @@ fn layout_vertical_block(
     let start_reserve = if block_start == 3 { reserve } else { 0.0 };
     let content_origin = [b.x + inset[3] + start_reserve, b.y + inset[0]];
     let axes = TableAxes::new(p.writing_mode, p.direction_rtl);
-    let block_extent = if b.fieldset.is_some() && (is_vertical_flex(b) || is_vertical_grid(b)) {
+    let (block_extent, first_baseline) = if b.fieldset.is_some() && (is_vertical_flex(b) || is_vertical_grid(b)) {
         let content = &mut b.children[0];
         content.props.width = width.map(Length::Px);
         let content_limit = |constraint| {
@@ -343,9 +347,9 @@ fn layout_vertical_block(
             layout_grid_f_with_inline_size(content, content_origin[0], content_origin[1],
                 width.unwrap_or(available_width), &context, &mut Vec::new(), cb, None, None, Some(inline));
         }
-        content.width
+        (content.width, None)
     } else if inline_only {
-        let extent = measure_vertical_inline(b, &p, inline, &child_context, cb).0;
+        let (extent, first_baseline) = measure_vertical_inline(b, &p, inline, &child_context, cb);
         let content_extent = width.unwrap_or_else(|| content_width(extent));
         place_vertical_inline_lines(b, p.writing_mode, content_origin, inline, content_extent);
         // The line formatter gives its input the content rectangle. Restore
@@ -353,7 +357,7 @@ fn layout_vertical_block(
         b.x = x + margin[3];
         b.y = y + margin[0];
         b.height = inline + vertical_edges;
-        extent
+        (extent, first_baseline)
     } else {
         let child_containing = ContainingBlock {
             width,
@@ -361,12 +365,12 @@ fn layout_vertical_block(
             inline_size: Some(inline),
             inline_sizing: InlineSizing::Fill,
         };
-        let (extent, positions) = measure_block_children(
+        let (extent, first_baseline, positions) = measure_block_children(
             &mut b.children, &p, child_containing, available_width, &child_context, cb,
         );
         let content_extent = width.unwrap_or_else(|| content_width(extent));
         place_block_children(&mut b.children, positions, axes, content_origin, [inline, content_extent], &child_context);
-        extent
+        (extent, first_baseline)
     };
     b.width = width.unwrap_or_else(|| content_width(block_extent)) + horizontal_edges + reserve;
     if let Some(fieldset) = &mut b.fieldset {
@@ -412,5 +416,5 @@ fn layout_vertical_block(
             b.children.insert(0, legend);
         }
     }
-    margin
+    (margin, first_baseline.map(|baseline| baseline + inset[block_start] + reserve))
 }
