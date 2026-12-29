@@ -8413,12 +8413,9 @@ pub(crate) enum LinkPress {
 }
 
 fn child_pointer_hit(
-    page: &PageState, target: &child_events::Target, path: Option<&[embedded::LiveHop]>,
+    frame: &frames::FrameContent, path: Option<&[embedded::LiveHop]>,
     [x, y]: [f64; 2], input: PointerClick,
 ) -> Option<child_events::PointerHit> {
-    let frames = page.child_frames(target.source).lock().unwrap();
-    let frame = frames.child(target.source.node())
-        .filter(|frame| Arc::ptr_eq(&frame.document_token, &target.token))?;
     let (doc, tree, node, point, viewport_offset) = if let Some(path) = path {
         let hit = frame.live_hit_at(x, y)?;
         if !embedded::LiveHop::same_path(path, &hit.path) {
@@ -8431,6 +8428,36 @@ fn child_pointer_hit(
     };
     let image = image_map::image_box(doc, &tree.root, node).map(image_rect);
     Some(child_events::PointerHit { node, point, viewport_offset, image, input })
+}
+
+fn child_pointer_release(
+    page: &PageState, target: &child_events::Target, path: Option<&[embedded::LiveHop]>,
+    release: Option<[f64; 2]>, id: u64, input: PointerClick,
+) -> child_events::Action {
+    let Some(point) = release else { return child_events::Action::PointerRelease(None) };
+    let frames = page.child_frames(target.source).lock().unwrap();
+    let Some(frame) = frames.child(target.source.node())
+        .filter(|frame| Arc::ptr_eq(&frame.document_token, &target.token))
+    else {
+        return child_events::Action::PointerRelease(None);
+    };
+    if let Some(hit) = child_pointer_hit(frame, path, point, input) {
+        return child_events::Action::PointerRelease(Some(hit));
+    }
+    // A real release can leave the original viewport or hit a different
+    // child. Project the point through the initiating document's captured path.
+    let projected = if let Some(path) = path {
+        frame.live_leaf_at(path, Some(point)).and_then(|(leaf, point)| {
+            point.map(|point| (point, leaf.viewport_offset()))
+        })
+    } else {
+        frame.child_point(point).map(|point| (point, frame.offset))
+    };
+    if let Some((point, scroll)) = projected {
+        let input = input.at([point[0] - scroll[0], point[1] - scroll[1]]);
+        return child_events::Action::PointerReleaseOutside { id, input };
+    }
+    child_events::Action::PointerRelease(None)
 }
 
 fn static_child_link_hit(frame: &frames::FrameContent, [x, y]: [f64; 2]) -> Option<(NodeId, NodeId)> {
@@ -8612,35 +8639,29 @@ fn finish_nested_static_link(
 fn clear_active_pointer(
     page: &Rc<RefCell<PageState>>, widget: &WebView, release: Option<[f64; 2]>,
 ) -> (Option<LinkPress>, Option<(frames::Focus, frames::FrameLink)>) {
-    let (press, changed, child, input) = {
+    let (press, changed, child, id, input) = {
         let mut state = page.borrow_mut();
-        let (active, child, input) = state.range_pointer.as_mut().map_or((None, None, PointerClick::default()), |pointer| {
+        let (active, child, id, input) = state.range_pointer.as_mut().map_or((None, None, 0, PointerClick::default()), |pointer| {
             if release.is_none() {
                 pointer.text = None;
                 pointer.form_mouse = None;
             }
-            (pointer.active_element.take(), pointer.active_child.take(), pointer.input)
+            (pointer.active_element.take(), pointer.active_child.take(), pointer.id, pointer.input)
         });
-        (state.link_press.take(), active.is_some() && !state.loading_document, child, input)
+        (state.link_press.take(), active.is_some() && !state.loading_document, child, id, input)
     };
     let mut child_link = None;
     match child {
         Some(ActiveChildPointer::Direct(target)) => {
             let page = page.borrow();
             if let Some(live) = page.live.as_ref().filter(|live| live.navigation == page.navigation_seq) {
-                let hit = release.and_then(|point| child_pointer_hit(&page, &target, None, point, input));
-                let _ = live.sender.send(PageCmd::ChildInteraction(
-                    target, child_events::Action::PointerRelease(hit), Instant::now(),
-                ));
+                let action = child_pointer_release(&page, &target, None, release, id, input);
+                let _ = live.sender.send(PageCmd::ChildInteraction(target, action, Instant::now()));
             }
         }
         Some(ActiveChildPointer::Nested(target)) => {
-            let (hit, pointer) = {
-                let state = page.borrow();
-                let hit = release.and_then(|point| child_pointer_hit(&state, &target.outer, Some(&target.path), point, input));
-                (hit, release.map(|_| state.pointer_sequence))
-            };
-            send_nested_input(page, target, child_events::Action::PointerRelease(hit), pointer);
+            let action = child_pointer_release(&page.borrow(), &target.outer, Some(&target.path), release, id, input);
+            send_nested_input(page, target, action, release.map(|_| id));
         }
         Some(ActiveChildPointer::Static { source, token, link }) => {
             child_link = finish_static_child_link(page, widget, source, &token, link, release)

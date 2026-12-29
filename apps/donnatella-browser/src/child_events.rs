@@ -104,6 +104,7 @@ pub(crate) enum Action {
     AccessKey(char),
     PointerPress(u64, Box<Action>, Option<NativeFocus>),
     PointerRelease(Option<PointerHit>),
+    PointerReleaseOutside { id: u64, input: PointerClick },
     FocusReveal { node: NodeId, offsets: Vec<[f64; 2]> },
     Click {
         hit: NodeId,
@@ -257,7 +258,7 @@ pub(crate) struct State {
     range_drag: Option<(u64, RangeDrag)>,
     text_drag: Option<(u64, NodeId, u32)>,
     pressed_link: Option<NodeId>,
-    pressed_form_mouse: Option<crate::page_runtime::FormMousePress>,
+    pressed_form_mouse: Option<(u64, crate::page_runtime::FormMousePress)>,
     mouse: crate::mouse_motion::State,
     pub(crate) script_actions: Rc<ScriptActions>,
 }
@@ -289,7 +290,7 @@ impl State {
                 self.pressed_link = link.map(|(link, _)| link);
                 self.pressed_form_mouse = match action.as_ref() {
                     Action::Click { hit, input, .. } if link.is_none() && input.pointer_type == "mouse" => {
-                        crate::page_runtime::FormMousePress::new(&engine.host.doc.borrow(), *hit)
+                        crate::page_runtime::FormMousePress::new(&engine.host.doc.borrow(), *hit).map(|press| (id, press))
                     }
                     _ => None,
                 };
@@ -298,7 +299,7 @@ impl State {
                     let _ = engine.dismiss_popovers_at(Some(hit));
                     pointer_changed = engine.set_pointer_active(Some(hit));
                     Action::PointerRelease(None)
-                } else if let (Some(press), Action::Click { hit, input, caret, .. }) = (self.pressed_form_mouse, action.as_ref()) {
+                } else if let (Some((_, press)), Action::Click { hit, input, caret, .. }) = (self.pressed_form_mouse, action.as_ref()) {
                     self.range_drag = None;
                     pointer_changed = engine.set_pointer_active(Some(*hit));
                     let allowed = crate::page_runtime::press_form_button(engine, *hit, *input, input_time);
@@ -323,7 +324,7 @@ impl State {
                 self.text_drag = None;
                 pointer_changed = engine.set_pointer_active(None);
                 let pressed = self.pressed_link.take();
-                if let Some(press) = self.pressed_form_mouse.take() {
+                if let Some((_, press)) = self.pressed_form_mouse.take() {
                     let action = hit.and_then(|mut hit| {
                         let input = hit.input.at([
                             hit.point[0] - hit.viewport_offset[0], hit.point[1] - hit.viewport_offset[1],
@@ -343,10 +344,37 @@ impl State {
                     }).unwrap_or(Action::PointerRelease(None))
                 }
             }
+            Action::PointerReleaseOutside { id, input } => {
+                if self.pressed_form_mouse.is_none_or(|(sequence, _)| sequence == id) {
+                    self.text_drag = None;
+                    self.pressed_link = None;
+                    pointer_changed = engine.set_pointer_active(None);
+                    let press = self.pressed_form_mouse.take()
+                        .map(|(_, press)| press)
+                        .filter(|press| press.started_in_text_control());
+                    if let Some(press) = press {
+                        let previous_focus = engine.focused_node();
+                        let root = engine.host.doc.borrow().document_element();
+                        if let Some(root) = root {
+                            let _ = engine.dispatch_native_mouse_button(root, input, false);
+                            let still_clicks = press.click_target(&engine.host.doc.borrow(), root) == Some(root);
+                            if still_clicks {
+                                let _ = engine.dispatch_native_click(root, input);
+                            }
+                        }
+                        let focus = engine.focused_node();
+                        if focus != previous_focus {
+                            self.focus(engine, focus);
+                            focus_update = Some(focus);
+                        }
+                    }
+                }
+                Action::PointerRelease(None)
+            }
             action => action,
         };
         let effect = match action {
-            Action::FocusReveal { .. } | Action::PointerRelease(_) | Action::PointerPress(..) => Effect::None,
+            Action::FocusReveal { .. } | Action::PointerRelease(_) | Action::PointerReleaseOutside { .. } | Action::PointerPress(..) => Effect::None,
             Action::MouseMotion(motion, sequence) => {
                 self.mouse.dispatch(engine, motion.as_ref());
                 let page = engine.host.doc.borrow().url.clone().unwrap_or_default();
@@ -1461,6 +1489,40 @@ mod tests {
             trace.join() === 'mousedown:text:2/4,mouseup:text:2/4,click:text:2/4'
                 && text.selectionDirection === 'backward'
         "#).unwrap().to_boolean());
+
+        let outside = |id| Action::PointerReleaseOutside { id, input: input.at([630.0, -80.0]) };
+        engine.eval(r#"
+            trace.length = 0;
+            const outside = [];
+            for (const type of ['mouseup', 'click']) {
+                document.addEventListener(type, e => outside.push([
+                    e.type, e.target.localName, e.clientX, e.clientY, e.buttons, e.isTrusted
+                ].join(':')), true);
+            }
+        "#).unwrap();
+        state.interact(&mut engine, press(3, NativeFocus::default()));
+        state.interact(&mut engine, outside(2));
+        state.interact(&mut engine, drag(3));
+        state.interact(&mut engine, outside(3));
+        assert!(engine.eval(r#"
+            trace.join() === 'mousedown:text:2/4,mouseup::2/4,click::2/4'
+                && outside.join() === 'mouseup:html:630:-80:0:true,click:html:630:-80:0:true'
+                && text.selectionDirection === 'backward'
+        "#).unwrap().to_boolean());
+
+        engine.eval("trace.length = 0; cancelDown = false").unwrap();
+        state.interact(&mut engine, press(4, NativeFocus::default()));
+        state.interact(&mut engine, drag(4));
+        state.interact(&mut engine, outside(4));
+        assert!(engine.eval(r#"
+            trace.join() === 'mousedown:text:2/4,mouseup::1/5,click::1/5'
+        "#).unwrap().to_boolean());
+
+        engine.eval("trace.length = 0").unwrap();
+        state.interact(&mut engine, press(5, NativeFocus::default()));
+        state.interact(&mut engine, Action::PointerRelease(None));
+        state.interact(&mut engine, outside(5));
+        assert!(engine.eval("trace.join() === 'mousedown:text:1/5'").unwrap().to_boolean());
     }
 
     #[test]

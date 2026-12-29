@@ -363,11 +363,17 @@ pub(crate) fn activate_at_with_outcome(
 pub(crate) struct FormMousePress {
     hit: NodeId,
     owner: NodeId,
+    started_in_text_control: bool,
 }
 
 impl FormMousePress {
     pub(crate) fn new(doc: &Document, hit: NodeId) -> Option<Self> {
-        form_mouse_target(doc, hit).map(|owner| Self { hit, owner })
+        let owner = form_mouse_target(doc, hit)?;
+        Some(Self { hit, owner, started_in_text_control: doc.text_selection_applies(owner) })
+    }
+
+    pub(crate) fn started_in_text_control(self) -> bool {
+        self.started_in_text_control
     }
 
     pub(crate) fn text_control(self, doc: &Document) -> Option<NodeId> {
