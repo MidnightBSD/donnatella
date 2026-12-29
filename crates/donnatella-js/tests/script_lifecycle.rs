@@ -18,10 +18,60 @@ fn classic_script_bom_overrides_the_response_and_element_encodings() {
         Some(ScriptResource {
             body,
             content_type: Some("text/javascript; charset=utf-8".into()),
+            final_url: None,
         })
     }));
     engine.run_document_scripts().unwrap();
     assert!(engine.eval("result === '\\u96ea'").unwrap().to_boolean());
+}
+
+#[test]
+fn redirected_modules_use_response_bases_and_share_records_by_request_url() {
+    let mut doc = donnatella_html::parse(r#"
+        <script type=module src=/requested/alias.js></script>
+        <script type=module src=/requested/alias.js></script>
+        <script type=module>
+          import * as first from '/requested/alias.js';
+          import * as second from '/requested/other-alias.js';
+          globalThis.result = first !== second && entryRuns === 2 && childRuns === 1 &&
+            first.url === 'https://example.test/entry/main.js' &&
+            second.url === first.url &&
+            first.childUrl === 'https://example.test/dependency/child.js' &&
+            first.leafUrl === 'https://example.test/dependency/leaf.js';
+        </script>
+    "#);
+    doc.set_url(Some("https://example.test/index.html".into()));
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    let seen = requests.clone();
+    let mut engine = JsEngine::new(doc).unwrap();
+    engine.set_script_resource_loader(Rc::new(move |url| {
+        let path = url.strip_prefix("https://example.test")?;
+        seen.borrow_mut().push(path.to_owned());
+        let (body, final_path) = match path {
+            "/requested/alias.js" | "/requested/other-alias.js" => (r#"
+                export { childUrl, leafUrl } from './child-alias.js';
+                export const url = import.meta.url;
+                globalThis.entryRuns = (globalThis.entryRuns ?? 0) + 1;
+            "#, "/entry/main.js"),
+            "/entry/child-alias.js" => (r#"
+                export { leafUrl } from './leaf.js';
+                export const childUrl = import.meta.url;
+                globalThis.childRuns = (globalThis.childRuns ?? 0) + 1;
+            "#, "/dependency/child.js"),
+            "/dependency/leaf.js" => ("export const leafUrl = import.meta.url;", path),
+            _ => return None,
+        };
+        Some(ScriptResource {
+            body: body.as_bytes().to_vec(),
+            content_type: Some("text/javascript".into()),
+            final_url: Some(format!("https://example.test{final_path}")),
+        })
+    }));
+    engine.run_document_scripts().unwrap();
+    assert!(engine.eval("globalThis.result").unwrap().to_boolean(), "{:?}", engine.host.take_console());
+    assert_eq!(requests.borrow().as_slice(), [
+        "/requested/alias.js", "/entry/child-alias.js", "/dependency/leaf.js", "/requested/other-alias.js",
+    ]);
 }
 
 #[test]

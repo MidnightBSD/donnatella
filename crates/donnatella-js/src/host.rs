@@ -48,12 +48,14 @@ pub type Loader = Rc<dyn Fn(&str) -> Option<Vec<u8>>>;
 pub struct ScriptResource {
     pub body: Vec<u8>,
     pub content_type: Option<String>,
+    pub final_url: Option<String>,
 }
 
 impl From<donnatella_net::FetchResponse> for ScriptResource {
     fn from(response: donnatella_net::FetchResponse) -> Self {
         Self {
             content_type: response.header("content-type").map(str::to_owned),
+            final_url: Some(response.final_url.to_string()),
             body: response.body,
         }
     }
@@ -493,7 +495,11 @@ impl DomHost {
         doc.enable_text_track_events();
         let script_loader = loader.clone().map(|load| -> ScriptResourceLoader {
             Rc::new(move |url| {
-                load(url).map(|body| ScriptResource { body, content_type: None })
+                load(url).map(|body| ScriptResource {
+                    body,
+                    content_type: None,
+                    final_url: None,
+                })
             })
         });
         Rc::new(DomHost {

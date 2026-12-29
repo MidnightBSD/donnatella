@@ -17,14 +17,14 @@ use boa_engine::module::{ModuleLoader, ModuleRequest, Referrer};
 use boa_engine::realm::Realm;
 use boa_engine::{js_string, Context, JsData, JsNativeError, JsObject, JsResult, Module, Source};
 
-use crate::host::Loader;
+use crate::host::ScriptResourceLoader;
 
 pub(crate) struct NetModuleLoader;
 
 #[derive(Trace, Finalize, JsData)]
 struct ModuleEnvironment {
     #[unsafe_ignore_trace]
-    loader: Option<Loader>,
+    loader: Option<ScriptResourceLoader>,
     cache: GcRefCell<HashMap<String, Module>>,
     #[unsafe_ignore_trace]
     mute_errors: Rc<Cell<bool>>,
@@ -38,7 +38,7 @@ pub(crate) fn note_fetched(url: &str, mute_errors: &Cell<bool>) {
     }
 }
 
-pub(crate) fn install(loader: Option<Loader>, mute_errors: Rc<Cell<bool>>, realm: &Realm) {
+pub(crate) fn install(loader: Option<ScriptResourceLoader>, mute_errors: Rc<Cell<bool>>, realm: &Realm) {
     realm.host_defined_mut().insert(ModuleEnvironment {
         loader,
         cache: GcRefCell::new(HashMap::new()),
@@ -71,6 +71,34 @@ fn resolve_specifier(referrer: Option<&Path>, specifier: &str) -> JsResult<Strin
     }
 }
 
+/// Fetch or reuse a module in this realm. Cache by the requested URL, while
+/// imports and import.meta.url use the final response URL.
+pub(crate) fn load_url(url: &str, realm: &Realm, ctx: &mut Context) -> JsResult<Option<Module>> {
+    let loader = {
+        let data = realm.host_defined();
+        let environment = data.get::<ModuleEnvironment>().ok_or_else(|| {
+            JsNativeError::typ().with_message("missing module environment for referrer")
+        })?;
+        if let Some(module) = environment.cache.borrow().get(url) {
+            return Ok(Some(module.clone()));
+        }
+        note_fetched(url, &environment.mute_errors);
+        environment.loader.clone()
+    };
+    let Some(resource) = loader.and_then(|load| load(url)) else {
+        return Ok(None);
+    };
+    let code = encoding_rs::UTF_8.decode_with_bom_removal(&resource.body).0;
+    let base = resource.final_url.as_deref().unwrap_or(url);
+    let module = Module::parse(
+        Source::from_bytes(code.as_bytes()).with_path(Path::new(base)),
+        Some(realm.clone()),
+        ctx,
+    )?;
+    insert_cached(url, &module);
+    Ok(Some(module))
+}
+
 impl ModuleLoader for NetModuleLoader {
     async fn load_imported_module(
         self: Rc<Self>,
@@ -85,31 +113,9 @@ impl ModuleLoader for NetModuleLoader {
             Referrer::Realm(realm) => realm,
             Referrer::Script(script) => script.realm(),
         };
-        let loader = {
-            let data = realm.host_defined();
-            let environment = data.get::<ModuleEnvironment>().ok_or_else(|| {
-                JsNativeError::typ().with_message("missing module environment for referrer")
-            })?;
-            if let Some(module) = environment.cache.borrow().get(&url) {
-                return Ok(module.clone());
-            }
-            note_fetched(&url, &environment.mute_errors);
-            environment.loader.clone()
-        };
-        let Some(code) = loader.and_then(|load| load(&url)) else {
-            return Err(JsNativeError::typ()
-                .with_message(format!("failed to fetch module {url}"))
-                .into());
-        };
-        let code = encoding_rs::UTF_8.decode_with_bom_removal(&code).0;
-        let mut ctx = context.borrow_mut();
-        let module = Module::parse(
-            Source::from_bytes(code.as_bytes()).with_path(Path::new(&url)),
-            Some(realm.clone()),
-            &mut ctx,
-        )?;
-        insert_cached(&url, &module);
-        Ok(module)
+        load_url(&url, realm, &mut context.borrow_mut())?.ok_or_else(|| {
+            JsNativeError::typ().with_message(format!("failed to fetch module {url}")).into()
+        })
     }
 
     fn init_import_meta(self: Rc<Self>, import_meta: &JsObject, module: &Module, context: &mut Context) {

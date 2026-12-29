@@ -286,20 +286,22 @@ pub(crate) fn eval_module(
     url: &str,
     ctx: &mut Context,
 ) -> JsResult<()> {
-    let result = (|| {
-        let module = Module::parse(
-            Source::from_bytes(code).with_path(Path::new(url)),
-            None,
-            ctx,
-        )?;
-        module_loader::insert_cached(url, &module);
+    let module = Module::parse(Source::from_bytes(code).with_path(Path::new(url)), None, ctx);
+    if let Ok(module) = &module {
+        module_loader::insert_cached(url, module);
+    }
+    evaluate_module(host, module, ctx)
+}
+
+fn evaluate_module(host: &Rc<DomHost>, module: JsResult<Module>, ctx: &mut Context) -> JsResult<()> {
+    let result = module.and_then(|module| {
         let promise = module.load_link_evaluate(ctx);
         ctx.run_jobs()?;
         match promise.state() {
             PromiseState::Rejected(error) => Err(JsError::from_opaque(error)),
             _ => Ok(()),
         }
-    })();
+    });
     if let Err(error) = &result {
         report_error(host, ctx, error);
     }
@@ -328,26 +330,20 @@ fn execute(host: &Rc<DomHost>, script: PreparedScript, ctx: &mut Context) -> JsR
     }
     let external = matches!(script.source, ScriptSource::External { .. });
     let (code, url) = match script.source {
-        ScriptSource::Inline { text, url } => (text, url),
-        ScriptSource::External { url, encoding } => {
+        ScriptSource::Inline { text, url } => (Some(text), url),
+        ScriptSource::External { url: None, .. } => return notify(host, node, "error", ctx),
+        ScriptSource::External { url: Some(url), .. } if script.kind == Kind::Module => (None, url),
+        ScriptSource::External { url: Some(url), encoding } => {
             let loader = host.script_loader.borrow().clone();
-            let Some((url, resource)) =
-                url.and_then(|url| loader?(&url).map(|resource| (url, resource)))
-            else {
+            let Some(resource) = loader.and_then(|loader| loader(&url)) else {
                 return notify(host, node, "error", ctx);
             };
             crate::module_loader::note_fetched(&url, &host.mute_errors);
-            let code = match script.kind {
-                Kind::Classic => {
-                    let encoding = resource.content_type.as_deref()
-                        .and_then(|content_type| donnatella_html::content_type_charset_parameter(content_type.as_bytes()))
-                        .and_then(|charset| Encoding::for_label(&charset))
-                        .unwrap_or(encoding);
-                    encoding.decode(&resource.body).0
-                }
-                Kind::Module => UTF_8.decode_with_bom_removal(&resource.body).0,
-            };
-            (code.into_owned(), url)
+            let encoding = resource.content_type.as_deref()
+                .and_then(|content_type| donnatella_html::content_type_charset_parameter(content_type.as_bytes()))
+                .and_then(|charset| Encoding::for_label(&charset))
+                .unwrap_or(encoding);
+            (Some(encoding.decode(&resource.body).0.into_owned()), url)
         }
     };
     let expose_current = {
@@ -360,14 +356,24 @@ fn execute(host: &Rc<DomHost>, script: PreparedScript, ctx: &mut Context) -> JsR
     if external || script.kind == Kind::Module {
         host.ignore_destructive_writes.set(ignored + 1);
     }
-    let success = crate::bindings::in_document_realm(host, ctx, |ctx| match script.kind {
-        Kind::Classic => {
-            if let Err(error) = ctx.eval(Source::from_bytes(&code).with_path(Path::new(&url))) {
+    let success = crate::bindings::in_document_realm(host, ctx, |ctx| match code.as_deref() {
+        Some(code) if script.kind == Kind::Classic => {
+            if let Err(error) = ctx.eval(Source::from_bytes(code).with_path(Path::new(&url))) {
                 report_error(host, ctx, &error);
             }
             true
         }
-        Kind::Module => eval_module(host, &code, &url, ctx).is_ok(),
+        Some(code) => {
+            let module = Module::parse(Source::from_bytes(code).with_path(Path::new(&url)), None, ctx);
+            evaluate_module(host, module, ctx).is_ok()
+        }
+        None => {
+            let module = module_loader::load_url(&url, &ctx.realm().clone(), ctx);
+            match module.transpose() {
+                None => false,
+                Some(module) => evaluate_module(host, module, ctx).is_ok(),
+            }
+        }
     });
     host.ignore_destructive_writes.set(ignored);
     host.current_script.replace(previous);

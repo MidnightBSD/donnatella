@@ -156,15 +156,19 @@ fn adopting_a_child_form_preserves_proxy_and_control_collection_identity() {
 
 #[test]
 fn module_fetch_and_cache_follow_the_referrer_realm() {
-    use crate::{host::Loader, module_loader, script};
+    use crate::{ScriptResource, ScriptResourceLoader, module_loader, script};
     use std::cell::Cell;
 
-    fn loader(value: &'static str, calls: &Rc<Cell<usize>>) -> Loader {
+    fn loader(value: &'static str, calls: &Rc<Cell<usize>>) -> ScriptResourceLoader {
         let calls = calls.clone();
         Rc::new(move |url| {
             assert_eq!(url, "https://example.test/shared.js");
             calls.set(calls.get() + 1);
-            Some(format!("export const value = '{value}';").into_bytes())
+            Some(ScriptResource {
+                body: format!("export const value = '{value}';").into_bytes(),
+                content_type: None,
+                final_url: None,
+            })
         })
     }
 
