@@ -2428,9 +2428,11 @@ fn layout_grid_f(
     let raw: Vec<BoxNode> = std::mem::take(&mut b.children);
     let mut pending_inline: Vec<BoxNode> = Vec::new();
     for mut child in raw {
-        // every in-flow element child is an item of its own; only runs of
-        // text share an anonymous one
-        if child.element.is_some() && matches!(child.kind, BoxKind::Inline | BoxKind::InlineBlock) {
+        // In-flow elements and generated pseudo-elements each form their own
+        // item. Runs of text share an anonymous item.
+        if (child.element.is_some() || child.generated_pseudo().is_some())
+            && matches!(child.kind, BoxKind::Inline | BoxKind::InlineBlock)
+        {
             child.kind = BoxKind::Block;
             child.props.display = Display::Block;
         }

@@ -477,6 +477,7 @@ WPT static suite (`tools/wpt/run_css_lists.py`, revision `078ddfbdf50e1444e3de9f
 ### Grid and subgrid
 
 - `grid`/`inline-grid`: template tracks (lengths, percentages, `auto`, `fr`, `minmax`, min/max-content, `repeat` with `auto-fill`/`auto-fit`), auto tracks and flow (dense included), named lines and areas, spans, negative lines, gaps (and `grid-*gap` aliases), alignment, the `grid: <rows> / <columns>` shorthand.
+- Direct `::before` and `::after` generated boxes participate as grid items with their own placement. At WPT revision `078ddfbdf`, the scripted `grid-placement-using-named-grid-lines-007.html` comparison improves from 90,000 differing pixels to a pixel-exact match.
 - Subgrid: inherits fixed, `auto`, `fr` and implicit parent tracks, contributes to their sizing, handles its own gaps, margins, borders and padding, and inherits line names.
 - Missing: absolute positioning in grid areas, subgrid with a different writing direction from its parent, baseline alignment, `grid-template`, other `grid` shorthand forms, `display: grid-lanes`, used-value serialization for subgrid.
 - Incomplete: intrinsic track sizing and dense-packing edge cases. Percentages are not re-resolved after track sizing.
@@ -593,6 +594,7 @@ Still open compared with Firefox:
 | cnn.com | No container query units; baselines of lines mixing text and inline blocks; the opening dialog appears about half a minute after opening; lead stories that are videos show an empty box without the `media` feature |
 | yahoo.com | The search and Mail controls draw square outlines around rounded boxes. Header spacing differs even with site scripts disabled. Startup scripts can scroll after the reader has begun scrolling. |
 | duckduckgo.com | The search pill and cards rely on layered `box-shadow`, which is unsupported. The isolated headless run with site scripts enabled did not finish within 38 seconds. |
+| bing.com | In the captured homepage, the search field now occupies its intended grid row and fits within the search bar. The live headless run still logs an inline script error. |
 | mistral.ai | The hero CTA uses a flex container's static position for an absolutely positioned child and renders too far left. Individual `translate` and portions of the live hero rendering remain open. |
 | apple.com | Carousel content positioned by its scroll-animation scripts may be missing |
 
@@ -634,6 +636,8 @@ Follow-up on 2026-12-29, with executable pages warmed for both builds on the sam
 | Positioned boxes | 1.443 / 1.454 / 137.4 | 1.518 / 1.627 / 137.5 |
 
 An independent seven-run repeat of positioned boxes measured 2.049 and 2.056 CPU seconds, with elapsed times of 2.313 and 2.503 seconds. The CPU difference fell below 1%. The elapsed time was higher for the candidate in both runs.
+
+A five-run follow-up against `8bcb258` with the physical viewport unit and generated grid item fixes measured CPU differences under 2% and elapsed differences under 5% on all three workloads. Peak resident memory varied by at most 0.1 MiB.
 
 After the HTML tag audit work is complete, repeat the performance comparison with release builds and check browser startup, live page load, and interaction. Review the audited tag paths for security issues, including parsing, form submission, navigation, and embedded document boundaries.
 

@@ -3411,6 +3411,44 @@ fn grid_anonymous_text_item() {
 }
 
 #[test]
+fn generated_grid_item_shares_an_implicit_named_area_with_a_textarea() {
+    let doc = donnatella_html::parse(
+        "<!doctype html><div id=row><div id=grid><textarea id=field rows=1></textarea></div></div>",
+    );
+    let css = r#"
+        body { margin: 0 }
+        #row { display: flex; width: 700px }
+        #grid { display: grid; padding-top: 14px; font: 16px/22px sans-serif }
+        #grid::after {
+            content: " ";
+            white-space: pre-wrap;
+            visibility: hidden;
+            grid-area: content;
+        }
+        #field {
+            grid-area: content;
+            min-width: 200px;
+            height: 22px;
+            padding: 0;
+            border: 0;
+        }
+    "#;
+    let tree = build_and_layout(&doc, css, 800.0, &MockMetrics);
+    let element_box = |id| {
+        let node = doc.get_element_by_id(id).unwrap();
+        find(&tree.root, &|b| b.element == Some(node) && b.kind != BoxKind::TextRun).unwrap()
+    };
+    let row = element_box("row");
+    let field = element_box("field");
+    assert_eq!(field.y - row.y, 14.0);
+    assert_eq!(row.height, 36.0);
+
+    let grid = element_box("grid");
+    let generated = grid.children.iter().find(|child| child.generated_pseudo().is_some()).unwrap();
+    assert_eq!(generated.y, field.y);
+}
+
+#[test]
 fn grid_named_areas_place_and_size_items() {
     let doc = donnatella_html::parse(
         "<body><div id=g><div id=head>H</div><div id=nav>N</div><div id=main>M</div><div id=foot>F</div></div></body>",
