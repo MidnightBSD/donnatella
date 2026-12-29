@@ -1138,13 +1138,79 @@ fn vertical_fixed_grid_respects_cell_box_sizing() {
 }
 
 #[test]
-fn vertical_styled_row_uses_existing_background_layer_handling() {
-    let html = "<table id=table><tr style='background:red'><td>A</td><td>B</td></tr><tr><td>C</td><td>D</td></tr></table>";
-    let css = "table { writing-mode:vertical-rl; border-spacing:0 } td { width:20px; height:30px; padding:0 }";
-    let doc = donnatella_html::parse(html);
+fn vertical_row_and_group_backgrounds_use_physical_track_areas() {
+    let doc = donnatella_html::parse("<!doctype html><table id=table>
+        <col style='background-color:green'><col>
+        <tbody style='background:linear-gradient(to right, red, blue)'>
+          <tr id=group><td id=a><td id=b>
+          <tr id=row style='background:linear-gradient(to bottom, yellow, purple)'><td id=c><td>
+        </tbody></table>");
+    for (mode, direction) in [("vertical-rl", "ltr"), ("vertical-lr", "rtl"), ("sideways-lr", "ltr")] {
+        let css = format!("table {{writing-mode:{mode};direction:{direction};border-spacing:0}}
+            td {{width:20px;height:30px;padding:0}}");
+        let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+        let node = |id| element_box(&tree.root, &doc, id);
+        let table = node("table");
+        assert_eq!((table.width, table.height), (40.0, 60.0), "{mode} {direction}");
+        assert_eq!(node("a").x, node("b").x);
+        assert_eq!(node("a").x > node("c").x, mode == "vertical-rl");
+        assert_eq!(node("a").y > node("b").y, direction == "rtl" || mode == "sideways-lr");
+        let [a, _, c, _] = table.table_cell_backgrounds.as_slice() else { panic!("four originating cells") };
+        assert!(a.layers[1].color.is_some());
+        assert_eq!(a.layers[2].image.as_ref().unwrap().area, [0.0, 0.0, 40.0, 60.0]);
+        assert_eq!(c.layers[3].image.as_ref().unwrap().area, [node("c").x - table.x, 0.0, 20.0, 60.0]);
+    }
+}
+
+#[test]
+fn vertical_table_group_widths_distribute_on_the_block_axis() {
+    let doc = donnatella_html::parse("<!doctype html><table id=table>
+        <tfoot><tr id=footer><td></tfoot>
+        <tbody><tr id=fixed><td><tr id=free><td></tbody>
+        <thead><tr id=header><td></thead></table>");
+    for mode in ["vertical-rl", "vertical-lr", "sideways-rl", "sideways-lr"] {
+        let css = format!("table {{writing-mode:{mode};border-spacing:0}}
+            td {{height:24px;padding:0}}
+            thead {{block-size:24px}} tfoot {{width:22px}} tbody {{width:80px}}
+            #fixed {{width:28px}}");
+        let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+        let node = |id| element_box(&tree.root, &doc, id);
+        let table = node("table");
+        assert_eq!((table.width, table.height), (126.0, 24.0), "{mode}");
+        let reverse = matches!(mode, "vertical-rl" | "sideways-rl");
+        let mut start = 0.0;
+        for (id, width) in [("header", 24.0), ("fixed", 28.0), ("free", 52.0), ("footer", 22.0)] {
+            let x = if reverse { table.width - start - width } else { start };
+            assert_eq!((node(id).x - table.x, node(id).width), (x, width), "{mode} {id}");
+            start += width;
+        }
+    }
+}
+
+#[test]
+fn vertical_table_block_budget_resolves_row_percentages_and_relative_offsets() {
+    let doc = donnatella_html::parse("<!doctype html><table id=table>
+        <tbody><tr id=a><td id=cell><tr id=b><td></tbody>
+        <tbody><tr id=c><td></tbody></table>");
+    let css = "table {writing-mode:sideways-lr;width:160px;border-spacing:0}
+        td {height:40px;padding:0} #a {width:25%;position:relative;left:4px}
+        #b {width:30px} tbody:first-child {position:relative;top:5px}";
     let tree = build_and_layout_vh(&doc, css, 640.0, Some(480.0), &MockMetrics);
-    let table = element_box(&tree.root, &doc, "table");
-    assert!(!table.table_cell_backgrounds.is_empty(), "row background must reach the table background layers");
+    let node = |id| element_box(&tree.root, &doc, id);
+    let table = node("table");
+    assert_eq!((table.width, table.height), (160.0, 40.0));
+    let bounds = |id| {
+        let b = node(id);
+        (b.x - table.x, b.y - table.y, b.width)
+    };
+    let first = 160.0 * 40.0 / 70.0;
+    let a = bounds("a");
+    let b = bounds("b");
+    assert_eq!((a.0, a.1, b.1), (4.0, 5.0, 5.0));
+    assert!((a.2 - first).abs() < 0.01 && (b.0 - first).abs() < 0.01);
+    assert!((b.2 - (160.0 - first)).abs() < 0.01);
+    assert_eq!(bounds("cell"), bounds("a"));
+    assert_eq!(bounds("c"), (160.0, 0.0, 0.0));
 }
 
 #[test]
