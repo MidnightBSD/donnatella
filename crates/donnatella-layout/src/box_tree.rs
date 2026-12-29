@@ -1026,6 +1026,8 @@ pub struct ResolvedProps {
     pub iframe_zoom: f64,
     /// Embedded boxes use their margin box for inline vertical alignment.
     pub(crate) inline_embedded_alignment: bool,
+    /// The document's block line-height quirk, carried by the viewport box.
+    pub(crate) omit_inline_strut: bool,
     pub size_containment: bool,
     /// The contents do not contribute to the intrinsic width.
     pub inline_size_containment: bool,
@@ -1208,6 +1210,7 @@ impl Default for ResolvedProps {
             is_html_image: false,
             iframe_zoom: 1.0,
             inline_embedded_alignment: false,
+            omit_inline_strut: false,
             size_containment: false,
             inline_size_containment: false,
             layout_containment: false,
@@ -3447,6 +3450,7 @@ pub(crate) fn build_box_tree_full_with_counter_styles(
     let legacy_basefonts = LegacyBaseFonts::collect(doc);
     let root_props = ResolvedProps {
         display: Display::Block,
+        omit_inline_strut: doc.quirks_mode != donnatella_dom::QuirksMode::NoQuirks,
         ..Default::default()
     };
     let mut root = BoxNode::new(BoxKind::Block, None, root_props);
@@ -5687,6 +5691,8 @@ pub(crate) fn make_anonymous_block(run: Vec<BoxNode>, parent: &ResolvedProps) ->
         white_space_pre: parent.white_space_pre,
         tab_size: parent.tab_size,
         visibility: parent.visibility,
+        font: parent.font.clone(),
+        line_height: parent.line_height,
         ..Default::default()
     });
     if parent.writing_mode.is_vertical() {
@@ -5694,8 +5700,6 @@ pub(crate) fn make_anonymous_block(run: Vec<BoxNode>, parent: &ResolvedProps) ->
         b.props.direction_rtl = parent.direction_rtl;
         b.props.mixed_vertical_text = parent.mixed_vertical_text;
         b.props.upright_vertical_text = parent.upright_vertical_text;
-        b.props.font = parent.font.clone();
-        b.props.line_height = parent.line_height;
     }
     b.children = run;
     b

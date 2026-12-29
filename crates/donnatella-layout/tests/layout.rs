@@ -1066,6 +1066,27 @@ fn inline_image_and_text_share_the_parent_baseline_in_a_tall_line() {
 }
 
 #[test]
+fn image_only_lines_use_the_container_strut_in_standards_mode() {
+    let limited_quirks = "<!DOCTYPE HTML PUBLIC '-//W3C//DTD HTML 4.01 Transitional//EN' 'http://www.w3.org/TR/html4/loose.dtd'>";
+    for (doctype, height) in [("<!doctype html>", 160.0), (limited_quirks, 30.0), ("", 30.0)] {
+        let html = format!("{doctype}<div><img src='' width='30' height='30'></div>");
+        let tree = layout(
+            &html,
+            "body{margin:0} div{font:20px/160px monospace} img{font:10px/10px monospace}",
+            400.0,
+        );
+        let img = find(&tree.root, &|b| b.kind == BoxKind::Replaced).unwrap();
+        let line = find(&tree.root, &|b| b.kind == BoxKind::Line).unwrap();
+        assert_eq!(line.height, height, "{doctype}");
+        if height == 160.0 {
+            assert!(img.y > line.y && img.y + img.height < line.y + line.height);
+        } else {
+            assert_eq!(img.y, line.y, "{doctype}");
+        }
+    }
+}
+
+#[test]
 fn image_legacy_float_yields_to_an_explicit_none() {
     let html = "<!doctype html><body><img src='x.png' width=20 height=30 align=left>X</body>";
     let tree = layout(html, "body { margin: 0 } img { float: none }", 400.0);

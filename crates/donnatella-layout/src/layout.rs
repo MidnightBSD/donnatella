@@ -141,6 +141,7 @@ pub struct Layout<'a> {
     inside_table_cell: bool,
     inside_fieldset: bool,
     inside_absolute: bool,
+    omit_inline_strut: bool,
     measured: Rc<RefCell<HashMap<TrialKey, Trial>>>,
 }
 
@@ -206,6 +207,7 @@ impl<'a> Layout<'a> {
             inside_table_cell: false,
             inside_fieldset: false,
             inside_absolute: false,
+            omit_inline_strut: false,
             measured: Rc::default(),
         }
     }
@@ -261,7 +263,8 @@ impl<'a> Layout<'a> {
             .unwrap_or(tree.root.children.len());
         let mut top_layer = tree.root.children.split_off(top_layer_start);
         let mut floats = Vec::new();
-        let context = self.with_containing_height(viewport_height);
+        let mut context = self.with_containing_height(viewport_height);
+        context.omit_inline_strut = tree.root.props.omit_inline_strut;
         layout_block_with_child_height(
             &mut tree.root,
             0.0,
@@ -314,6 +317,7 @@ impl<'a> Layout<'a> {
             inside_table_cell: self.inside_table_cell,
             inside_fieldset: self.inside_fieldset,
             inside_absolute: self.inside_absolute,
+            omit_inline_strut: self.omit_inline_strut,
             measured: self.measured.clone(),
         }
     }
@@ -1046,7 +1050,7 @@ fn layout_block_with_child_height_context(
                 floats,
                 indent,
                 cb,
-                None,
+                InlineFlow::Horizontal(Some(&b.props)),
             );
             let line_count = lines.len();
             b.children.splice(start..start, lines);
@@ -5948,7 +5952,7 @@ fn measure_vertical_inline(
     let (lines, block_size, first_baseline) = layout_inline_run_f(
         std::mem::take(&mut wrapper.children),
         0.0, 0.0, inline, l, p.text_align, p.text_align_last, p.direction,
-        false, false, p.white_space, &[], 0.0, cb, Some(p),
+        false, false, p.white_space, &[], 0.0, cb, InlineFlow::Vertical(p),
     );
     wrapper.children = lines;
     (block_size, first_baseline.unwrap_or_default())
@@ -8560,6 +8564,12 @@ fn flatten_inline(
                 };
                 b.props.margin[3] = Length::Px(margin[3]);
                 b.props.margin[1] = Length::Px(margin[1]);
+                let required_height = h + vertical_margin;
+                let line_height = if !vertical && is_baseline_image(&b) {
+                    required_height
+                } else {
+                    l.line_height_px(&b.props).max(required_height)
+                };
                 out.push(InlineItem {
                     text: None,
                     baseline_shift: parent_shift,
@@ -8584,7 +8594,7 @@ fn flatten_inline(
                     style: Some(Box::new(b.props.clone())),
                     font: b.props.font.clone(),
                     color: b.props.color,
-                    line_height: l.line_height_px(&b.props).max(h + vertical_margin),
+                    line_height,
                     break_clear: None,
                     soft_break: false,
                     inside_marker: false,
@@ -9071,18 +9081,19 @@ fn distribute_ruby_line(
     (if around { extra / 2.0 } else { 0.0 }, extra, gaps)
 }
 
+fn is_baseline_image(item: &BoxNode) -> bool {
+    item.props.inline_embedded_alignment
+        && item.kind == BoxKind::Replaced
+        && item.props.is_html_image
+        && item.props.display != Display::Block
+        && item.props.vertical_align == VAlign::Baseline
+}
+
 /// Reconcile embedded margin boxes with the line's alignment edges.
 fn align_inline_embedded(
     items: &mut [BoxNode], line_y: f64, height: f64, other_strut: f64,
-    run_heights: &[f64], l: &Layout,
+    run_heights: &[f64], parent: Option<&ResolvedProps>, l: &Layout,
 ) -> f64 {
-    let is_baseline_image = |item: &BoxNode| {
-        item.props.inline_embedded_alignment
-            && item.kind == BoxKind::Replaced
-            && item.props.is_html_image
-            && item.props.display != Display::Block
-            && item.props.vertical_align == VAlign::Baseline
-    };
     if !items.iter().any(|item| {
         item.props.inline_embedded_alignment
             && match item.props.vertical_align {
@@ -9103,12 +9114,25 @@ fn align_inline_embedded(
                 + (line_height - natural) / 2.0
         })
         .reduce(f64::max);
-    if items.iter().any(is_baseline_image) {
-        for item in items.iter().filter(|item| is_baseline_image(item)) {
-            let line_height = l.line_height_px(&item.props).max(other_strut);
-            let leading = (line_height - l.metrics.natural_line_height(&item.props.font)) / 2.0;
-            let strut_baseline = l.metrics.text_baseline("", &item.props.font) + leading;
-            text_baseline = Some(text_baseline.map_or(strut_baseline, |text| text.max(strut_baseline)));
+    let mut parent_descent = None;
+    let margin = |item: &BoxNode, side: usize| {
+        l.resolve_len(&item.props.margin[side], &item.props, None)
+    };
+    if let Some(image) = items.iter().find(|item| is_baseline_image(item)) {
+        // The zero-width strut takes its font and line-height from the line's
+        // container. A replaced image contributes its margin box instead.
+        if !l.omit_inline_strut {
+            let props = parent.unwrap_or(&image.props);
+            let line_height = l.line_height_px(props);
+            let leading = (line_height - l.metrics.natural_line_height(&props.font)) / 2.0;
+            let baseline = l.metrics.text_baseline("", &props.font) + leading;
+            parent_descent = Some(line_height - baseline);
+            text_baseline = Some(text_baseline.map_or(baseline, |text| text.max(baseline)));
+        } else if text_baseline.is_none() {
+            // With no strut or text, align the images at the deepest margin edge.
+            text_baseline = items.iter().filter(|item| is_baseline_image(item))
+                .map(|item| item.height + margin(item, 0) + margin(item, 2))
+                .reduce(f64::max);
         }
         if let Some(target) = text_baseline {
             for (item, _) in items.iter_mut().zip(run_heights).filter(|(item, _)| {
@@ -9119,11 +9143,11 @@ fn align_inline_embedded(
             }
         }
     }
-    let margin = |item: &BoxNode, side: usize| {
-        l.resolve_len(&item.props.margin[side], &item.props, None)
-    };
     let mut top = line_y;
     let mut bottom = line_y + other_strut;
+    if let (Some(descent), Some(baseline)) = (parent_descent, text_baseline) {
+        bottom = bottom.max(line_y + baseline + descent);
+    }
     let mut edge_height = 0.0f64;
     for item in items.iter_mut() {
         if !item.props.inline_embedded_alignment
@@ -9143,17 +9167,9 @@ fn align_inline_embedded(
             continue;
         }
         let font_baseline = l.metrics.text_baseline("", &item.props.font);
-        // A replaced inline's baseline is its bottom margin edge. When a
-        // line has no visible text run to supply a baseline, use the font
-        // strut with its leading distributed above and below the glyph box.
-        // This matters for failed/empty images, which still occupy their
-        // specified replaced-element size in an otherwise empty line.
         let line_height = l.line_height_px(&item.props).max(other_strut);
         let leading = (line_height - l.metrics.natural_line_height(&item.props.font)) / 2.0;
         let baseline = text_baseline.unwrap_or(font_baseline + leading);
-        if is_baseline_image(item) {
-            bottom = bottom.max(line_y + line_height);
-        }
         let y = line_y + mt + match align {
             VAlign::Baseline if is_baseline_image(item) => baseline - outer_height,
             VAlign::Middle => baseline - item.props.font.size_px / 4.0 - outer_height / 2.0,
@@ -9226,6 +9242,7 @@ struct LineBuilder<'f> {
     floats: &'f [FloatRect],
     /// `text-indent`: extra space at the start of the first line only
     first_indent: f64,
+    horizontal_parent: Option<&'f ResolvedProps>,
     vertical_strut: Option<VerticalLineStrut>,
     first_vertical_baseline: Option<f64>,
 }
@@ -9260,6 +9277,7 @@ impl<'f> LineBuilder<'f> {
             can_wrap,
             floats,
             first_indent,
+            horizontal_parent: None,
             vertical_strut: None,
             first_vertical_baseline: None,
         }
@@ -9610,7 +9628,7 @@ impl<'f> LineBuilder<'f> {
             if let Some(height) = align_atomic_inline_baselines(&mut placed, &run_heights, &run_margins, self.line_y, l) {
                 h = h.max(height);
             } else {
-                h = align_inline_embedded(&mut placed, self.line_y, h, other_strut, &run_heights, l);
+                h = align_inline_embedded(&mut placed, self.line_y, h, other_strut, &run_heights, self.horizontal_parent, l);
             }
         }
         if self.vertical_strut.is_none() {
@@ -9793,9 +9811,14 @@ pub fn layout_inline_run(
         &[],
         0.0,
         (0.0, 0.0, width, f64::INFINITY),
-        None,
+        InlineFlow::Horizontal(None),
     );
     (lines, height)
+}
+
+enum InlineFlow<'a> {
+    Horizontal(Option<&'a ResolvedProps>),
+    Vertical(&'a ResolvedProps),
 }
 
 fn layout_inline_run_f(
@@ -9813,10 +9836,10 @@ fn layout_inline_run_f(
     floats: &[FloatRect],
     first_indent: f64,
     cb: Cb,
-    vertical: Option<&ResolvedProps>,
+    flow: InlineFlow<'_>,
 ) -> (Vec<BoxNode>, f64, Option<f64>) {
     let mut items = Vec::new();
-    flatten_inline(run, l, width, cb, 0.0, None, vertical.is_some(), &mut items);
+    flatten_inline(run, l, width, cb, 0.0, None, matches!(flow, InlineFlow::Vertical(_)), &mut items);
     // A non-wrapping line context (for example a synthetic ruby row) already
     // prevents soft wraps at the line-builder level. Do not reinterpret its
     // inherited white-space as an inline nowrap boundary: ruby rows split
@@ -9848,15 +9871,18 @@ fn layout_inline_run_f(
     });
     let can_wrap = white_space.wraps();
     let mut lb = LineBuilder::new(x, y, width, align, align_last, direction, break_all, can_wrap, floats, first_indent);
-    lb.vertical_strut = vertical.map(|p| {
-        let mut strut = VerticalLineStrut {
-            height: l.line_height_px(p),
-            baseline: 0.0,
-            alphabetic: p.writing_mode.is_sideways(),
-        };
-        strut.baseline = strut.run_baseline("", &p.font, strut.height, l);
-        strut
-    });
+    match flow {
+        InlineFlow::Horizontal(parent) => lb.horizontal_parent = parent,
+        InlineFlow::Vertical(p) => {
+            let mut strut = VerticalLineStrut {
+                height: l.line_height_px(p),
+                baseline: 0.0,
+                alphabetic: p.writing_mode.is_sideways(),
+            };
+            strut.baseline = strut.run_baseline("", &p.font, strut.height, l);
+            lb.vertical_strut = Some(strut);
+        }
+    }
     let mut pending_space = None;
     for (item, base, resolved) in paragraphs.flatten() {
         lb.direction = base;
