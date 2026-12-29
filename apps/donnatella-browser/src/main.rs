@@ -232,7 +232,7 @@ enum InboxMsg {
         text_key: Option<bool>,
         submission: Option<(Option<NodeId>, ControlAction)>,
     },
-    AccessKeyFocus { tab_id: usize, navigation: u64, node: Option<NodeId> },
+    FormFocus { tab_id: usize, navigation: u64, previous: Option<NodeId>, node: Option<NodeId> },
     ChildInteraction { tab_id: usize, navigation: u64, target: child_events::Target, result: child_events::Result, output: child_runtime::HistoryOutput },
     NestedFocus { tab_id: usize, navigation: u64, pointer: u64, target: child_events::NestedTarget, focus: Option<NodeId> },
     NestedPicker { tab_id: usize, navigation: u64, pointer: Option<u64>, target: child_events::NestedTarget, picker: child_events::NestedPicker },
@@ -1093,13 +1093,23 @@ fn build_ui(app: &Application) {
                             repaint_page(&tab.page);
                         }
                     }
-                    InboxMsg::AccessKeyFocus { tab_id, navigation, node } => {
+                    InboxMsg::FormFocus { tab_id, navigation, previous, node } => {
                         let tab = tabs.borrow().iter()
                             .find(|t| t.id == tab_id && t.page.borrow().navigation_seq == navigation)
                             .cloned();
                         if let Some(tab) = tab {
                             with_document(&tab.page, |doc| {
                                 let mut page = tab.page.borrow_mut();
+                                // Rendering can invalidate DOM focus while the chrome still
+                                // remembers the old control. Keep a newer native focus request.
+                                if let Some(previous) = previous {
+                                    let current = page.forms.focus.as_deref().and_then(|path| path_to_node(doc, path));
+                                    let owner = doc.is_live_node(previous)
+                                        .then(|| listbox_input::focus_owner(doc, previous)).flatten();
+                                    if current != Some(previous) && (owner.is_none() || current != owner) {
+                                        return;
+                                    }
+                                }
                                 if let Some(node) = node.filter(|&node| doc.focus_allowed(node)) {
                                     page.forms.focus_control(doc, node);
                                 } else {
@@ -2134,6 +2144,23 @@ fn post_navigation(url: &str, content_type: &str, body: &[u8]) -> donnatella_net
     donnatella_net::post_with(&page_client(), url, content_type, body)
 }
 
+/// Keep the native keyboard target in sync when rendering repairs DOM focus.
+fn pump_page_frame(
+    engine: &mut JsEngine, tab_id: usize, navigation: u64, dom_slot: &Mutex<(u64, Option<Document>)>,
+) {
+    let invalidated = engine.focused_node().filter(|&node| !engine.host.doc.borrow().focus_allowed(node));
+    let _ = engine.pump_animation_frame();
+    let node = engine.focused_node();
+    if invalidated.is_some() && invalidated != node {
+        // A blur listener can move focus to a newly inserted control. Publish
+        // the resulting live DOM before updating the front-end focus paths.
+        dom_slot.lock().unwrap().1 = Some(engine.host.doc.borrow().clone());
+        inbox().lock().unwrap().push(InboxMsg::FormFocus {
+            tab_id, navigation, previous: invalidated, node,
+        });
+    }
+}
+
 /// Forward what a round of script execution produced.
 fn report(engine: &mut donnatella_js::JsEngine, tab_id: usize, navigation: u64) {
     report_frame_names(engine, tab_id, navigation);
@@ -2758,7 +2785,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 };
                 engine.set_viewport(viewport.width, viewport.height);
                 engine.set_device_pixel_ratio(viewport.device_pixel_ratio);
-                let _ = engine.pump_animation_frame();
+                pump_page_frame(&mut engine, tab_id, navigation, &dom_slot);
                 let _ = engine.pump_image_tasks(viewport, &load_image);
                 children.set_visible_images(request.dpr, request.visible_child_lazy_images.clone());
                 let mut load_repaints = 0;
@@ -2843,7 +2870,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                                 &mut children, target, action, time, pointer);
                         }
                         Err(RecvTimeoutError::Timeout) => {
-                            let _ = engine.pump_animation_frame();
+                            pump_page_frame(&mut engine, tab_id, navigation, &dom_slot);
                             let _ = engine.pump_timers();
                             let _ = engine.pump_image_tasks(viewport, &load_image);
                             dirty = children.pump_timers(Some(&mut engine));
@@ -3058,7 +3085,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         *dom_slot.lock().unwrap() = (shown, Some(engine.host.doc.borrow().clone()));
                         let node = engine.focused_node();
                         if node != previous_focus {
-                            inbox().lock().unwrap().push(InboxMsg::AccessKeyFocus { tab_id, navigation, node });
+                            inbox().lock().unwrap().push(InboxMsg::FormFocus { tab_id, navigation, previous: None, node });
                         }
                         report(&mut engine, tab_id, navigation);
                         report_scripted_action(&engine, &script_actions, tab_id, navigation, &dom_slot);
@@ -3244,7 +3271,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     }
                     Err(RecvTimeoutError::Timeout) => {
                         if engine.has_animation_frames() && Instant::now() >= frame_due {
-                            let _ = engine.pump_animation_frame();
+                            pump_page_frame(&mut engine, tab_id, navigation, &dom_slot);
                             frame_due = Instant::now() + FRAME_INTERVAL;
                         }
                         if !engine.host.dirty.get() {
@@ -3318,7 +3345,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             height: (vh > 0.0).then_some(vh),
             device_pixel_ratio: dpr,
         };
-        let _ = engine.pump_animation_frame();
+        pump_page_frame(&mut engine, tab_id, navigation, &dom_slot);
         frame_due = Instant::now() + FRAME_INTERVAL;
         let _ = engine.pump_stylesheet_tasks();
         let _ = engine.pump_image_tasks(viewport, &load_image);
