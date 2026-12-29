@@ -2268,13 +2268,13 @@ fn reflect_validation_flag(cap: &ElCap, args: &[JsValue], attribute: &str) -> Js
 fn base_uri(doc: &Document) -> String {
     let fallback = doc.inherited_base_url.as_deref().or(doc.url.as_deref()).unwrap_or("about:blank");
     let parsed = donnatella_net::Url::parse(fallback).ok();
-    // the engine's own URLs cannot hold an opaque path such as `mailto:x`,
-    // which `<base>` may still set
-    let opaque = doc.get_elements_by_tag_name("base").into_iter()
+    // the engine's own URLs are for what it can fetch; `<base>` may still set
+    // one such as `mailto:x` or `sc://host/path`, which scripts resolve against
+    let other = doc.get_elements_by_tag_name("base").into_iter()
         .find_map(|node| doc.content_attribute(node, "href"))
         .and_then(|href| url::Url::parse(href).ok())
-        .filter(|url| url.cannot_be_a_base() && !matches!(url.scheme(), "data" | "javascript"));
-    if let Some(url) = opaque {
+        .filter(|url| !matches!(url.scheme(), "data" | "javascript" | "http" | "https" | "file" | "ftp" | "ws" | "wss"));
+    if let Some(url) = other {
         return url.to_string();
     }
     donnatella_render::resolve_document_base(doc, parsed.as_ref())
