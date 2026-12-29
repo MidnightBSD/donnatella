@@ -218,6 +218,15 @@ fn prepare(document_url: &str, mut request: ScriptRequest) -> Option<ScriptReque
         return None;
     }
     request.url = url.to_string();
+    // a page may name only its own origin's URLs as the referrer; anything else
+    // falls back to the page's. Checked here, out of page script's reach.
+    let opaque = request.opaque_origin;
+    request.referrer = request.referrer.take().filter(|referrer| {
+        referrer.is_empty()
+            || (!opaque
+                && referrer.bytes().all(|byte| byte.is_ascii_graphic())
+                && donnatella_net::Url::parse(referrer).is_ok_and(|claimed| base.same_http_origin(&claimed)))
+    });
     request.method = request.method.to_ascii_uppercase();
     if !matches!(request.method.as_str(), "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE") {
         return None;
@@ -434,6 +443,31 @@ pub(crate) fn install(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_pages_own_origin_can_be_named_as_referrer() {
+        let sent = |referrer: &str, opaque_origin: bool| {
+            let request = ScriptRequest {
+                method: "GET".into(),
+                url: "https://other.test/".into(),
+                headers: Vec::new(),
+                body: Vec::new(),
+                page: "https://example.test/".into(),
+                opaque_origin,
+                credentials: Credentials::SameOrigin,
+                same_origin_only: false,
+                referrer: Some(referrer.into()),
+                referrer_policy: "unsafe-url".into(),
+            };
+            prepare("https://example.test/page", request).unwrap().referrer
+        };
+        assert_eq!(sent("https://example.test/a", false).as_deref(), Some("https://example.test/a"));
+        assert_eq!(sent("", false).as_deref(), Some(""));
+        assert_eq!(sent("https://victim.test/a", false), None);
+        assert_eq!(sent("http://example.test/a", false), None);
+        assert_eq!(sent("https://example.test/a\r\nX-Injected: 1", false), None);
+        assert_eq!(sent("https://example.test/a", true), None);
+    }
 
     fn with_header(name: &str, value: &str) -> Option<ScriptRequest> {
         prepare("https://example.test/", ScriptRequest {

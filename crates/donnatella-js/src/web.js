@@ -1349,7 +1349,8 @@
       let referrer = init.referrer ?? (from ? from.referrer : 'about:client');
       if (referrer !== '' && referrer !== 'about:client') {
         const given = new URL(`${referrer}`, document.baseURI);
-        referrer = given.href === 'about:client' || given.origin !== new URL(document.baseURI).origin
+        // the document's own origin, which `<base>` does not change
+        referrer = given.href === 'about:client' || given.origin !== location.origin
           ? 'about:client' : given.href;
       }
       this.referrer = referrer;
