@@ -5380,15 +5380,53 @@ fn vertical_simple_intrinsic(cell: &BoxNode) -> Option<[f64; 2]> {
 #[derive(Clone, Copy)]
 struct VerticalIntrinsic {
     size: [f64; 2],
-    image_node: Option<NodeId>,
+    content: VerticalCellContent,
+}
+
+#[derive(Clone, Copy)]
+enum VerticalCellContent {
+    Block,
+    Image(NodeId),
+    Text,
+}
+
+fn vertical_cell_text_intrinsic(cell: &BoxNode, l: &Layout) -> Option<VerticalIntrinsic> {
+    use crate::box_tree::WhiteSpace;
+    if !cell.props.mixed_vertical_text || cell.props.bidi_plaintext
+        || cell.props.word_break == crate::box_tree::WordBreak::BreakAll
+        || cell.props.line_break == crate::box_tree::LineBreak::Anywhere
+        || !matches!(cell.props.white_space, WhiteSpace::Normal | WhiteSpace::Nowrap)
+        || cell.props.text_indent != Length::Px(0.0)
+    {
+        return None;
+    }
+    let [wrapper] = cell.table_cell_source_content.as_deref().unwrap_or(&cell.children) else { return None };
+    let [run] = wrapper.children.as_slice() else { return None };
+    if wrapper.kind != BoxKind::AnonymousBlock || run.kind != BoxKind::TextRun
+        || run.forced_break || run.soft_break || !run.props.bidi_overrides.is_empty()
+        || !run.text.bytes().all(|c| c.is_ascii_alphanumeric() || c.is_ascii_whitespace())
+        || run.text.trim().is_empty()
+    {
+        return None;
+    }
+    let inline = measure_inline_width(&wrapper.children, l, false);
+    if cell.props.white_space.wraps()
+        && measure_inline_width(&wrapper.children, l, true) < inline
+    {
+        return None;
+    }
+    Some(VerticalIntrinsic { size: [l.line_height_px(&run.props), inline], content: VerticalCellContent::Text })
 }
 
 /// A loaded block image, or a sole baseline inline image with zero line
 /// height, has a physical intrinsic size without a vertical text strut.
 /// Other inline or unavailable images remain on the ordinary path.
 fn vertical_cell_intrinsic(cell: &BoxNode, l: &Layout) -> Option<VerticalIntrinsic> {
+    if let Some(text) = vertical_cell_text_intrinsic(cell, l) {
+        return Some(text);
+    }
     if let Some(size) = vertical_simple_intrinsic(cell) {
-        return Some(VerticalIntrinsic { size, image_node: None });
+        return Some(VerticalIntrinsic { size, content: VerticalCellContent::Block });
     }
     if cell.props.vertical_align != VAlign::Middle { return None; }
     let children = cell.table_cell_source_content.as_deref().unwrap_or(&cell.children);
@@ -5413,7 +5451,38 @@ fn vertical_cell_intrinsic(cell: &BoxNode, l: &Layout) -> Option<VerticalIntrins
         || !zero(&p.margin) || !zero(&p.padding) || !zero(&p.border_width)
     { return None; }
     let (width, height) = replaced_border_size(image, l);
-    Some(VerticalIntrinsic { size: [width, height], image_node: Some(image.element?) })
+    Some(VerticalIntrinsic { size: [width, height], content: VerticalCellContent::Image(image.element?) })
+}
+
+fn layout_vertical_table_text(
+    cell: &mut BoxNode,
+    block_offset: f64,
+    block_extent: f64,
+    l: &Layout,
+    cb: Cb,
+) {
+    let p = &cell.props;
+    let edge = |side: usize| l.resolve_len(&p.padding[side], p, Some(cell.width))
+        + l.resolve_len(&p.border_width[side], p, None);
+    let left = cell.x + edge(3) + block_offset;
+    let top = cell.y + edge(0);
+    let inline = (cell.height - edge(0) - edge(2)).max(0.0);
+    let Some(wrapper) = cell.children.first_mut() else { return };
+    let (mut lines, _) = layout_inline_run_f(
+        std::mem::take(&mut wrapper.children),
+        0.0, 0.0, inline, l, p.text_align, p.text_align_last, p.direction,
+        false, false, crate::box_tree::WhiteSpace::Nowrap, &[], 0.0, cb,
+    );
+    for line in &mut lines {
+        for run in &mut line.children {
+            (run.x, run.y, run.width, run.height) =
+                (left + block_extent - run.y - run.height, top + run.x, run.height, run.width);
+            run.vertical_text = true;
+        }
+        (line.x, line.y, line.width, line.height) = (left, top, block_extent, inline);
+    }
+    (wrapper.x, wrapper.y, wrapper.width, wrapper.height) = (left, top, block_extent, inline);
+    wrapper.children = lines;
 }
 
 fn vertical_find_image(node: &BoxNode, id: NodeId) -> Option<&BoxNode> {
@@ -5473,7 +5542,8 @@ fn layout_vertical_measured_grid(
                 cell.props.visibility != Visibility::Visible
                     || cell.props.position != Position::Static
                     || (cell.props.table_vertical_align.is_some() && !baseline)
-                    || (baseline && (cell.rowspan != 1 || vertical_simple_intrinsic(cell).is_none()))
+                    || (baseline && (cell.rowspan != 1 || (vertical_simple_intrinsic(cell).is_none()
+                        && vertical_cell_text_intrinsic(cell, l).is_none())))
                     || cell.props.writing_mode != p.writing_mode
                     || !(auto(cell.props.width) || cyclic_cell_width(cell.props.width)
                         || matches!(cell.props.width, Some(Length::Px(_))))
@@ -5492,7 +5562,8 @@ fn layout_vertical_measured_grid(
     // When intrinsic cells participate, align every simple block child in
     // the resulting tracks, including children of explicitly sized cells.
     let has_intrinsic = rows.iter().flat_map(|row| &row.children)
-        .any(|cell| intrinsic_cell(&cell.props) || vertical_cell_baseline_alignment(cell));
+        .any(|cell| intrinsic_cell(&cell.props) || vertical_cell_baseline_alignment(cell)
+            || vertical_cell_text_intrinsic(cell, l).is_some());
     let mut occupied = vec![Vec::new(); rows.len()];
     let mut placements = vec![Vec::new(); rows.len()];
     let mut ncols = 0;
@@ -5561,25 +5632,33 @@ fn layout_vertical_measured_grid(
     let baseline_sides = |cell: &BoxNode| {
         // Empty cells do not contribute a shared baseline for their row.
         if !vertical_cell_baseline_alignment(cell) || cell.children.is_empty() { return None; }
-        let [width, _] = vertical_simple_intrinsic(cell)?;
         let (start, end) = if reverse_block { (1, 3) } else { (3, 1) };
         let edge = |side: usize| l.resolve_len(&cell.props.padding[side], &cell.props, None)
             + l.resolve_len(&cell.props.border_width[side], &cell.props, None);
+        if let Some(text) = vertical_cell_text_intrinsic(cell, l) {
+            let half_line = text.size[0] / 2.0;
+            return Some([edge(start) + half_line, edge(end) + half_line]);
+        }
         // Without a line box the baseline is the block-end content edge.
+        let [width, _] = vertical_simple_intrinsic(cell)?;
         Some([edge(start) + width, edge(end)])
     };
     let outer_width = |cell: &BoxNode| {
         let edges = horizontal_edges(cell, None, l);
-        let intrinsic = if has_intrinsic {
-            vertical_cell_intrinsic(cell, l).map_or([0.0, 0.0], |intrinsic| intrinsic.size)
-        } else { [0.0, 0.0] };
+        let intrinsic = has_intrinsic.then(|| vertical_cell_intrinsic(cell, l)).flatten();
+        let natural = intrinsic.map_or(0.0, |content| content.size[0]) + edges;
         // A percentage block size depends on the automatic table's row sizes
         // and cannot supply a minimum while computing those sizes.
         let width = table_height_value(cell.props.width, &cell.props, None, l);
-        let specified = width.map_or(intrinsic[0] + edges, |width| {
+        let specified = width.map_or(natural, |width| {
             if cell.props.box_sizing == BoxSizing::BorderBox { width.max(edges) } else { width + edges }
         });
-        specified.max(intrinsic[0] + edges).max(min_content_width(cell, l))
+        let minimum = if intrinsic.is_some_and(|content| matches!(content.content, VerticalCellContent::Text)) {
+            natural
+        } else {
+            min_content_width(cell, l)
+        };
+        specified.max(natural).max(minimum)
     };
     let mut row_widths: Vec<_> = rows.iter().map(|row| {
         table_height_value(row.props.width, &row.props, None, l).unwrap_or(0.0)
@@ -5642,11 +5721,13 @@ fn layout_vertical_measured_grid(
             let intrinsic = if has_intrinsic { vertical_cell_intrinsic(cell, l) } else { None };
             if let Some(source) = &cell.table_cell_source_content {
                 cell.children = source.to_vec();
-            } else if intrinsic.is_some_and(|content| content.image_node.is_some()) {
+            } else if intrinsic.is_some_and(|content| !matches!(content.content, VerticalCellContent::Block)) {
                 cell.table_cell_source_content = Some(cell.children.clone().into());
             }
             let width = row_widths[r..r + rs].iter().sum::<f64>() + hs * (rs - 1) as f64;
-            layout_cell_content(cell, 0.0, 0.0, width, &context, cb);
+            if !intrinsic.is_some_and(|content| matches!(content.content, VerticalCellContent::Text)) {
+                layout_cell_content(cell, 0.0, 0.0, width, &context, cb);
+            }
             intrinsic_row.push(intrinsic);
             // After the first-row size hints, fixed layout ignores both cell
             // contents and internal borders along the inline axis.
@@ -5752,7 +5833,7 @@ fn layout_vertical_measured_grid(
                 let cell_inline_content = (ch - cell_vertical_edges(cell, l)).max(0.0);
                 let inline_extra = (cell_inline_content - content_height).max(0.0);
                 let dy = if cell.props.direction_rtl { inline_extra } else { 0.0 };
-                if let Some(id) = content.image_node {
+                if let VerticalCellContent::Image(id) = content.content {
                     let left = l.resolve_len(&cell.props.padding[3], &cell.props, Some(cw))
                         + l.resolve_len(&cell.props.border_width[3], &cell.props, None);
                     let top = l.resolve_len(&cell.props.padding[0], &cell.props, Some(cw))
@@ -5772,7 +5853,9 @@ fn layout_vertical_measured_grid(
                         if reverse_block { block_extra - offset } else { offset }
                     } else if cell.props.vertical_align == VAlign::Middle { block_extra / 2.0 }
                         else if reverse_block { block_extra } else { 0.0 };
-                    if let [child] = cell.children.as_mut_slice() {
+                    if matches!(content.content, VerticalCellContent::Text) {
+                        layout_vertical_table_text(cell, dx, content_width, l, cb);
+                    } else if let [child] = cell.children.as_mut_slice() {
                         // The measured empty block uses its content width
                         // on the block axis and stretches on the inline axis.
                         child.width = content_width;

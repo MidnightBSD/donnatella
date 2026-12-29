@@ -1382,6 +1382,14 @@ fn paint_box_inner(
             if decorate && b.props.background.is_some() {
                 paint_box_decoration(cr, b, containing, images);
             }
+            let (x, y) = if b.vertical_text {
+                cr.save().unwrap();
+                cr.translate(b.x + b.width, b.y);
+                cr.rotate(std::f64::consts::FRAC_PI_2);
+                (0.0, 0.0)
+            } else {
+                (b.x, b.y)
+            };
             let em = b.props.font.size_px;
             let ls = b.props.letter_spacing.to_px(em, 16.0, None);
             let ws = b.props.word_spacing.to_px(em, 16.0, None);
@@ -1405,7 +1413,7 @@ fn paint_box_inner(
                 f64::from(logical.baseline() - layout.baseline()) / f64::from(SCALE)
             } else { 0.0 };
             let spacing_offset = if directional.is_some() { -ls / 2.0 } else { 0.0 };
-            cr.move_to(b.x + spacing_offset, b.y + baseline_offset);
+            cr.move_to(x + spacing_offset, y + baseline_offset);
             pangocairo::functions::show_layout(cr, &layout);
             // text-decoration lines
             let td = b.props.text_decoration;
@@ -1414,20 +1422,21 @@ fn paint_box_inner(
                 let (w, h) = (w as f64, h as f64);
                 cr.set_line_width((em / 14.0).max(1.0));
                 let mut line = |y: f64| {
-                    cr.move_to(b.x, y);
-                    cr.line_to(b.x + w, y);
+                    cr.move_to(x, y);
+                    cr.line_to(x + w, y);
                     cr.stroke().unwrap();
                 };
                 if td.overline {
-                    line(b.y + baseline_offset + 1.0);
+                    line(y + baseline_offset + 1.0);
                 }
                 if td.line_through {
-                    line(b.y + baseline_offset + h / 2.0);
+                    line(y + baseline_offset + h / 2.0);
                 }
                 if td.underline {
-                    line(b.y + baseline_offset + h - 2.0);
+                    line(y + baseline_offset + h - 2.0);
                 }
             }
+            if b.vertical_text { cr.restore().unwrap(); }
             return;
         }
         _ => {}

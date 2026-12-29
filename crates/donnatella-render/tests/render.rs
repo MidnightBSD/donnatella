@@ -5,6 +5,39 @@ use donnatella_layout::{BoxNode, FontMetrics};
 use donnatella_render::{render_to_png, PangoMetrics};
 
 #[test]
+fn simple_vertical_table_text_rotates_glyph_ink() {
+    let doc = donnatella_html::parse("<!doctype html><table><tr><td>HHHH</td></tr></table>");
+    let mut extents = Vec::new();
+    for mode in ["horizontal-tb", "vertical-rl", "vertical-lr"] {
+        let css = format!("body {{margin:0}}
+            table {{writing-mode:{mode};border-spacing:0}}
+            td {{padding:0;font:24px monospace;line-height:28px;color:red}}");
+        let tree = donnatella_layout::build_and_layout(&doc, &css, 150.0, &PangoMetrics::new());
+        let mut surface = donnatella_render::render_to_surface(150, 150, &tree).unwrap();
+        let stride = surface.stride() as usize;
+        let pixels = surface.data().unwrap();
+        let (mut left, mut right, mut top, mut bottom) = (150, 0, 150, 0);
+        for y in 0..150 {
+            for x in 0..150 {
+                let pixel = &pixels[y * stride + x * 4..][..4];
+                if pixel == [0, 0, 255, 255] {
+                    left = left.min(x);
+                    right = right.max(x);
+                    top = top.min(y);
+                    bottom = bottom.max(y);
+                }
+            }
+        }
+        assert!(right > left && bottom > top, "missing ink for {mode}");
+        extents.push((right - left, bottom - top));
+    }
+    assert!(extents[0].0 > extents[0].1 * 2);
+    for &(width, height) in &extents[1..] {
+        assert!(width.abs_diff(extents[0].1) <= 2 && height.abs_diff(extents[0].0) <= 2);
+    }
+}
+
+#[test]
 fn outline_offsets_follow_rounded_border_corners() {
     let doc = donnatella_html::parse("<!doctype html><div></div>");
     let purple = [128, 0, 128, 255];

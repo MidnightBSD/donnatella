@@ -1081,6 +1081,7 @@ pub struct ResolvedProps {
     pub bidi_plaintext: bool,
     /// The writing mode controls the physical direction of both axes.
     pub writing_mode: WritingMode,
+    pub(crate) mixed_vertical_text: bool,
     pub white_space_pre: bool,
     /// full `white-space` model (normal/nowrap/pre/pre-wrap/pre-line/break-spaces)
     pub white_space: WhiteSpace,
@@ -1247,6 +1248,7 @@ impl Default for ResolvedProps {
             direction_rtl: false,
             bidi_plaintext: false,
             writing_mode: WritingMode::HorizontalTb,
+            mixed_vertical_text: true,
             white_space_pre: false,
             white_space: WhiteSpace::Normal,
             float: FloatSide::None,
@@ -1649,6 +1651,8 @@ pub struct BoxNode {
     pub(crate) horizontal_marquee: bool,
     /// Text content for TextRun boxes.
     pub text: String,
+    /// The text run's rect is physical, and the glyphs rotate clockwise within it.
+    pub vertical_text: bool,
     /// Baseline displacement accumulated from inline ancestor boxes.
     pub inline_baseline_shift: f64,
     /// This text-run placeholder represents an HTML line break.
@@ -1850,6 +1854,7 @@ impl BoxNode {
             used_inline_margin: None,
             horizontal_marquee: false,
             text: String::new(),
+            vertical_text: false,
             inline_baseline_shift: 0.0,
             forced_break: false,
             soft_break: false,
@@ -2650,6 +2655,8 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
         Some("sideways-lr") => WritingMode::SidewaysLr,
         _ => WritingMode::HorizontalTb,
     };
+    p.mixed_vertical_text = get("text-orientation").is_none_or(|v| v.eq_ignore_ascii_case("mixed"))
+        && get("text-combine-upright").is_none_or(|v| v.eq_ignore_ascii_case("none"));
     p.text_align = parse_align(get("text-align")).unwrap_or(TextAlign::Start);
     p.text_align_declared = style.text_align_declared;
     p.text_align_last = get("text-align-last").and_then(|v| parse_align(Some(v)));

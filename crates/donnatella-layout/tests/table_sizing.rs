@@ -566,6 +566,45 @@ fn table_cell_percentage_scroll_height_measures_its_minimum_before_resolving() {
 }
 
 #[test]
+fn vertical_table_plain_text_sizes_tracks_on_logical_axes() {
+    let html = "<!doctype html><table id=table><tr><td id=a>AAAA</td><td id=b>B</td></tr>
+        <tr><td id=c>CCCC</td><td id=d>D</td></tr></table>";
+    let doc = donnatella_html::parse(html);
+    for mode in ["vertical-lr", "vertical-rl"] {
+        let css = format!("table {{writing-mode:{mode};font-size:20px;line-height:20px;border-spacing:0}} td {{padding:0}}");
+        let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+        let node = |id| element_box(&tree.root, &doc, id);
+        assert_eq!((node("table").width, node("table").height), (40.0, 50.0), "{mode}");
+        assert_eq!(node("b").y - node("a").y, 40.0, "{mode}");
+        assert_eq!(node("a").x > node("c").x, mode == "vertical-rl");
+        let run = &node("a").children[0].children[0].children[0];
+        assert_eq!(run.text, "AAAA");
+        assert!(run.vertical_text);
+        assert_eq!(node("a").children[0].width, 20.0);
+        assert_eq!(run.height, 40.0);
+    }
+}
+
+#[test]
+fn vertical_table_baseline_aligns_plain_text_line_centers() {
+    let html = "<!doctype html><table id=table><tr><td id=a>X</td><td id=b>Y</td></tr></table>";
+    let doc = donnatella_html::parse(html);
+    for mode in ["vertical-lr", "vertical-rl"] {
+        let css = format!("table {{writing-mode:{mode};border-spacing:0}}
+            td {{padding:0;vertical-align:baseline;font-size:20px;line-height:20px}}
+            #a {{padding-left:14px}} #b {{font-size:40px;line-height:40px}}");
+        let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+        let node = |id| element_box(&tree.root, &doc, id);
+        let text_center = |id| {
+            let line = &node(id).children[0].children[0];
+            line.x + line.width / 2.0
+        };
+        assert_eq!((node("table").width, node("table").height), (44.0, 30.0), "{mode}");
+        assert_eq!(text_center("a"), text_center("b"), "{mode}");
+    }
+}
+
+#[test]
 fn vertical_simple_cells_align_their_synthesized_block_end_baselines() {
     let html = "<!doctype html><table id=table><tr><td id=first><div id=a></div></td>
                 <td id=second><div id=b></div></td></tr></table>";
@@ -787,7 +826,7 @@ fn vertical_inline_table_reserves_its_physical_size() {
 fn vertical_fixed_grid_respects_cell_box_sizing() {
     for (sizing, expected) in [("content-box", (30.0, 40.0)), ("border-box", (20.0, 30.0))] {
         let html = "<table><tr><td id=a>A</td></tr></table>";
-        let css = format!("table {{ writing-mode:vertical-lr; border-spacing:0 }} td {{ width:20px; height:30px; padding:3px; border:2px solid; box-sizing:{sizing} }}");
+        let css = format!("table {{ writing-mode:vertical-lr; border-spacing:0 }} td {{ width:20px; height:30px; padding:3px; border:2px solid; box-sizing:{sizing}; line-height:10px }}");
         assert_eq!(geometry(html, &css, "a"), expected, "{sizing}");
     }
 }

@@ -367,6 +367,8 @@ pub fn is_inherited_property(name: &str) -> bool {
             | "cursor"
             | "direction"
             | "writing-mode"
+            | "text-orientation"
+            | "text-combine-upright"
             | "ruby-position"
             | "ruby-align"
             | "text-justify"
