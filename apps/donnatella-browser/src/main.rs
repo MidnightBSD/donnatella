@@ -6820,7 +6820,7 @@ fn offer_child_wheel(widget: &WebView, x: f64, y: f64, wheel: frame_scroll::Whee
     };
     let time = Instant::now();
     let command = if let Some(leaf) = frame.live_hit_at(x, y) {
-        if !leaf.path.last().is_some_and(embedded::LiveHop::is_iframe)
+        if !leaf.path.last().is_some_and(embedded::LiveHop::is_frame)
             && !leaf.document.paint.accepts_wheel(&leaf.document.document, leaf.node, wheel.delta)
         {
             return false;

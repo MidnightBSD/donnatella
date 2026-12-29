@@ -229,7 +229,8 @@ impl FrameLoads {
 }
 
 fn loads_lazily(doc: &Document, node: NodeId) -> bool {
-    doc.get_attribute(node, "loading").is_some_and(|value| value.eq_ignore_ascii_case("lazy"))
+    doc.is_html_element(node, "iframe")
+        && doc.get_attribute(node, "loading").is_some_and(|value| value.eq_ignore_ascii_case("lazy"))
 }
 
 impl Navigation {

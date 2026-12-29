@@ -42,21 +42,21 @@ pub(crate) struct EmbeddedDocument {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum LiveSource {
     Resource(EmbeddedKind, u64),
-    Iframe(Arc<LiveIframeSource>),
+    Frame(Arc<LiveFrameSource>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct LiveIframeSource {
+pub(crate) struct LiveFrameSource {
     source: crate::frames::InlineSource,
     sandbox: Option<String>,
 }
 
 impl LiveSource {
     pub(crate) fn of(doc: &Document, node: NodeId) -> Option<Self> {
-        if doc.is_html_element(node, "iframe") {
-            Some(Self::Iframe(Arc::new(LiveIframeSource {
+        if doc.is_frame_element(node) {
+            Some(Self::Frame(Arc::new(LiveFrameSource {
                 source: crate::frames::InlineSource::read(doc, node)?,
-                sandbox: doc.get_attribute(node, "sandbox").map(str::to_owned),
+                sandbox: iframe_attribute(doc, node, "sandbox").map(str::to_owned),
             })))
         } else {
             let kind = EmbeddedKind::of(doc, node)?;
@@ -72,14 +72,18 @@ impl LiveSource {
             Self::Resource(kind, revision) => EmbeddedKind::of(doc, node) == Some(*kind)
                 && kind.revision(doc, node) == *revision
                 && (*kind != EmbeddedKind::Embed || !doc.embed_represents_nothing(node)),
-            Self::Iframe(source) => source.source.matches(doc, node)
-                && source.sandbox.as_deref() == doc.get_attribute(node, "sandbox"),
+            Self::Frame(source) => source.source.matches(doc, node)
+                && source.sandbox.as_deref() == iframe_attribute(doc, node, "sandbox"),
         }
     }
 
-    pub(crate) fn is_iframe(&self) -> bool {
-        matches!(self, Self::Iframe(_))
+    pub(crate) fn is_frame(&self) -> bool {
+        matches!(self, Self::Frame(_))
     }
+}
+
+fn iframe_attribute<'a>(doc: &'a Document, node: NodeId, name: &str) -> Option<&'a str> {
+    doc.is_html_element(node, "iframe").then(|| doc.get_attribute(node, name)).flatten()
 }
 
 /// An embedding element and the particular live document it displayed.
@@ -107,8 +111,8 @@ impl LiveHop {
             .all(|(old, new)| old.node == new.node && Arc::ptr_eq(&old.token, &new.token))
     }
 
-    pub(crate) fn is_iframe(&self) -> bool {
-        self.source.is_iframe()
+    pub(crate) fn is_frame(&self) -> bool {
+        self.source.is_frame()
     }
 
     pub(crate) fn matches(&self, doc: &Document) -> bool {
@@ -288,12 +292,12 @@ pub(crate) struct NestedSource {
 
 impl NestedSource {
     pub(crate) fn for_element(doc: &Document, node: NodeId, base_url: &str) -> Self {
-        let srcdoc = doc.get_attribute(node, "srcdoc").map(str::to_owned);
+        let srcdoc = iframe_attribute(doc, node, "srcdoc").map(str::to_owned);
         Self {
             src: srcdoc.is_none().then(|| doc.get_attribute(node, "src")).flatten().map(str::to_owned),
             srcdoc,
             base_url: base_url.split_once('#').map_or(base_url, |(base, _)| base).to_owned(),
-            sandbox: doc.get_attribute(node, "sandbox").map(str::to_owned),
+            sandbox: iframe_attribute(doc, node, "sandbox").map(str::to_owned),
         }
     }
 
@@ -537,7 +541,7 @@ impl EmbeddedDocument {
         let mut parent = document;
         let mut leaf = None;
         for &node in path {
-            if !parent.is_live_node(node) || !parent.is_connected(node) || !parent.is_html_element(node, "iframe") {
+            if !parent.is_frame_element(node) || !parent.is_connected(node) {
                 return None;
             }
             let child = children.get(&node)?;
@@ -849,19 +853,34 @@ pub(crate) fn parse_embedded_document(
     scripting: bool,
     (margin_width, margin_height): (Option<&str>, Option<&str>),
 ) -> Document {
+    parse_embedded_document_with_fallback(source, document_url, inherited_base, content_type,
+        scripting, (margin_width, margin_height)).0
+}
+
+/// Return the alternate HTML source when the live parser must use a noframes body.
+pub(crate) fn parse_embedded_document_with_fallback(
+    source: &str,
+    document_url: &str,
+    inherited_base: &str,
+    content_type: &str,
+    scripting: bool,
+    (margin_width, margin_height): (Option<&str>, Option<&str>),
+) -> (Document, Option<String>) {
     let parse_html = || donnatella_html::parse_document_with_scripting(source, scripting);
     let mime = object_mime(content_type);
     let try_xml = mime.contains("xml") || document_url.ends_with(".xhtml")
         || source.trim_start().starts_with("<?xml");
-    let doc = if mime == "text/plain" {
+    let mut doc = if mime == "text/plain" {
         plain_text_document(source, scripting)
     } else if let Some(doc) = crate::xml_document::parse(source, document_url, content_type, try_xml) {
         doc
     } else {
         parse_html()
     };
+    let alternate = crate::frames::activate_empty_frameset_fallback(&mut doc);
     let scripting = scripting && doc.scripting_enabled;
-    finish_embedded_document(doc, document_url, inherited_base, scripting, (margin_width, margin_height))
+    let doc = finish_embedded_document(doc, document_url, inherited_base, scripting, (margin_width, margin_height));
+    (doc, alternate)
 }
 
 fn plain_text_document(source: &str, scripting: bool) -> Document {
@@ -897,12 +916,12 @@ fn finish_embedded_document(
 
 pub(crate) enum LiveChild {
     Resource(ObjectDocument),
-    Iframe,
+    Frame,
 }
 
 pub(crate) struct EmbeddedObjectPaint<'a> {
     pub(crate) resources: ObjectResources,
-    pub(crate) live_iframes: bool,
+    pub(crate) live_frames: bool,
     pub(crate) render: &'a mut dyn FnMut(&Document, NodeId, LiveChild, ChildViewport) -> Option<EmbeddedDocument>,
 }
 
@@ -1187,7 +1206,8 @@ fn paint_embedded_document_bounded(
     } else {
         (HashSet::new(), HashSet::new())
     };
-    let (mut tree, mut markers) = donnatella_render::layout_with_embedded_objects(
+    let frameset = crate::frames::embedded_frame_tree(layout_document, viewport.width, viewport.height.unwrap_or(f64::from(height)));
+    let (mut tree, mut markers) = frameset.map(|tree| (tree, Default::default())).unwrap_or_else(|| donnatella_render::layout_with_embedded_objects(
         layout_document,
         &css,
         viewport.width,
@@ -1198,7 +1218,7 @@ fn paint_embedded_document_bounded(
         &loaded_objects,
         &object_images,
         &|url| safe_load(url),
-    );
+    ));
     // Reserve each static document's actual laid-out viewport before treating
     // its object as loaded. Relayout after budget rejections so fallback is
     // visible and later viewport measurements reflect that fallback.
@@ -1262,11 +1282,11 @@ fn paint_embedded_document_bounded(
         for node in doc.get_elements_by_tag_name("*") {
             let source = if let Some(document) = objects.resources.documents.remove(&node) {
                 LiveChild::Resource(document)
-            } else if objects.live_iframes && doc.is_html_element(node, "iframe")
+            } else if objects.live_frames && doc.is_frame_element(node)
                 && !doc.in_dormant_object_declaration(node)
             {
                 live_frames.insert(node);
-                LiveChild::Iframe
+                LiveChild::Frame
             } else {
                 continue;
             };
@@ -1397,8 +1417,8 @@ fn load_nested_iframes(
     live_frames: &HashSet<NodeId>,
     deferred: &mut HashMap<NodeId, u64>,
 ) {
-    for node in parent.get_elements_by_tag_name("iframe") {
-        if !parent.is_html_element(node, "iframe") || live_frames.contains(&node) || nested_paint.budget.remaining == 0 {
+    for node in parent.document_tree_navigable_containers() {
+        if !parent.is_frame_element(node) || live_frames.contains(&node) || nested_paint.budget.remaining == 0 {
             continue;
         }
         let Some(frame) = nested_iframe_box(&tree.root, node) else { continue };
@@ -1412,7 +1432,7 @@ fn load_nested_iframes(
         if source_identity.srcdoc.is_none() && source_identity.src.as_deref().is_none_or(|src| src.trim().is_empty()) {
             continue;
         }
-        let lazy = allow_lazy && parent.get_attribute(node, "loading").is_some_and(|value| value.eq_ignore_ascii_case("lazy"));
+        let lazy = allow_lazy && iframe_attribute(parent, node, "loading").is_some_and(|value| value.eq_ignore_ascii_case("lazy"));
         let selection = nested_paint.iframes.select(owner, node, source_identity, lazy);
         if let Some(request) = selection.deferred {
             deferred.insert(node, request);
@@ -1649,6 +1669,9 @@ impl ChildPaint {
         metrics: &PangoMetrics,
     ) -> (BoxTree, HashMap<NodeId, donnatella_layout::Scrollport>) {
         let [width, height] = self.viewport.map(f64::from);
+        if let Some(tree) = crate::frames::embedded_frame_tree(doc, width, height) {
+            return (tree, HashMap::new());
+        }
         let styles = donnatella_layout::style_page_for_layout(doc, &self.css, width, Some(height), metrics);
         let markers = self.markers.iter().map(|(&id, image)| (id, image.intrinsic_size())).collect();
         let mut tree = styles.build_box_tree(doc, donnatella_layout::box_tree::ImageSizes {
@@ -1811,7 +1834,7 @@ pub(crate) fn load_iframe_documents(
                     dimension(parent.get_attribute(node, "width"), 300),
                     dimension(parent.get_attribute(node, "height"), 150),
                 ].into());
-            render_iframe(
+            render_child_frame(
                 parent, node, &base, None, viewport, epochs.get(&node).copied().unwrap_or_default(),
                 navigated_urls.get(&node).map(String::as_str), posted_responses.get(&node).copied(),
                 fetch, load, children, iframe_loads, agent.as_deref_mut(),
@@ -1821,7 +1844,7 @@ pub(crate) fn load_iframe_documents(
         .collect()
 }
 
-pub(crate) fn render_iframe(
+pub(crate) fn render_child_frame(
     parent: &Document,
     node: NodeId,
     base: &str,
@@ -1848,7 +1871,7 @@ pub(crate) fn render_iframe(
         |(_, scripts)| scripts.for_descendant_frame(sandbox),
     );
     let security = containing_child.map_or(parent_url, |(url, _)| url);
-    if let (Some(srcdoc), Some(engine)) = (parent.get_attribute(node, "srcdoc"), agent.as_deref_mut()) {
+    if let (Some(srcdoc), Some(engine)) = (iframe_attribute(parent, node, "srcdoc"), agent.as_deref_mut()) {
         let matches = |doc: &Document| {
             doc.is_frame_element(node) && doc.is_connected(node)
                 && doc.iframe_connection_epoch(node) == connection
@@ -1879,7 +1902,7 @@ pub(crate) fn render_iframe(
             } else {
                 Source::Url(url)
             }
-        } else if let Some(markup) = parent.get_attribute(node, "srcdoc") {
+        } else if let Some(markup) = iframe_attribute(parent, node, "srcdoc") {
             Source::Inline { markup, inherited_base: &base }
         } else {
             Source::Blank { url: "about:blank", inherited_base: &base, initiator: None }
@@ -1896,7 +1919,7 @@ pub(crate) fn render_iframe(
     }
     children.render_frame_fallback_with_budget(
         node, epoch, connection, security, base, parent.character_encoding,
-        settings(parent.get_attribute(node, "sandbox")), viewport, margins, fetch, load, agent, budget,
+        settings(iframe_attribute(parent, node, "sandbox")), viewport, margins, fetch, load, agent, budget,
     )
 }
 
@@ -2441,7 +2464,7 @@ fn fetch_object(
         (document, markup, "UTF-8")
     } else {
         let decoded = response.decode_markup(kind, Some((base_url, parent.character_encoding)), request.scripting);
-        let document = if plain_text {
+        let mut document = if plain_text {
             plain_text_document(&decoded.text, request.scripting)
         } else if let Some(mime) = object_xml_type(kind) {
             let Ok(mut document) = donnatella_xml::parse(&decoded.text) else {
@@ -2452,7 +2475,8 @@ fn fetch_object(
         } else {
             donnatella_html::parse_document_with_scripting(&decoded.text, request.scripting)
         };
-        (document, decoded.text, decoded.encoding)
+        let alternate = crate::frames::activate_empty_frameset_fallback(&mut document);
+        (document, alternate.unwrap_or(decoded.text), decoded.encoding)
     };
     let inherited_base = if is_about_blank(&response.url) { document_base_url(parent) } else { response.url.clone() };
     let mut document = finish_embedded_document(
@@ -2514,7 +2538,7 @@ pub(crate) fn frame_history_response(
     let inherited_encoding = parent.url.as_deref().filter(|_| !scripts.opaque_origin).map(|url| (url, parent.character_encoding));
     let decoded = response.decode_markup(&response.content_type, inherited_encoding, scripts.enabled);
     let margins = (parent.get_attribute(node, "marginwidth"), parent.get_attribute(node, "marginheight"));
-    let mut document = parse_embedded_document(
+    let (mut document, alternate) = parse_embedded_document_with_fallback(
         &decoded.text, &response.url, &response.url, &response.content_type, scripts.enabled, margins,
     );
     document.character_encoding = decoded.encoding;
@@ -2523,7 +2547,7 @@ pub(crate) fn frame_history_response(
     child_history::Entry {
         response: Arc::new(child_history::Response {
             document,
-            markup: decoded.text.into(),
+            markup: alternate.unwrap_or(decoded.text).into(),
             refresh_header: response.refresh_header,
             image_preloads: response.image_preloads,
             inherited_origin: false,

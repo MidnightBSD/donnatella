@@ -356,7 +356,7 @@ impl Child {
                     return Err(ChildLoadError::Failed);
                 };
 
-            let mut document = embedded::parse_embedded_document(
+            let (mut document, alternate) = embedded::parse_embedded_document_with_fallback(
                 &markup,
                 url,
                 base,
@@ -364,6 +364,7 @@ impl Child {
                 key.scripts.enabled,
                 margins,
             );
+            let markup = alternate.map_or(markup, Arc::from);
             document.character_encoding = encoding;
             document.initialize_preferred_stylesheet_set(response.and_then(|response| response.default_style.clone()));
             document.set_referrer_metadata(response.and_then(|response| response.referrer_policy).map(|policy| policy.as_str().to_owned()), None);
@@ -574,7 +575,7 @@ impl Child {
                 pending_window_load = !adopt_initial && {
                     let doc = engine.host.doc.borrow();
                     has_nested_objects(&doc)
-                        || doc.get_elements_by_tag_name("iframe").into_iter().any(|node| doc.is_html_element(node, "iframe"))
+                        || doc.document_tree_navigable_containers().any(|node| doc.is_frame_element(node))
                 };
                 if !pending_window_load {
                     finish_window_load(engine, !adopt_initial, image_viewport, images, &security_url, scripts.opaque_origin, &mut image_cache);
@@ -644,7 +645,7 @@ impl Child {
         let Some(first_source) = fragment.sources.first() else { return false };
         let current = |document: &Document| {
             document.is_live_node(iframe) && document.is_connected(iframe)
-                && document.is_html_element(iframe, "iframe")
+                && document.is_frame_element(iframe)
                 && document.dialog_allows_interaction(iframe)
                 && crate::form_state::disclosure_visible(document, iframe)
                 && embedded::NestedSource::for_element(document, iframe, &embedded::document_base_url(document))
@@ -1700,7 +1701,7 @@ impl ChildDocuments {
         let parent_runtime = &mut child.document;
         // A sandbox can disable author scripts while retaining the document
         // realm that its same-origin ancestors use to access child frames.
-        let allow_live_iframes = matches!(parent_runtime, ChildDocument::Scripted(_));
+        let allow_live_frames = matches!(parent_runtime, ChildDocument::Scripted(_));
         let live_iframes = &mut child.live_iframes;
         let epochs = &child.nested_navigation.epochs;
         live_iframes.window_loaded = !child.pending_window_load;
@@ -1714,8 +1715,8 @@ impl ChildDocuments {
                     node, &parent_url, viewport.size, scripts, &safe_fetch, load,
                     embedded_objects, engine, budget,
                 ),
-                embedded::LiveChild::Iframe => budget.descend(viewport.size, |budget| {
-                    embedded::render_iframe(
+                embedded::LiveChild::Frame => budget.descend(viewport.size, |budget| {
+                    embedded::render_child_frame(
                         parent, node, &embedded::document_base_url(parent), Some((security_url, scripts)),
                         viewport, epochs.get(&node).copied().unwrap_or_default(), None, None,
                         &safe_fetch, load, embedded_objects, live_iframes, engine, budget,
@@ -1744,7 +1745,7 @@ impl ChildDocuments {
             &mut child.nested_responses,
             &mut child.nested_iframes,
             child.scripts.enabled && images.is_some(),
-            Some(embedded::EmbeddedObjectPaint { resources: objects, live_iframes: allow_live_iframes, render: &mut render_child }),
+            Some(embedded::EmbeddedObjectPaint { resources: objects, live_frames: allow_live_frames, render: &mut render_child }),
             preview_wake.as_ref(),
             embedded::PreviewPolicy { allow_meta_refresh: scripts.meta_refresh_allowed, opaque_origin: scripts.opaque_origin },
         )?;
@@ -1833,7 +1834,7 @@ impl ChildDocuments {
             for (node, id) in completed_frames {
                 let current = {
                     let doc = engine.host.doc.borrow();
-                    doc.is_connected(node) && doc.is_html_element(node, "iframe")
+                    doc.is_connected(node) && doc.is_frame_element(node)
                         && child.nested_iframes.is_current(node, id, &embedded::NestedSource::for_element(
                             &doc, node, &embedded::document_base_url(&doc),
                         ))
@@ -2034,6 +2035,75 @@ mod tests {
                 inner.contentWindow.devicePixelRatio === 1.5 && inner.contentWindow.startedAt === 1.5 &&
                 inner.contentWindow.innerWidth === 120 && inner.contentWindow.innerHeight === 60 &&
                 inner.offsetWidth === 120 && inner.getBoundingClientRect().width === 60
+        "#).unwrap().to_boolean());
+    }
+
+    #[test]
+    fn fetched_frameset_commits_and_lays_out_its_child_frames() {
+        const PAGE: &str = "https://example.test/legacy/frames.html";
+        let markup = r#"<!DOCTYPE HTML PUBLIC '-//W3C//DTD HTML 4.01 Frameset//EN' 'http://www.w3.org/TR/html4/frameset.dtd'>
+            <html><head><title>Frames</title><script>
+                addEventListener('load', () => window.panesReady = [hidden, left, right].every(pane => pane.ready));
+            </script></head><frameset cols='0,25%,*' frameborder='0'>
+                <frame id=hidden name=hidden src='hidden.html'>
+                <frame id=left name=left src='left.html' srcdoc='ignored' sandbox=''>
+                <frame id=right name=right src='right.html'>
+            </frameset></html>"#;
+        let mut children = ChildDocuments::default();
+        let rendered = children.render(
+            1, 0, Source::Url(PAGE), PAGE, None, ScriptSettings::for_frame(true, None),
+            [400, 180], (None, None), &|url| {
+                let body = if url == PAGE { markup } else {
+                    assert!(matches!(url, "https://example.test/legacy/hidden.html"
+                        | "https://example.test/legacy/left.html" | "https://example.test/legacy/right.html"));
+                    "<!doctype html><script>window.ready = true;</script><p id=loaded>Pane</p>"
+                };
+                Some(EmbeddedResponse {
+                    status: 200, url: url.into(), content_type: "text/html".into(), body: body.as_bytes().to_vec(),
+                    refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(),
+                })
+            }, &|_| None,
+        ).unwrap();
+        let hidden = rendered.document.get_element_by_id("hidden").unwrap();
+        let left = rendered.document.get_element_by_id("left").unwrap();
+        let right = rendered.document.get_element_by_id("right").unwrap();
+        assert_eq!(embedded::nested_iframe_bounds(&rendered.tree.root, hidden), Some([0., 0., 0., 180.]));
+        assert_eq!(embedded::nested_iframe_bounds(&rendered.tree.root, left), Some([0., 0., 100., 180.]));
+        assert_eq!(embedded::nested_iframe_bounds(&rendered.tree.root, right), Some([100., 0., 300., 180.]));
+        assert_eq!(rendered.nested[&left].url, "https://example.test/legacy/left.html");
+        assert_eq!(rendered.nested[&right].url, "https://example.test/legacy/right.html");
+        let engine = children.slots.get_mut(&1).unwrap().document.engine_mut().unwrap();
+        assert!(engine.eval(r#"
+            frames.length === 3 && frames[0] === hidden && frames[1] === left && frames[2] === right &&
+                left.document.getElementById('loaded') !== null &&
+                left.innerWidth === 100 && right.innerWidth === 300 && panesReady === true
+        "#).unwrap().to_boolean());
+    }
+
+    #[test]
+    fn fetched_frameset_without_frames_runs_its_alternate_body() {
+        const PAGE: &str = "https://example.test/legacy/frames.html";
+        let markup = r#"<!DOCTYPE HTML PUBLIC '-//W3C//DTD HTML 4.01 Frameset//EN' 'http://www.w3.org/TR/html4/frameset.dtd'>
+            <html><head><title>Frames</title><base href='/assets/'></head><frameset><noframes>
+            <body id=fallback><script>window.fallbackRan = document.body.id;</script><p>Alternate</p></body>
+            </noframes></frameset></html>"#;
+        let mut children = ChildDocuments::default();
+        let rendered = children.render(
+            1, 0, Source::Url(PAGE), PAGE, None, ScriptSettings::for_frame(true, None),
+            [400, 180], (None, None), &|url| {
+                assert_eq!(url, PAGE);
+                Some(EmbeddedResponse {
+                    status: 200, url: url.into(), content_type: "text/html".into(), body: markup.as_bytes().to_vec(),
+                    refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(),
+                })
+            }, &|_| None,
+        ).unwrap();
+        assert!(rendered.nested.is_empty());
+        let engine = children.slots.get_mut(&1).unwrap().document.engine_mut().unwrap();
+        assert!(engine.eval(r#"
+            document.title === 'Frames' && document.baseURI === 'https://example.test/assets/' &&
+                document.URL === 'https://example.test/legacy/frames.html' &&
+                document.querySelector('frameset') === null && fallbackRan === 'fallback'
         "#).unwrap().to_boolean());
     }
 

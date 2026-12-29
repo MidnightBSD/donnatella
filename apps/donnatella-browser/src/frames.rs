@@ -23,6 +23,14 @@ pub(crate) fn noframes(doc: &Document, container: NodeId) -> Option<NodeId> {
     doc.children(container).iter().copied().find(|&node| doc.is_html_element(node, "noframes"))
 }
 
+/// Use the alternate body when an embedded frameset has no allocated frames.
+pub(crate) fn activate_empty_frameset_fallback(doc: &mut Document) -> Option<String> {
+    let container = frameset(doc)?;
+    let fallback = noframes(doc, container)?;
+    if !frame_slots(doc, 1.0, 1.0)?.is_empty() { return None; }
+    activate_noframes(doc, container, fallback)
+}
+
 /// Activate the alternate body and keep the document head and root. HTML
 /// returns the source for the live parser. XHTML already has parsed nodes.
 pub(crate) fn activate_noframes(doc: &mut Document, container: NodeId, fallback: NodeId) -> Option<String> {
@@ -373,6 +381,42 @@ pub(crate) fn frame_layout(
 /// Convenience wrapper for callers that only need child rectangles.
 pub(crate) fn frame_slots(doc: &Document, width: f64, height: f64) -> Option<Vec<FrameSlot>> {
     frame_layout(doc, width, height, &HashMap::new()).map(|(slots, _)| slots)
+}
+
+/// Represent an embedded frameset with the same replaced boxes used for
+/// painting and routing input into other embedded documents.
+pub(crate) fn embedded_frame_tree(doc: &Document, width: f64, height: f64) -> Option<donnatella_layout::BoxTree> {
+    use donnatella_css::Color;
+    use donnatella_layout::{BoxKind, BoxNode, BoxTree, ResolvedProps};
+
+    let container = frameset(doc)?;
+    let (slots, dividers) = frame_layout(doc, width, height, &HashMap::new())?;
+    let mut root = BoxNode::new(BoxKind::Block, Some(container), ResolvedProps::default());
+    root.width = width;
+    root.height = height;
+    for slot in slots {
+        let [x, y, width, height] = slot.bounds;
+        let mut child = BoxNode::new(BoxKind::Replaced, Some(slot.node), ResolvedProps::default());
+        (child.x, child.y, child.width, child.height) = (x, y, width, height);
+        root.children.push(child);
+    }
+    for divider in dividers {
+        for [x, y, width, height] in divider.border_segments {
+            let strips = match divider.axis {
+                DividerAxis::Columns => [[x, y, 2.0, height], [x + 2.0, y, 2.0, height]],
+                DividerAxis::Rows => [[x, y, width, 2.0], [x, y + 2.0, width, 2.0]],
+            };
+            let colors = [Color { r: 219, g: 222, b: 224, a: 1.0 }, Color { r: 140, g: 145, b: 153, a: 1.0 }];
+            for ([x, y, width, height], background) in strips.into_iter().zip(colors) {
+                let mut props = ResolvedProps::default();
+                props.background = Some(background);
+                let mut strip = BoxNode::new(BoxKind::Block, None, props);
+                (strip.x, strip.y, strip.width, strip.height) = (x, y, width, height);
+                root.children.push(strip);
+            }
+        }
+    }
+    Some(BoxTree { root })
 }
 
 #[cfg(test)]

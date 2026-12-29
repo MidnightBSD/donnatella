@@ -172,13 +172,13 @@ impl NestedNavigation {
             self.context_names.entry(node).or_insert_with(|| {
                 super::nested_input::current_context_name(&display.document, node)
             });
-            let iframe = source.is_iframe();
+            let frame = source.is_frame();
             self.sources.insert(node, source);
             if let Some(expected) = self.history.pending_response(node) {
                 if child.load_pending || !Arc::ptr_eq(&expected.response, &entry.response) {
                     continue;
                 }
-                if !iframe { loads.push(node); }
+                if !frame { loads.push(node); }
             }
             if let Some(commit) = self.history.publish_entry(node, host, entry) {
                 let already_dirty = agent.as_ref().is_some_and(|engine| engine.host.dirty.get());
@@ -675,7 +675,7 @@ impl NestedNavigation {
             }
             let entry = match owner {
                 LiveSource::Resource(kind, _) => embedded::load_nested_post_response(document, security_url, kind, &response),
-                LiveSource::Iframe(_) => Some(embedded::frame_history_response(
+                LiveSource::Frame(_) => Some(embedded::frame_history_response(
                     document, result.node, response, scripts, false,
                 )),
             };
