@@ -2255,7 +2255,7 @@ pub(crate) fn load_object_resources_with_fetch(
                 return Some(src.to_owned());
             }
             let base = donnatella_net::Url::parse(&effective_base).ok()?;
-            object_data_base(parent, node, base).join(src).ok().map(|url| url.to_string())
+            resolve_object_resource_url(parent, node, &base, src).map(|url| url.to_string())
         });
         let request = ObjectRequest {
             kind: resource, url, declared_type, epoch, revision: resource.revision(parent, node),
@@ -2624,10 +2624,20 @@ pub(crate) fn is_http_url(url: &str) -> bool {
     donnatella_net::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
 }
 
-pub(crate) fn object_data_base(doc: &Document, node: NodeId, base: donnatella_net::Url) -> donnatella_net::Url {
-    doc.legacy_object_codebase(node)
-        .and_then(|codebase| base.join(codebase.trim()).ok())
-        .unwrap_or(base)
+pub(crate) fn resolve_object_resource_url(
+    doc: &Document,
+    node: NodeId,
+    base: &donnatella_net::Url,
+    source: &str,
+) -> Option<donnatella_net::Url> {
+    let codebase = doc.legacy_object_codebase(node).and_then(|codebase| {
+        donnatella_net::Url::parse_with_base_and_encoding(
+            codebase.trim(), Some(base), doc.character_encoding,
+        ).ok()
+    });
+    donnatella_net::Url::parse_with_base_and_encoding(
+        source, Some(codebase.as_ref().unwrap_or(base)), doc.character_encoding,
+    ).ok()
 }
 
 pub(crate) fn allowed_from(base_url: &str, target_url: &str) -> bool {
@@ -3138,14 +3148,14 @@ mod tests {
         let fetch = |url: &str| {
             requested.borrow_mut().push(url.to_owned());
             let (mime, body): (&str, &[u8]) = match url {
-                "https://example.test/inner" => ("text/html", br#"<!doctype html>
+                "https://example.test/inner" => ("text/html; charset=windows-1252", br#"<!doctype html>
                     <style>html,body{margin:0}embed,object{display:block;width:30px;height:30px}</style>
-                    <embed src='/green.png' type='image/png'>
-                    <object data='/blue.svg' type='image/svg+xml'></object>
+                    <embed src='/green&#xE5;.png?q=&#xE5;' type='image/png'>
+                    <object data='/blue&#xE5;.svg?q=&#xE5;' type='image/svg+xml'></object>
                     <embed src='/hidden.png' style='display:none'><embed src='file:///tmp/private.png'>
                     <script>window.bad = true</script>"#),
-                "https://example.test/green.png" => ("image/png", PNG),
-                "https://example.test/blue.svg" => ("image/svg+xml", br##"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30"><rect width="30" height="30" fill="#1122ee"/></svg>"##),
+                "https://example.test/green%C3%A5.png?q=%E5" => ("image/png", PNG),
+                "https://example.test/blue%C3%A5.svg?q=%E5" => ("image/svg+xml", br##"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30"><rect width="30" height="30" fill="#1122ee"/></svg>"##),
                 _ => panic!("unexpected or blocked request: {url}"),
             };
             Some(EmbeddedResponse { status: 200, url: url.to_owned(), content_type: mime.into(), body: body.to_vec(), refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default() })
@@ -4362,6 +4372,34 @@ mod object_tests {
                 assert_eq!(*requests.borrow(), ["https://example.test/assets/child.html"]);
             }
         }
+    }
+
+    #[test]
+    fn embedded_resources_encode_queries_and_preserve_inherited_fragments() {
+        let url = "https://example.test/root/index.html";
+        let html = r#"<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN">
+            <base href='/assets/'><object id='legacy' codebase='leafå.html?q=å' data='#å'></object>
+            <embed id='plain' codebase='ignored/' src='embedå.html?q=å#å'>"#;
+        let mut doc = parse_embedded_document(html, url, url, "text/html", true, (None, None));
+        doc.character_encoding = "windows-1252";
+        let requests = std::cell::RefCell::new(Vec::new());
+        let resources = load_object_fixture(
+            &doc,
+            &|url| {
+                requests.borrow_mut().push(url.to_owned());
+                None
+            },
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert!(resources.documents.is_empty());
+        assert_eq!(
+            *requests.borrow(),
+            [
+                "https://example.test/assets/leaf%C3%A5.html?q=%E5#%C3%A5",
+                "https://example.test/assets/embed%C3%A5.html?q=%E5#%C3%A5",
+            ],
+        );
     }
 
     #[test]

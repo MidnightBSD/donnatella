@@ -128,13 +128,16 @@ fn resolve_request(doc: &Document, node: NodeId) -> Option<Request> {
     };
     let origin = Url::parse(doc.url.as_deref()?).ok()?;
     let base = donnatella_render::resolve_document_base(doc, Some(&origin)).unwrap_or_else(|| origin.clone());
-    let base = crate::embedded::object_data_base(doc, node, base);
     let source = |value: &str| {
         let value = value.trim();
         if value.is_empty() {
             return None;
         }
-        let url = base.join(value).ok()?;
+        let url = if embedded {
+            crate::embedded::resolve_object_resource_url(doc, node, &base, value)?
+        } else {
+            base.join(value).ok()?
+        };
         match url.scheme() {
             "http" | "https" | "data" => Some(url),
             "file" if origin.scheme() == "file" => Some(url),
@@ -732,21 +735,19 @@ mod tests {
 
     #[test]
     fn object_and_embed_media_keep_fallback_links_and_reject_unsupported_types() {
-        let mut doc = donnatella_html::parse("<object id=o type='video/webm; codecs=vp8' data='movie.webm'><span id=s>Play</span><a id=a href='fallback'>Fallback</a></object><embed id=e type='audio/ogg' src='sound.ogg'><object id=u type='application/pdf' data='x.pdf'>PDF</object><embed id=bad type='video/webm' src='file:///tmp/x.webm'>");
+        let mut doc = donnatella_html::parse("<object id=o type='video/webm; codecs=vp8' data='movie.webm?q=å'><span id=s>Play</span><a id=a href='fallback'>Fallback</a></object><embed id=e type='audio/ogg' src='sound.ogg?q=å'><object id=u type='application/pdf' data='x.pdf'>PDF</object><embed id=bad type='video/webm' src='file:///tmp/x.webm'>");
         doc.url = Some("https://example.test/page".into());
+        doc.character_encoding = "windows-1252";
         let object = request(&doc, doc.get_element_by_id("s").unwrap()).unwrap();
         assert!(object.kind == Kind::Video);
         assert_eq!(
             object.urls[0].to_string(),
-            "https://example.test/movie.webm"
+            "https://example.test/movie.webm?q=%E5"
         );
         assert!(request(&doc, doc.get_element_by_id("a").unwrap()).is_none());
-        assert!(
-            request(&doc, doc.get_element_by_id("e").unwrap())
-                .unwrap()
-                .kind
-                == Kind::Audio
-        );
+        let embed = request(&doc, doc.get_element_by_id("e").unwrap()).unwrap();
+        assert!(embed.kind == Kind::Audio);
+        assert_eq!(embed.urls[0].to_string(), "https://example.test/sound.ogg?q=%E5");
         assert!(request(&doc, doc.get_element_by_id("u").unwrap()).is_none());
         assert!(request(&doc, doc.get_element_by_id("bad").unwrap()).is_none());
     }

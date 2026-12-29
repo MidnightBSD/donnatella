@@ -287,12 +287,13 @@ Gaps:
 - Static iframe previews paint objects and embeds without scripts. The legacy `embed[hidden]` defaults to zero dimensions, including in CSSOM when no resource produces a box. Author CSS can override the dimensions.
 - `object` and `embed` apply legacy `align`, `hspace` and `vspace` as overridable presentation hints. `object` also applies `border`.
 - HTML 4 / XHTML `<object declare>` stays dormant until a fragment reference activates it. Same-document links in static iframe previews can activate declarations, including previews reached through a live nested object or embed.
-- HTML4 and XHTML `object` resolve relative `data` URLs against the legacy `codebase` attribute. A nonempty legacy `classid` selects fallback for the unsupported implementation, including when `data` is present. HTML5 ignores `classid`.
+- Reflected and loaded `object[data]` and `embed[src]` use the document encoding for URL queries. HTML4 and XHTML `object` resolve relative resource requests against the legacy `codebase` attribute. A nonempty legacy `classid` selects fallback for the unsupported implementation, including when `data` is present. HTML5 ignores `classid`.
 - When a connected `object` changes its resource and switches from a loaded child document to an image or fallback, the former child receives `pagehide` before the new representation's load or error event. Synchronous style and layout queries leave selection to the render worker.
 - In the browser, HTML4 and XHTML `object standby` can replace fallback during initial top-level object fetches and HTTP(S) object loads in child documents, including script-disabled sandboxed frames and retained static iframe previews. Later HTTP(S) source changes also show standby in live documents. Asynchronous fetches leave the page interactive and defer dependent load events.
 
 Gaps:
 
+- Script geometry may omit the intrinsic dimensions of a loaded object image during its load event.
 - No plugins (other than the audio/video path below).
 - Standalone previews rendered without a live browser worker lack standby text. `param` attributes reflect in the DOM. Runtime object references require an implementation that consumes them.
 - Nested content: no POST resubmission on reload. Some navigation targets and resource types, including PDF, audio and video documents, are unsupported.
