@@ -7834,7 +7834,7 @@ fn child_pointer_hit(
         if !embedded::LiveHop::same_path(path, &hit.path) {
             return None;
         }
-        (&hit.document.document, &hit.document.tree, hit.node, hit.point, hit.document.viewport_offset())
+        (&hit.document.document, hit.document.tree.as_ref(), hit.node, hit.point, hit.document.viewport_offset())
     } else {
         if frame.live_hit_at(x, y).is_some() { return None; }
         (&frame.document, &frame.tree, frame.hit_at(x, y)?, frame.child_position(x, y)?, frame.offset)
@@ -8416,7 +8416,7 @@ fn child_mouse_motion(
     let frames = page.child_frames(source).lock().unwrap();
     let frame = frames.child(outer).filter(|frame| frames.child_was_presented(frame))?;
     let (path, doc, tree, hit, point, offset) = if let Some(leaf) = frame.live_hit_at(x, y) {
-        (leaf.path, &leaf.document.document, &leaf.document.tree, leaf.node, leaf.point, leaf.document.viewport_offset())
+        (leaf.path, &leaf.document.document, leaf.document.tree.as_ref(), leaf.node, leaf.point, leaf.document.viewport_offset())
     } else {
         if !frame.scripted {
             return None;

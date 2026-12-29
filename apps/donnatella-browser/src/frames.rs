@@ -1435,7 +1435,7 @@ pub(crate) struct ChildSnapshot {
 
 pub(crate) struct FormPaint {
     tree: donnatella_layout::BoxTree,
-    marquee_base: Option<donnatella_layout::BoxTree>,
+    marquee_base: Option<Box<donnatella_layout::BoxTree>>,
     targets: Vec<ChildFocusTarget>,
     pub image: donnatella_render::Image,
     pub(crate) blink_image: Option<donnatella_render::Image>,
@@ -1808,7 +1808,7 @@ impl FrameContent {
 
     pub(crate) fn install_form_paint(&mut self, paint: FormPaint) {
         self.tree = paint.tree;
-        self.paint.marquee_base = paint.marquee_base;
+        self.paint.set_marquee_base(paint.marquee_base);
         self.targets = paint.targets;
         self.image = paint.image;
         self.offset = paint.offset;

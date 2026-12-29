@@ -25,8 +25,13 @@ pub(crate) struct NestedIframes {
     started_image_preloads: HashSet<u64>,
     image_resources: HashMap<(u64, String), Option<Arc<[u8]>>>,
     image_resource_bytes: usize,
-    marquees: HashMap<u64, Animations>,
-    seen_marquees: HashSet<u64>,
+    marquees: Option<Box<PreviewMarquees>>,
+}
+
+#[derive(Default)]
+struct PreviewMarquees {
+    clocks: HashMap<u64, Animations>,
+    seen: HashSet<u64>,
 }
 
 #[derive(Clone)]
@@ -73,12 +78,16 @@ impl NestedIframes {
     pub(crate) fn begin_paint(&mut self, visible: HashSet<u64>) {
         self.visible = visible;
         self.seen.clear();
-        self.seen_marquees.clear();
+        if let Some(marquees) = &mut self.marquees {
+            marquees.seen.clear();
+        }
     }
 
     pub(crate) fn finish_paint(&mut self) {
         self.slots.retain(|slot, _| self.seen.contains(slot));
-        self.marquees.retain(|id, _| self.seen_marquees.contains(id));
+        if let Some(marquees) = &mut self.marquees {
+            marquees.clocks.retain(|id, _| marquees.seen.contains(id));
+        }
         if self.started_image_preloads.is_empty() && self.image_resources.is_empty() { return; }
         let active: HashSet<_> = self.slots.values().filter_map(|nav| Some(nav.current.as_ref()?.id)).collect();
         self.started_image_preloads.retain(|id| active.contains(id));
@@ -97,26 +106,30 @@ impl NestedIframes {
         if doc.get_elements_by_tag_name("marquee").is_empty() {
             return HashMap::new();
         }
-        self.seen_marquees.insert(id);
-        let clock = self.marquees.entry(id).or_default();
+        let marquees = self.marquees.get_or_insert_with(Default::default);
+        marquees.seen.insert(id);
+        let clock = marquees.clocks.entry(id).or_default();
         clock.prepare(doc, tree, now);
         clock.offsets().clone()
     }
 
     pub(crate) fn next_marquee_frame(&self) -> Option<Instant> {
-        self.marquees.values().filter_map(Animations::next_frame).min()
+        self.marquees.as_ref()?.clocks.values().filter_map(Animations::next_frame).min()
     }
 
     pub(crate) fn sample_marquees(&mut self, now: Instant) -> HashMap<u64, HashMap<NodeId, [f64; 2]>> {
-        self.marquees.iter_mut().filter_map(|(&id, clock)| {
+        let Some(marquees) = &mut self.marquees else { return HashMap::new() };
+        marquees.clocks.iter_mut().filter_map(|(&id, clock)| {
             let due = clock.next_frame().is_some_and(|deadline| now >= deadline);
             (due && clock.sample_preview(now)).then(|| (id, clock.offsets().clone()))
         }).collect()
     }
 
     pub(crate) fn delay_marquee_frames(&mut self, next: Instant) {
-        for clock in self.marquees.values_mut() {
-            clock.delay_next_frame(next);
+        if let Some(marquees) = &mut self.marquees {
+            for clock in marquees.clocks.values_mut() {
+                clock.delay_next_frame(next);
+            }
         }
     }
 

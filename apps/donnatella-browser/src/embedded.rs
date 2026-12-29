@@ -21,7 +21,7 @@ pub(crate) struct EmbeddedDocument {
     pub(crate) base_url: String,
     pub(crate) security_url: String,
     pub(crate) document: Document,
-    pub(crate) tree: BoxTree,
+    pub(crate) tree: Box<BoxTree>,
     pub(crate) image: Image,
     pub(crate) nested: HashMap<NodeId, EmbeddedDocument>,
     embedding_source: Option<NestedSource>,
@@ -399,7 +399,9 @@ impl EmbeddedDocument {
             self.offset = self.paint.constrain_to(self.offset, extent);
             self.paint.set_extent(extent);
             self.paint.element_scroll = positions;
-            (self.tree, self.paint.marquee_base) = self.paint.marquee_layout(tree);
+            let (tree, marquee_base) = self.paint.marquee_layout(tree);
+            *self.tree = tree;
+            self.paint.set_marquee_base(marquee_base);
         } else {
             return false;
         }
@@ -464,8 +466,8 @@ impl EmbeddedDocument {
         self.paint.set_extent(extent);
         let (tree, marquee_base) = self.paint.marquee_layout(tree);
         let Some(image) = self.paint.render(&tree, offset, metrics) else { return false };
-        self.paint.marquee_base = marquee_base;
-        self.tree = tree;
+        self.paint.set_marquee_base(marquee_base);
+        *self.tree = tree;
         self.image = image;
         self.offset = offset;
         true
@@ -566,7 +568,7 @@ impl EmbeddedDocument {
             base_url: self.base_url,
             security_url: self.security_url,
             document: self.document,
-            tree: self.tree,
+            tree: *self.tree,
             image: self.image,
             nested: self.nested,
             nested_fragments: Default::default(),
@@ -1227,8 +1229,7 @@ fn paint_embedded_document_bounded(
     let mut paint = ChildPaint {
         viewport: [width, height],
         extent: ChildPaint::extent(&tree),
-        marquee_base: None,
-        marquee_offsets: HashMap::new(),
+        marquee: None,
         images,
         markers,
         posters,
@@ -1308,8 +1309,7 @@ fn paint_embedded_document_bounded(
         paint.lazy_iframes.deferred = crate::lazy_images::laid_out_loads(&tree.root, &mut deferred);
     }
     if let Some(id) = owner {
-        paint.marquee_offsets = nested_paint.iframes.prepare_marquees(id, &doc, &tree, std::time::Instant::now());
-        (tree, paint.marquee_base) = paint.marquee_layout(tree);
+        prepare_preview_marquees(nested_paint.iframes, id, &doc, &mut tree, &mut paint);
     }
     let image = paint.render(&tree, offset, &metrics)?;
     // FrameLoads decides whether a live iframe's navigation delays its parent.
@@ -1320,7 +1320,7 @@ fn paint_embedded_document_bounded(
         base_url: effective_base,
         security_url: security_url.to_owned(),
         document: doc,
-        tree,
+        tree: Box::new(tree),
         image,
         nested,
         embedding_source: None,
@@ -1336,6 +1336,20 @@ fn paint_embedded_document_bounded(
         history_entry: None,
         initiator: None,
     }))
+}
+
+// Keep the optional animation tree off the recursive embedded paint stack.
+#[inline(never)]
+fn prepare_preview_marquees(
+    registry: &mut crate::nested_iframes::NestedIframes, id: u64, doc: &Document,
+    tree: &mut BoxTree, paint: &mut ChildPaint,
+) {
+    let offsets = registry.prepare_marquees(id, doc, tree, std::time::Instant::now());
+    if !offsets.is_empty() {
+        let base = Box::new(BoxTree { root: tree.root.clone() });
+        donnatella_layout::marquee::apply_offsets(tree, &offsets);
+        paint.marquee = Some(Box::new(MarqueePaint { base, offsets }));
+    }
 }
 
 fn load_preview_refresh(
@@ -1522,8 +1536,7 @@ fn layout_child_scrollports(
 pub(crate) struct ChildPaint {
     viewport: [u32; 2],
     extent: [f64; 2],
-    pub(crate) marquee_base: Option<BoxTree>,
-    marquee_offsets: HashMap<NodeId, [f64; 2]>,
+    marquee: Option<Box<MarqueePaint>>,
     images: HashMap<NodeId, Image>,
     markers: donnatella_render::MarkerImages,
     posters: HashMap<NodeId, Image>,
@@ -1539,31 +1552,41 @@ pub(crate) struct ChildPaint {
     pub(crate) viewport_scroll_requested: bool,
 }
 
+struct MarqueePaint {
+    base: Box<BoxTree>,
+    offsets: HashMap<NodeId, [f64; 2]>,
+}
+
 impl ChildPaint {
-    pub(crate) fn marquee_layout(&self, mut tree: BoxTree) -> (BoxTree, Option<BoxTree>) {
-        if self.marquee_offsets.is_empty() {
-            return (tree, None);
-        }
-        let base = BoxTree { root: tree.root.clone() };
-        donnatella_layout::marquee::apply_offsets(&mut tree, &self.marquee_offsets);
+    pub(crate) fn marquee_layout(&self, mut tree: BoxTree) -> (BoxTree, Option<Box<BoxTree>>) {
+        let Some(marquee) = &self.marquee else { return (tree, None) };
+        let base = Box::new(BoxTree { root: tree.root.clone() });
+        donnatella_layout::marquee::apply_offsets(&mut tree, &marquee.offsets);
         (tree, Some(base))
+    }
+
+    pub(crate) fn set_marquee_base(&mut self, base: Option<Box<BoxTree>>) {
+        if let Some((marquee, base)) = self.marquee.as_mut().zip(base) {
+            marquee.base = base;
+        }
     }
 
     pub(crate) fn update_marquee_frame(
         &mut self, tree: &mut BoxTree, image: &mut Image, offset: [f64; 2],
         offsets: &HashMap<NodeId, [f64; 2]>, metrics: &PangoMetrics,
     ) -> bool {
-        let base = self.marquee_base.as_ref().unwrap_or(tree);
+        let base = self.marquee.as_ref().map_or(&*tree, |marquee| marquee.base.as_ref());
         let mut visual = BoxTree { root: base.root.clone() };
         donnatella_layout::marquee::apply_offsets(&mut visual, offsets);
         let Some(next_image) = self.render(&visual, offset, metrics) else { return false };
         let previous = std::mem::replace(tree, visual);
         if offsets.is_empty() {
-            self.marquee_base = None;
-        } else if self.marquee_base.is_none() {
-            self.marquee_base = Some(previous);
+            self.marquee = None;
+        } else {
+            self.marquee.get_or_insert_with(|| Box::new(MarqueePaint {
+                base: Box::new(previous), offsets: HashMap::new(),
+            })).offsets.clone_from(offsets);
         }
-        self.marquee_offsets.clone_from(offsets);
         *image = next_image;
         true
     }
