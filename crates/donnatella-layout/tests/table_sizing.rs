@@ -586,21 +586,58 @@ fn vertical_table_plain_text_sizes_tracks_on_logical_axes() {
 }
 
 #[test]
-fn vertical_table_baseline_aligns_plain_text_line_centers() {
-    let html = "<!doctype html><table id=table><tr><td id=a>X</td><td id=b>Y</td></tr></table>";
-    let doc = donnatella_html::parse(html);
+fn vertical_table_wraps_on_assigned_inline_size_without_breaking_nbsp() {
+    let doc = donnatella_html::parse("<!doctype html><div id=parent>
+        <table id=table><tr><td id=cell>A&nbsp;B C</td></tr></table></div>");
     for mode in ["vertical-lr", "vertical-rl"] {
-        let css = format!("table {{writing-mode:{mode};border-spacing:0}}
-            td {{padding:0;vertical-align:baseline;font-size:20px;line-height:20px}}
-            #a {{padding-left:14px}} #b {{font-size:40px;line-height:40px}}");
-        let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
-        let node = |id| element_box(&tree.root, &doc, id);
-        let text_center = |id| {
-            let line = &node(id).children[0].children[0];
-            line.x + line.width / 2.0
-        };
-        assert_eq!((node("table").width, node("table").height), (44.0, 30.0), "{mode}");
-        assert_eq!(text_center("a"), text_center("b"), "{mode}");
+        for (constraint, white_space, expected) in [
+            ("#table { height:30px }", "normal", (40.0, 30.0)),
+            ("#parent { height:30px }", "normal", (40.0, 30.0)),
+            ("#table { height:20px }", "normal", (40.0, 30.0)),
+            ("#parent { height:30px }", "nowrap", (20.0, 50.0)),
+        ] {
+            let css = format!("#table {{writing-mode:{mode};font-size:20px;line-height:20px;border-spacing:0}}
+                td {{padding:0;white-space:{white_space}}} {constraint}");
+            let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+            let table = element_box(&tree.root, &doc, "table");
+            let cell = element_box(&tree.root, &doc, "cell");
+            assert_eq!((table.width, table.height), expected, "{mode};{constraint};{white_space}");
+            let lines = &cell.children[0].children;
+            if white_space == "normal" {
+                assert_eq!(lines.len(), 2);
+                assert_eq!(lines[0].children.iter().map(|run| run.text.as_str()).collect::<String>(), "A\u{a0}B");
+                assert_eq!(lines[1].children[0].text, "C");
+                assert_eq!(lines[0].x > lines[1].x, mode == "vertical-rl");
+            } else {
+                assert_eq!(lines.len(), 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn vertical_table_baseline_aligns_plain_text_line_centers() {
+    for mode in ["vertical-lr", "vertical-rl"] {
+        for (text, table_size, second_font, lines, expected) in [
+            ("X", "", "font-size:40px", 1, (44.0, 30.0)),
+            ("A B C", "height:40px", "", 2,
+                (if mode == "vertical-lr" { 54.0 } else { 64.0 }, 40.0)),
+        ] {
+            let html = format!("<!doctype html><table id=table><tr><td id=a>{text}</td><td id=b>Y</td></tr></table>");
+            let doc = donnatella_html::parse(&html);
+            let css = format!("table {{writing-mode:{mode};border-spacing:0;{table_size}}}
+                td {{padding:0;vertical-align:baseline;font-size:20px;line-height:20px}}
+                #a {{padding-left:14px}} #b {{line-height:40px;{second_font}}}");
+            let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+            let node = |id| element_box(&tree.root, &doc, id);
+            let first_line_center = |id| {
+                let line = &node(id).children[0].children[0];
+                line.x + line.width / 2.0
+            };
+            assert_eq!((node("table").width, node("table").height), expected, "{mode}: {text}");
+            assert_eq!(node("a").children[0].children.len(), lines);
+            assert_eq!(first_line_center("a"), first_line_center("b"), "{mode}: {text}");
+        }
     }
 }
 

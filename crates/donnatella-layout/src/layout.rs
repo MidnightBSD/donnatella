@@ -5387,7 +5387,13 @@ struct VerticalIntrinsic {
 enum VerticalCellContent {
     Block,
     Image(NodeId),
-    Text,
+    Text { min_inline: f64, first_line: f64 },
+}
+
+impl VerticalIntrinsic {
+    fn is_text(self) -> bool {
+        matches!(self.content, VerticalCellContent::Text { .. })
+    }
 }
 
 fn vertical_cell_text_intrinsic(cell: &BoxNode, l: &Layout) -> Option<VerticalIntrinsic> {
@@ -5404,18 +5410,18 @@ fn vertical_cell_text_intrinsic(cell: &BoxNode, l: &Layout) -> Option<VerticalIn
     let [run] = wrapper.children.as_slice() else { return None };
     if wrapper.kind != BoxKind::AnonymousBlock || run.kind != BoxKind::TextRun
         || run.forced_break || run.soft_break || !run.props.bidi_overrides.is_empty()
-        || !run.text.bytes().all(|c| c.is_ascii_alphanumeric() || c.is_ascii_whitespace())
-        || run.text.trim().is_empty()
+        || !run.text.chars().all(|c| c.is_ascii_alphanumeric() || is_collapsible_space(c) || c == '\u{a0}')
+        || run.text.chars().all(is_collapsible_space)
     {
         return None;
     }
-    let inline = measure_inline_width(&wrapper.children, l, false);
-    if cell.props.white_space.wraps()
-        && measure_inline_width(&wrapper.children, l, true) < inline
-    {
-        return None;
-    }
-    Some(VerticalIntrinsic { size: [l.line_height_px(&run.props), inline], content: VerticalCellContent::Text })
+    let preferred = measure_inline_width(&wrapper.children, l, false);
+    let minimum = measure_inline_width(&wrapper.children, l, true).min(preferred);
+    let first_line = l.line_height_px(&run.props);
+    Some(VerticalIntrinsic {
+        size: [first_line, preferred],
+        content: VerticalCellContent::Text { min_inline: minimum, first_line },
+    })
 }
 
 /// A loaded block image, or a sole baseline inline image with zero line
@@ -5454,12 +5460,25 @@ fn vertical_cell_intrinsic(cell: &BoxNode, l: &Layout) -> Option<VerticalIntrins
     Some(VerticalIntrinsic { size: [width, height], content: VerticalCellContent::Image(image.element?) })
 }
 
-fn layout_vertical_table_text(
+fn measure_vertical_table_text(cell: &mut BoxNode, inline: f64, l: &Layout, cb: Cb) -> (f64, f64) {
+    let p = &cell.props;
+    let inline = (inline - cell_vertical_edges(cell, l)).max(0.0);
+    let wrapper = &mut cell.children[0];
+    let (lines, block_size) = layout_inline_run_f(
+        std::mem::take(&mut wrapper.children),
+        0.0, 0.0, inline, l, p.text_align, p.text_align_last, p.direction,
+        false, false, p.white_space, &[], 0.0, cb,
+    );
+    let first_line = lines.first().map_or(0.0, |line| line.height);
+    wrapper.children = lines;
+    (block_size, first_line)
+}
+
+fn place_vertical_table_text(
     cell: &mut BoxNode,
     block_offset: f64,
     block_extent: f64,
     l: &Layout,
-    cb: Cb,
 ) {
     let p = &cell.props;
     let edge = |side: usize| l.resolve_len(&p.padding[side], p, Some(cell.width))
@@ -5467,22 +5486,18 @@ fn layout_vertical_table_text(
     let left = cell.x + edge(3) + block_offset;
     let top = cell.y + edge(0);
     let inline = (cell.height - edge(0) - edge(2)).max(0.0);
-    let Some(wrapper) = cell.children.first_mut() else { return };
-    let (mut lines, _) = layout_inline_run_f(
-        std::mem::take(&mut wrapper.children),
-        0.0, 0.0, inline, l, p.text_align, p.text_align_last, p.direction,
-        false, false, crate::box_tree::WhiteSpace::Nowrap, &[], 0.0, cb,
-    );
-    for line in &mut lines {
+    let reverse_block = p.writing_mode == WritingMode::VerticalRl;
+    let wrapper = &mut cell.children[0];
+    for line in &mut wrapper.children {
+        let x = left + if reverse_block { block_extent - line.y - line.height } else { line.y };
         for run in &mut line.children {
             (run.x, run.y, run.width, run.height) =
-                (left + block_extent - run.y - run.height, top + run.x, run.height, run.width);
+                (x + line.height - (run.y - line.y) - run.height, top + run.x, run.height, run.width);
             run.vertical_text = true;
         }
-        (line.x, line.y, line.width, line.height) = (left, top, block_extent, inline);
+        (line.x, line.y, line.width, line.height) = (x, top, line.height, inline);
     }
     (wrapper.x, wrapper.y, wrapper.width, wrapper.height) = (left, top, block_extent, inline);
-    wrapper.children = lines;
 }
 
 fn vertical_find_image(node: &BoxNode, id: NodeId) -> Option<&BoxNode> {
@@ -5629,23 +5644,26 @@ fn layout_vertical_measured_grid(
         std::array::from_fn(|side| l.resolve_len(&p.padding[side], &p, Some(containing_width)))
     };
     let margin: [f64; 4] = std::array::from_fn(|side| l.resolve_len(&p.margin[side], &p, Some(containing_width)));
-    let baseline_sides = |cell: &BoxNode| {
+    let mut intrinsic_content: Vec<Vec<_>> = rows.iter().map(|row| {
+        row.children.iter().map(|cell| has_intrinsic.then(|| vertical_cell_intrinsic(cell, l)).flatten()).collect()
+    }).collect();
+    let has_text = intrinsic_content.iter().flatten().flatten().any(|content| content.is_text());
+    let baseline_sides = |cell: &BoxNode, intrinsic: Option<VerticalIntrinsic>| {
         // Empty cells do not contribute a shared baseline for their row.
         if !vertical_cell_baseline_alignment(cell) || cell.children.is_empty() { return None; }
         let (start, end) = if reverse_block { (1, 3) } else { (3, 1) };
         let edge = |side: usize| l.resolve_len(&cell.props.padding[side], &cell.props, None)
             + l.resolve_len(&cell.props.border_width[side], &cell.props, None);
-        if let Some(text) = vertical_cell_text_intrinsic(cell, l) {
-            let half_line = text.size[0] / 2.0;
-            return Some([edge(start) + half_line, edge(end) + half_line]);
+        let intrinsic = intrinsic?;
+        if let VerticalCellContent::Text { first_line, .. } = intrinsic.content {
+            let half_line = first_line / 2.0;
+            return Some([edge(start) + half_line, edge(end) + intrinsic.size[0] - half_line]);
         }
         // Without a line box the baseline is the block-end content edge.
-        let [width, _] = vertical_simple_intrinsic(cell)?;
-        Some([edge(start) + width, edge(end)])
+        Some([edge(start) + intrinsic.size[0], edge(end)])
     };
-    let outer_width = |cell: &BoxNode| {
+    let outer_width = |cell: &BoxNode, intrinsic: Option<VerticalIntrinsic>| {
         let edges = horizontal_edges(cell, None, l);
-        let intrinsic = has_intrinsic.then(|| vertical_cell_intrinsic(cell, l)).flatten();
         let natural = intrinsic.map_or(0.0, |content| content.size[0]) + edges;
         // A percentage block size depends on the automatic table's row sizes
         // and cannot supply a minimum while computing those sizes.
@@ -5653,39 +5671,13 @@ fn layout_vertical_measured_grid(
         let specified = width.map_or(natural, |width| {
             if cell.props.box_sizing == BoxSizing::BorderBox { width.max(edges) } else { width + edges }
         });
-        let minimum = if intrinsic.is_some_and(|content| matches!(content.content, VerticalCellContent::Text)) {
+        let minimum = if intrinsic.is_some_and(VerticalIntrinsic::is_text) {
             natural
         } else {
             min_content_width(cell, l)
         };
         specified.max(natural).max(minimum)
     };
-    let mut row_widths: Vec<_> = rows.iter().map(|row| {
-        table_height_value(row.props.width, &row.props, None, l).unwrap_or(0.0)
-    }).collect();
-    let mut row_baselines = vec![0.0_f64; nrows];
-    for (r, row) in rows.iter().enumerate() {
-        let mut after_baseline = 0.0_f64;
-        for (cell, &(_, _, rs)) in row.children.iter().zip(&placements[r]) {
-            if rs == 1 { row_widths[r] = row_widths[r].max(outer_width(cell)); }
-            if let Some([before, after]) = baseline_sides(cell) {
-                row_baselines[r] = row_baselines[r].max(before);
-                after_baseline = after_baseline.max(after);
-            }
-        }
-        row_widths[r] = row_widths[r].max(row_baselines[r] + after_baseline);
-    }
-    // Row-spanning minima contribute in row and cell order, as in the
-    // horizontal table row sizing pass.
-    let mut row_spans = Vec::new();
-    for (r, row) in rows.iter().enumerate() {
-        for (cell, &(_, _, rs)) in row.children.iter().zip(&placements[r]) {
-            if rs > 1 { row_spans.push((r, rs, outer_width(cell))); }
-        }
-    }
-    for (start, span, minimum) in row_spans {
-        grow_table_span(&mut row_widths[start..start + span], minimum, hs, EmptySpanTracks::Last);
-    }
     let block_edges = 2.0 * hs + padding[1] + padding[3] + border[1] + border[3];
     let inline_edges = 2.0 * vs + padding[0] + padding[2] + border[0] + border[2];
     let content_box = p.box_sizing == BoxSizing::ContentBox;
@@ -5695,7 +5687,36 @@ fn layout_vertical_measured_grid(
         table_height_value(p.width, &p, Some(containing_width), l).unwrap_or(0.0),
         &p, containing_width,
     ) + block_inset - block_edges;
-    grow_table_span(&mut row_widths, block_minimum, hs, EmptySpanTracks::Even);
+    let size_rows = |rows: &[BoxNode], contents: &[Vec<Option<VerticalIntrinsic>>]| {
+        let mut widths: Vec<_> = rows.iter().map(|row| {
+            table_height_value(row.props.width, &row.props, None, l).unwrap_or(0.0)
+        }).collect();
+        let mut baselines = vec![0.0_f64; nrows];
+        let mut spans = Vec::new();
+        for (r, row) in rows.iter().enumerate() {
+            let mut after_baseline = 0.0_f64;
+            for ((cell, &(_, _, span)), &content) in row.children.iter().zip(&placements[r]).zip(&contents[r]) {
+                let width = outer_width(cell, content);
+                if span == 1 {
+                    widths[r] = widths[r].max(width);
+                } else {
+                    spans.push((r, span, width));
+                }
+                if let Some([before, after]) = baseline_sides(cell, content) {
+                    baselines[r] = baselines[r].max(before);
+                    after_baseline = after_baseline.max(after);
+                }
+            }
+            widths[r] = widths[r].max(baselines[r] + after_baseline);
+        }
+        // Row-spanning minima contribute in row and cell order.
+        for (start, span, minimum) in spans {
+            grow_table_span(&mut widths[start..start + span], minimum, hs, EmptySpanTracks::Last);
+        }
+        grow_table_span(&mut widths, block_minimum, hs, EmptySpanTracks::Even);
+        (widths, baselines)
+    };
+    let (mut row_widths, mut row_baselines) = size_rows(&rows, &intrinsic_content);
     let inline_minimum = l.clamp_height(table_inline_size.unwrap_or(0.0), &p, l.containing_height)
         + inline_inset - inline_edges;
     let mut col_heights = if fixed {
@@ -5708,27 +5729,32 @@ fn layout_vertical_measured_grid(
     let mut min_col_heights = vec![0.0_f64; ncols];
     let mut constrained_cols = vec![false; ncols];
     let mut column_spans = Vec::new();
-    let mut intrinsic_content: Vec<Vec<Option<VerticalIntrinsic>>> = Vec::with_capacity(nrows);
     let mut context = l.with_containing_height(None);
     context.inside_table_cell = true;
     for (r, row) in rows.iter_mut().enumerate() {
-        let mut intrinsic_row = Vec::with_capacity(row.children.len());
-        for (cell, &(column, cs, rs)) in row.children.iter_mut().zip(&placements[r]) {
+        for ((cell, &(column, cs, rs)), &intrinsic) in row.children.iter_mut().zip(&placements[r]).zip(&intrinsic_content[r]) {
             if !p.border_collapse { cell.suppress_border_paint = false; }
             cell.table_cell_fully_collapsed = false;
             cell.table_cell_clip = false;
             cell.suppress_empty_cell_paint = !p.border_collapse && cell.table_cell_empty;
-            let intrinsic = if has_intrinsic { vertical_cell_intrinsic(cell, l) } else { None };
             if let Some(source) = &cell.table_cell_source_content {
                 cell.children = source.to_vec();
             } else if intrinsic.is_some_and(|content| !matches!(content.content, VerticalCellContent::Block)) {
                 cell.table_cell_source_content = Some(cell.children.clone().into());
             }
             let width = row_widths[r..r + rs].iter().sum::<f64>() + hs * (rs - 1) as f64;
-            if !intrinsic.is_some_and(|content| matches!(content.content, VerticalCellContent::Text)) {
+            let fallback = if !has_text {
                 layout_cell_content(cell, 0.0, 0.0, width, &context, cb);
-            }
-            intrinsic_row.push(intrinsic);
+                cell.height
+            } else if intrinsic.is_none() && !fixed {
+                // Layout of other contents waits until wrapped text has set
+                // the final row sizes. Only the fallback needs an early trial.
+                let mut measured = cell.clone();
+                layout_cell_content(&mut measured, 0.0, 0.0, width, &context, cb);
+                measured.height
+            } else {
+                0.0
+            };
             // After the first-row size hints, fixed layout ignores both cell
             // contents and internal borders along the inline axis.
             if fixed { continue; }
@@ -5741,8 +5767,17 @@ fn layout_vertical_measured_grid(
             // In vertical writing the cell's physical height is its inline
             // size hint, not a row minimum. A definite table height can
             // shrink the track toward the content's intrinsic minimum.
-            let minimum = intrinsic.map_or(cell.height.max(edges), |content| content.size[1] + edges);
-            let preferred = specified.max(minimum);
+            let (minimum, preferred) = intrinsic.map_or_else(
+                || (fallback.max(edges), fallback.max(edges)),
+                |content| {
+                    let min = match content.content {
+                        VerticalCellContent::Text { min_inline, .. } => min_inline,
+                        _ => content.size[1],
+                    };
+                    (min + edges, content.size[1] + edges)
+                }
+            );
+            let preferred = specified.max(preferred);
             if cs == 1 {
                 constrained_cols[column] |= !auto(cell.props.height);
                 min_col_heights[column] = min_col_heights[column].max(minimum);
@@ -5751,7 +5786,6 @@ fn layout_vertical_measured_grid(
                 column_spans.push((column, cs, [minimum, preferred]));
             }
         }
-        intrinsic_content.push(intrinsic_row);
     }
     if !fixed {
         column_spans.sort_by_key(|&(_, span, _)| span);
@@ -5785,7 +5819,14 @@ fn layout_vertical_measured_grid(
         let preferred = col_heights.iter().sum::<f64>();
         let minimum = min_col_heights.iter().sum::<f64>();
         let preferred_box = preferred + track_gutters + inline_edges - inline_inset;
-        let available = l.clamp_height(table_inline_size.unwrap_or(preferred_box), &p, l.containing_height)
+        let automatic = if has_text {
+            l.containing_height.map_or(preferred_box, |height| {
+                preferred_box.min(height - margin[0] - margin[2] - inline_inset)
+            })
+        } else {
+            preferred_box
+        };
+        let available = l.clamp_height(table_inline_size.unwrap_or(automatic), &p, l.containing_height)
             + inline_inset - inline_edges - track_gutters;
         if available <= minimum {
             col_heights = min_col_heights;
@@ -5797,6 +5838,23 @@ fn layout_vertical_measured_grid(
         } else {
             grow_table_span(&mut col_heights, available + track_gutters, vs, EmptySpanTracks::Even);
         }
+    }
+    let inline_extent = |column: usize, span: usize| {
+        col_heights[column..column + span].iter().sum::<f64>() + vs * (span - 1) as f64
+    };
+    if has_text {
+        for (r, row) in rows.iter_mut().enumerate() {
+            for ((cell, &(column, span, _)), intrinsic) in row.children.iter_mut().zip(&placements[r]).zip(&mut intrinsic_content[r]) {
+                if let Some(VerticalIntrinsic {
+                    size, content: VerticalCellContent::Text { first_line, .. },
+                }) = intrinsic {
+                    (size[0], *first_line) = measure_vertical_table_text(cell, inline_extent(column, span), l, cb);
+                }
+            }
+        }
+        // Line breaks are known only after inline track sizing. Recompute
+        // row minima and baselines before distributing extra block size.
+        (row_widths, row_baselines) = size_rows(&rows, &intrinsic_content);
     }
     let block_size = row_widths.iter().sum::<f64>() + hs * rows.len().saturating_sub(1) as f64;
     let inline_size = col_heights.iter().sum::<f64>() + vs * ncols.saturating_sub(1) as f64;
@@ -5821,13 +5879,21 @@ fn layout_vertical_measured_grid(
         row.suppress_border_paint = true;
         for (i, (cell, &(column, cs, rs))) in row.children.iter_mut().zip(&placements[row_index]).enumerate() {
             let inline = col_heights[..column].iter().sum::<f64>() + vs * column as f64;
-            let inline_extent = col_heights[column..column + cs].iter().sum::<f64>() + vs * (cs - 1) as f64;
+            let inline_extent = inline_extent(column, cs);
             let block_extent = row_widths[row_index..row_index + rs].iter().sum::<f64>() + hs * (rs - 1) as f64;
             let [cx, cy, cw, ch] = axes.rect(origin, [inline_size, block_size], [inline, block, inline_extent, block_extent]);
-            translate(cell, cx - cell.x, cy - cell.y);
+            let content = intrinsic_content[row_index][i];
+            if has_text && !content.is_some_and(VerticalIntrinsic::is_text) {
+                layout_cell_content(cell, 0.0, 0.0, cw, &context, cb);
+            }
+            if content.is_some_and(VerticalIntrinsic::is_text) {
+                (cell.x, cell.y) = (cx, cy);
+            } else {
+                translate(cell, cx - cell.x, cy - cell.y);
+            }
             cell.width = cw;
             cell.height = ch;
-            if let Some(content) = intrinsic_content[row_index][i] {
+            if let Some(content) = content {
                 let [content_width, content_height] = content.size;
                 let block_extra = (cw - horizontal_edges(cell, None, l) - content_width).max(0.0);
                 let cell_inline_content = (ch - cell_vertical_edges(cell, l)).max(0.0);
@@ -5848,13 +5914,13 @@ fn layout_vertical_measured_grid(
                         }
                     }
                 } else {
-                    let dx = if let Some([before, _]) = baseline_sides(cell) {
+                    let dx = if let Some([before, _]) = baseline_sides(cell, Some(content)) {
                         let offset = row_baselines[row_index] - before;
                         if reverse_block { block_extra - offset } else { offset }
                     } else if cell.props.vertical_align == VAlign::Middle { block_extra / 2.0 }
                         else if reverse_block { block_extra } else { 0.0 };
-                    if matches!(content.content, VerticalCellContent::Text) {
-                        layout_vertical_table_text(cell, dx, content_width, l, cb);
+                    if content.is_text() {
+                        place_vertical_table_text(cell, dx, content_width, l);
                     } else if let [child] = cell.children.as_mut_slice() {
                         // The measured empty block uses its content width
                         // on the block axis and stretches on the inline axis.
