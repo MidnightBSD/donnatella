@@ -6707,6 +6707,14 @@ fn layout_absolute(
         left.unwrap_or(0.0) + right.unwrap_or(0.0)
     };
     let avail = (cbw - inset_width - ml - mr).max(0.0);
+    // Negative insets or a static position outside the containing block
+    // can widen the inset rectangle. An automatic table still fits its
+    // intrinsic width against at most the containing block's width.
+    let avail = if matches!(props.display, Display::Table | Display::InlineTable) {
+        avail.min(cbw)
+    } else {
+        avail
+    };
     let width = match props.width {
         Some(w) => l.clamp_width(l.resolve_len(&w, &props, Some(cbw)), &props, cbw),
         // with both offsets set, an auto width fills the space between them

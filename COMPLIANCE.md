@@ -488,6 +488,7 @@ Supported:
 - CSS table display types with anonymous boxes, `inline-table`, automatic and `fixed` layout, `<col>`/`<colgroup>` widths, `colspan`, `rowspan` (bounded by row group; `0` spans to its end), header/footer group ordering. In explicitly sized automatic tables, single-column definite length cell widths are allocated before unconstrained columns when the constraints fit; column hints take precedence. Fixed layout divides definite first-row cell widths across spanned columns, includes padding and borders in content-box percentage hints, and gives explicit column widths precedence. Positive definite trailing column widths extend the grid beyond the cells present in a row; separate borders also add their spacing. Intrinsically sized tables honor definite column minimum and maximum widths while preserving cell min-content widths. Collapsed tables ignore used padding. Collapsed winning outer borders are shared between the table and the cells they touch. Tables with `width: auto` or `max-content` use automatic column sizing. In fixed mode `width: min-content` uses definite first-row and column widths. Table `width: fit-content` clamps available width to intrinsic bounds in automatic layout and uses fixed track hints in fixed layout.
 - `border-collapse` with per-segment conflict resolution, joins and relief shading; collapsed inline-table borders paint over cell backgrounds. `border-spacing`, `empty-cells` and RTL column order also work. Top and bottom captions from `caption-side` sit outside the grid border and background. HTML4 and XHTML Transitional/Frameset `caption align=left/right` reserve side space in the table wrapper. Relative horizontal percentage offsets on those side captions use the wrapper width.
 - Fixed-layout table widths honor `box-sizing`. For a content-box width, table padding and winning outer borders add to the grid width, while intercell spacing is included in the width. The two pinned horizontal outer collapsed-border overflow references match pixel for pixel, including RTL.
+- Absolutely positioned tables with automatic widths cap the available width at the containing block's width before applying intrinsic sizing. Explicit widths and intrinsic minimums can still overflow. The cap matches Chromium and the pinned negative-inset table reftests. Firefox allows the negative inset to increase the available width.
 - In explicitly sized horizontal automatic tables, definite column minimums can grow the grid past its preferred width. A definite column maximum limits a definite column width hint, and a percentage maximum caps a percentage column width hint. Column width hints preserve cell minimums.
 - In horizontal automatic and fixed tables, column and column-group calculations that combine a nonzero length with a percentage act as automatic width hints. Percentage-only calculations still contribute their percentage, and definite column minimums still apply in automatic layout.
 - In horizontal automatic layout, percentage widths on columns and nonspanning cells can increase the used width of a width-auto table. Width distribution starts from the track minimums, then resolves percentage targets, definite lengths and automatic preferred widths. Automatic tracks with originating cells take excess width in proportion to their preferred widths or equally if empty. Otherwise nonzero definite tracks take it in proportion to their preferred widths, followed by percentage tracks in proportion to their percentages.
@@ -648,7 +649,7 @@ Most recent recorded score per directory. Rows were measured at different times 
 | `css/css-position` | 52/259 |
 | `css/css-ruby` | 53/141 |
 | `css/css-shadow` (scripts on) | 22/69 |
-| `css/css-tables` | 129/188 |
+| `css/css-tables` | 133/188 |
 | `css/css-text` | 382/1292 |
 | `css/css-ui` | 867/908 |
 | `css/css-values` | 35/106 |
@@ -661,7 +662,7 @@ With the XML parser selected for local XHTML reftests at WPT revision `078ddfbdf
 
 At the same WPT revision, the table row height and percentage width fixes bring the CSS table sweep from 118/188 to 120/188. `percentage-sizing-of-table-cell-children-002.html` and `table-cell-width-0-excess-width-distribution.html` match pixel for pixel, and all previous passes remain.
 
-Block static positioning and percentage widths on replaced cell children bring the CSS table sweep to 129/188, with all previous passes retained. The pinned related script test `percentage-sizing-of-table-cell-children.html` passes all ten assertions.
+`absolute-tables-008` through `absolute-tables-011` match their references pixel for pixel. The pinned script test `percentage-sizing-of-table-cell-children.html` passes all ten assertions.
 
 At WPT revision `078ddfbdf`, the disclosure and vertical table updates kept the same passing references in all three suites. In `display-contents-details.html`, the number of differing pixels fell from 16,519 to 190. The remaining differences are in the text raster, above the 150-pixel match threshold for that fixture.
 

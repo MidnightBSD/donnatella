@@ -5850,6 +5850,32 @@ fn definite_column_limits_constrain_explicit_automatic_tables() {
 }
 
 #[test]
+fn positioned_auto_tables_cap_available_width_at_the_containing_block() {
+    for (element, inset, content, wrapper, expected_width, expected_x) in [
+        ("table", "left:-100px", "X X X X X X X X X", "", 100.0, -100.0),
+        ("table", "left:-100px;right:0", "X X X X X X X X X", "", 100.0, -100.0),
+        ("table", "right:-100px", "X X X X X X X X X", "", 100.0, 100.0),
+        ("table", "left:30px", "X X X X X X X X X", "", 70.0, 30.0),
+        ("table", "", "X X X X X X X X X", "margin-left:-100px", 100.0, -100.0),
+        ("table", "left:-100px;width:150px", "X", "", 150.0, -100.0),
+        ("table", "left:-100px", "<div style='width:160px'></div>", "", 160.0, -100.0),
+        ("div", "left:-100px;right:0", "X", "", 200.0, -100.0),
+    ] {
+        let content = if element == "table" { format!("<tr><td>{content}</td></tr>") } else { content.into() };
+        let html = format!(
+            "<!doctype html><div class=container><div style='{wrapper}'><{element} id=subject style='{inset}'>{content}</{element}></div></div>",
+        );
+        let doc = donnatella_html::parse(&html);
+        let css = "body {margin:0} .container {position:relative;width:100px;height:100px}
+                   #subject {position:absolute;top:0;border-spacing:0} td {padding:0}";
+        let tree = build_and_layout(&doc, css, 800.0, &MockMetrics);
+        let node = doc.get_element_by_id("subject").unwrap();
+        let subject = find(&tree.root, &|b| b.element == Some(node)).unwrap();
+        assert_eq!((subject.width, subject.x), (expected_width, expected_x), "{element} {inset} {wrapper}");
+    }
+}
+
+#[test]
 fn mixed_calculations_are_auto_column_width_hints_in_both_modes() {
     for (columns, cell, automatic, fixed) in [
         ("<col style='width:calc(20% + 80px)'>", "", 100.0, 100.0),
