@@ -456,6 +456,33 @@ fn vertical_separate_tables_place_tracks_on_physical_axes() {
 }
 
 #[test]
+fn vertical_auto_tables_use_row_block_size_before_cyclic_cell_percentages() {
+    let html = "<!doctype html><table id=table><tr id=first><td id=a></td></tr>
+                <tr id=second><td id=b><div id=content></div></td></tr></table>";
+    for mode in ["vertical-lr", "vertical-rl"] {
+        let css = format!("table {{ writing-mode:{mode}; height:100px; border-spacing:0 }}
+            #first {{ width:50px }} #second {{ block-size:20px }}
+            td {{ padding:0 }} #a {{ width:100% }} #b {{ block-size:25% }}
+            #content {{ width:35px; height:10px }}");
+        let doc = donnatella_html::parse(html);
+        let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+        let rect = |id| {
+            let node = element_box(&tree.root, &doc, id);
+            (node.width, node.height)
+        };
+        assert_eq!(rect("table"), (85.0, 100.0), "{mode}");
+        assert_eq!(rect("first"), (50.0, 100.0), "{mode}");
+        assert_eq!(rect("a"), rect("first"), "{mode}");
+        assert_eq!(rect("second"), (35.0, 100.0), "{mode}");
+        assert_eq!(rect("b"), rect("second"), "{mode}");
+        let first = element_box(&tree.root, &doc, "first");
+        let second = element_box(&tree.root, &doc, "second");
+        assert_eq!(first.y, second.y, "{mode}");
+        assert_eq!(first.x < second.x, mode == "vertical-lr", "{mode}");
+    }
+}
+
+#[test]
 fn vertical_fixed_grid_sizes_tracks_from_physical_cell_dimensions() {
     let html = "<table id=table><tr><td id=a>A</td><td id=b>B</td></tr><tr><td id=c>C</td><td id=d>D</td></tr></table>";
     let css = "table { writing-mode: vertical-rl; border-spacing: 3px 5px; border: 1px solid; padding: 2px }

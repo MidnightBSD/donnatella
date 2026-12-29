@@ -5220,11 +5220,14 @@ fn layout_vertical_measured_grid(
     use crate::box_tree::WritingMode;
     let p = table.props.clone();
     let auto = |v: Option<Length>| v.is_none_or(|v| v == Length::Auto);
+    let auto_block_size = auto(p.width) && auto(p.min_width) && auto(p.max_width);
+    let cyclic_cell_width = |v| auto_block_size && matches!(v, Some(Length::Percent(_)));
+    let intrinsic_cell = |p: &ResolvedProps| auto(p.width) || cyclic_cell_width(p.width) || auto(p.height);
     let plain_track = |p: &ResolvedProps| {
         p.visibility == Visibility::Visible && p.position == Position::Static
             && p.opacity == 1.0 && p.transform.is_empty()
             && p.table_vertical_align.is_none() && p.html_align_hint.is_none() && !p.html_align_char
-            && auto(p.width) && auto(p.height)
+            && auto(p.height)
             && p.min_width.is_none() && p.max_width.is_none()
             && p.min_height.is_none() && p.max_height.is_none()
             && p.background.is_none_or(|c| c.a == 0.0)
@@ -5240,15 +5243,18 @@ fn layout_vertical_measured_grid(
     { return None; }
     let TableRows { mut rows, groups, captions } = collect_table_rows(table.children.clone());
     if !captions.is_empty() || rows.is_empty() { return None; }
+    let simple_row_width = |width| auto(width) || (auto_block_size && matches!(width, Some(Length::Px(_))));
     if rows.iter().any(|row| {
-        !plain_track(&row.props) || row.table_row_group_style.as_ref().is_some_and(|g| !plain_track(&g.props))
+        !plain_track(&row.props) || !simple_row_width(row.props.width)
+            || row.table_row_group_style.as_ref().is_some_and(|g| !plain_track(&g.props) || !auto(g.props.width))
             || row.children.iter().any(|cell| {
                 cell.props.visibility != Visibility::Visible
                     || cell.props.position != Position::Static || cell.props.table_vertical_align.is_some()
                     || cell.props.writing_mode != p.writing_mode
-                    || !(auto(cell.props.width) || matches!(cell.props.width, Some(Length::Px(_))))
+                    || !(auto(cell.props.width) || cyclic_cell_width(cell.props.width)
+                        || matches!(cell.props.width, Some(Length::Px(_))))
                     || !(auto(cell.props.height) || matches!(cell.props.height, Some(Length::Px(_))))
-                    || ((auto(cell.props.width) || auto(cell.props.height)) && vertical_cell_intrinsic(cell, l).is_none())
+                    || (intrinsic_cell(&cell.props) && vertical_cell_intrinsic(cell, l).is_none())
                     || cell.props.min_width.is_some() || cell.props.max_width.is_some()
                     || cell.props.min_height.is_some() || cell.props.max_height.is_some()
                     || cell.props.table_char_alignment.is_some()
@@ -5261,7 +5267,7 @@ fn layout_vertical_measured_grid(
     // When intrinsic cells participate, align every simple block child in
     // the resulting tracks, including children of explicitly sized cells.
     let has_intrinsic = rows.iter().flat_map(|row| &row.children)
-        .any(|cell| auto(cell.props.width) || auto(cell.props.height));
+        .any(|cell| intrinsic_cell(&cell.props));
     let mut occupied = vec![Vec::new(); rows.len()];
     let mut placements = vec![Vec::new(); rows.len()];
     let mut ncols = 0;
@@ -5332,14 +5338,17 @@ fn layout_vertical_measured_grid(
         let intrinsic = if has_intrinsic {
             vertical_cell_intrinsic(cell, l).map_or([0.0, 0.0], |intrinsic| intrinsic.size)
         } else { [0.0, 0.0] };
-        let width = cell.props.width.filter(|width| *width != Length::Auto)
-            .map(|width| l.resolve_len(&width, &cell.props, None).max(0.0));
+        // A percentage block size depends on the automatic table's row sizes
+        // and cannot supply a minimum while computing those sizes.
+        let width = table_height_value(cell.props.width, &cell.props, None, l);
         let specified = width.map_or(intrinsic[0] + edges, |width| {
             if cell.props.box_sizing == BoxSizing::BorderBox { width.max(edges) } else { width + edges }
         });
         specified.max(intrinsic[0] + edges).max(min_content_width(cell, l))
     };
-    let mut row_widths = vec![0.0_f64; nrows];
+    let mut row_widths: Vec<_> = rows.iter().map(|row| {
+        table_height_value(row.props.width, &row.props, None, l).unwrap_or(0.0)
+    }).collect();
     for (r, row) in rows.iter().enumerate() {
         for (cell, &(_, _, rs)) in row.children.iter().zip(&placements[r]) {
             if rs == 1 { row_widths[r] = row_widths[r].max(outer_width(cell)); }
