@@ -747,6 +747,81 @@ fn vertical_cell_keeps_orthogonal_inline_block_contents_unrotated() {
 }
 
 #[test]
+fn vertical_column_groups_supply_auto_track_sizes_and_repeat_spans() {
+    for mode in ["vertical-rl", "vertical-lr", "sideways-rl", "sideways-lr"] {
+        for direction in ["ltr", "rtl"] {
+            let doc = donnatella_html::parse("<!doctype html><table id=table dir=ltr>
+                <colgroup id=group><col span=2 id=default><col id=explicit></colgroup>
+                <colgroup span=2 id=empty><tr><td id=a><td id=b><td id=c><td id=d><td id=e>
+                </table>");
+            let css = format!("table {{writing-mode:{mode};direction:{direction};width:40px;border-spacing:0}}
+                td {{padding:0}}
+                #group {{height:28px;background-color:green}}
+                #default {{height:auto;direction:rtl}}
+                #explicit {{inline-size:40px;width:90px;background-color:red}}
+                #empty {{height:12px;background-color:blue}}");
+            let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+            let node = |id| element_box(&tree.root, &doc, id);
+            let table = node("table");
+            let reverse = (mode == "sideways-lr") != (direction == "rtl");
+            assert_eq!((table.width, table.height), (40.0, 120.0));
+            let expected = [("a", 28.0), ("b", 28.0), ("c", 40.0), ("d", 12.0), ("e", 12.0)];
+            let mut offset = 0.0;
+            for (id, height) in expected {
+                let cell = node(id);
+                let y = if reverse { table.height - offset - height } else { offset };
+                assert_eq!((cell.y - table.y, cell.height), (y, height), "{mode}, {direction}, {id}");
+                offset += height;
+            }
+            let layers = &table.table_cell_backgrounds;
+            assert_eq!(layers.len(), 5);
+            assert!(layers[0].layers[0].color.is_some());
+            assert!(layers[0].layers[1].color.is_none());
+            assert_eq!(layers[2].layers[1].color.unwrap().r, 255);
+            assert_eq!(layers[4].layers[0].color.unwrap().b, 255);
+        }
+    }
+}
+
+#[test]
+fn vertical_fixed_tracks_use_explicit_columns_before_first_row_cells() {
+    let doc = donnatella_html::parse("<!doctype html><table id=table dir=rtl>
+        <colgroup style='height:25px'><col span=2><col id=explicit></colgroup><col>
+        <tr><td id=a style='height:100px'><td id=b><td id=c style='height:90px'><td id=d>
+        <tr><td style='height:400px'><td><td><td>
+        </table>");
+    let css = "table {writing-mode:vertical-rl;table-layout:fixed;height:160px;border-spacing:0}
+        td {width:1.25em;padding:0} #explicit {height:30px}";
+    let tree = build_and_layout_vh(&doc, css, 640.0, Some(480.0), &MockMetrics);
+    let node = |id| element_box(&tree.root, &doc, id);
+    assert_eq!((node("table").width, node("table").height), (40.0, 160.0));
+    for (id, offset, height) in [("a", 60.0, 100.0), ("b", 45.0, 15.0), ("c", 15.0, 30.0), ("d", 0.0, 15.0)] {
+        let cell = node(id);
+        assert_eq!((cell.y - node("table").y, cell.height), (offset, height));
+    }
+}
+
+#[test]
+fn vertical_auto_columns_resolve_percentages_against_used_inline_extent() {
+    let doc = donnatella_html::parse("<!doctype html><table id=table>
+        <col width=80 style='height:25%'><col style='height:60px'><col style='width:44px'>
+        <tr><td id=a><td id=b><td id=c></table>");
+    for (inline, heights) in [
+        ("", [20.0, 60.0, 0.0]),
+        ("height:200px", [50.0, 60.0, 90.0]),
+    ] {
+        let css = format!("table {{writing-mode:sideways-lr;width:40px;border-spacing:0;{inline}}}
+            td {{padding:0}}");
+        let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+        let table = element_box(&tree.root, &doc, "table");
+        assert_eq!(table.height, heights.iter().sum::<f64>());
+        for (id, height) in ["a", "b", "c"].into_iter().zip(heights) {
+            assert_eq!(element_box(&tree.root, &doc, id).height, height, "{inline} {id}");
+        }
+    }
+}
+
+#[test]
 fn vertical_table_captions_follow_block_order_and_grow_the_grid_inline_size() {
     let doc = donnatella_html::parse("<!doctype html><div id=container>
         <table id=table><caption id=top>ABCD EF</caption><caption id=bottom>G</caption>

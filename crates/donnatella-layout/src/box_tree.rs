@@ -1094,6 +1094,7 @@ pub struct ResolvedProps {
     /// The writing mode controls the physical direction of both axes.
     pub writing_mode: WritingMode,
     pub(crate) mixed_vertical_text: bool,
+    pub(crate) upright_vertical_text: bool,
     pub white_space_pre: bool,
     /// full `white-space` model (normal/nowrap/pre/pre-wrap/pre-line/break-spaces)
     pub white_space: WhiteSpace,
@@ -1261,6 +1262,7 @@ impl Default for ResolvedProps {
             bidi_plaintext: false,
             writing_mode: WritingMode::HorizontalTb,
             mixed_vertical_text: true,
+            upright_vertical_text: false,
             white_space_pre: false,
             white_space: WhiteSpace::Normal,
             float: FloatSide::None,
@@ -1515,6 +1517,9 @@ pub(crate) struct TableColumnStyle {
     /// Automatic layout can use the group hint when a child column's
     /// mixed length-percentage width resolves to automatic sizing.
     pub(crate) auto_width_fallback: Option<Length>,
+    /// Physical heights are the inline-size hints of a vertical table.
+    pub(crate) column_height: Length,
+    pub(crate) group_height: Length,
 }
 
 /// Lower table background layers clipped to an originating cell's border box.
@@ -2669,6 +2674,7 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
         Some("sideways-lr") => WritingMode::SidewaysLr,
         _ => WritingMode::HorizontalTb,
     };
+    p.upright_vertical_text = get("text-orientation").is_some_and(|v| v.eq_ignore_ascii_case("upright"));
     p.mixed_vertical_text = get("text-orientation").is_none_or(|v| v.eq_ignore_ascii_case("mixed"))
         && get("text-combine-upright").is_none_or(|v| v.eq_ignore_ascii_case("none"));
     p.text_align = parse_align(get("text-align")).unwrap_or(TextAlign::Start);
@@ -5245,10 +5251,10 @@ fn collect_table_columns(
         matches!(doc.element_name(node), Some("col" | "colgroup"))
             && doc.element_namespace(node) == Some(&donnatella_dom::Namespace::Html)
     };
-    let width_of = |node| {
+    let dimension_of = |node, property| {
         styles
             .get(&node)
-            .and_then(|style| style.get("width"))
+            .and_then(|style| style.get(property))
             .and_then(|value| {
                 let tokens = Tokenizer::tokenize(value);
                 let width = parse_length_raw(&tokens)?;
@@ -5261,11 +5267,14 @@ fn collect_table_columns(
                     };
                 Some((if mixes_units { Length::Auto } else { width }, mixes_units))
             })
-            .or_else(|| doc.get_attribute(node, "width")
-                .filter(|_| legacy_track(node) && doc.element_name(node) == Some("colgroup"))
-                .and_then(parse_html_length)
-                .map(|width| (width, false)))
     };
+    let width_of = |node| {
+        dimension_of(node, "width").or_else(|| doc.get_attribute(node, "width")
+            .filter(|_| legacy_track(node) && doc.element_name(node) == Some("colgroup"))
+            .and_then(parse_html_length)
+            .map(|width| (width, false)))
+    };
+    let height_of = |node| dimension_of(node, "height").map_or(Length::Auto, |(height, _)| height);
     let span_of = |node| {
         if !legacy_track(node) {
             return 1;
@@ -5290,9 +5299,12 @@ fn collect_table_columns(
     };
     let mut widths = Vec::new();
     let mut columns = Vec::new();
-    let mut push_columns = |width, span, column, group, auto_width_fallback| {
+    let mut push_columns = |width, span, column, group, auto_width_fallback, heights: [Length; 2]| {
+        let [column_height, group_height] = heights;
         widths.extend(std::iter::repeat_n(width, span));
-        columns.extend(std::iter::repeat_n(TableColumnStyle { column, group, auto_width_fallback }, span));
+        columns.extend(std::iter::repeat_n(TableColumnStyle {
+            column, group, auto_width_fallback, column_height, group_height,
+        }, span));
     };
     for &node in doc.children(table) {
         match styles.get(&node).map(display_of) {
@@ -5302,15 +5314,17 @@ fn collect_table_columns(
                 Some(track_style(node)),
                 None,
                 None,
+                [height_of(node), Length::Auto],
             ),
             Some(Display::TableColumnGroup) => {
                 let group = track_style(node);
+                let group_height = height_of(node);
                 let width = width_of(node).map_or(Length::Auto, |(width, _)| width);
                 let mut children = doc.children(node).iter().copied()
                     .filter(|child| styles.get(child).is_some_and(|style| display_of(style) == Display::TableColumn))
                     .peekable();
                 if children.peek().is_none() {
-                    push_columns(width, span_of(node), None, Some(group), None);
+                    push_columns(width, span_of(node), None, Some(group), None, [Length::Auto, group_height]);
                 } else {
                     for child in children {
                         let (child_width, mixed) = width_of(child).unwrap_or((width, false));
@@ -5320,6 +5334,7 @@ fn collect_table_columns(
                             Some(track_style(child)),
                             Some(Arc::clone(&group)),
                             mixed.then_some(width),
+                            [height_of(child), group_height],
                         );
                     }
                 }

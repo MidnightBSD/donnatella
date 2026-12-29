@@ -4204,6 +4204,7 @@ struct SideCaption {
 struct AutoTableTrack {
     percentage: f64,
     has_origin: bool,
+    spanning_only: bool,
     length_preferred: f64,
 }
 
@@ -4274,6 +4275,11 @@ fn percentage_table_used_tracks(
         let weight = |index: usize| {
             let track = tracks[index];
             let preferred = preferred[index];
+            if track.spanning_only {
+                // Tracks covered only by spans keep their distributed
+                // preferred sizes when independent cells can take excess.
+                return (6, preferred.max(1.0));
+            }
             match (track.has_origin, track.percentage > 0.0, constrained[index], preferred > 0.0) {
                 (true, false, false, true) => (0, preferred),
                 (true, false, false, false) => (1, 1.0),
@@ -4655,25 +4661,9 @@ fn layout_table_f(
         let column_range = |start, end| {
             if props.direction_rtl { ncols - end..ncols - start } else { start..end }
         };
-        let column_styles = &b.table_columns[..b.table_columns.len().min(ncols)];
-        for (column, track) in column_styles.iter().enumerate() {
-            if let Some(style) = &track.column {
-                grid.offer(0..nrows, column_range(column, column + 1), BorderOrigin::Column, &style.props, resolve);
-            }
-        }
-        let mut start = 0;
-        while start < column_styles.len() {
-            let mut end = start + 1;
-            if let Some(group) = &column_styles[start].group {
-                while column_styles.get(end).and_then(|track| track.group.as_ref())
-                    .is_some_and(|next| std::sync::Arc::ptr_eq(group, next))
-                {
-                    end += 1;
-                }
-                grid.offer(0..nrows, column_range(start, end), BorderOrigin::ColumnGroup, &group.props, resolve);
-            }
-            start = end;
-        }
+        visit_table_column_styles(&b.table_columns[..b.table_columns.len().min(ncols)], |range, origin, style| {
+            grid.offer(0..nrows, column_range(range.start, range.end), origin, &style.props, resolve);
+        });
         for (index, &start) in group_starts.iter().enumerate() {
             if let Some(group) = &rows[start].table_row_group_style {
                 let end = group_starts.get(index + 1).copied().unwrap_or(nrows);
@@ -5756,10 +5746,11 @@ fn place_vertical_table_wrapper(
     if !p.border_collapse { table.suppress_border_paint = false; }
     let grid_offset = if p.writing_mode.block_reversed() { end_width } else { start_width };
     table.table_grid_rect = has_captions.then_some([grid_offset, 0.0, width, height]);
-    let axes = TableAxes::new(p.writing_mode, p.direction_rtl);
+    let direction_rtl = vertical_table_direction(p);
+    let axes = TableAxes::new(p.writing_mode, direction_rtl);
     let mut before = 0.0;
     let mut after = start_width + width;
-    let reverse_inline = p.writing_mode.inline_reversed(p.direction_rtl);
+    let reverse_inline = p.writing_mode.inline_reversed(direction_rtl);
     for caption in captions {
         let outer_width = caption.outer_block_size();
         let block = if caption.node.props.caption_side == CaptionSide::Top { &mut before } else { &mut after };
@@ -5771,6 +5762,56 @@ fn place_vertical_table_wrapper(
         *block += outer_width;
     }
     table.x + grid_offset
+}
+
+fn visit_table_column_styles(
+    columns: &[crate::box_tree::TableColumnStyle],
+    mut visit: impl FnMut(std::ops::Range<usize>, BorderOrigin, &crate::box_tree::TableTrackStyle),
+) {
+    for (index, track) in columns.iter().enumerate() {
+        if let Some(style) = &track.column {
+            visit(index..index + 1, BorderOrigin::Column, style);
+        }
+    }
+    let mut start = 0;
+    while start < columns.len() {
+        let mut end = start + 1;
+        if let Some(group) = &columns[start].group {
+            while columns.get(end).and_then(|track| track.group.as_ref())
+                .is_some_and(|next| std::sync::Arc::ptr_eq(group, next))
+            {
+                end += 1;
+            }
+            visit(start..end, BorderOrigin::ColumnGroup, group);
+        }
+        start = end;
+    }
+}
+
+fn vertical_table_direction(p: &ResolvedProps) -> bool {
+    p.direction_rtl && (!p.upright_vertical_text || p.writing_mode.is_sideways())
+}
+
+fn vertical_column_hint(
+    track: &crate::box_tree::TableColumnStyle, fixed: bool, l: &Layout,
+) -> (Length, f64) {
+    let (hint, style) = if fixed || track.column_height != Length::Auto {
+        (track.column_height, track.column.as_ref())
+    } else {
+        (track.group_height, track.group.as_ref())
+    };
+    let minimum = if fixed { 0.0 } else {
+        [&track.column, &track.group].into_iter().flatten().filter_map(|part| {
+            table_height_value(part.props.min_height, &part.props, None, l)
+        }).fold(0.0, f64::max)
+    };
+    let hint = match (hint, style) {
+        (Length::Auto, _) => Length::Auto,
+        (hint, _) if hint.has_percent() => hint,
+        (hint, Some(style)) => Length::Px(l.resolve_len(&hint, &style.props, None).max(0.0)),
+        _ => Length::Auto,
+    };
+    (hint, minimum)
 }
 
 /// Lay out the supported definite and simple intrinsic cells on vertical axes.
@@ -5786,6 +5827,7 @@ fn layout_vertical_measured_grid(
 ) -> Option<f64> {
     let p = table.props.clone();
     let auto = |v: Option<Length>| v.is_none_or(|v| v == Length::Auto);
+    let definite = |v: Option<Length>| v.is_some_and(|v| v != Length::Auto && !v.has_percent());
     let table_inline_size = table_height_value(p.height, &p, l.containing_height, l);
     let fixed = p.table_layout == TableLayout::Fixed && table_inline_size.is_some();
     let auto_block_size = auto(p.width) && auto(p.min_width) && auto(p.max_width);
@@ -5803,7 +5845,13 @@ fn layout_vertical_measured_grid(
     };
     if !p.writing_mode.is_vertical()
         || p.intrinsic_width.is_some()
-        || p.clear != ClearSide::None || !table.table_columns.is_empty() || !table.col_widths.is_empty()
+        || p.clear != ClearSide::None
+        || table.table_columns.iter().any(|track| {
+            [&track.column, &track.group].into_iter().flatten().any(|part| {
+                part.props.visibility == Visibility::Collapse || part.props.html_align_hint.is_some()
+                    || part.props.table_vertical_align.is_some() || part.props.html_align_char
+            })
+        })
         || p.html_align_hint.is_some() || p.html_align_char
         || ((p.margin[1] == Length::Auto) != (p.margin[3] == Length::Auto))
         || p.border_spacing.iter().chain(&p.padding).any(|v| v.has_percent())
@@ -5828,7 +5876,7 @@ fn layout_vertical_measured_grid(
         table.children = captions.into_iter().map(|caption| caption.node).collect();
         return Some(margin[0] + height + margin[2]);
     }
-    let simple_row_width = |width| auto(width) || (auto_block_size && matches!(width, Some(Length::Px(_))));
+    let simple_row_width = |width| auto(width) || (auto_block_size && definite(width));
     if rows.iter().any(|row| {
         !plain_track(&row.props) || !simple_row_width(row.props.width)
             || row.table_row_group_style.as_ref().is_some_and(|g| !plain_track(&g.props) || !auto(g.props.width))
@@ -5840,9 +5888,8 @@ fn layout_vertical_measured_grid(
                     || (baseline && (cell.rowspan != 1 || (vertical_simple_intrinsic(cell).is_none()
                         && vertical_cell_inline_intrinsic(cell, l).is_none())))
                     || cell.props.writing_mode != p.writing_mode
-                    || !(auto(cell.props.width) || cyclic_cell_width(cell.props.width)
-                        || matches!(cell.props.width, Some(Length::Px(_))))
-                    || !(auto(cell.props.height) || matches!(cell.props.height, Some(Length::Px(_)))
+                    || !(auto(cell.props.width) || cyclic_cell_width(cell.props.width) || definite(cell.props.width))
+                    || !(auto(cell.props.height) || definite(cell.props.height)
                         || (fixed && matches!(cell.props.height, Some(Length::Percent(_)))))
                     || (intrinsic_cell(&cell.props) && vertical_cell_intrinsic(cell, l).is_none())
                     || cell.props.min_width.is_some() || cell.props.max_width.is_some()
@@ -5873,8 +5920,16 @@ fn layout_vertical_measured_grid(
         }
     }
     if ncols == 0 { return None; }
+    let (column_hints, column_minimums): (Vec<_>, Vec<_>) = table.table_columns.iter()
+        .map(|track| vertical_column_hint(track, fixed, l)).unzip();
+    let has_column_hints = column_hints.iter().any(|hint| *hint != Length::Auto)
+        || column_minimums.iter().any(|&minimum| minimum > 0.0);
+    // Explicit column boxes describe tracks even when a row has no cell
+    // originating in the last column.
+    ncols = ncols.max(table.table_columns.len());
     let reverse_block = p.writing_mode.block_reversed();
-    let reverse_inline = p.writing_mode.inline_reversed(p.direction_rtl);
+    let direction_rtl = vertical_table_direction(&p);
+    let reverse_inline = p.writing_mode.inline_reversed(direction_rtl);
     let nrows = rows.len();
     let physical_columns = |start: usize, end: usize| {
         if reverse_block { nrows - end..nrows - start } else { start..end }
@@ -5891,6 +5946,9 @@ fn layout_vertical_measured_grid(
         let mut grid = CollapsedGrid::new_with_row_direction(ncols, nrows, reverse_block, reverse_inline);
         let resolve = |width: &Length, style: &ResolvedProps| l.resolve_len(width, style, None);
         grid.offer(0..ncols, 0..nrows, BorderOrigin::Table, &p, resolve);
+        visit_table_column_styles(&table.table_columns, |range, origin, style| {
+            grid.offer(physical_rows(range.start, range.end), 0..nrows, origin, &style.props, resolve);
+        });
         for group in &groups {
             if let Some(style) = &rows[group.start].table_row_group_style {
                 grid.offer(0..ncols, physical_columns(group.start, group.end), BorderOrigin::RowGroup, &style.props, resolve);
@@ -6000,13 +6058,22 @@ fn layout_vertical_measured_grid(
         + inline_inset).max(min_caption_inline) - inline_edges;
     let mut col_heights = if fixed {
         let col_space = (inline_minimum - vs * (ncols - 1) as f64).max(0.0);
-        fixed_table_tracks(ncols, col_space, vs, &p, &[], rows[0].children.iter().zip(&placements[0]),
+        fixed_table_tracks(ncols, col_space, vs, &p, &column_hints, rows[0].children.iter().zip(&placements[0]),
             FixedTrackAxis::Vertical, l)
     } else {
         vec![0.0; ncols]
     };
     let mut min_col_heights = vec![0.0_f64; ncols];
     let mut constrained_cols = vec![false; ncols];
+    let mut auto_tracks = vec![AutoTableTrack::default(); ncols];
+    if !fixed {
+        for (i, (&hint, &minimum)) in column_hints.iter().zip(&column_minimums).enumerate() {
+            auto_tracks[i].percentage = table_percentage_hint(Some(hint), None);
+            let length = table_height_value(Some(hint), &p, None, l);
+            constrained_cols[i] = length.is_some() || minimum > 0.0;
+            col_heights[i] = length.unwrap_or(0.0).max(minimum);
+        }
+    }
     let mut column_spans = Vec::new();
     let mut context = l.with_containing_height(None);
     context.inside_table_cell = true;
@@ -6037,6 +6104,14 @@ fn layout_vertical_measured_grid(
             // After the first-row size hints, fixed layout ignores both cell
             // contents and internal borders along the inline axis.
             if fixed { continue; }
+            if cs == 1 {
+                auto_tracks[column].has_origin = true;
+                auto_tracks[column].spanning_only = false;
+            } else {
+                for track in &mut auto_tracks[column..column + cs] {
+                    track.spanning_only = !track.has_origin;
+                }
+            }
             let edges = cell_vertical_edges(cell, l);
             let specified = cell.props.height.filter(|height| *height != Length::Auto)
                 .map(|height| l.resolve_len(&height, &cell.props, None).max(0.0))
@@ -6058,7 +6133,9 @@ fn layout_vertical_measured_grid(
             );
             let preferred = specified.max(preferred);
             if cs == 1 {
-                constrained_cols[column] |= !auto(cell.props.height);
+                constrained_cols[column] |= !auto(cell.props.height) && !cell.props.height.is_some_and(|height| height.has_percent());
+                auto_tracks[column].percentage = auto_tracks[column].percentage
+                    .max(table_percentage_hint(cell.props.height, cell.props.max_height));
                 min_col_heights[column] = min_col_heights[column].max(minimum);
                 col_heights[column] = col_heights[column].max(preferred);
             } else {
@@ -6095,10 +6172,22 @@ fn layout_vertical_measured_grid(
             first = end;
         }
         let track_gutters = vs * (ncols - 1) as f64;
-        let preferred = col_heights.iter().sum::<f64>();
+        let mut remaining_percent: f64 = 1.0;
+        for track in &mut auto_tracks {
+            track.percentage = track.percentage.min(remaining_percent);
+            remaining_percent = (remaining_percent - track.percentage).max(0.0);
+        }
+        let percentage_hints = remaining_percent < 1.0;
+        let intrinsic: f64 = col_heights.iter().sum();
+        let preferred = if percentage_hints {
+            let demand = percentage_table_preferred_width(&auto_tracks, &col_heights);
+            if demand.is_finite() { demand } else { l.containing_height.unwrap_or(intrinsic) }
+        } else {
+            intrinsic
+        };
         let minimum = min_col_heights.iter().sum::<f64>();
         let preferred_box = preferred + track_gutters + inline_edges - inline_inset;
-        let automatic = if has_inline {
+        let automatic = if has_inline || percentage_hints {
             l.containing_height.map_or(preferred_box, |height| {
                 preferred_box.min(height - margin[0] - margin[2] - inline_inset)
             })
@@ -6107,7 +6196,9 @@ fn layout_vertical_measured_grid(
         };
         let available = (l.clamp_height(table_inline_size.unwrap_or(automatic), &p, l.containing_height)
             + inline_inset).max(min_caption_inline) - inline_edges - track_gutters;
-        if available <= minimum {
+        if has_column_hints || percentage_hints {
+            col_heights = percentage_table_used_tracks(&auto_tracks, &min_col_heights, &col_heights, &constrained_cols, available.max(minimum));
+        } else if available <= minimum {
             col_heights = min_col_heights;
         } else if available < preferred {
             let fraction = (available - minimum) / (preferred - minimum);
@@ -6143,7 +6234,7 @@ fn layout_vertical_measured_grid(
         table, [x, y], containing_width, margin, [width, height], &mut captions, l, cb,
     );
     let origin = [grid_x + border[3] + padding[3] + hs, table.y + border[0] + padding[0] + vs];
-    let axes = TableAxes::new(p.writing_mode, p.direction_rtl);
+    let axes = TableAxes::new(p.writing_mode, direction_rtl);
     let mut block = 0.0;
     for (row_index, row) in rows.iter_mut().enumerate() {
         let [row_x, row_y, row_w, row_h] = axes.rect(origin, [inline_size, block_size], [0.0, block, inline_size, row_widths[row_index]]);
@@ -6228,6 +6319,9 @@ fn layout_vertical_measured_grid(
         let right = (first.x + first.width).max(last.x + last.width);
         Some([left - table.x, first.y - table.y, right - left, first.height])
     });
+    table.table_cell_backgrounds = vertical_table_column_backgrounds(
+        table, &rows, &placements, axes, origin, [inline_size, block_size], &col_heights, vs,
+    );
     // Captions are outside the table grid. Paint their visible overflow
     // above the grid's row backgrounds and contents.
     table.children = rows;
@@ -6255,46 +6349,33 @@ fn table_group_outlines(
 
 /// Lower layers use their track bounds to position images. The starting
 /// cell supplies the visible clip, including any span over adjacent tracks.
-fn table_cell_backgrounds(
-    table: &BoxNode,
-    rows: &mut [BoxNode],
-    placements: &[Vec<(usize, usize, usize)>],
-    columns: &TableTracks,
-    row_tracks: &TableTracks,
-    grid_x: f64,
-) -> Vec<TableCellBackground> {
-    fn layer(props: &ResolvedProps, node: Option<NodeId>, area: [f64; 4]) -> TableBackgroundLayer {
-        if props.visibility != Visibility::Visible {
-            return TableBackgroundLayer::default();
-        }
-        let image = node.zip(props.background_image.as_ref())
-            .map(|(node, (_, repeat))| (TableBackgroundSource::Bitmap(node), *repeat))
-            .or_else(|| props.background_gradient.as_ref().map(|(tokens, repeat)| {
-                (TableBackgroundSource::Gradient(tokens.clone()), *repeat)
-            }));
-        TableBackgroundLayer {
-            color: props.background.filter(|color| color.a > 0.0),
-            image: image.map(|(source, repeat)| std::sync::Arc::new(TableBackgroundImage {
-                source,
-                area,
-                repeat,
-                position: props.background_position,
-                size: props.background_size,
-                em: props.font.size_px,
-            })),
-        }
+fn table_background_layer(props: &ResolvedProps, node: Option<NodeId>, area: [f64; 4]) -> TableBackgroundLayer {
+    if props.visibility != Visibility::Visible {
+        return TableBackgroundLayer::default();
     }
+    let image = node.zip(props.background_image.as_ref())
+        .map(|(node, (_, repeat))| (TableBackgroundSource::Bitmap(node), *repeat))
+        .or_else(|| props.background_gradient.as_ref().map(|(tokens, repeat)| {
+            (TableBackgroundSource::Gradient(tokens.clone()), *repeat)
+        }));
+    TableBackgroundLayer {
+        color: props.background.filter(|color| color.a > 0.0),
+        image: image.map(|(source, repeat)| std::sync::Arc::new(TableBackgroundImage {
+            source,
+            area,
+            repeat,
+            position: props.background_position,
+            size: props.background_size,
+            em: props.font.size_px,
+        })),
+    }
+}
 
-    let widths = &columns.sizes;
-    let column_x: Vec<_> = columns.offsets.iter().map(|offset| grid_x - table.x + offset).collect();
-    let grid_width = columns.extent(0..widths.len());
-    let grid_y = rows[0].y - table.y;
-    let grid_height = row_tracks.extent(0..rows.len());
-    let column_tracks: Vec<_> = (0..widths.len()).map(|col| {
-        let logical = if table.props.direction_rtl { widths.len() - col - 1 } else { col };
-        table.table_columns.get(logical)
-    }).collect();
-    let mut column_layers = Vec::with_capacity(widths.len());
+fn table_column_background_layers(
+    column_tracks: &[Option<&crate::box_tree::TableColumnStyle>],
+    area: impl Fn(std::ops::Range<usize>) -> [f64; 4],
+) -> Vec<[TableBackgroundLayer; 2]> {
+    let mut column_layers = Vec::with_capacity(column_tracks.len());
     let mut group_end = 0;
     let mut column_group = TableBackgroundLayer::default();
     for (col, track) in column_tracks.iter().enumerate() {
@@ -6308,16 +6389,64 @@ fn table_cell_backgrounds(
                 {
                     group_end += 1;
                 }
-                let width = columns.extent(col..group_end);
-                column_group = layer(&group.props, group.node, [column_x[col], grid_y, width, grid_height]);
+                column_group = table_background_layer(&group.props, group.node, area(col..group_end));
             }
         }
         let column = track.and_then(|track| track.column.as_ref()).map_or_else(
             TableBackgroundLayer::default,
-            |style| layer(&style.props, style.node, [column_x[col], grid_y, widths[col], grid_height]),
+            |style| table_background_layer(&style.props, style.node, area(col..col + 1)),
         );
         column_layers.push([column_group.clone(), column]);
     }
+    column_layers
+}
+
+fn vertical_table_column_backgrounds(
+    table: &BoxNode, rows: &[BoxNode], placements: &[Vec<(usize, usize, usize)>],
+    axes: TableAxes, [x, y]: [f64; 2], grid: [f64; 2], heights: &[f64], spacing: f64,
+) -> Vec<TableCellBackground> {
+    if table.table_columns.is_empty() { return Vec::new(); }
+    let tracks = TableTracks::new(heights, vec![false; heights.len()], spacing);
+    let styles: Vec<_> = (0..heights.len()).map(|index| table.table_columns.get(index)).collect();
+    let origin = [x - table.x, y - table.y];
+    let layers = table_column_background_layers(&styles, |range| {
+        let offset = tracks.offsets[range.start];
+        axes.rect(origin, grid, [offset, 0.0, tracks.extent(range), grid[1]])
+    });
+    rows.iter().zip(placements).flat_map(|(row, placement)| {
+        row.children.iter().zip(placement).filter_map(|(cell, &(column, _, _))| {
+            let [group, track] = &layers[column];
+            if cell.suppress_empty_cell_paint || cell.width <= 0.0 || cell.height <= 0.0
+                || [group, track].into_iter().all(|layer| layer.color.is_none() && layer.image.is_none())
+            { return None; }
+            Some(TableCellBackground {
+                x: cell.x, y: cell.y, width: cell.width, height: cell.height,
+                layers: [group.clone(), track.clone(), TableBackgroundLayer::default(), TableBackgroundLayer::default()],
+            })
+        })
+    }).collect()
+}
+
+fn table_cell_backgrounds(
+    table: &BoxNode,
+    rows: &mut [BoxNode],
+    placements: &[Vec<(usize, usize, usize)>],
+    columns: &TableTracks,
+    row_tracks: &TableTracks,
+    grid_x: f64,
+) -> Vec<TableCellBackground> {
+    let widths = &columns.sizes;
+    let column_x: Vec<_> = columns.offsets.iter().map(|offset| grid_x - table.x + offset).collect();
+    let grid_width = columns.extent(0..widths.len());
+    let grid_y = rows[0].y - table.y;
+    let grid_height = row_tracks.extent(0..rows.len());
+    let column_tracks: Vec<_> = (0..widths.len()).map(|col| {
+        let logical = if table.props.direction_rtl { widths.len() - col - 1 } else { col };
+        table.table_columns.get(logical)
+    }).collect();
+    let column_layers = table_column_background_layers(&column_tracks, |range| {
+        [column_x[range.start], grid_y, columns.extent(range), grid_height]
+    });
 
     // In the separate model a row's background must follow its outer shadow
     // in row paint order. Keep the lower layers on the table, and retain cell
@@ -6334,7 +6463,7 @@ fn table_cell_backgrounds(
         let group_height = row_tracks.extent(first..end);
         let group = rows[first].table_row_group_style.as_ref().map_or_else(
             TableBackgroundLayer::default,
-            |style| layer(&style.props, style.node, [
+            |style| table_background_layer(&style.props, style.node, [
                 grid_x - table.x, group_y - table.y, grid_width, group_height,
             ]),
         );
@@ -6344,7 +6473,7 @@ fn table_cell_backgrounds(
             } else {
                 [grid_x - table.x, row.y - table.y, grid_width, row.height]
             };
-            let row_layer = layer(&row.props, row.element, row_area);
+            let row_layer = table_background_layer(&row.props, row.element, row_area);
             let lower_row_layer = if paint_rows_in_order { TableBackgroundLayer::default() } else { row_layer.clone() };
             row.table_paints_row_color = true;
             row.table_cell_backgrounds.clear();
