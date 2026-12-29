@@ -3013,6 +3013,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     device_pixel_ratio: request.dpr,
                 };
                 engine.set_viewport(viewport.width, viewport.height);
+                engine.set_frameset_track_overrides(&frame_state.lock().unwrap().track_overrides);
                 engine.set_device_pixel_ratio(viewport.device_pixel_ratio);
                 pump_page_frame(&mut engine, tab_id, navigation, &dom_slot);
                 let _ = engine.pump_image_tasks(viewport, &load_image);

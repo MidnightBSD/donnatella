@@ -6,6 +6,7 @@ use crate::host::{DomHost, Loader};
 use donnatella_css::selector::PseudoElement;
 use donnatella_dom::{DOCUMENT_NODE, Document, NodeId};
 use donnatella_layout::box_tree::{BorderStyle, BoxKind, BoxNode, BoxSizing, BoxTree, Display, LegacyBaseFonts, Position};
+use donnatella_layout::frameset::{TrackOverride, frame_box_tree};
 use donnatella_render::{ImageViewport, StylesheetResource};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -133,6 +134,7 @@ pub(crate) struct Geometry {
     details_measurement: Option<(Vec<NodeId>, Boxes)>,
     embed_sizes: HashMap<NodeId, (u64, (u32, u32))>,
     object_sizes: HashMap<NodeId, (u64, ObjectIntrinsicSize)>,
+    frameset_overrides: HashMap<NodeId, TrackOverride>,
     pub(crate) styles: BTreeMap<NodeId, donnatella_css::ComputedStyle>,
     legacy_basefonts: LegacyBaseFonts,
     pub(crate) pseudo_styles: donnatella_layout::box_tree::PseudoStyles,
@@ -178,6 +180,7 @@ impl Default for Geometry {
             details_measurement: None,
             embed_sizes: HashMap::new(),
             object_sizes: HashMap::new(),
+            frameset_overrides: HashMap::new(),
             styles: BTreeMap::new(),
             legacy_basefonts: LegacyBaseFonts::default(),
             pseudo_styles: BTreeMap::new(),
@@ -249,6 +252,15 @@ impl Geometry {
 }
 
 impl crate::JsEngine {
+    /// Synchronize the track sizes selected by native divider drags.
+    pub fn set_frameset_track_overrides(&self, overrides: &HashMap<NodeId, TrackOverride>) {
+        let mut geometry = self.host.geometry.borrow_mut();
+        if geometry.frameset_overrides != *overrides {
+            geometry.frameset_overrides.clone_from(overrides);
+            geometry.cache = None;
+        }
+    }
+
     /// Whether the current layout puts this select's options in the page.
     pub fn is_base_select_listbox(&self, node: NodeId) -> bool {
         self.host.element_box(node).is_some_and(|element| element.base_select_listbox)
@@ -1006,6 +1018,9 @@ impl DomHost {
             return None;
         }
         let (width, height) = (geometry.width, geometry.height);
+        if let Some(tree) = frame_box_tree(&doc, width, height, &geometry.frameset_overrides) {
+            return element_boxes(&doc, &tree, &geometry.styles, &mut PseudoBoxes::new()).remove(&node);
+        }
         let viewport = ImageViewport { width, height: Some(height), device_pixel_ratio: 1.0 };
         let css = self.stylesheets(&doc, geometry, viewport);
         let page = geometry.styler.style_alone(&doc, node, &css, width, Some(height));
@@ -1043,18 +1058,11 @@ impl DomHost {
         let height = geometry.height;
         let metrics = geometry.metrics.get_or_insert_with(donnatella_render::PangoMetrics::new);
         let page = geometry.styler.style(&doc, &css, width, Some(height), metrics);
-        let (mut tree, _) = donnatella_render::layout_styled_page(
-            &doc,
-            &page,
-            width,
-            Some(height),
-            metrics,
-            &sizes,
-            &unavailable,
-            &objects,
-            &object_images,
-            &|_| None,
-        );
+        let mut tree = frame_box_tree(&doc, width, height, &geometry.frameset_overrides).unwrap_or_else(|| {
+            donnatella_render::layout_styled_page(
+                &doc, &page, width, Some(height), metrics, &sizes, &unavailable, &objects, &object_images, &|_| None,
+            ).0
+        });
         let mut pseudo_boxes = PseudoBoxes::new();
         let mut boxes = element_boxes(&doc, &tree, &page.elements, &mut pseudo_boxes);
         geometry.scrollports = donnatella_layout::apply_scroll_offsets(&mut tree, &geometry.element_scroll);
@@ -1285,6 +1293,42 @@ fn current_object_representation(doc: &Document, node: NodeId, revision: u64) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_slot_rectangles_match_track_layout_after_resize_and_drag() {
+        let doc = donnatella_html::parse(
+            "<frameset id=outer cols='120,*' frameborder=0><frame id=left>
+             <frameset id=right rows='50%,50%'><frame id=upper><frame id=lower></frameset></frameset>",
+        );
+        let outer = doc.get_element_by_id("outer").unwrap();
+        let mut engine = crate::JsEngine::new(doc).unwrap();
+        engine.set_viewport(320.0, Some(180.0));
+        engine.eval(r#"
+            const measure = () => ['outer', 'left', 'right', 'upper', 'lower'].map(id => {
+                const element = document.getElementById(id);
+                const { x, y, width, height } = element.getBoundingClientRect();
+                const rects = element.getClientRects();
+                if (rects.length !== 1 || rects[0].x !== x || rects[0].y !== y ||
+                    element.clientWidth !== width || element.clientHeight !== height)
+                    throw Error(id + ' has inconsistent geometry');
+                return [x, y, width, height].join(',');
+            }).join(';');
+            if (measure() !== '0,0,320,180;0,0,120,180;120,0,200,180;120,0,200,90;120,90,200,90')
+                throw Error(measure());
+        "#).unwrap();
+        engine.set_viewport(430.0, Some(224.0));
+        engine.eval(r#"
+            if (measure() !== '0,0,430,224;0,0,120,224;120,0,310,224;120,0,310,112;120,112,310,112')
+                throw Error(measure());
+        "#).unwrap();
+        engine.set_frameset_track_overrides(&HashMap::from([(
+            outer, TrackOverride { columns: Some(vec![200.0, 230.0]), rows: None },
+        )]));
+        engine.eval(r#"
+            if (measure() !== '0,0,430,224;0,0,200,224;200,0,230,224;200,0,230,112;200,112,230,112')
+                throw Error(measure());
+        "#).unwrap();
+    }
 
     #[test]
     fn object_image_geometry_uses_only_the_current_loaded_response() {

@@ -13,6 +13,7 @@
 //! ```
 
 pub mod box_tree;
+pub mod frameset;
 mod first_letter;
 mod first_line;
 mod inline_text;
