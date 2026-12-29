@@ -1617,6 +1617,30 @@ fn table_layout_fixed_uses_col_and_first_row_widths() {
 }
 
 #[test]
+fn fixed_inline_blocks_contribute_their_outer_width_to_table_intrinsics() {
+    let doc = donnatella_html::parse(
+        "<!doctype html><table id='table'><tr><td><span></span></td></tr></table>",
+    );
+    for (properties, expected) in [
+        ("", 78.0),
+        ("box-sizing:border-box", 68.0),
+        ("max-width:24px", 42.0),
+        ("min-width:77px", 95.0),
+    ] {
+        for table_width in ["1px", "max-content"] {
+            let css = format!(
+                "table {{ width:{table_width}; border-spacing:0 }} td {{ padding:0 }}
+                 span {{ display:inline-block; width:60px; height:10px;
+                         padding:0 3px; border:2px solid; margin:0 4px; {properties} }}"
+            );
+            let tree = build_and_layout(&doc, &css, 400.0, &MockMetrics);
+            let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("table")).unwrap();
+            assert_eq!(table.width, expected, "{table_width}, {properties}");
+        }
+    }
+}
+
+#[test]
 fn fixed_table_content_width_excludes_outer_edges_but_includes_spacing() {
     let doc = donnatella_html::parse("<!doctype html><table id='table'><tr><td id='cell'></td><td></td></tr></table>");
     for (collapse, sizing, table_width, cell_width) in [

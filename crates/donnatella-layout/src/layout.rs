@@ -6152,6 +6152,19 @@ impl PreferredInlineWidth {
             _ if b.props.marquee_viewport && !self.minimum => {
                 self.push(outer_max_content_width(b, l));
             }
+            BoxKind::InlineBlock
+                if b.props.display == Display::InlineBlock
+                    && !b.button
+                    && !b.props.marquee_viewport
+                    && b.ruby_base_row.is_none()
+                    && fixed_width(&b.props).is_some_and(|width| width != Length::Auto) =>
+            {
+                // The definite width (with edges and size limits) is the
+                // contribution to either intrinsic size of the parent line.
+                if self.minimum { self.end_line(); }
+                self.push(outer_min_content_width(b, l));
+                if self.minimum { self.end_line(); }
+            }
             _ if self.minimum => {
                 self.end_line();
                 let width = if b.props.marquee_viewport {
