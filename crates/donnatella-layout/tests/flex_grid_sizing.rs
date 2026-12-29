@@ -222,3 +222,27 @@ fn stretched_grid_item_respects_max_height_with_padding_and_borders() {
     let boxes = rects(&format!("<div style='{style}'><div id=a style='{child}'></div></div>"));
     assert_eq!(boxes, [[0.0, 0.0, 75.0, 66.0]]);
 }
+
+#[test]
+fn grid_fieldset_default_minimum_uses_outer_item_contributions() {
+    let style = "width:100px;padding:0 3px;border:2px solid;margin:0;overflow:auto";
+    for display in ["grid", "inline-grid"] {
+        for legend in ["", "<legend></legend>", "<legend hidden></legend>"] {
+            for (columns, fieldset_width, item, expected) in [
+                ("auto", "", "width:180px", 190.0),
+                ("min-content", "", "width:180px;max-width:120px", 130.0),
+                ("1fr", "", "width:auto;min-width:170px", 180.0),
+                ("minmax(0,1fr)", "", "width:180px", 110.0),
+                ("60px", "", "width:180px", 110.0),
+                ("auto", "min-width:0", "width:180px", 110.0),
+                ("auto", "", "width:180px;padding:0 3px;border:2px solid;margin:0 4px", 208.0),
+                ("35px auto", "", "width:180px;grid-column:2", 230.0),
+            ] {
+                let boxes = rects(&format!(
+                    "<fieldset id=a style='{style};display:{display};grid-template-columns:{columns};                                          column-gap:5px;{fieldset_width}'>                       {legend}<div style='{item}'></div></fieldset>"
+                ));
+                assert_eq!(boxes[0][2], expected, "{display}, {columns}, {legend:?}, {fieldset_width:?}, {item}");
+            }
+        }
+    }
+}

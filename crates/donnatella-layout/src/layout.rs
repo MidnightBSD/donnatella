@@ -1908,6 +1908,8 @@ struct SubgridAxis {
 /// tracks of one axis.
 struct GridProbe {
     rows: bool,
+    /// Include the outer item contribution for a fieldset content grid.
+    fieldset_min_width: bool,
     /// The (min, max) content size for each track.
     content: Vec<(f64, f64)>,
     tracks: Vec<GridTrack>,
@@ -1916,7 +1918,7 @@ struct GridProbe {
 
 impl GridProbe {
     fn new(rows: bool) -> Self {
-        GridProbe { rows, content: Vec::new(), tracks: Vec::new(), gap: 0.0 }
+        GridProbe { rows, fieldset_min_width: false, content: Vec::new(), tracks: Vec::new(), gap: 0.0 }
     }
 }
 
@@ -2177,9 +2179,18 @@ fn grid_container(b: &BoxNode) -> bool {
         && matches!(b.kind, BoxKind::Block | BoxKind::InlineBlock)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GridIntrinsicWidth {
+    MinContent,
+    MaxContent,
+    FieldsetMinContent,
+}
+
 /// The min-content or max-content width of a grid's tracks and gaps.
-fn grid_intrinsic_width(b: &BoxNode, l: &Layout, min: bool) -> f64 {
+fn grid_intrinsic_width(b: &BoxNode, l: &Layout, mode: GridIntrinsicWidth) -> f64 {
+    let min = mode != GridIntrinsicWidth::MaxContent;
     let mut probe = GridProbe::new(false);
+    probe.fieldset_min_width = mode == GridIntrinsicWidth::FieldsetMinContent;
     layout_grid_f(
         &mut b.clone(), 0.0, 0.0, 0.0, l, &mut Vec::new(), (0.0, 0.0, 0.0, 0.0), None, Some(&mut probe),
     );
@@ -2421,6 +2432,7 @@ fn layout_grid_f(
         .map_or_else(|| l.resolve_len(&props.gap[0], &props, Some(content_width)), |axis| axis.gap);
     let probing_rows = probe.as_ref().is_some_and(|probe| probe.rows);
     let probing_columns = probe.as_ref().is_some_and(|probe| !probe.rows);
+    let fieldset_min_width = probe.as_ref().is_some_and(|probe| probe.fieldset_min_width);
 
     // out-of-flow children
     let mut abs: Vec<BoxNode> = Vec::new();
@@ -2715,6 +2727,7 @@ fn layout_grid_f(
             if is_subgrid_on(&it.b, &props, false) {
                 if let Some(axis) = column_axis(it, None, gap_c, None) {
                     let mut inner = GridProbe::new(false);
+                    inner.fieldset_min_width = fieldset_min_width;
                     let context = SubgridContext { column: Some(axis), row: None };
                     layout_grid_f(
                         &mut it.b.clone(), 0.0, 0.0, 0.0, l, &mut Vec::new(), cb, Some(context), Some(&mut inner),
@@ -2728,10 +2741,17 @@ fn layout_grid_f(
                     continue;
                 }
             }
-            let margins: f64 = [1, 3].iter()
-                .map(|&side| l.resolve_len(&it.b.props.margin[side], &it.b.props, Some(content_width)))
-                .sum();
-            let size = (min_content_width(&it.b, l) + margins, max_content_width(&it.b, l) + margins);
+            let size = if fieldset_min_width {
+                let definite_width = fixed_width(&it.b.props).filter(|width| *width != Length::Auto);
+                let min = outer_min_content_width_with_width(&it.b, l, definite_width);
+                let max = if definite_width.is_some() { min } else { outer_max_content_width(&it.b, l).max(min) };
+                (min, max)
+            } else {
+                let margins: f64 = [1, 3].iter()
+                    .map(|&side| l.resolve_len(&it.b.props.margin[side], &it.b.props, Some(content_width)))
+                    .sum();
+                (min_content_width(&it.b, l) + margins, max_content_width(&it.b, l) + margins)
+            };
             if it.col_span > 1 {
                 spanning.push((it.col, it.col_span, size));
             } else {
@@ -2743,7 +2763,9 @@ fn layout_grid_f(
         content
     };
     if let Some(probe) = probe.as_deref_mut().filter(|_| probing_columns) {
-        *probe = GridProbe { rows: false, content: col_content, tracks: col_tracks.clone(), gap: gap_c };
+        probe.content = col_content;
+        probe.tracks = col_tracks.clone();
+        probe.gap = gap_c;
         b.children = items.into_iter().map(|it| it.b).collect();
         return 0.0;
     }
@@ -2805,7 +2827,9 @@ fn layout_grid_f(
         }
         spread_spanning_items(&mut row_content, &row_tracks, spanning, gap_r, specified_content_height, l, &props);
         if let Some(probe) = probe.filter(|_| probing_rows) {
-            *probe = GridProbe { rows: true, content: row_content, tracks: row_tracks.clone(), gap: gap_r };
+            probe.content = row_content;
+            probe.tracks = row_tracks.clone();
+            probe.gap = gap_r;
             b.children = items.into_iter().map(|it| it.b).collect();
             return 0.0;
         }
@@ -3509,7 +3533,7 @@ fn min_content_width(b: &BoxNode, l: &Layout) -> f64 {
         return flex_intrinsic_width(b, l, true) + inline_padding_and_border(&b.props, l);
     }
     if grid_container(b) && !b.props.inline_size_containment {
-        return grid_intrinsic_width(b, l, true) + inline_padding_and_border(&b.props, l);
+        return grid_intrinsic_width(b, l, GridIntrinsicWidth::MinContent) + inline_padding_and_border(&b.props, l);
     }
     match b.kind {
         BoxKind::Marker => {
@@ -3536,9 +3560,17 @@ fn min_content_width(b: &BoxNode, l: &Layout) -> f64 {
             } else if has_only_inline_children(b) {
                 measure_inline_width(&b.children, l, true)
             } else {
+                let grid_fieldset = b.fieldset.is_some()
+                    && matches!(b.props.display, Display::Grid | Display::InlineGrid);
                 b.children.iter()
                     .filter(|child| !matches!(child.props.position, Position::Absolute | Position::Fixed))
-                    .map(|child| outer_min_content_width(child, l))
+                    .map(|child| {
+                        if grid_fieldset && !child.rendered_legend && grid_container(child) {
+                            grid_intrinsic_width(child, l, GridIntrinsicWidth::FieldsetMinContent)
+                        } else {
+                            outer_min_content_width(child, l)
+                        }
+                    })
                     .fold(0.0, f64::max)
             };
             inner + inline_padding_and_border(&b.props, l)
@@ -7322,7 +7354,7 @@ fn max_content_width(b: &BoxNode, l: &Layout) -> f64 {
         return flex_intrinsic_width(b, l, false) + inline_padding_and_border(&b.props, l);
     }
     if grid_container(b) && !b.props.inline_size_containment {
-        return grid_intrinsic_width(b, l, false) + inline_padding_and_border(&b.props, l);
+        return grid_intrinsic_width(b, l, GridIntrinsicWidth::MaxContent) + inline_padding_and_border(&b.props, l);
     }
     let inner = match b.kind {
         BoxKind::Marker if b.natural_size.is_some() => {
@@ -7427,12 +7459,16 @@ fn table_intrinsic_width(table: &BoxNode, l: &Layout, minimum: bool) -> f64 {
 
 /// Min-content width of a child's margin box.
 fn outer_min_content_width(b: &BoxNode, l: &Layout) -> f64 {
+    outer_min_content_width_with_width(b, l, fixed_width(&b.props))
+}
+
+fn outer_min_content_width_with_width(b: &BoxNode, l: &Layout, width: Option<Length>) -> f64 {
     let p = &b.props;
     let table = matches!(p.display, Display::Table | Display::InlineTable);
     let edges = inline_padding_and_border(p, l);
     let insets = if p.box_sizing == BoxSizing::ContentBox { edges } else { 0.0 };
     let grid_minimum = table.then(|| table_intrinsic_width(b, l, true));
-    let preferred = if let Some(width) = fixed_width(p) {
+    let preferred = if let Some(width) = width {
         l.resolve_len(&width, p, None) + insets
     } else if p.intrinsic_width == Some(MaxContent) {
         max_content_width(b, l)
@@ -8261,6 +8297,12 @@ fn flatten_inline(
                     (width, height.max(line_height))
                 } else if b.ruby_base_row.is_some() {
                     (max_content_width(&b, l), line_height)
+                } else if b.props.display == Display::InlineGrid && b.fieldset.is_some()
+                    && b.props.width.is_some_and(|width| width != Length::Auto)
+                {
+                    // Use the same specified width and CSS minimum for
+                    // line measurement and final fieldset layout.
+                    (block_geometry(&b, avail.max(0.0), l).width, line_height)
                 } else if b.props.intrinsic_width.is_some()
                     || b.props.marquee_viewport && !b.props.width_auto
                 {
