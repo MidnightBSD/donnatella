@@ -538,6 +538,13 @@ pub enum RubySpacing {
     None,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RubyOverhang {
+    #[default]
+    Auto,
+    Spaces,
+}
+
 /// CSS `direction` (ltr/rtl) — resolves logical text-align values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
@@ -1054,6 +1061,7 @@ pub struct ResolvedProps {
     pub font: FontSpec,
     pub line_height: LineHeight,
     pub text_align: TextAlign,
+    pub ruby_overhang: RubyOverhang,
     pub(crate) text_align_declared: bool,
     /// Legacy HTML alignment that also positions over-constrained blocks.
     pub(crate) html_align_hint: Option<TextAlign>,
@@ -1237,6 +1245,7 @@ impl Default for ResolvedProps {
             font: FontSpec::default(),
             line_height: LineHeight::Normal,
             text_align: TextAlign::Start,
+            ruby_overhang: RubyOverhang::Auto,
             text_align_declared: false,
             html_align_hint: None,
             html_align_char: false,
@@ -1677,6 +1686,8 @@ pub struct BoxNode {
     pub legend_paint_parent_width: Option<f64>,
     /// The base row of an inline ruby column, used for baseline alignment.
     pub(crate) ruby_base_row: Option<usize>,
+    /// A subtree contains a ruby whose annotation may overhang spaces.
+    pub(crate) ruby_overhang_subtree: bool,
     /// Unlaid rows for vertical Ruby layout, which can be measured more than once.
     pub(crate) ruby_source_rows: Option<Arc<[BoxNode]>>,
     /// An inter-character annotation atom laid out in vertical writing.
@@ -1935,6 +1946,7 @@ impl BoxNode {
             rendered_legend: false,
             legend_paint_parent_width: None,
             ruby_base_row: None,
+            ruby_overhang_subtree: false,
             ruby_source_rows: None,
             ruby_inter_character: false,
             ruby_track_row: RubyTrackRow::None,
@@ -2611,6 +2623,10 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
     let get = |name: &str| style.get(name);
     let mut p = ResolvedProps::default();
     p.display = display_of(style);
+    p.ruby_overhang = match get("ruby-overhang").unwrap_or("auto").to_ascii_lowercase().as_str() {
+        "spaces" | "none" => RubyOverhang::Spaces,
+        _ => RubyOverhang::Auto,
+    };
     p.is_list_item = get("display").and_then(list_display).is_some();
     // An explicit `auto` sizes like an unset property. It is noted separately
     // because it also overrides the size attributes of replaced elements.
@@ -3510,7 +3526,7 @@ pub(crate) fn build_box_tree_full_with_counter_styles(
     };
     let mut root = BoxNode::new(BoxKind::Block, None, root_props);
     if doc.document_element().is_some_and(|node| doc.is_dormant_object_declaration(node)) {
-        return BoxTree { root };
+        return finish_box_tree(root);
     }
     // CSS 2.1 §14.2: the root element's (html) background propagates to the
     // canvas, so the renderer can fill the whole viewport with it.
@@ -3566,7 +3582,7 @@ pub(crate) fn build_box_tree_full_with_counter_styles(
                     b.inline_svg = Some(copy_inline_svg(doc, body, styles));
                     root.children.push(b);
                 }
-                return BoxTree { root };
+                return finish_box_tree(root);
             }
             if document_element == Some(body) && doc.is_html_element(body, "html")
                 && b.props.background == root.props.background {
@@ -3618,7 +3634,22 @@ pub(crate) fn build_box_tree_full_with_counter_styles(
             root.children.push(top_box);
         }
     }
+    finish_box_tree(root)
+}
+
+fn finish_box_tree(mut root: BoxNode) -> BoxTree {
+    mark_ruby_overhang_subtree(&mut root);
     BoxTree { root }
+}
+
+fn mark_ruby_overhang_subtree(node: &mut BoxNode) -> bool {
+    let mut child_has_overhang = false;
+    for child in &mut node.children {
+        child_has_overhang |= mark_ruby_overhang_subtree(child);
+    }
+    node.ruby_overhang_subtree = child_has_overhang
+        || node.ruby_base_row.is_some() && node.props.ruby_overhang == RubyOverhang::Spaces;
+    node.ruby_overhang_subtree
 }
 
 fn take_top_layer_boxes(doc: &Document, parent: &mut BoxNode, boxes: &mut BTreeMap<NodeId, BoxNode>) {

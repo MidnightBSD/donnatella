@@ -42,6 +42,16 @@ pub fn parse_ruby_align(value: &str) -> Option<String> {
     }
 }
 
+/// Validate and canonicalize the ruby-overhang property, including its legacy alias.
+pub fn parse_ruby_overhang(value: &str) -> Option<String> {
+    let value = value.trim().to_ascii_lowercase();
+    match value.as_str() {
+        "auto" => Some("auto".into()),
+        "spaces" | "none" => Some("spaces".into()),
+        _ => None,
+    }
+}
+
 /// Validate and serialize ruby-position for declarations and the inline CSSOM.
 pub fn parse_ruby_position(value: &str) -> Option<String> {
     let tokens = Tokenizer::tokenize(value);
@@ -407,6 +417,7 @@ pub fn is_inherited_property(name: &str) -> bool {
             | "text-combine-upright"
             | "ruby-position"
             | "ruby-align"
+            | "ruby-overhang"
             | "text-justify"
             | "list-style-type"
             | "list-style-position"
@@ -1808,6 +1819,12 @@ fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
         return parse_ruby_position_tokens(&declaration.value).is_some()
             .then_some(declaration).into_iter().collect();
     }
+    if declaration.name == "ruby-overhang" {
+        let value = tokens_to_string(&declaration.value);
+        let valid = crate::values::css_wide(&value.to_ascii_lowercase())
+            || parse_ruby_overhang(&value).is_some();
+        return valid.then_some(declaration).into_iter().collect();
+    }
     let keywords: &[_] = match declaration.name.as_str() {
         "overflow-x" | "overflow-y" => &["visible", "hidden", "clip", "scroll", "auto", "overlay"],
         "overscroll-behavior-x" | "overscroll-behavior-y" | "overscroll-behavior-inline" | "overscroll-behavior-block" =>
@@ -2353,6 +2370,11 @@ fn resolve_inherited_keywords(style: &mut ComputedStyle, parent: Option<&Compute
             .filter(|value| !crate::values::css_wide(value) && !value.contains('('))
             .unwrap_or_else(|| parent.and_then(|parent| parent.get("ruby-position")).unwrap_or("alternate").into());
         style.props.insert("ruby-position".into(), resolved);
+    }
+    if let Some(value) = style.get("ruby-overhang") {
+        let resolved = parse_ruby_overhang(value)
+            .unwrap_or_else(|| parent.and_then(|parent| parent.get("ruby-overhang")).unwrap_or("auto").into());
+        style.props.insert("ruby-overhang".into(), resolved);
     }
     for (name, value) in &mut style.props {
         let Some(initial) = borders::initial(name).or_else(|| borders::outline_initial(name)) else { continue };

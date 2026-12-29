@@ -13,7 +13,7 @@ use crate::box_tree::{
     is_collapsible_space,
     AlignContent, AlignItems, AlignSelf, BoxKind, BoxNode, BoxSizing, BoxTree, CaptionSide,
     ClearSide, ControlAppearance, ControlKind, ControlPlaceholderStyle, Display, FlexBasis, FlexDirection, FlexStaticAlign, FlexWrap, FloatSide, JustifyContent, LineHeight, Overflow, Position,
-    ResolvedProps, RubySpacing, RubyTrackRow, StaticEdge, TableCellBackground, TableLayout, TableRowGroupKind,
+    ResolvedProps, RubyOverhang, RubySpacing, RubyTrackRow, StaticEdge, TableCellBackground, TableLayout, TableRowGroupKind,
     TableBackgroundImage, TableBackgroundLayer, TableBackgroundSource, TableTrackStyle, TextAlign, VAlign, Visibility, WritingMode,
 };
 use crate::table_border::{CollapsedGrid, Origin as BorderOrigin};
@@ -8037,10 +8037,118 @@ fn measure_inline_width(boxes: &[BoxNode], l: &Layout, minimum: bool) -> f64 {
 
 fn measure_inline_width_on_axis(boxes: &[BoxNode], l: &Layout, minimum: bool, vertical: bool) -> f64 {
     let mut measure = PreferredInlineWidth { minimum, vertical, ..Default::default() };
+    let mut has_ruby_overhang = false;
     for b in boxes {
+        has_ruby_overhang |= b.ruby_overhang_subtree;
         measure.measure(b, l);
     }
-    measure.widest_line.max(measure.line)
+    let width = measure.widest_line.max(measure.line);
+    if minimum || vertical || !has_ruby_overhang { return width; }
+    ruby_overhang_max_content_width(boxes, l, width)
+}
+
+fn ruby_overhang_max_content_width(boxes: &[BoxNode], l: &Layout, fallback: f64) -> f64 {
+    if !boxes.iter().any(|item| item.forced_break) {
+        let overlap = ruby_overhang_intrinsic(boxes, l);
+        return (fallback - overlap).max(0.0);
+    }
+
+    // A max-content measurement can still have multiple forced lines. Apply
+    // each line's own overhang before selecting the widest one.
+    let mut widest = 0.0_f64;
+    let mut start = 0;
+    for (index, item) in boxes.iter().enumerate() {
+        if item.forced_break {
+            widest = widest.max(ruby_intrinsic_line_width(&boxes[start..=index], l));
+            start = index + 1;
+        }
+    }
+    if start < boxes.len() {
+        widest = widest.max(ruby_intrinsic_line_width(&boxes[start..], l));
+    }
+    widest
+}
+
+fn ruby_intrinsic_line_width(items: &[BoxNode], l: &Layout) -> f64 {
+    let mut measure = PreferredInlineWidth::default();
+    for item in items { measure.measure(item, l); }
+    let width = measure.widest_line.max(measure.line);
+    if !items.iter().any(|item| item.ruby_overhang_subtree) { return width; }
+    (width - ruby_overhang_intrinsic(items, l)).max(0.0)
+}
+
+fn ruby_overhang_intrinsic(boxes: &[BoxNode], l: &Layout) -> f64 {
+    if !boxes.iter().any(|item| item.ruby_overhang_subtree) { return 0.0; }
+    if boxes.iter().any(|item| item.forced_break) {
+        let mut widest_line_discount = 0.0_f64;
+        let mut start = 0;
+        for (index, item) in boxes.iter().enumerate() {
+            if item.forced_break {
+                widest_line_discount = widest_line_discount.max(ruby_intrinsic_segment(&boxes[start..=index], l));
+                start = index + 1;
+            }
+        }
+        return widest_line_discount.max(ruby_intrinsic_segment(&boxes[start..], l));
+    }
+    ruby_intrinsic_segment(boxes, l)
+}
+
+fn ruby_intrinsic_segment(boxes: &[BoxNode], l: &Layout) -> f64 {
+    if !boxes.iter().any(|item| item.ruby_overhang_subtree) { return 0.0; }
+    let mut left_requests = vec![0.0; boxes.len()];
+    let mut right_requests = vec![0.0; boxes.len()];
+    for (index, ruby) in boxes.iter().enumerate() {
+        if !ruby.ruby_overhang_subtree || ruby.ruby_base_row.is_none()
+            || ruby.props.writing_mode.is_vertical()
+            || ruby.props.ruby_overhang != RubyOverhang::Spaces
+        { continue; }
+        if let Some(base) = ruby.ruby_base_row.and_then(|base| ruby.children.get(base)) {
+            let extra = (max_content_width(ruby, l) - max_content_width(base, l)).max(0.0);
+            let left = box_edge_space_width(index.checked_sub(1).and_then(|i| boxes.get(i)), false, l);
+            let right = box_edge_space_width(boxes.get(index + 1), true, l);
+            let overlap = extra.min(left + right);
+            left_requests[index] = left.min(overlap);
+            right_requests[index] = (overlap - left_requests[index]).min(right);
+        }
+    }
+    for index in 0..boxes.len() {
+        let from_previous = if index > 0 { right_requests[index - 1] } else { 0.0 };
+        let from_next = if index + 1 < boxes.len() { left_requests[index + 1] } else { 0.0 };
+        let requested = from_previous + from_next;
+        if requested <= 0.0 || boxes[index].kind != BoxKind::TextRun { continue; }
+        let available = box_edge_space_width(boxes.get(index), true, l)
+            .max(box_edge_space_width(boxes.get(index), false, l));
+        if requested > available {
+            let scale = available / requested;
+            if index > 0 { right_requests[index - 1] *= scale; }
+            if index + 1 < boxes.len() { left_requests[index + 1] *= scale; }
+        }
+    }
+    let mut overlap = left_requests.iter().sum::<f64>() + right_requests.iter().sum::<f64>();
+    let nested_overlap = boxes.iter().filter_map(|item| {
+        (item.ruby_overhang_subtree
+            && matches!(item.kind, BoxKind::Inline | BoxKind::AnonymousBlock | BoxKind::Line)
+            && item.props.width.is_none()
+            && inline_padding_and_border(&item.props, l) == 0.0)
+            .then(|| ruby_overhang_intrinsic(&item.children, l))
+    }).fold(0.0_f64, f64::max);
+    overlap += nested_overlap;
+    overlap
+}
+
+fn box_edge_space_width(item: Option<&BoxNode>, start: bool, l: &Layout) -> f64 {
+    let Some(item) = item.filter(|item| item.kind == BoxKind::TextRun) else { return 0.0 };
+    let is_space = |ch: char| ch.is_whitespace() && ch != '\n' && ch != '\r';
+    let edge = if start {
+        item.text.chars().take_while(|&ch| is_space(ch)).collect::<String>()
+    } else {
+        item.text.chars().rev().take_while(|&ch| is_space(ch)).collect::<Vec<_>>()
+            .into_iter().rev().collect::<String>()
+    };
+    if edge.is_empty() || edge_adjacent_to_punctuation(&item.text, edge.len(), start) { return 0.0; }
+    let letter = l.resolve_len(&item.props.letter_spacing, &item.props, None);
+    let word = l.resolve_len(&item.props.word_spacing, &item.props, None);
+    l.metrics.text_width_spacing(&edge, &item.props.font, letter, word)
 }
 
 /// The specified width, unless it is a percentage. A percentage depends on the
@@ -8763,6 +8871,8 @@ struct InlineItem {
     ibox: Option<BoxNode>,
     /// precomputed width for `ibox` items (shrink-to-fit result)
     fixed_w: f64,
+    /// Inline-start whitespace borrowed by a ruby annotation overhang.
+    ruby_overhang_left: f64,
     element: Option<NodeId>,
     generated_from: Option<NodeId>,
     alt_text: Option<String>,
@@ -8804,6 +8914,7 @@ impl InlineItem {
             image_object_style: None,
             inline_svg: None,
             fixed_w: width,
+            ruby_overhang_left: 0.0,
             element: node.element,
             generated_from: node.generated_from,
             alt_text: None,
@@ -8845,6 +8956,7 @@ impl InlineItem {
             inline_svg: None,
             ibox: None,
             fixed_w: 0.0,
+            ruby_overhang_left: 0.0,
             element: self.element,
             generated_from: self.generated_from,
             alt_text: None,
@@ -9002,6 +9114,7 @@ fn flatten_inline(
                         inline_svg: None,
                         ibox: None,
                         fixed_w: marker_image_gap(l, &b.props),
+                        ruby_overhang_left: 0.0,
                         element: b.element,
                         generated_from: b.generated_from,
                         alt_text: None,
@@ -9049,6 +9162,7 @@ fn flatten_inline(
                     inline_svg: None,
                     ibox: None,
                     fixed_w: 0.0,
+                    ruby_overhang_left: 0.0,
                     element: b.element,
                     generated_from: b.generated_from,
                     alt_text: None,
@@ -9129,6 +9243,7 @@ fn flatten_inline(
                     inline_svg: b.inline_svg.clone(),
                     ibox: None,
                     fixed_w: margin[3] + margin[1],
+                    ruby_overhang_left: 0.0,
                     element: b.element,
                     generated_from: b.generated_from,
                     alt_text: b.alt_text.clone(),
@@ -9585,6 +9700,83 @@ fn ruby_gap(left: Option<&str>, right: Option<&str>, spacing: RubySpacing) -> bo
     }
 }
 
+/// Width of contiguous whitespace at one edge of a neighboring inline item.
+fn edge_space_width(item: Option<&(InlineItem, f64)>, start: bool, l: &Layout) -> f64 {
+    let Some((item, _)) = item else { return 0.0 };
+    let Some(text) = item.text.as_deref() else { return 0.0 };
+    let is_space = |ch: char| ch.is_whitespace() && ch != '\n' && ch != '\r';
+    let edge = if start {
+        text.chars().take_while(|&ch| is_space(ch)).collect::<String>()
+    } else {
+        text.chars().rev().take_while(|&ch| is_space(ch)).collect::<Vec<_>>()
+            .into_iter().rev().collect::<String>()
+    };
+    if edge.is_empty() || edge_adjacent_to_punctuation(text, edge.len(), start) { 0.0 }
+    else { l.metrics.text_width_spacing(&edge, &item.font, item.letter_spacing, item.word_spacing) }
+}
+
+fn edge_adjacent_to_punctuation(text: &str, edge_len: usize, start: bool) -> bool {
+    let adjacent = if start {
+        text.get(edge_len..).and_then(|rest| rest.chars().next())
+    } else {
+        text.get(..text.len().saturating_sub(edge_len)).and_then(|rest| rest.chars().next_back())
+    };
+    adjacent.is_some_and(|ch| matches!(unicode_linebreak::break_property(ch as u32),
+        unicode_linebreak::BreakClass::OpenPunctuation | unicode_linebreak::BreakClass::ClosePunctuation))
+}
+
+/// Reduce an explicitly `ruby-overhang: spaces` ruby's line advance by the
+/// whitespace it may overlap. Its actual box remains full width for painting.
+fn ruby_spaces_overhang(items: &mut [(InlineItem, f64)], l: &Layout) -> bool {
+    let is_ruby = |item: &InlineItem| item.ibox.as_ref().is_some_and(|ruby| {
+        ruby.ruby_base_row.is_some() && !ruby.props.writing_mode.is_vertical()
+            && ruby.props.ruby_overhang == RubyOverhang::Spaces
+    });
+    if !items.iter().any(|(item, _)| is_ruby(item)) { return false; }
+    let mut left_requests = vec![0.0; items.len()];
+    let mut right_requests = vec![0.0; items.len()];
+    for index in 0..items.len() {
+        let Some(ruby) = items[index].0.ibox.as_ref().filter(|_| is_ruby(&items[index].0)) else { continue };
+        let Some(base_index) = ruby.ruby_base_row else { continue };
+        let Some(base) = ruby.children.get(base_index) else { continue };
+        let actual = items[index].1;
+        let base_width = max_content_width(base, l).min(actual);
+        let extra = (actual - base_width).max(0.0);
+        if extra <= 0.0 { continue; }
+        let left = edge_space_width(index.checked_sub(1).and_then(|i| items.get(i)), false, l);
+        let right = edge_space_width(items.get(index + 1), true, l);
+        let overlap = extra.min(left + right);
+        left_requests[index] = left.min(overlap);
+        right_requests[index] = (overlap - left_requests[index]).min(right);
+    }
+
+    // A whitespace-only item between adjacent ruby columns is visible from
+    // both sides. Divide its measured advance between those requests so they
+    // cannot each borrow the complete width and make the annotations collide.
+    for index in 0..items.len() {
+        let from_previous = if index > 0 { right_requests[index - 1] } else { 0.0 };
+        let from_next = if index + 1 < items.len() { left_requests[index + 1] } else { 0.0 };
+        let requested = from_previous + from_next;
+        let available = items[index].1.max(0.0);
+        if requested > available && requested > 0.0 {
+            let scale = available / requested;
+            if index > 0 { right_requests[index - 1] *= scale; }
+            if index + 1 < items.len() { left_requests[index + 1] *= scale; }
+        }
+    }
+
+    let mut changed = false;
+    for index in 0..items.len() {
+        let overlap = left_requests[index] + right_requests[index];
+        if overlap > 0.0 {
+            items[index].0.ruby_overhang_left = left_requests[index];
+            items[index].1 = (items[index].1 - overlap).max(0.0);
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Insert alignment opportunities into a ruby row without changing its line breaks.
 fn distribute_ruby_line(
     items: &mut Vec<(InlineItem, f64)>, line_width: f64, around: bool, spacing: RubySpacing, l: &Layout,
@@ -9996,6 +10188,9 @@ impl<'f> LineBuilder<'f> {
         let isolated = self.paragraph_bidi;
         if isolated {
             reorder_resolved_line(&mut self.cur, self.direction);
+        }
+        if !isolated { reorder_overrides(&mut self.cur, 0, crate::box_tree::Direction::Ltr); }
+        if ruby_spaces_overhang(&mut self.cur, l) {
             self.cur_width = self.cur.iter().map(|entry| entry.1).sum();
         }
         if self.cur.is_empty() && line_break.is_none() {
@@ -10031,7 +10226,6 @@ impl<'f> LineBuilder<'f> {
             0.0
         };
         // Ruby distributes the available space in the already reordered line.
-        if !isolated { reorder_overrides(&mut self.cur, 0, crate::box_tree::Direction::Ltr); }
         let free = line_w - self.cur_width;
         let (offset, ruby_extra, ruby_gaps) = match align {
             TextAlign::RubyJustify { around, spacing } => {
@@ -10065,6 +10259,8 @@ impl<'f> LineBuilder<'f> {
             .map(|(item, _)| item.line_height)
             .fold(break_height.unwrap_or(0.0), f64::max);
         for (index, (item, mut w)) in self.cur.drain(..).enumerate() {
+            let layout_w = item.fixed_w.max(w);
+            let ruby_x = cx - item.ruby_overhang_left;
             let ruby_gap = if ruby_gaps.get(index) == Some(&true) { ruby_extra } else { 0.0 };
             let is_space = item.text.as_deref().map_or(false, |t| !t.is_empty() && t.trim().is_empty());
             if is_space && extra > 0.0 {
@@ -10111,10 +10307,10 @@ impl<'f> LineBuilder<'f> {
                     let margin = [top, right, bottom, left];
                     ib.used_inline_margin = (margin != [0.0; 4]).then(|| Box::new(margin));
                 } else if let Some((tracks, _)) = ruby_segment_widths(&ib, l) {
-                    layout_ruby_segment(&mut ib, cx, self.line_y, w, &tracks, l, cb);
+                    layout_ruby_segment(&mut ib, ruby_x, self.line_y, layout_w, &tracks, l, cb);
                 } else {
                     // lay out the inline-block's contents shrink-to-fit inside its margins
-                    let inner = w - left - right;
+                    let inner = layout_w - left - right;
                     let base = if ib.props.marquee_viewport { self.width } else { inner };
                     let p = ib.props.clone();
                     let hpb = horizontal_edges(&ib, Some(base), l);
@@ -10125,7 +10321,7 @@ impl<'f> LineBuilder<'f> {
                         ib.props.height = Some(Length::Px(l.resolve_len(&height, &p, l.containing_height)));
                     }
                     let mut tmp_floats = Vec::new();
-                    layout_block_f(&mut ib, cx + left, self.line_y + top, base, l, &mut tmp_floats, cb);
+                    layout_block_f(&mut ib, ruby_x + left, self.line_y + top, base, l, &mut tmp_floats, cb);
                     let margin = [top, right, bottom, left];
                     ib.used_inline_margin = (margin != [0.0; 4]).then(|| Box::new(margin));
                     if ib.props.inline_embedded_alignment {
@@ -10134,7 +10330,7 @@ impl<'f> LineBuilder<'f> {
                     }
                 }
                 ib.kind = BoxKind::InlineBlock;
-                ib.x = cx + left;
+                ib.x = ruby_x + left;
                 ib.y = self.line_y + top;
                 h = h.max(top + ib.height + bottom);
                 placed.push(ib);
@@ -10679,6 +10875,61 @@ fn layout_inline_run_f(
 #[cfg(test)]
 mod vertical_intrinsic_tests {
     use super::*;
+
+    fn element_box<'a>(node: NodeId, item: &'a BoxNode) -> Option<&'a BoxNode> {
+        if item.element == Some(node) { return Some(item); }
+        item.children.iter().find_map(|child| element_box(node, child))
+    }
+
+    fn line_discounts(markup: &str, css: &str) -> Vec<f64> {
+        let doc = donnatella_html::parse(markup);
+        let element = doc.get_element_by_id("box").unwrap();
+        let tree = crate::build_and_layout(&doc, css, 500.0, &crate::MockMetrics);
+        let block = element_box(element, &tree.root).unwrap();
+        fn lines<'a>(item: &'a BoxNode, out: &mut Vec<&'a BoxNode>) {
+            if item.kind == BoxKind::Line { out.push(item); }
+            else { for child in &item.children { lines(child, out); } }
+        }
+        let mut line_boxes = Vec::new();
+        lines(block, &mut line_boxes);
+        let layout = Layout::new(&crate::MockMetrics);
+        line_boxes.iter().map(|line| ruby_intrinsic_segment(&line.children, &layout)).collect()
+    }
+
+    #[test]
+    fn ruby_overhang_intrinsic_limits_shared_space_and_forced_lines() {
+        let auto = "<div id=box><ruby><rb>A</rb><rt>CCCC</rt></ruby> <ruby><rb>B</rb><rt>DDDD</rt></ruby></div>";
+        let shared = line_discounts(auto, "body,div{margin:0} ruby{ruby-overhang:spaces}");
+        assert_eq!(shared.len(), 1);
+        assert!((shared[0] - 8.0).abs() < 0.01,
+            "adjacent rubies share one 8px whitespace budget: discount={}", shared[0]);
+
+        let first = "<div id=box>A <ruby><rb>B</rb><rt>CCCC</rt></ruby> Z</div>";
+        let second = "<div id=box>E <ruby><rb>F</rb><rt>GGGG</rt></ruby> H</div>";
+        let both = "<div id=box>A <ruby><rb>B</rb><rt>CCCC</rt></ruby> Z<br>E <ruby><rb>F</rb><rt>GGGG</rt></ruby> H</div>";
+        let overhang_css = "body,div{margin:0} ruby{ruby-overhang:spaces}";
+        let first_discount = line_discounts(first, overhang_css).into_iter().max_by(f64::total_cmp).unwrap();
+        let second_discount = line_discounts(second, overhang_css).into_iter().max_by(f64::total_cmp).unwrap();
+        let both_doc = donnatella_html::parse(both);
+        let tree = crate::build_and_layout(&both_doc, overhang_css, 500.0, &crate::MockMetrics);
+        let box_element = both_doc.get_element_by_id("box").unwrap();
+        let block = element_box(box_element, &tree.root).unwrap();
+        let layout = Layout::new(&crate::MockMetrics);
+        let mut line_boxes = Vec::new();
+        fn lines<'a>(item: &'a BoxNode, out: &mut Vec<&'a BoxNode>) {
+            if item.kind == BoxKind::Line { out.push(item); }
+            else { for child in &item.children { lines(child, out); } }
+        }
+        lines(block, &mut line_boxes);
+        let mut combined = line_boxes[0].children.clone();
+        let mut forced_break = BoxNode::new(BoxKind::TextRun, None, ResolvedProps::default());
+        forced_break.forced_break = true;
+        combined.push(forced_break);
+        combined.extend(line_boxes[1].children.iter().cloned());
+        assert!((ruby_overhang_intrinsic(&combined, &layout) - first_discount.max(second_discount)).abs() < 0.01,
+            "forced-line intrinsic allowance should equal one line, got {:?}, lines {} and {}",
+            ruby_overhang_intrinsic(&combined, &layout), first_discount, second_discount);
+    }
 
     #[test]
     fn physical_image_fallback_requires_a_loaded_unstyled_image_without_a_strut() {

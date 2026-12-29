@@ -4618,6 +4618,22 @@ fn ruby_align_cssom_rejects_invalid_values_and_resolves_inheritance() {
 }
 
 #[test]
+fn ruby_overhang_cssom_canonicalizes_legacy_none_and_inherits() {
+    let mut e = engine_with(r#"<ruby id=r style="ruby-overhang:none"><rb id=b>A</rb><rt id=t>B</rt></ruby>"#);
+    let result = e.eval(r#"
+      const r = document.getElementById('r'), t = document.getElementById('t');
+      if (r.style.rubyOverhang !== 'spaces' || getComputedStyle(t).rubyOverhang !== 'spaces') throw Error('legacy alias/inheritance');
+      r.style.rubyOverhang = 'invalid';
+      if (r.style.rubyOverhang !== 'spaces') throw Error('invalid value');
+      r.style.rubyOverhang = 'auto';
+      if (getComputedStyle(t).rubyOverhang !== 'auto') throw Error('computed inheritance');
+      t.style.setProperty('ruby-overhang', 'none');
+      t.style.getPropertyValue('ruby-overhang') === 'spaces';
+    "#).unwrap();
+    assert!(result.to_boolean());
+}
+
+#[test]
 fn text_tracks_follow_markup_order_and_preserve_identity_across_mutation() {
     let mut e = engine_with("<video id=v><track id=a kind=captions srclang=en label=English></video><audio id=w></audio>");
     let result = e.eval(r#"

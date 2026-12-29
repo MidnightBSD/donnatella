@@ -495,7 +495,8 @@ Supported: `text-indent` (first line), `letter-spacing`, `word-spacing`, `text-t
 - Horizontal annotation levels use `ruby-position: alternate` by default. `alternate under` starts below the base, and subsequent alternating levels switch sides after either an automatic or an explicit interlinear level. CSSOM reports the base bounds for inline ruby. The four pinned placement and parsing fixtures improve from 9/21 to 21/21 assertions. Of 113 comparable static Ruby reftests, all 40 pixel-exact matches remain exact, three existing box-generation mismatches shrink, and two grow.
 - In complex XHTML ruby, `rbc` groups the bases and `rbspan` on an `rt` inside `rtc` sets how many bases it annotates. Overlapping spans on multiple levels share the same tracks and stay together on a line. Longer annotations expand their covered base tracks. A comparison of 113 pinned static CSS Ruby references retains each differing-pixel count and all 40 pixel-exact matches.
 - Focused vertical Ruby fixtures pass 8/8 assertions for base and annotation geometry and `over`/`under` placement, and 24/24 assertions for a multi-column sample. Adjacent bases advance along the inline axis. Annotation margins contribute their inline and block extents. A layout test covers positive top and bottom margins and a negative top margin in `vertical-rl` and `vertical-lr`. The pinned `ruby-annotation-with-margin.html` comparison falls from 4,350 differing pixels to 500, above its 384-pixel threshold. The other 140 static references retain their pixel-difference counts.
-- Annotation overhang, the full decoration model, block-induced breaks and preserved base newlines remain incomplete. Inter-character annotations fall back to `over` in vertical writing; complex and multiple inter-character annotation levels remain unverified. The 141 pinned static Ruby references retain all pixel-difference counts. `ruby-align: space-around` and default expansion at Latin word separators differ from references.
+- Explicit `ruby-overhang: spaces` (including legacy `none`) is supported for horizontal inline ruby: its annotation keeps its size while the ruby advance and max-content contribution can consume adjacent text whitespace. The ruby shifts left only by any borrowed inline-start space, avoiding overlap with following nonspace text. Adjacent ruby columns share the available advance from an intervening whitespace item. Intrinsic sizing caps the forced-break discount at one line's allowance; exact widest-line selection for breaks nested in inline wrappers remains incomplete. `auto` currently uses conservative non-overlapping placement; punctuation spacing and vertical overhang remain incomplete. Deterministic layout tests verify a 16px advance reduction without resizing the annotation, one-sided and adjacent no-collision cases, and the forced-line discount bound. On 39 pinned overhang reftests, 20 pixel-difference counts shrink, 19 remain unchanged, and none increase; 1/39 is within the pass threshold. Across all 141 pinned static Ruby references, 20 counts shrink and 121 remain unchanged, with no regressions; 50/141 are within the pass threshold.
+- The full decoration model, block-induced breaks and preserved base newlines remain incomplete. Inter-character annotations fall back to `over` in vertical writing; complex and multiple inter-character annotation levels remain unverified. `ruby-align: space-around` and default expansion at Latin word separators differ from references.
 
 #### Legacy `blink`
 
@@ -762,6 +763,8 @@ Three debug runs per workload comparing `a7f6f6d` and `b59628f` kept median CPU 
 
 A GTK loopback test used four independent same-origin module entries with two dependencies each and added 150 ms to every script response. Across three debug runs per build, median completion was 2.518 s before the CORS changes, 2.965 s with speculative module loads disabled, and 2.627 s after restoring prefetch with CORS checks in `a7f6f6d`. The four entry requests started within 3 ms of one another in an independent run of that commit.
 
+Against `05c4ed5`, horizontal ruby overhang kept median CPU and elapsed time within 1.8% across all four headless workloads in three debug runs. Median peak resident memory differed by at most 0.4 MiB.
+
 After the HTML tag audit work is complete, repeat the performance comparison with release builds and check browser startup, live page load, and interaction. Review the audited tag paths for security issues, including parsing, form submission, navigation, and embedded document boundaries.
 
 ### Web Platform Tests
@@ -787,7 +790,7 @@ Most recent recorded score per directory. Rows were measured at different times 
 | `css/css-multicol` | 55/148 |
 | `css/css-overflow` | 210/669 |
 | `css/css-position` | 52/259 |
-| `css/css-ruby` | 53/141 |
+| `css/css-ruby` (static) | 50/141 |
 | `css/css-shadow` (scripts on) | 22/69 |
 | `css/css-tables` | 137/188 |
 | `css/css-text` | 382/1292 |

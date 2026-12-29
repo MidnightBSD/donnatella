@@ -4174,6 +4174,93 @@ fn ruby_align_distributes_base_and_annotation_space_in_their_own_rows() {
 }
 
 #[test]
+fn ruby_overhang_spaces_uses_adjacent_whitespace_without_resizing_annotations() {
+    let markup = "<p>A <ruby id=r><rb>B</rb><rt>CCCCCCCC</rt></ruby> D</p>";
+    let automatic = build_and_layout(&donnatella_html::parse(markup), "body,p{margin:0}", 300.0, &MockMetrics);
+    let spaced = build_and_layout(
+        &donnatella_html::parse(markup),
+        "body,p{margin:0} ruby{ruby-overhang:spaces}",
+        300.0,
+        &MockMetrics,
+    );
+    let annotation_scoped = build_and_layout(
+        &donnatella_html::parse(markup),
+        "body,p{margin:0} rt{ruby-overhang:spaces}",
+        300.0,
+        &MockMetrics,
+    );
+    let position = |tree: &donnatella_layout::BoxTree, value| {
+        let run = find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == value).unwrap();
+        (run.x, run.width)
+    };
+    let auto_annotation = position(&automatic, "CCCCCCCC");
+    let spaced_annotation = position(&spaced, "CCCCCCCC");
+    let annotation_scoped_annotation = position(&annotation_scoped, "CCCCCCCC");
+    let auto_after = position(&automatic, "D");
+    let spaced_after = position(&spaced, "D");
+    assert_eq!(auto_annotation.1, spaced_annotation.1);
+    assert!((auto_annotation.0 - spaced_annotation.0 - 8.0).abs() < 0.01);
+    assert_eq!(spaced_annotation, annotation_scoped_annotation);
+    assert!((auto_after.0 - spaced_after.0 - 16.0).abs() < 0.01);
+
+    let one_sided_markup = "<p>A <ruby><rb>B</rb><rt>CCCCCCCC</rt></ruby>D</p>";
+    let one_sided_auto = build_and_layout(&donnatella_html::parse(one_sided_markup), "body,p{margin:0}", 300.0, &MockMetrics);
+    let one_sided_spaces = build_and_layout(
+        &donnatella_html::parse(one_sided_markup),
+        "body,p{margin:0} ruby{ruby-overhang:spaces}",
+        300.0,
+        &MockMetrics,
+    );
+    let auto_note = position(&one_sided_auto, "CCCCCCCC");
+    let spaces_note = position(&one_sided_spaces, "CCCCCCCC");
+    let auto_letter = position(&one_sided_auto, "D");
+    let spaces_letter = position(&one_sided_spaces, "D");
+    assert!((auto_note.0 - spaces_note.0 - 8.0).abs() < 0.01);
+    assert!((auto_letter.0 - spaces_letter.0 - 8.0).abs() < 0.01);
+    assert!(spaces_letter.0 + 0.01 >= spaces_note.0 + spaces_note.1);
+}
+
+#[test]
+fn ruby_overhang_shares_an_intervening_space_between_adjacent_ruby_columns() {
+    let markup = "<p><ruby><rb>A</rb><rt>CCCC</rt></ruby> <ruby><rb>B</rb><rt>DDDD</rt></ruby></p>";
+    let tree = build_and_layout(
+        &donnatella_html::parse(markup),
+        "body,p{margin:0} ruby{ruby-overhang:spaces}",
+        300.0,
+        &MockMetrics,
+    );
+    let first = find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == "CCCC").unwrap();
+    let second = find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == "DDDD").unwrap();
+    assert!(first.x + first.width <= second.x + 0.01,
+        "adjacent ruby annotations overlap: first=({}, {}), second=({}, {})",
+        first.x, first.width, second.x, second.width);
+}
+
+#[test]
+fn ruby_overhang_max_content_uses_the_widest_adjusted_forced_line() {
+    let measure = |content: &str, overhang: bool| {
+        let markup = format!("<div id=box>{content}</div>");
+        let css = if overhang {
+            "body,div{margin:0} #box{width:max-content} ruby{ruby-overhang:spaces}"
+        } else {
+            "body,div{margin:0} #box{width:max-content}"
+        };
+        let doc = donnatella_html::parse(&markup);
+        let box_element = doc.get_element_by_id("box").unwrap();
+        let tree = build_and_layout(&doc, css, 500.0, &MockMetrics);
+        find(&tree.root, &|b| b.element == Some(box_element))
+            .unwrap().width
+    };
+    let first = measure("A <ruby><rb>B</rb><rt>CCCC</rt></ruby> Z", true);
+    let second = measure("E <ruby><rb>F</rb><rt>GGGG</rt></ruby> H", true);
+    let both = measure("A <ruby><rb>B</rb><rt>CCCC</rt></ruby> Z<br>E <ruby><rb>F</rb><rt>GGGG</rt></ruby> H", true);
+    assert!((both - first.max(second)).abs() < 0.01,
+        "multi-line max-content {} should equal the widest independently adjusted line {}",
+        both, first.max(second));
+
+}
+
+#[test]
 fn ruby_align_distributes_around_atomic_inline_boxes_without_resizing_them() {
     let doc = donnatella_html::parse(
         "<ruby><rb><i id=a></i><i id=b></i><i id=c></i></rb><rt><span></span></rt></ruby>",

@@ -50,7 +50,7 @@ mod shadows;
 
 pub use cascade::{
     compute_styles, is_overscroll_behavior, matches_screen_media, parse_overscroll_behavior,
-    parse_ruby_align, parse_ruby_position, ComputedStyle, StyleEngine,
+    parse_ruby_align, parse_ruby_overhang, parse_ruby_position, ComputedStyle, StyleEngine,
 };
 pub use parse::{
     AspectRatio, parse_aspect_ratio,

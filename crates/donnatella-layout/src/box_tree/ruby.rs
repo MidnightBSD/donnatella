@@ -733,6 +733,13 @@ fn ruby_column(
     base: BoxNode,
     annotations: Vec<Annotation>,
 ) -> BoxNode {
+    let ruby_overhang = if props.ruby_overhang == super::RubyOverhang::Spaces
+        || annotations.iter().any(|annotation| annotation.row.props.ruby_overhang == super::RubyOverhang::Spaces)
+    {
+        super::RubyOverhang::Spaces
+    } else {
+        super::RubyOverhang::Auto
+    };
     let mut inline = BoxNode::new(
         BoxKind::InlineBlock,
         Some(ruby),
@@ -740,6 +747,7 @@ fn ruby_column(
             display: Display::InlineBlock,
             font: props.font.clone(),
             direction: props.direction,
+            ruby_overhang,
             visibility: props.visibility,
             writing_mode: props.writing_mode,
             mixed_vertical_text: props.mixed_vertical_text,
@@ -853,6 +861,7 @@ fn row(contents: Vec<BoxNode>, parent: &ResolvedProps, align: TextAlign) -> BoxN
         line_height: parent.line_height,
         color: parent.color,
         text_align: align,
+        ruby_overhang: parent.ruby_overhang,
         direction: parent.direction,
         visibility: parent.visibility,
         writing_mode: parent.writing_mode,

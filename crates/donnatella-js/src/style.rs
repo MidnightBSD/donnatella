@@ -144,6 +144,7 @@ fn value_of(cap: &ElCap, name: &str) -> String {
         .filter(|(k, _)| k.eq_ignore_ascii_case(name))
         .find_map(|(_, value)| match name {
             "ruby-align" => donnatella_css::parse_ruby_align(value),
+            "ruby-overhang" => donnatella_css::parse_ruby_overhang(value),
             "ruby-position" => donnatella_css::parse_ruby_position(value),
             _ if donnatella_css::is_overscroll_behavior(name) =>
                 donnatella_css::parse_overscroll_behavior(name, value),
@@ -187,6 +188,7 @@ fn write(cap: &ElCap, name: &str, value: &str, important: bool) {
     let validated;
     let ruby_parser: Option<fn(&str) -> Option<String>> = match name {
         "ruby-align" => Some(donnatella_css::parse_ruby_align),
+        "ruby-overhang" => Some(donnatella_css::parse_ruby_overhang),
         "ruby-position" => Some(donnatella_css::parse_ruby_position),
         _ => None,
     };
@@ -481,6 +483,7 @@ fn computed_value(cap: &ElCap, name: &str) -> String {
         "appearance" => Some("none"),
         "background-clip" => Some("border-box"),
         "ruby-align" => Some("space-around"),
+        "ruby-overhang" => Some("auto"),
         "ruby-position" => Some("alternate"),
         "float" => Some("none"),
         "counter-increment" | "counter-reset" | "counter-set" => Some("none"),
