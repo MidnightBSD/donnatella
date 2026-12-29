@@ -4129,6 +4129,46 @@ fn xhtml_ruby_span_keeps_base_columns_together() {
 }
 
 #[test]
+fn xhtml_complex_ruby_positions_partial_spans_on_shared_base_tracks() {
+    let doc = donnatella_xml::parse(
+        "<html xmlns='http://www.w3.org/1999/xhtml'><body><ruby>
+         <rbc><rb>A</rb><rb>B</rb><rb>C</rb><rb>D</rb></rbc>
+         <rtc><rt rbspan='2'>xy</rt><rt>q</rt><rt>r</rt></rtc>
+         <rtc class='under'><rt>p</rt><rt rbspan='2'>yz</rt><rt>s</rt></rtc>
+         </ruby></body></html>",
+    ).unwrap();
+    let tree = build_and_layout(&doc, "body { margin: 0 } ruby { ruby-align: center } .under { ruby-position: under }", 26.0, &MockMetrics);
+    let text = |word| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == word).unwrap();
+    let center = |word| { let run = text(word); run.x + run.width / 2.0 };
+    let span_center = |first, last| (center(first) + center(last)) / 2.0;
+    assert!((center("xy") - span_center("A", "B")).abs() < 0.01);
+    assert!((center("yz") - span_center("B", "C")).abs() < 0.01);
+    assert!((center("q") - center("C")).abs() < 0.01);
+    assert!((center("p") - center("A")).abs() < 0.01);
+    assert!((center("s") - center("D")).abs() < 0.01);
+    assert!(text("xy").y < text("A").y && text("A").y < text("yz").y);
+    assert!((text("A").y - text("C").y).abs() < 0.01);
+    assert!(text("D").y > text("C").y);
+}
+
+#[test]
+fn xhtml_complex_ruby_expands_only_its_covered_tracks() {
+    let doc = donnatella_xml::parse(
+        "<html xmlns='http://www.w3.org/1999/xhtml'><body><ruby>
+         <rbc><rb>A</rb><rb>B</rb><rb>C</rb></rbc>
+         <rtc><rt rbspan='1000'>annotation</rt><rt rbspan='0'>c</rt></rtc>
+         </ruby></body></html>",
+    ).unwrap();
+    let tree = build_and_layout(&doc, "body { margin: 0 } ruby { ruby-align: center }", 200.0, &MockMetrics);
+    let text = |word| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == word).unwrap();
+    let center = |word| { let run = text(word); run.x + run.width / 2.0 };
+    let first = text("annotation");
+    assert!((center("annotation") - (center("A") + center("B")) / 2.0).abs() < 0.01);
+    assert!((center("c") - center("C")).abs() < 0.01);
+    assert!((text("C").x - first.x - first.width).abs() < 0.01);
+}
+
+#[test]
 fn xhtml_ruby_lays_out_and_wraps_paired_columns() {
     let doc = donnatella_xml::parse(
         "<html xmlns='http://www.w3.org/1999/xhtml'><body><p><ruby>AB<rt>one</rt>CD<rt>two</rt></ruby></p></body></html>",

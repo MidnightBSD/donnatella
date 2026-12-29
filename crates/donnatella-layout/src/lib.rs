@@ -140,6 +140,7 @@ ruby { display: ruby }
 rb { display: ruby-base }
 rt { display: ruby-text }
 rtc { display: ruby-text-container }
+ruby > rbc { display: ruby-base-container }
 rt, rtc { font-size: 50% }
 rtc rt { font-size: inherit }
 input, select, textarea, button, iframe, audio, video, canvas, embed, object { display: inline-block }

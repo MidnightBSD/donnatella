@@ -2,11 +2,12 @@
 
 use super::{
     group_inline_runs, only_collapsible_whitespace, BoxKind, BoxNode, Display, ResolvedProps,
-    RubySpacing, TextAlign, Visibility, WhiteSpace,
+    RubySpacing, RubyTrackRow, TextAlign, Visibility, WhiteSpace,
 };
 use donnatella_css::ComputedStyle;
 use donnatella_dom::{Document, NodeId};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Range;
 
 pub(super) fn is_container(style: &ComputedStyle) -> bool {
     let mut words = style.get("display").unwrap_or("").split_ascii_whitespace();
@@ -74,6 +75,7 @@ struct Annotation {
     text: String,
     under: bool,
     hidden: bool,
+    span: usize,
 }
 
 impl Annotation {
@@ -90,6 +92,7 @@ impl Annotation {
             text,
             under,
             hidden: props.visibility == Visibility::Collapse,
+            span: 1,
         }
     }
 
@@ -119,6 +122,25 @@ fn original_text(doc: &Document, boxes: &[BoxNode]) -> String {
 enum Level {
     Units(Vec<Annotation>),
     Span(Annotation),
+}
+
+fn base_tracks(columns: &mut [Column], props: &ResolvedProps, align: TextAlign) -> BoxNode {
+    track_row(columns.len(), props, |index, spacer| {
+        let column = &mut columns[index];
+        if !spacer {
+            return column.base_row(props, align);
+        }
+        let mut contents = std::mem::take(&mut column.separator);
+        contents.truncate(1);
+        if let Some(item) = contents.first_mut() {
+            item.text = " ".into();
+            item.props.white_space = WhiteSpace::Pre;
+            item.props.white_space_pre = true;
+        }
+        let mut spacing = row(contents, props, TextAlign::Start);
+        spacing.props.white_space = WhiteSpace::Pre;
+        spacing
+    })
 }
 
 #[derive(Default)]
@@ -205,6 +227,99 @@ impl Segment {
         });
     }
 
+    fn flush_explicit_spans(
+        &mut self,
+        doc: &Document,
+        out: &mut Vec<BoxNode>,
+        ruby: NodeId,
+        props: &ResolvedProps,
+        align: TextAlign,
+        count: usize,
+        levels: Vec<Level>,
+    ) {
+        self.bases.resize_with(count, Column::default);
+        let mut columns = std::mem::take(&mut self.bases);
+        let base_text: Vec<_> = columns.iter().map(|col| original_text(doc, &col.base)).collect();
+        let mut span_ends: Vec<_> = (1..=count).collect();
+        let mut levels: Vec<VecDeque<(Range<usize>, Annotation)>> = levels.into_iter().map(|level| {
+            let mut start = 0;
+            let units = match level {
+                Level::Units(units) => units,
+                Level::Span(mut annotation) => {
+                    annotation.span = count;
+                    vec![annotation]
+                }
+            };
+            let unit_count = units.len();
+            units.into_iter().enumerate().filter_map(|(index, mut annotation)| {
+                // Reserve a base for each later annotation even if an authored
+                // span exceeds the remaining bases in a malformed document.
+                let available = count - start - (unit_count - index - 1);
+                let end = start + annotation.span.min(available);
+                let range = start..end;
+                columns[start..end].iter_mut().for_each(|column| column.paired = true);
+                if !annotation.text.is_empty() {
+                    let mut paired = String::new();
+                    for index in range.clone() {
+                        if index > start {
+                            paired.push_str(&original_text(doc, &columns[index - 1].separator));
+                        }
+                        paired.push_str(&base_text[index]);
+                    }
+                    annotation.hide_if_identical(&paired);
+                }
+                if !annotation.hidden {
+                    span_ends[start] = span_ends[start].max(end);
+                }
+                start = end;
+                (!annotation.hidden).then_some((range, annotation))
+            }).collect()
+        }).collect();
+
+        let mut start = 0;
+        while start < count {
+            let mut end = span_ends[start];
+            let mut index = start + 1;
+            // Overlapping annotations on separate levels form one unbroken group.
+            while index < end {
+                end = end.max(span_ends[index]);
+                index += 1;
+            }
+            let group = &mut columns[start..end];
+            let trailing = std::mem::take(&mut group.last_mut().unwrap().separator);
+            let mut annotations = Vec::new();
+            for level in &mut levels {
+                let mut cells = Vec::new();
+                let mut tracks = Vec::new();
+                while level.front().is_some_and(|(range, _)| range.start < end) {
+                    let (range, annotation) = level.pop_front().unwrap();
+                    if group.len() == 1 {
+                        annotations.push(annotation);
+                    } else {
+                        tracks.push(2 * (range.start - start)..2 * (range.end - start) - 1);
+                        cells.push(annotation);
+                    }
+                }
+                if let Some(first) = cells.first() {
+                    let under = first.under;
+                    let mut row = row(Vec::new(), props, align);
+                    row.ruby_track_row = RubyTrackRow::Spanning(tracks.into_boxed_slice());
+                    row.children = cells.into_iter().map(|cell| cell.row).collect();
+                    annotations.push(Annotation { row, under, text: String::new(), hidden: false, span: 1 });
+                }
+            }
+            if group.len() > 1 {
+                out.push(ruby_column(ruby, props, base_tracks(group, props, align), annotations));
+            } else if group[0].paired {
+                out.push(ruby_column(ruby, props, group[0].base_row(props, align), annotations));
+            } else {
+                out.append(&mut group[0].base);
+            }
+            out.extend(trailing);
+            start = end;
+        }
+    }
+
     fn flush(
         &mut self,
         doc: &Document,
@@ -225,6 +340,10 @@ impl Segment {
                 Level::Span(_) => None,
             })
             .fold(self.bases.len(), usize::max);
+        if levels.iter().any(|level| matches!(level, Level::Units(units) if units.iter().any(|unit| unit.span > 1))) {
+            self.flush_explicit_spans(doc, out, ruby, props, align, count, levels);
+            return;
+        }
         if levels.iter().any(|level| match level {
             Level::Units(units) => !units.is_empty(),
             Level::Span(_) => true,
@@ -263,27 +382,12 @@ impl Segment {
                             under,
                             text: String::new(),
                             hidden: false,
+                            span: 1,
                         })
                     }
                 })
                 .collect();
-            let base = track_row(columns.len(), props, |index, spacer| {
-                let column = &mut columns[index];
-                if spacer {
-                    let mut contents = std::mem::take(&mut column.separator);
-                    contents.truncate(1);
-                    if let Some(item) = contents.first_mut() {
-                        item.text = " ".into();
-                        item.props.white_space = WhiteSpace::Pre;
-                        item.props.white_space_pre = true;
-                    }
-                    let mut spacing = row(contents, props, TextAlign::Start);
-                    spacing.props.white_space = WhiteSpace::Pre;
-                    spacing
-                } else {
-                    column.base_row(props, align)
-                }
-            });
+            let base = base_tracks(&mut columns, props, align);
             out.push(ruby_column(ruby, props, base, annotations));
             out.extend(trailing);
             return;
@@ -523,12 +627,26 @@ fn annotation_level(
         }
         anonymous.clear();
         let align = alignment(box_style(&child, styles), true);
-        units.push(annotation(doc, child, under, align));
+        let span = child.element.and_then(|node| xhtml_annotation_span(doc, node)).unwrap_or(1);
+        let mut annotation = annotation(doc, child, under, align);
+        annotation.span = span;
+        units.push(annotation);
     }
     if !only_collapsible_whitespace(&anonymous) {
         units.push(Annotation::new(doc, anonymous, props, align, under));
     }
     Level::Units(units)
+}
+
+fn xhtml_annotation_span(doc: &Document, annotation: NodeId) -> Option<usize> {
+    if !doc.is_xml || !doc.is_html_element(annotation, "rt") {
+        return None;
+    }
+    let span = doc.get_attribute(annotation, "rbspan")?.trim().parse::<usize>().ok()?;
+    let container = doc.parent(annotation).filter(|&parent| doc.is_html_element(parent, "rtc"))?;
+    let ruby = doc.parent(container).filter(|&parent| doc.is_html_element(parent, "ruby"))?;
+    (span > 1 && doc.children(ruby).iter().any(|&base| doc.is_html_element(base, "rbc")))
+        .then_some(span)
 }
 
 fn annotation(doc: &Document, child: BoxNode, under: bool, align: TextAlign) -> Annotation {
@@ -577,7 +695,7 @@ fn track_row(
     mut cell: impl FnMut(usize, bool) -> BoxNode,
 ) -> BoxNode {
     let mut result = row(Vec::new(), props, TextAlign::Start);
-    result.ruby_track_row = true;
+    result.ruby_track_row = RubyTrackRow::OneCellPerTrack;
     result.children = (0..2 * columns - 1)
         .map(|track| cell(track / 2, track % 2 != 0))
         .collect();

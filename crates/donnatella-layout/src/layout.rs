@@ -13,7 +13,7 @@ use crate::box_tree::{
     is_collapsible_space,
     AlignContent, AlignItems, AlignSelf, BoxKind, BoxNode, BoxSizing, BoxTree, CaptionSide,
     ClearSide, ControlAppearance, ControlKind, ControlPlaceholderStyle, Display, FlexBasis, FlexDirection, FlexStaticAlign, FlexWrap, FloatSide, JustifyContent, LineHeight, Overflow, Position,
-    ResolvedProps, RubySpacing, StaticEdge, TableCellBackground, TableLayout, TableRowGroupKind,
+    ResolvedProps, RubySpacing, RubyTrackRow, StaticEdge, TableCellBackground, TableLayout, TableRowGroupKind,
     TableBackgroundImage, TableBackgroundLayer, TableBackgroundSource, TableTrackStyle, TextAlign, VAlign, Visibility, WritingMode,
 };
 use crate::table_border::{CollapsedGrid, Origin as BorderOrigin};
@@ -4306,16 +4306,34 @@ fn align_atomic_inline_baselines(
 /// Shared track widths for a segment with at least one spanning annotation.
 fn ruby_segment_widths(node: &BoxNode, l: &Layout) -> Option<(Vec<f64>, f64)> {
     let base = node.children.get(node.ruby_base_row?)?;
-    if !base.ruby_track_row { return None; }
+    if matches!(base.ruby_track_row, RubyTrackRow::None) { return None; }
     let mut widths = vec![0.0f64; base.children.len()];
     let mut span_width = 0.0f64;
+    let mut spans = Vec::new();
     for row in &node.children {
-        if row.ruby_track_row {
-            for (width, cell) in widths.iter_mut().zip(&row.children) {
-                *width = width.max(max_content_width(cell, l));
-            }
-        } else {
+        if matches!(row.ruby_track_row, RubyTrackRow::None) {
             span_width = span_width.max(max_content_width(row, l));
+            continue;
+        }
+        for (index, cell) in row.children.iter().enumerate() {
+            let range = row.ruby_track_row.tracks(index);
+            let preferred = max_content_width(cell, l);
+            if range.len() == 1 {
+                widths[range.start] = widths[range.start].max(preferred);
+            } else {
+                spans.push((range, preferred));
+            }
+        }
+    }
+    // A long annotation expands the base columns it covers, leaving the
+    // separator tracks unchanged. Resolve shorter constraints first.
+    spans.sort_by_key(|(range, _)| range.len());
+    for (range, preferred) in spans {
+        let tracks = &mut widths[range];
+        let occupied: f64 = tracks.iter().sum();
+        let extra = (preferred - occupied).max(0.0) / tracks.len().div_ceil(2) as f64;
+        for width in tracks.iter_mut().step_by(2) {
+            *width += extra;
         }
     }
     let column_width: f64 = widths.iter().sum();
@@ -4331,15 +4349,21 @@ fn layout_ruby_segment(
     node: &mut BoxNode, x: f64, y: f64, width: f64, tracks: &[f64], l: &Layout, cb: Cb,
 ) {
     let mut top = y;
+    let mut edges = Vec::with_capacity(tracks.len() + 1);
+    edges.push(0.0);
+    for width in tracks {
+        edges.push(edges.last().copied().unwrap() + width);
+    }
     for row in &mut node.children {
-        if !row.ruby_track_row {
+        if matches!(row.ruby_track_row, RubyTrackRow::None) {
             top += layout_block_f(row, x, top, width, l, &mut Vec::new(), cb);
             continue;
         }
-        let mut left = x;
-        for (cell, &width) in row.children.iter_mut().zip(tracks) {
-            layout_block_f(cell, left, top, width, l, &mut Vec::new(), cb);
-            left += width;
+        for (index, cell) in row.children.iter_mut().enumerate() {
+            let range = row.ruby_track_row.tracks(index);
+            let left = edges[range.start];
+            let width = edges[range.end] - left;
+            layout_block_f(cell, x + left, top, width, l, &mut Vec::new(), cb);
         }
         let baseline = row.children.iter().filter_map(|cell| last_inline_baseline(cell, l))
             .reduce(f64::max);

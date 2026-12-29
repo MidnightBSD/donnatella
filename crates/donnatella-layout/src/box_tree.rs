@@ -1619,6 +1619,22 @@ pub struct ControlPlaceholderStyle {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) enum RubyTrackRow {
+    None,
+    OneCellPerTrack,
+    Spanning(Box<[std::ops::Range<usize>]>),
+}
+
+impl RubyTrackRow {
+    pub(crate) fn tracks(&self, cell: usize) -> std::ops::Range<usize> {
+        match self {
+            Self::Spanning(ranges) => ranges[cell].clone(),
+            _ => cell..cell + 1,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct BoxNode {
     pub kind: BoxKind,
     /// Identifies this box and its copies during layout; 0 for boxes that
@@ -1632,8 +1648,8 @@ pub struct BoxNode {
     pub legend_paint_parent_width: Option<f64>,
     /// The base row of an inline ruby column, used for baseline alignment.
     pub(crate) ruby_base_row: Option<usize>,
-    /// A ruby segment row with one cell per shared column or separator track.
-    pub(crate) ruby_track_row: bool,
+    /// Placement of cells on the segment's shared base and separator tracks.
+    pub(crate) ruby_track_row: RubyTrackRow,
     pub element: Option<NodeId>,
     /// Originating element for generated boxes that have no DOM node of their own.
     pub(crate) generated_from: Option<NodeId>,
@@ -1883,7 +1899,7 @@ impl BoxNode {
             rendered_legend: false,
             legend_paint_parent_width: None,
             ruby_base_row: None,
-            ruby_track_row: false,
+            ruby_track_row: RubyTrackRow::None,
             element,
             generated_from: None,
             generated_pseudo: None,
