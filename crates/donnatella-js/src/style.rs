@@ -254,6 +254,7 @@ fn computed_value(cap: &ElCap, name: &str) -> String {
         "appearance" => Some("none"),
         "ruby-align" => Some("space-around"),
         "float" => Some("none"),
+        "counter-increment" | "counter-reset" | "counter-set" => Some("none"),
         "list-style-position" => Some("outside"),
         "list-style-type" => Some("disc"),
         "position" => Some("static"),

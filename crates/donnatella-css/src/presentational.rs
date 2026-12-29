@@ -32,14 +32,7 @@ pub(crate) fn for_element(
         Some("applet") if doc.legacy_html_compatibility => return embedded_hints(doc, node, "applet"),
         Some("font") => return font_hints(doc, node),
         Some("hr") => return horizontal_rule(doc, node),
-        Some(tag @ ("ol" | "ul" | "li")) => {
-            let Some(marker) = doc.content_attribute(node, "type")
-                .and_then(|value| list_type_marker(tag, value))
-            else {
-                return Vec::new();
-            };
-            ("list-style-type", marker.into())
-        }
+        Some(tag @ ("ol" | "ul" | "li")) => return list_hints(doc, node, tag),
         Some("table") => {
             let mut hints = table_border_hints(doc, node);
             hints.extend(table_dimension_hints(doc, node, true, false));
@@ -106,6 +99,22 @@ pub(crate) fn for_element(
         _ => return Vec::new(),
     };
     vec![Declaration { name: property.into(), value: vec![Token::Ident(keyword)], important: false }]
+}
+
+fn list_hints(doc: &Document, node: NodeId, tag: &str) -> Vec<Declaration> {
+    use crate::counters::{CounterProperty, html_counter_hint};
+
+    let mut hints = Vec::new();
+    if let Some(marker) = doc.content_attribute(node, "type").and_then(|value| list_type_marker(tag, value)) {
+        hints.push(Declaration {
+            name: "list-style-type".into(), value: vec![Token::Ident(marker.into())], important: false,
+        });
+    }
+    let property = if tag == "ol" { CounterProperty::Reset } else { CounterProperty::Set };
+    if let Some(value) = html_counter_hint(doc, node, property) {
+        hints.push(Declaration { name: property.name().into(), value, important: false });
+    }
+    hints
 }
 
 fn list_type_marker(tag: &str, value: &str) -> Option<&'static str> {

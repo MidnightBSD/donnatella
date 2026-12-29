@@ -481,6 +481,40 @@ fn html4_list_item_alignment_follows_its_table_column() {
 }
 
 #[test]
+fn html_counter_attributes_participate_in_the_cascade() {
+    let markup = "<body><ol id='start' start='10items'><li id='value' value='-2nd'>One</li></ol>\
+        <ol id='reverse' reversed='reversed' start='-3'><li>Two</li></ol>\
+        <ol id='calculated' reversed='reversed'><li>Three</li></ol>\
+        <ol id='invalid' start='no'><li id='reverted' value='12'>Four</li></ol>\
+        <ol id='overridden' start='6'><li>Five</li></ol>\
+        <ol id='revert' start='20'><li>Six</li></ol></body>";
+    let xhtml = format!("<html xmlns='http://www.w3.org/1999/xhtml'>{markup}</html>");
+    for doc in [
+        donnatella_html::parse(markup),
+        donnatella_html::parse_with_mode(markup, donnatella_html::ParserMode::Html4),
+        donnatella_xml::parse(&xhtml).unwrap(),
+    ] {
+        let styles = donnatella_layout::style_document(&doc, "
+            #overridden { counter-reset: chapter }
+            #revert { counter-reset: revert }
+            #reverted { counter-set: revert }");
+        let value = |id, property| styles[&doc.get_element_by_id(id).unwrap()].get(property);
+        for (id, expected) in [
+            ("start", "list-item 9"),
+            ("reverse", "reversed(list-item) -2"),
+            ("calculated", "reversed(list-item)"),
+            ("invalid", "list-item 0"),
+            ("overridden", "chapter 0"),
+            ("revert", "list-item 0"),
+        ] {
+            assert_eq!(value(id, "counter-reset"), Some(expected), "{id}");
+        }
+        assert_eq!(value("value", "counter-set"), Some("list-item -2"));
+        assert_eq!(value("reverted", "counter-set"), Some("none"));
+    }
+}
+
+#[test]
 fn reusable_page_styler_distinguishes_list_marker_quirks() {
     let markup = "<li id='loose'>Loose<ul><li id='under-loose'>Nested</li></ul></li>\
                   <ul><li id='grouped'>Grouped</li></ul>";

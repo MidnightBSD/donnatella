@@ -2,9 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use donnatella_css::counters::{counter_name, parse_counter_values, CounterProperty as Property};
+use donnatella_css::counters::{counter_name, html_counter_hint, parse_counter_values, CounterProperty as Property};
 use donnatella_css::{ComputedStyle, PseudoElement, Token, Tokenizer};
-use donnatella_dom::{Document, Namespace, NodeId, NodeKind, DOCUMENT_NODE};
+use donnatella_dom::{Document, Namespace, NodeId, DOCUMENT_NODE};
 
 use crate::box_tree::{list_display, PseudoStyles};
 use crate::counter_style::CounterStyles;
@@ -23,12 +23,8 @@ struct Directive {
     change: Change,
 }
 
-fn parse_directives(value: &str, property: Property) -> Option<Vec<Directive>> {
-    if value.eq_ignore_ascii_case("initial") || value.eq_ignore_ascii_case("unset") {
-        return Some(Vec::new());
-    }
-    let tokens = Tokenizer::tokenize(value);
-    let values = parse_counter_values(&tokens, property)?;
+fn parse_directives(tokens: &[Token], property: Property) -> Option<Vec<Directive>> {
+    let values = parse_counter_values(tokens, property)?;
     let mut directives = Vec::<Directive>::new();
     for value in values {
         let change = match property {
@@ -36,53 +32,32 @@ fn parse_directives(value: &str, property: Property) -> Option<Vec<Directive>> {
                 directives.retain(|directive| directive.name != value.name);
                 Change::Reset {
                     reversed: value.reversed,
-                    start: value.integer.map(i64::from).or((!value.reversed).then_some(0)),
+                    start: value.integer.or((!value.reversed).then_some(0)),
                 }
             }
-            Property::Increment => Change::Increment(value.integer.unwrap_or(1)),
-            Property::Set => Change::Set(value.integer.unwrap_or(0)),
+            Property::Increment => Change::Increment(value.integer.unwrap_or(1) as i32),
+            Property::Set => Change::Set(value.integer.unwrap_or(0) as i32),
         };
         directives.push(Directive { name: value.name.into(), change });
     }
     Some(directives)
 }
 
-fn html_hint(doc: &Document, node: NodeId, property: Property) -> Option<Directive> {
-    let NodeKind::Element {
-        name,
-        namespace: Namespace::Html,
-        ..
-    } = doc.kind(node)
-    else {
-        return None;
-    };
-    let change = match (property, name.as_str()) {
-        (Property::Reset, "ol") => {
-            let reversed = doc.has_attribute(node, "reversed");
-            let start = doc
-                .get_attribute(node, "start")
-                .and_then(donnatella_dom::parse_html_integer)
-                .map(i64::from);
-            let start = if reversed {
-                start.map(|value| value + 1)
-            } else {
-                Some(start.unwrap_or(1) - 1)
-            };
-            Change::Reset { reversed, start }
-        }
-        (Property::Reset, "ul" | "menu") => Change::Reset {
-            reversed: false,
-            start: Some(0),
-        },
-        (Property::Set, "li") => {
-            Change::Set(doc.get_attribute(node, "value").and_then(donnatella_dom::parse_html_integer)?)
-        }
-        _ => return None,
-    };
-    Some(Directive {
-        name: LIST_ITEM.into(),
-        change,
-    })
+fn html_directives(doc: &Document, node: NodeId, property: Property) -> Vec<Directive> {
+    if let Some(hint) = html_counter_hint(doc, node, property) {
+        return parse_directives(&hint, property).unwrap_or_default();
+    }
+    // Callers can build boxes with computed styles from an engine that
+    // did not install the HTML UA stylesheet.
+    if property == Property::Reset && doc.element_namespace(node) == Some(&Namespace::Html)
+        && matches!(doc.element_name(node), Some("ol" | "ul" | "menu"))
+    {
+        return vec![Directive {
+            name: LIST_ITEM.into(),
+            change: Change::Reset { reversed: false, start: Some(0) },
+        }];
+    }
+    Vec::new()
 }
 
 fn directives(
@@ -104,8 +79,8 @@ fn directives(
             }
             _ => {
                 return value
-                    .and_then(|value| parse_directives(value, property))
-                    .unwrap_or_else(|| html_hint(doc, node, property).into_iter().collect())
+                    .map(|value| parse_directives(&Tokenizer::tokenize(value), property).unwrap_or_default())
+                    .unwrap_or_else(|| html_directives(doc, node, property))
             }
         }
     }
@@ -564,7 +539,7 @@ impl CounterTree {
                     Some(value) if value.eq_ignore_ascii_case("inherit") => {
                         directives(input.doc, input.styles, key.0, property)
                     }
-                    Some(value) => parse_directives(value, property).unwrap_or_default(),
+                    Some(value) => parse_directives(&Tokenizer::tokenize(value), property).unwrap_or_default(),
                     None => Vec::new(),
                 },
             );

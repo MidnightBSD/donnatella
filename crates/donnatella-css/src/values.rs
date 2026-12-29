@@ -192,7 +192,7 @@ fn serialize_string(value: &str) -> String {
     out
 }
 
-fn serialize_ident(value: &str) -> String {
+pub(crate) fn serialize_ident(value: &str) -> String {
     let mut out = String::new();
     for (index, c) in value.chars().enumerate() {
         if c.is_control() || (c.is_ascii_digit() && (index == 0 || (index == 1 && value.starts_with('-')))) {

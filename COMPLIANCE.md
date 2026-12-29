@@ -440,7 +440,7 @@ The browser toggles `blink` content (generated content and embedded documents in
 
 - Inside markers take part in inline layout; outside markers are placed approximately at the item's top left.
 - Markers: string values, URL images, linear and centered radial gradients, basic `::marker` `content`/color/font.
-- Ordered lists honor `start`, `reversed`, `li[value]` and legacy `type`. CSS counter reset/increment/set and `counter()`/`counters()` share that evaluator.
+- Ordered-list `start` and `reversed` set counter reset hints, and `li[value]` sets a counter value hint. CSSOM exposes the cascaded counter properties, including author overrides. Marker numbering and generated `counter()` and `counters()` use the same values.
 - In HTML and XHTML, `type` sets a presentational hint on `ol`, `ul`, and `li`. Numbering codes are case-sensitive and bullet keywords are ASCII case-insensitive. Author CSS overrides the hints, and `getComputedStyle().listStyleType` reports the winning style.
 - HTML lists use logical inline-start padding and omit default block margins when nested. Unordered markers default to disc, circle and square at successive nesting depths.
 - List items default to `text-align: match-parent`. The computed alignment resolves the parent’s logical start or end using the parent’s direction. At WPT revision `078ddfbdf`, `li-text-align.html` passes 2/2 assertions and `text-align-computed.html` passes 7/7.

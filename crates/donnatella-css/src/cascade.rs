@@ -1174,6 +1174,9 @@ fn resolve_variables(style: &mut ComputedStyle, parent: Option<&ComputedStyle>, 
                     Some(v) => {
                         props.insert(key, v);
                     }
+                    None if crate::counters::CounterProperty::from_name(&key).is_some() => {
+                        props.insert(key, "none".into());
+                    }
                     None => {
                         props.remove(&key);
                     }
@@ -1188,6 +1191,7 @@ fn resolve_winners(matched: &[MatchedDeclaration]) -> BTreeMap<String, String> {
         match winner {
             Some(winner) => Some((name.into(), tokens_to_string(&winner.decl.value))),
             None => borders::initial(name).or_else(|| borders::outline_initial(name))
+                .or_else(|| crate::counters::CounterProperty::from_name(name).map(|_| "none"))
                 .map(|value| (name.into(), value.into())),
         }
     }).collect()
@@ -1332,6 +1336,7 @@ fn has_origin_rank(name: &str) -> bool {
         || borders::initial(name).is_some()
         || borders::outline_initial(name).is_some()
         || LONGHANDS.iter().any(|(property, _)| name == *property)
+        || crate::counters::CounterProperty::from_name(name).is_some()
 }
 
 fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
@@ -1901,6 +1906,16 @@ fn resolve_inherited_keywords(style: &mut ComputedStyle, parent: Option<&Compute
             _ => continue,
         };
         style.props.insert(name.into(), resolved.into());
+    }
+    for property in crate::counters::CounterProperty::ALL {
+        let name = property.name();
+        let Some(value) = style.get(name) else { continue };
+        let computed = if value.eq_ignore_ascii_case("inherit") {
+            parent.and_then(|parent| parent.get(name)).unwrap_or("none").into()
+        } else {
+            crate::counters::serialize_computed(value, property)
+        };
+        style.props.insert(name.into(), computed);
     }
     // The rest have no table of initial values: without a value the property
     // has its initial one, or is inherited in the next step.
