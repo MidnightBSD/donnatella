@@ -15,7 +15,7 @@ and block layout code with the grid work.
 ## Implementation status
 
 - The fixed-viewport runner and nested-list parser correction are published.
-- The current build matches 124/160 static tests, up from 69/160.
+- The current build matches 135/160 static tests with the pinned assets.
   The [implementation results](COMPLIANCE.md#css-lists)
   record individual test changes and remaining gaps.
 - List shorthands, string values, relative image URLs, marker boxes, basic
@@ -29,8 +29,10 @@ and block layout code with the grid work.
   work. Collapsible spaces survive across generated and ordinary inline boxes.
 - Predefined counter formats and the first custom counter-style systems are
   implemented. Remaining systems, descriptors, and image symbols are pending.
-- Scripted WPT, CSSOM assertions, crash tests, and manual visual checks remain
-  open.
+- The pinned ordered and unordered list HTML suite passes 38/38 assertions and
+  23/23 reftests. The three computed counter property fixtures pass 24/30
+  assertions. Their six CSS math expressions remain open along with the
+  wider scripted, CSSOM, crash, and manual test suites.
 
 ## 0. Make the baseline repeatable
 
