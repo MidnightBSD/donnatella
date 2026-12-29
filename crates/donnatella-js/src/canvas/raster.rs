@@ -379,7 +379,7 @@ pub(super) fn put_pixels(
     Ok(JsValue::undefined())
 }
 
-fn surface_from_rgba<'a>(
+pub(super) fn surface_from_rgba<'a>(
     (width, height): (i32, i32),
     pixels: impl Iterator<Item = &'a [u8]>,
 ) -> Result<ImageSurface, cairo::Error> {
@@ -540,7 +540,7 @@ pub(super) fn draw_image(
         }
         let canvases = source_host.canvases.borrow();
         let canvas = &canvases[&source_node];
-        clean &= canvas.origin_clean;
+        clean &= canvas.origin_clean.get();
         let source = canvas.surface.clone();
         if same_document && source_node == cap.node {
             let Some(copy) = copy_image_surface(&source, size) else {
@@ -556,13 +556,13 @@ pub(super) fn draw_image(
         .get_mut(&cap.node)
         .expect("destination canvas ensured");
     if paint_image(canvas, &source, rect, matrix) {
-        canvas.origin_clean &= clean;
+        canvas.origin_clean.set(canvas.origin_clean.get() && clean);
         cap.host.mark_dirty();
     }
     Ok(JsValue::undefined())
 }
 
-fn copy_image_surface(source: &ImageSurface, size: (u32, u32)) -> Option<ImageSurface> {
+pub(super) fn copy_image_surface(source: &ImageSurface, size: (u32, u32)) -> Option<ImageSurface> {
     // Freeze overlapping self-copies before writing to the destination.
     let copy = ImageSurface::create(Format::ARgb32, size.0 as i32, size.1 as i32).ok()?;
     let draw = Drawing::new(&copy).ok()?;

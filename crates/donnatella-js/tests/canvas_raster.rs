@@ -8,6 +8,31 @@ fn engine() -> JsEngine {
 }
 
 #[test]
+fn canvas_pattern_snapshots_and_rotates_single_axis_repetition() {
+    let result = engine().eval(r#"
+        const source = document.getElementById('source');
+        const src = source.getContext('2d');
+        const dst = document.getElementById('dest').getContext('2d');
+        src.fillStyle = '#0f0';
+        src.fillRect(0, 0, 6, 4);
+        const pattern = dst.createPattern(source, 'repeat-x');
+        src.fillStyle = '#f00';
+        src.fillRect(0, 0, 6, 4);
+        pattern.setTransform({a: 0, b: 1, c: -1, d: 0, e: 4, f: 0});
+        dst.translate(1, 1);
+        dst.imageSmoothingEnabled = false;
+        dst.globalAlpha = .5;
+        dst.fillStyle = pattern;
+        dst.fillRect(-1, -1, 8, 6);
+        const pixel = (x, y) => String(dst.getImageData(x, y, 1, 1).data);
+        pattern instanceof CanvasPattern && dst.fillStyle === pattern &&
+            pixel(2, 2) === '0,255,0,128' && pixel(4, 5) === '0,255,0,128' &&
+            pixel(0, 2) === '0,0,0,0' && pixel(5, 2) === '0,0,0,0';
+    "#).unwrap();
+    assert_eq!(result.as_boolean(), Some(true));
+}
+
+#[test]
 fn image_data_replaces_pixels_without_using_transform_clip_or_alpha() {
     let result = engine()
         .eval(
@@ -168,6 +193,12 @@ fn unclean_image_pixels_block_all_readback_and_taint_canvas_copies() {
         const ctx = source.getContext('2d');
         const copy = dest.getContext('2d');
         const secure = fn => { try { fn(); return false; } catch (e) { return e.name === 'SecurityError'; } };
+        const patterned = document.createElement('canvas');
+        const painter = patterned.getContext('2d');
+        painter.fillStyle = painter.createPattern(image, 'repeat');
+        const initiallyClean = painter.getImageData(0, 0, 1, 1).data[3] === 0;
+        painter.fillRect(0, 0, 1, 1);
+        const patternTainted = secure(() => patterned.toDataURL());
         ctx.drawImage(image, 100, 0, 1, 1, 0, 0, 1, 1);
         const skipped = ctx.getImageData(0, 0, 1, 1).data[3] === 0;
         ctx.drawImage(image, 0, 0);
@@ -177,7 +208,8 @@ fn unclean_image_pixels_block_all_readback_and_taint_canvas_copies() {
         ctx.clearRect(0, 0, 6, 4);
         const stillTainted = secure(() => source.toDataURL());
         source.width = source.width;
-        skipped && guarded && stillTainted && source.toDataURL().startsWith('data:image/png') && secure(() => dest.toDataURL());
+        initiallyClean && patternTainted && skipped && guarded && stillTainted &&
+            source.toDataURL().startsWith('data:image/png') && secure(() => dest.toDataURL());
     "#).unwrap();
     assert_eq!(guarded.as_boolean(), Some(true));
     assert_eq!(engine.pump_timers().unwrap(), 0);

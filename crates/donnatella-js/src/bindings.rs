@@ -3658,7 +3658,7 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
     table::install_collection_interface(ctx)?;
     stylesheet::install(ctx)?;
     table::install_query_list_prototype(ctx)?;
-    crate::canvas::install_gradient(ctx)?;
+    crate::canvas::install_paints(ctx)?;
     ctx.register_global_class::<crate::canvas::raster::ImageData>()?;
     crate::blob::install(ctx)?;
     crate::form_data::install(ctx)?;

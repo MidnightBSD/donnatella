@@ -1,4 +1,6 @@
 //! Backing surfaces and bindings for HTML canvas 2D.
+use std::cell::Cell;
+
 use boa_engine::gc::{Finalize, Trace};
 use boa_engine::native_function::NativeFunction;
 use boa_engine::object::{FunctionObjectBuilder, JsObject};
@@ -13,10 +15,14 @@ use crate::host::DomHost;
 
 pub(crate) mod export;
 mod gradient;
+mod pattern;
 pub(crate) mod raster;
 mod text;
 
-pub(crate) use gradient::install as install_gradient;
+pub(crate) fn install_paints(ctx: &mut Context) -> JsResult<()> {
+    gradient::install(ctx)?;
+    pattern::install(ctx)
+}
 
 pub struct CanvasBitmap {
     pub width: u32,
@@ -29,13 +35,14 @@ pub struct CanvasBitmap {
 enum Paint {
     Solid(String, #[unsafe_ignore_trace] Color),
     Gradient(JsObject),
+    Pattern(JsObject),
 }
 
 impl Paint {
     fn value(&self) -> JsValue {
         match self {
             Self::Solid(text, _) => JsString::from(text.as_str()).into(),
-            Self::Gradient(object) => object.clone().into(),
+            Self::Gradient(object) | Self::Pattern(object) => object.clone().into(),
         }
     }
 }
@@ -64,7 +71,7 @@ impl Default for Style {
 
 #[derive(Trace, Finalize)]
 pub(crate) struct Canvas {
-    origin_clean: bool,
+    origin_clean: Cell<bool>,
     size: (u32, u32),
     #[unsafe_ignore_trace]
     surface: ImageSurface,
@@ -88,7 +95,7 @@ impl Canvas {
         let surface = ImageSurface::create(Format::ARgb32, width as i32, height as i32).ok()?;
         let draw = Drawing::new(&surface).ok()?;
         Some(Self {
-            origin_clean: true,
+            origin_clean: Cell::new(true),
             size,
             surface,
             draw,
@@ -128,6 +135,10 @@ impl Canvas {
             }
             Paint::Gradient(object) => object.downcast_ref::<gradient::Gradient>().is_some_and(|gradient| {
                 gradient.set_source(&self.draw, self.size, self.style.alpha, stroke)
+            }),
+            Paint::Pattern(object) => object.downcast_ref::<pattern::Pattern>().is_some_and(|pattern| {
+                self.origin_clean.set(self.origin_clean.get() && pattern.origin_clean());
+                pattern.set_source(&self.draw, self.size, self.style.alpha, self.style.smoothing)
             }),
         }
     }
@@ -251,7 +262,7 @@ pub(crate) fn attribute_changed(cap: &ElCap, name: &str) {
 fn require_origin_clean(cap: &ElCap, ctx: &mut Context) -> JsResult<()> {
     let size = cap.host.doc.borrow().canvas_dimensions(cap.node);
     if cap.host.canvases.borrow().get(&cap.node)
-        .is_some_and(|canvas| canvas.size == size && !canvas.origin_clean)
+        .is_some_and(|canvas| canvas.size == size && !canvas.origin_clean.get())
     {
         return Err(named_error("SecurityError", "Canvas contains cross-origin pixels", ctx)?);
     }
@@ -303,6 +314,7 @@ pub(crate) fn get_context(
         ("createImageData", 1, raster::create_pixels as RasterMethod),
         ("putImageData", 3, raster::put_pixels as RasterMethod),
         ("drawImage", 3, raster::draw_image as RasterMethod),
+        ("createPattern", 2, pattern::create as RasterMethod),
     ] {
         let native = crate::bindings::element_native(method, cap);
         object.create_data_property_or_throw(
@@ -498,7 +510,9 @@ fn set_style(
     }
     match property {
         StyleProperty::Fill | StyleProperty::Stroke => {
-            let paint = if let Some(object) = value.as_object().filter(|object| object.is::<gradient::Gradient>()) {
+            let paint = if let Some(object) = value.as_object().filter(|object| object.is::<pattern::Pattern>()) {
+                Some(Paint::Pattern(object))
+            } else if let Some(object) = value.as_object().filter(|object| object.is::<gradient::Gradient>()) {
                 Some(Paint::Gradient(object))
             } else {
                 let text = value.to_string(ctx)?.to_std_string_escaped();

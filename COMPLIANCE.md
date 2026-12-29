@@ -145,7 +145,8 @@ or test-run logs; git history and commit messages hold those.
 ### Canvas
 
 - 2D: rects, paths, clipping, transforms, state, opacity, text (Pango), linear/radial/conic gradients, `drawImage` (canvas and images), `ImageData` (sRGB 8-bit), `toDataURL`/`toBlob` (PNG, JPEG), origin tainting.
-- Missing: patterns, WebGL, OffscreenCanvas, ImageBitmap, SVG and video image sources, Blob streams, object URLs, CORS-enabled readback, float16/wide color, CSS Color 4 gradient interpolation.
+- `createPattern()` snapshots a canvas or decoded HTML image and supports two-axis, single-axis and nonrepeating fills and strokes, including text. `CanvasPattern.setTransform()` accepts a 2D matrix dictionary. Painting honors global alpha and image smoothing, and patterns from unclean images or canvases taint their destination when painted. At WPT revision `078ddfbdf`, 58/60 pattern, compositing and reset checks pass. The remaining two use SVG `image` or `ImageBitmap` sources.
+- Missing: WebGL, OffscreenCanvas, ImageBitmap, SVG and video image sources, Blob streams, CORS-enabled readback, float16/wide color, CSS Color 4 gradient interpolation.
 - Partial: font serialization and CSS-inherited font settings; hanging/ideographic baselines are approximated.
 
 ## Forms and interaction
@@ -728,6 +729,8 @@ Against `f67fa00`, horizontal ruby alternation kept median CPU and elapsed time 
 Against `6a9f9d5`, the iframe overscroll and adjacent frameset divider build changed median CPU time by −0.4% for tables, +0.4% for mixed layout, and +2.2% for positioned layout in seven runs. Median peak resident memory differed by at most 0.1 MiB.
 
 Against `9520aed`, the combined physical and logical inset shorthand and relative inset sizing changes increased median CPU and elapsed time by less than 2% across all three headless workloads in seven runs. Median peak resident memory increased by at most 0.2 MiB.
+
+Against `0105b3e`, adding Canvas patterns changed median CPU time by less than 0.4% across the three standard headless workloads in seven runs. These workloads exercise ordinary rendering without Canvas pattern painting.
 
 After the HTML tag audit work is complete, repeat the performance comparison with release builds and check browser startup, live page load, and interaction. Review the audited tag paths for security issues, including parsing, form submission, navigation, and embedded document boundaries.
 

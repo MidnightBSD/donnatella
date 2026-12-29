@@ -387,9 +387,9 @@ fn paint(canvas: &Canvas, line: &TextLine, stroke: bool, x: f64, y: f64, scale: 
     draw.translate(x, y);
     draw.scale(scale, 1.0);
     draw.move_to(0.0, 0.0);
-    if stroke || matches!(canvas.paint(false), super::Paint::Gradient(_)) {
+    if stroke || !matches!(canvas.paint(false), super::Paint::Solid(..)) {
         pangocairo::functions::layout_path(draw, &line.layout);
-        // Only the glyph outlines are condensed. The pen and gradient keep
+        // Only the glyph outlines are condensed. The pen and paint source keep
         // the original canvas transform.
         let _ = draw.restore();
         if canvas.set_source(stroke) {
