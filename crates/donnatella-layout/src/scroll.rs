@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use donnatella_dom::NodeId;
 
-use crate::{BoxKind, BoxNode, BoxTree, box_tree::Position, layout::translate};
+use crate::{BoxKind, BoxNode, BoxTree, Display, box_tree::Position, layout::translate};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Scrollport {
@@ -42,13 +42,25 @@ pub fn apply_scroll_offsets(
     tree: &mut BoxTree,
     requested: &HashMap<NodeId, [f64; 2]>,
 ) -> HashMap<NodeId, Scrollport> {
+    fn trailing_edge(b: &BoxNode) -> [f64; 2] {
+        [b.x + b.width, b.y + b.height]
+    }
+
+    fn max_in_flow_edge(current: [f64; 2], child: &BoxNode) -> [f64; 2] {
+        if matches!(child.props.position, Position::Absolute | Position::Fixed) {
+            return current;
+        }
+        let edge = trailing_edge(child);
+        std::array::from_fn(|axis| current[axis].max(edge[axis]))
+    }
+
     fn apply(
         b: &mut BoxNode,
         requested: &HashMap<NodeId, [f64; 2]>,
         ports: &mut HashMap<NodeId, Scrollport>,
         root_font_size: f64,
     ) -> [f64; 2] {
-        let edge = [b.x + b.width, b.y + b.height];
+        let edge = trailing_edge(b);
         if b.table_cell_fully_collapsed {
             return [f64::NEG_INFINITY; 2];
         }
@@ -59,6 +71,8 @@ pub fn apply_scroll_offsets(
         }
         let content_viewport = b.fieldset_content_viewport();
         let end_padding = b.fieldset.as_ref().map_or([0.0; 2], |fieldset| fieldset.content_end_padding);
+        let formatted_content = matches!(b.props.display, Display::Flex | Display::InlineFlex
+            | Display::Grid | Display::InlineGrid);
         let mut legend_extent = [f64::NEG_INFINITY; 2];
         let scroll_axes = b.props.overflow.map(|mode| mode.programmatically_scrollable());
         for child in &mut b.children {
@@ -67,8 +81,14 @@ pub fn apply_scroll_offsets(
                 legend_extent = size;
                 continue;
             }
-            if content_viewport.is_some() && !matches!(child.props.position, Position::Absolute | Position::Fixed) {
-                let child_edge = [child.x + child.width, child.y + child.height];
+            if content_viewport.is_some() {
+                // A flex/grid fieldset keeps its items one level below the
+                // outer padding. Positioned overflow does not add padding.
+                let child_edge = if formatted_content {
+                    child.children.iter().fold(trailing_edge(child), max_in_flow_edge)
+                } else {
+                    max_in_flow_edge([f64::NEG_INFINITY; 2], child)
+                };
                 for axis in 0..2 {
                     if scroll_axes[axis] {
                         extent[axis] = extent[axis].max(child_edge[axis] + end_padding[axis]);

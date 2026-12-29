@@ -1714,7 +1714,6 @@ impl BoxNode {
     /// rendered legend, when present, is outside this viewport.
     pub fn fieldset_content_viewport(&self) -> Option<[f64; 4]> {
         let fieldset = self.fieldset.as_ref()?;
-        fieldset.legend_alignment?;
         let [top, right, bottom, left] = std::array::from_fn(|side| {
             fieldset.content_border[side] + fieldset.legend_reserve[side]
         });
@@ -4693,7 +4692,7 @@ fn build_children_with(
                     }
                 }
                 let formatted_fieldset = fieldset_content_display(&b.props);
-                if fieldset && (legend.is_some() || formatted_fieldset.is_none()) {
+                if fieldset {
                     b.fieldset = Some(FieldsetLayout {
                         border_offset: 0.0,
                         border_bottom_offset: 0.0,
@@ -4722,11 +4721,11 @@ fn build_children_with(
                         min_content: style.get("min-width") == Some("min-content"),
                     });
                     b.children = fixup_children(b.children, b.props.display, &b.props);
+                    if let Some(display) = formatted_fieldset {
+                        let content = fieldset_formatted_content(std::mem::take(&mut b.children), &b.props, display);
+                        b.children.push(content);
+                    }
                     if let Some((_, legend)) = legend {
-                        if let Some(display) = formatted_fieldset {
-                            let content = fieldset_formatted_content(std::mem::take(&mut b.children), &b.props, display);
-                            b.children.push(content);
-                        }
                         b.children.insert(0, legend);
                     }
                 } else {

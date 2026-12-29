@@ -6434,3 +6434,35 @@ fn fieldset_scroll_port_excludes_only_the_rendered_legend() {
     assert_eq!(hit(40.0, 35.0), Some(node("content")));
     assert_eq!(hit(40.0, 155.0), Some(node("field")));
 }
+
+#[test]
+fn fieldset_scroll_ranges_include_in_flow_padding_in_block_flex_and_grid_contents() {
+    for display in ["block", "flex", "grid"] {
+        for (legend, reserved) in [("", 0.0), ("<legend hidden></legend>", 0.0), ("<legend></legend>", 20.0)] {
+            let doc = donnatella_html::parse(&format!(
+                "<!doctype html><fieldset id=normal>{legend}<div></div></fieldset>
+                 <fieldset id=absolute>{legend}<div></div></fieldset>
+                 <fieldset id=fits>{legend}<div></div></fieldset>",
+            ));
+            let css = format!(
+                "body {{ margin: 0 }}
+                 fieldset {{ display: {display}; margin: 0; width: 100px; height: 100px;
+                             min-width: 0; padding: 11px 17px 23px 29px; border: 10px solid;
+                             position: relative; overflow: auto }}
+                 legend {{ height: 30px; padding: 0 }}
+                 #normal div {{ width: 180px; height: 200px; flex: none }}
+                 #absolute div {{ position: absolute; left: 140px; top: 140px; width: 20px; height: 20px }}
+                 #fits div {{ width: 40px; height: 40px }}",
+            );
+            let mut tree = build_and_layout(&doc, &css, 350.0, &MockMetrics);
+            let normal = doc.get_element_by_id("normal").unwrap();
+            let absolute = doc.get_element_by_id("absolute").unwrap();
+            let fits = doc.get_element_by_id("fits").unwrap();
+            let ports = donnatella_layout::apply_scroll_offsets(&mut tree, &std::collections::HashMap::new());
+            let context = format!("{display} with {legend:?}");
+            assert_eq!(ports[&normal].maximum, [80.0, 100.0 + reserved], "{context}");
+            assert_eq!(ports[&absolute].maximum, [14.0, 26.0 + reserved], "{context}");
+            assert!(!ports.contains_key(&fits), "{context}");
+        }
+    }
+}
