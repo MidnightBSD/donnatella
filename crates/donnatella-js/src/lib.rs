@@ -503,6 +503,9 @@ impl JsEngine {
             self.pump_resize_observers()?;
         }
         let documents = self.host.task_documents();
+        let bitmap_tasks: Vec<_> = documents.iter()
+            .flat_map(|host| std::mem::take(&mut *host.image_bitmap_tasks.borrow_mut()))
+            .collect();
         let pending: Vec<_> = documents.iter().map(|host| host.doc.borrow().pending_toggle_count()).collect();
         let mut toggle_count = 0;
         for (host, count) in documents.into_iter().zip(pending) {
@@ -532,7 +535,7 @@ impl JsEngine {
             .collect();
         due.sort_by_key(|&(deadline, _)| deadline);
         let blobs = std::mem::take(&mut *self.host.canvas_blob_tasks.borrow_mut());
-        let mut n = blobs.len();
+        let mut n = blobs.len() + bitmap_tasks.len();
         for (deadline, id) in due {
             // an earlier callback may have cleared this timer
             let callback = {
@@ -560,6 +563,12 @@ impl JsEngine {
             }
         }
         for mut task in blobs {
+            if let Err(error) = task.run(&mut self.ctx) {
+                self.report_error(&error);
+            }
+            self.ctx.run_jobs()?;
+        }
+        for task in bitmap_tasks {
             if let Err(error) = task.run(&mut self.ctx) {
                 self.report_error(&error);
             }

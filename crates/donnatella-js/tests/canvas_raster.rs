@@ -213,4 +213,99 @@ fn unclean_image_pixels_block_all_readback_and_taint_canvas_copies() {
     "#).unwrap();
     assert_eq!(guarded.as_boolean(), Some(true));
     assert_eq!(engine.pump_timers().unwrap(), 0);
+    engine.eval(r#"
+        let bitmapGuarded = false;
+        const expectedSecurityError = canvas => secure(() => canvas.toDataURL());
+        Promise.all([createImageBitmap(image), createImageBitmap(dest)]).then(async ([direct, copied]) => {
+            const drawCanvas = document.createElement('canvas');
+            const draw = drawCanvas.getContext('2d');
+            draw.drawImage(direct, 0, 0);
+            const patternCanvas = document.createElement('canvas');
+            const pattern = patternCanvas.getContext('2d');
+            pattern.fillStyle = pattern.createPattern(await createImageBitmap(copied), 'repeat');
+            const before = !expectedSecurityError(patternCanvas);
+            pattern.fillRect(0, 0, 1, 1);
+            bitmapGuarded = expectedSecurityError(drawCanvas) && before && expectedSecurityError(patternCanvas);
+        });
+    "#).unwrap();
+    engine.pump_timers_until_quiet(5).unwrap();
+    assert_eq!(
+        engine.eval("bitmapGuarded").unwrap().as_boolean(),
+        Some(true)
+    );
+}
+
+#[test]
+fn image_bitmap_snapshots_pixels_and_checks_closed_sources() {
+    let mut engine = engine();
+    engine.eval(r#"
+        const source = document.getElementById('source');
+        const src = source.getContext('2d');
+        const dst = document.getElementById('dest').getContext('2d');
+        const pixel = (x, y) => String(dst.getImageData(x, y, 1, 1).data);
+        const throws = (name, run) => {
+            try { run(); return false; } catch (error) { return error.name === name; }
+        };
+        let actual = 'pending';
+        let order = '';
+        src.fillStyle = '#f00';
+        src.fillRect(0, 0, 6, 2);
+        src.fillStyle = '#0f0';
+        src.fillRect(0, 2, 6, 2);
+        const bytes = Uint8Array.from(atob(source.toDataURL().split(',')[1]), c => c.charCodeAt(0));
+        const blob = new Blob([bytes], {type: 'text/html'});
+        const jpeg = new Blob([Uint8Array.from(atob(source.toDataURL('image/jpeg').split(',')[1]),
+            c => c.charCodeAt(0))]);
+        createImageBitmap(source, 2, 4, -3, -4, {
+            resizeWidth: 6, imageOrientation: 'flipY', resizeQuality: 'pixelated'
+        }).then(async bitmap => {
+            order += 'b';
+            const initial = bitmap instanceof ImageBitmap && bitmap.width === 6 && bitmap.height === 8;
+            const clone = await createImageBitmap(bitmap, 0, 0, 6, 4);
+            dst.imageSmoothingEnabled = false;
+            dst.drawImage(clone, 0, 0);
+            const cropped = clone.width === 6 && clone.height === 4 &&
+                pixel(0, 0) === '0,0,0,0' && pixel(2, 0) === '0,255,0,255';
+            const pattern = dst.createPattern(bitmap, 'no-repeat');
+            bitmap.close();
+            bitmap.close();
+            const closed = bitmap.width === 0 && bitmap.height === 0 &&
+                throws('InvalidStateError', () => dst.drawImage(bitmap, 0, 0)) &&
+                throws('InvalidStateError', () => dst.createPattern(bitmap, 'repeat'));
+            dst.fillStyle = pattern;
+            dst.fillRect(0, 0, 8, 6);
+            const retained = pixel(2, 5) === '255,0,0,255';
+            const png = await createImageBitmap(blob);
+            dst.drawImage(png, 1, 2, 6, 4);
+            const raster = png.width === 6 && png.height === 4 && pixel(2, 3) === '255,0,0,255';
+            const jpg = await createImageBitmap(jpeg);
+            const jpegDecoded = jpg.width === 6 && jpg.height === 4;
+            const zero = await createImageBitmap(source, 0, 0, 0, 1)
+                .then(() => '', error => error.name);
+            const broken = await createImageBitmap(new Blob(['not an image']))
+                .then(() => '', error => error.name);
+            actual = [initial, cropped, closed, retained, raster, jpegDecoded, zero, broken, order].join('/');
+        }).catch(error => actual = String(error));
+        Promise.resolve().then(() => order += 'm');
+        src.clearRect(0, 0, 6, 4);
+    "#).unwrap();
+    assert_eq!(
+        engine
+            .eval("actual")
+            .unwrap()
+            .as_string()
+            .unwrap()
+            .to_std_string_lossy(),
+        "pending",
+    );
+    engine.pump_timers_until_quiet(10).unwrap();
+    assert_eq!(
+        engine
+            .eval("actual")
+            .unwrap()
+            .as_string()
+            .unwrap()
+            .to_std_string_lossy(),
+        "true/true/true/true/true/true/RangeError/InvalidStateError/mb",
+    );
 }

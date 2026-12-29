@@ -24,6 +24,39 @@ pub(crate) struct ImageData {
     data: JsObject,
 }
 
+impl ImageData {
+    fn pixel_buffer(&self, ctx: &mut Context) -> JsResult<(JsArrayBuffer, usize)> {
+        let data = JsUint8ClampedArray::from_object(self.data.clone())?;
+        let offset = data.byte_offset(ctx)?;
+        let buffer = data
+            .buffer(ctx)?
+            .as_object()
+            .ok_or_else(|| JsNativeError::typ().with_message("Invalid ImageData data"))?;
+        let buffer = JsArrayBuffer::from_object(buffer)?;
+        Ok((buffer, offset))
+    }
+
+    pub(super) fn snapshot(&self, ctx: &mut Context) -> JsResult<Option<ImageSurface>> {
+        if !Canvas::supports_size(self.size) {
+            return Ok(None);
+        }
+        let (buffer, offset) = self.pixel_buffer(ctx)?;
+        let len = image_data_len(self.size, ctx)?;
+        let contents = buffer.data();
+        let Some(rgba) = contents
+            .as_deref()
+            .and_then(|bytes| bytes.get(offset..offset.saturating_add(len)))
+        else {
+            return Ok(None);
+        };
+        Ok(surface_from_rgba(
+            (self.size.0 as i32, self.size.1 as i32),
+            rgba.chunks_exact(4),
+        )
+        .ok())
+    }
+}
+
 impl Class for ImageData {
     const NAME: &'static str = "ImageData";
     const LENGTH: usize = 2;
@@ -305,13 +338,7 @@ pub(super) fn put_pixels(
         [x, y, 0, 0, width, height]
     };
 
-    let data = JsUint8ClampedArray::from_object(image.data.clone())?;
-    let offset = data.byte_offset(ctx)?;
-    let buffer = data
-        .buffer(ctx)?
-        .as_object()
-        .ok_or_else(|| JsNativeError::typ().with_message("Invalid ImageData data"))?;
-    let buffer = JsArrayBuffer::from_object(buffer)?;
+    let (buffer, offset) = image.pixel_buffer(ctx)?;
     let len = image_data_len(image.size, ctx)?;
     let contents = buffer.data();
     let Some(rgba) = contents
@@ -431,14 +458,17 @@ pub(super) fn draw_image(
                 .into());
         }
     };
-    let element = args[0]
-        .as_object()
-        .and_then(|object| {
-            object
-                .downcast_ref::<ElementData>()
-                .map(|source| source.identity.clone())
-        })
-        .ok_or_else(|| JsNativeError::typ().with_message("Expected a canvas image source"))?;
+    let bitmap_source = super::bitmap::is_bitmap(&args[0]);
+    let element = args[0].as_object().and_then(|object| {
+        object
+            .downcast_ref::<ElementData>()
+            .map(|source| source.identity.clone())
+    });
+    if !bitmap_source && element.is_none() {
+        return Err(JsNativeError::typ()
+            .with_message("Expected a canvas image source")
+            .into());
+    }
     let mut coordinates = [0.0; 8];
     for (coordinate, value) in coordinates.iter_mut().zip(&args[1..=count]) {
         *coordinate = value.to_number(ctx)?;
@@ -446,7 +476,16 @@ pub(super) fn draw_image(
     if coordinates.iter().any(|coordinate| !coordinate.is_finite()) {
         return Ok(JsValue::undefined());
     }
-    let location = element.location();
+    if bitmap_source {
+        let source = super::bitmap::snapshot(&args[0], ctx)?;
+        if let Some((rect, matrix)) = image_rectangles(count, coordinates, source.size()) {
+            if ensure_canvas(&cap.host, cap.node) {
+                paint_source(cap, &source.surface, rect, matrix, source.origin_clean);
+            }
+        }
+        return Ok(JsValue::undefined());
+    }
+    let location = element.expect("checked element source").location();
     let (source_host, source_node) = (location.host, location.node);
     let doc = source_host.doc.borrow();
     let (size, raster, mut clean) = if doc.is_html_element(source_node, "canvas") {
@@ -502,15 +541,7 @@ pub(super) fn draw_image(
             .zip(origin(&cap.host))
             .is_some_and(|(source, target)| source.same_http_origin(&target));
     }
-    let default_source = [0.0, 0.0, f64::from(size.0), f64::from(size.1)];
-    let (src, dst) = match (count, coordinates) {
-        (2, [x, y, ..]) => (default_source, [x, y, default_source[2], default_source[3]]),
-        (4, [x, y, w, h, ..]) => (default_source, [x, y, w, h]),
-        (_, [x, y, w, h, dx, dy, dw, dh]) => ([x, y, w, h], [dx, dy, dw, dh]),
-    };
-    let src = Rectangle::from(src);
-    let dst = Rectangle::from(dst);
-    let Some((rect, mut matrix)) = mapped_rect(src, dst, size) else {
+    let Some((rect, mut matrix)) = image_rectangles(count, coordinates, size) else {
         return Ok(JsValue::undefined());
     };
     if !ensure_canvas(&cap.host, cap.node) {
@@ -551,15 +582,35 @@ pub(super) fn draw_image(
             source
         }
     };
+    paint_source(cap, &source, rect, matrix, clean);
+    Ok(JsValue::undefined())
+}
+
+fn image_rectangles(
+    count: usize,
+    coordinates: [f64; 8],
+    size: (u32, u32),
+) -> Option<(Rectangle, Matrix)> {
+    let default_source = [0.0, 0.0, f64::from(size.0), f64::from(size.1)];
+    let (src, dst) = match (count, coordinates) {
+        (2, [x, y, ..]) => (default_source, [x, y, default_source[2], default_source[3]]),
+        (4, [x, y, w, h, ..]) => (default_source, [x, y, w, h]),
+        (_, [x, y, w, h, dx, dy, dw, dh]) => ([x, y, w, h], [dx, dy, dw, dh]),
+    };
+    let src = Rectangle::from(src);
+    let dst = Rectangle::from(dst);
+    mapped_rect(src, dst, size)
+}
+
+fn paint_source(cap: &ElCap, source: &ImageSurface, rect: Rectangle, matrix: Matrix, clean: bool) {
     let mut canvases = cap.host.canvases.borrow_mut();
     let canvas = canvases
         .get_mut(&cap.node)
         .expect("destination canvas ensured");
-    if paint_image(canvas, &source, rect, matrix) {
+    if paint_image(canvas, source, rect, matrix) {
         canvas.origin_clean.set(canvas.origin_clean.get() && clean);
         cap.host.mark_dirty();
     }
-    Ok(JsValue::undefined())
 }
 
 pub(super) fn copy_image_surface(source: &ImageSurface, size: (u32, u32)) -> Option<ImageSurface> {

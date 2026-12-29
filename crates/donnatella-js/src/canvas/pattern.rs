@@ -122,6 +122,18 @@ pub(super) fn create(
             .with_message("Missing createPattern arguments")
             .into());
     };
+    if super::bitmap::is_bitmap(source) {
+        let repeat = repetition_string(repeat, ctx)?;
+        let snapshot = super::bitmap::snapshot(source, ctx)?;
+        let repetition = Repetition::parse(&repeat, ctx)?;
+        return Ok(pattern_object(
+            snapshot.surface,
+            Matrix::identity(),
+            repetition,
+            snapshot.origin_clean,
+            ctx,
+        ));
+    }
     let element = source
         .as_object()
         .and_then(|object| {
@@ -130,11 +142,7 @@ pub(super) fn create(
                 .map(|element| element.identity.clone())
         })
         .ok_or_else(|| JsNativeError::typ().with_message("Expected a canvas image source"))?;
-    let repeat = if repeat.is_null() {
-        String::new()
-    } else {
-        repeat.to_string(ctx)?.to_std_string_escaped()
-    };
+    let repeat = repetition_string(repeat, ctx)?;
     let location = element.location();
     let (host, node) = (location.host, location.node);
     let doc = host.doc.borrow();
@@ -224,12 +232,30 @@ pub(super) fn create(
         0.0,
         0.0,
     );
+    Ok(pattern_object(image, scale, repetition, origin_clean, ctx))
+}
+
+fn repetition_string(value: &JsValue, ctx: &mut Context) -> JsResult<String> {
+    if value.is_null() {
+        Ok(String::new())
+    } else {
+        Ok(value.to_string(ctx)?.to_std_string_escaped())
+    }
+}
+
+fn pattern_object(
+    image: ImageSurface,
+    scale: Matrix,
+    repetition: Repetition,
+    origin_clean: bool,
+    ctx: &Context,
+) -> JsValue {
     let prototype = ctx
         .realm()
         .host_defined()
         .get::<Prototype>()
         .map(|prototype| prototype.0.clone());
-    Ok(JsObject::from_proto_and_data(
+    JsObject::from_proto_and_data(
         prototype,
         Pattern {
             image,
@@ -239,7 +265,7 @@ pub(super) fn create(
             transform: Cell::new(Matrix::identity()),
         },
     )
-    .into())
+    .into()
 }
 
 fn set_transform(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {

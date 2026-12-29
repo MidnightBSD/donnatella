@@ -13,6 +13,7 @@ use donnatella_dom::NodeId;
 use crate::bindings::{element_obj, ElCap, ElementCapture};
 use crate::host::DomHost;
 
+pub(crate) mod bitmap;
 pub(crate) mod export;
 mod gradient;
 mod pattern;

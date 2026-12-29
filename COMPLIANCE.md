@@ -145,9 +145,11 @@ or test-run logs; git history and commit messages hold those.
 
 ### Canvas
 
-- 2D: rects, paths, clipping, transforms, state, opacity, text (Pango), linear/radial/conic gradients, `drawImage` (canvas and images), `ImageData` (sRGB 8-bit), `toDataURL`/`toBlob` (PNG, JPEG), origin tainting.
-- `createPattern()` snapshots a canvas or decoded HTML image and supports two-axis, single-axis and nonrepeating fills and strokes, including text. `CanvasPattern.setTransform()` accepts a 2D matrix dictionary. Painting honors global alpha and image smoothing, and patterns from unclean images or canvases taint their destination when painted. At WPT revision `078ddfbdf`, 58/60 pattern, compositing and reset checks pass. The remaining two use SVG `image` or `ImageBitmap` sources.
-- Missing: WebGL, OffscreenCanvas, ImageBitmap, SVG and video image sources, Blob streams, CORS-enabled readback, float16/wide color, CSS Color 4 gradient interpolation.
+- 2D: rects, paths, clipping, transforms, state, opacity, text (Pango), linear/radial/conic gradients, `drawImage` (canvas, decoded HTML images, and ImageBitmap), `ImageData` (sRGB 8-bit), `toDataURL`/`toBlob` (PNG, JPEG), origin tainting.
+- `createPattern()` snapshots a canvas, decoded HTML image, or ImageBitmap and supports two-axis, single-axis and nonrepeating fills and strokes, including text. `CanvasPattern.setTransform()` accepts a 2D matrix dictionary. Painting honors global alpha and image smoothing. Unclean sources taint their destination when painted. Direct SVG `image` sources remain unsupported.
+- `createImageBitmap()` captures canvases, decoded HTML images, ImageData and other ImageBitmaps, and decodes raster Blobs by their contents. It supports signed cropping with transparent padding, resizing and vertical flipping. Bitmap promises settle in a later task. `close()` clears the bitmap dimensions and prevents further drawing or pattern creation. Existing patterns retain their snapshots, and origin cleanliness is preserved through bitmap copies and Canvas 2D operations. SVG rasterization at the requested output size, embedded color profile and EXIF orientation options, and ImageBitmap transfer and structured cloning remain unsupported.
+- The focused pinned ImageBitmap group improves from 0/24 to 19/24 assertions. The five remaining assertions require OffscreenCanvas or SVG resizing. The Canvas pattern, compositing and reset group improves from 58/60 to 59/60 after its ImageBitmap source becomes available.
+- Missing: WebGL, OffscreenCanvas, SVG and video image sources, Blob streams, CORS-enabled readback, float16/wide color, CSS Color 4 gradient interpolation.
 - Partial: font serialization and CSS-inherited font settings; hanging/ideographic baselines are approximated.
 
 ## Forms and interaction
