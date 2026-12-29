@@ -1131,6 +1131,35 @@ mod tests {
     }
 
     #[test]
+    fn implicit_submission_counts_owned_inputs_in_the_form_tree() {
+        let mut page = engine("<div id=host></div>", r#"
+            var shadow = document.getElementById('host').attachShadow({mode: 'open'});
+            shadow.innerHTML = '<form id=f><input id=field type=unknown><input type=date>' +
+                '<textarea id=search enterkeyhint=search></textarea></form>' +
+                '<input id=other form=f type=number>';
+        "#);
+        let (form, field, search) = {
+            let doc = page.host.doc.borrow();
+            let host = doc.get_element_by_id("host").unwrap();
+            let root = doc.shadow_root(host).unwrap().node;
+            let find = |id| doc.get_element_by_id_in_tree(root, id).unwrap();
+            (find("f"), find("field"), find("search"))
+        };
+        assert!(crate::implicit_submitter(&page.host.doc.borrow(), field).is_none());
+        page.eval("shadow.getElementById('other').remove()").unwrap();
+        {
+            let doc = page.host.doc.borrow();
+            assert!(matches!(crate::implicit_submitter(&doc, field), Some((owner, None)) if owner == form));
+            assert!(crate::implicit_submitter(&doc, search).is_none());
+            assert!(!crate::forms::enter_submits(&doc, search));
+        }
+        page.eval("shadow.getElementById('f').appendChild(document.createElement('button'))").unwrap();
+        let doc = page.host.doc.borrow();
+        assert!(crate::forms::enter_submits(&doc, search));
+        assert!(matches!(crate::implicit_submitter(&doc, search), Some((owner, Some(_))) if owner == form));
+    }
+
+    #[test]
     fn repeated_dialog_submissions_dispatch_close_even_with_the_same_value() {
         let mut page = engine(
             "<dialog id=d><form method=dialog><button value=ok>OK</button></form></dialog>",

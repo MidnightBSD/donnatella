@@ -4851,11 +4851,12 @@ fn implicit_submitter(doc: &Document, control: NodeId) -> Option<(NodeId, Option
             return None;
         }
         Some(Submitter { node, image_coordinates: (0, 0) })
+    } else if doc.is_legacy_xhtml_isindex(control) {
+        None
     } else {
-        let text_controls = doc.get_elements_by_tag_name("input").into_iter().filter(|&node| {
-            text_like(doc, node) && form_owner(doc, node) == Some(form)
-        }).take(2).count();
-        if text_controls > 1 {
+        let mut blocking_fields = doc.form_controls(form)
+            .filter(|&node| doc.is_html_element(node, "input") && text_like(doc, node));
+        if blocking_fields.next() != Some(control) || blocking_fields.next().is_some() {
             return None;
         }
         None

@@ -65,13 +65,13 @@ pub(crate) fn is_submit_button(doc: &Document, control: NodeId) -> bool {
     doc.is_submit_button(control)
 }
 
-/// A textarea that says it is a search box. Sites send it on Enter from a
-/// `keydown` handler, which the main page does not receive yet.
+/// Enter can activate a search textarea's default submit button.
 pub(crate) fn enter_submits(doc: &Document, control: NodeId) -> bool {
     let says_search = ["enterkeyhint", "type"].iter().any(|name| {
         doc.get_attribute(control, name).is_some_and(|value| value.eq_ignore_ascii_case("search"))
     });
-    doc.is_html_element(control, "textarea") && says_search && form_owner(doc, control).is_some()
+    doc.is_html_element(control, "textarea") && says_search
+        && form_owner(doc, control).and_then(|form| doc.default_form_submitter(form)).is_some()
 }
 
 pub(crate) fn options(doc: &Document, select: NodeId) -> Vec<SelectOption> {
@@ -915,13 +915,14 @@ mod tests {
     }
 
     #[test]
-    fn only_a_search_textarea_in_a_form_submits_on_enter() {
+    fn a_search_textarea_uses_enter_to_activate_a_default_button() {
         let (doc, _) = document(
             r#"<form><textarea id=a enterKeyHint=Search></textarea><textarea id=b type=search></textarea>
-               <textarea id=c></textarea><input id=d type=search></form>
-               <textarea id=e enterkeyhint=search></textarea>"#,
+               <textarea id=c></textarea><input id=d type=search><button>Submit</button></form>
+               <textarea id=e enterkeyhint=search></textarea>
+               <form><textarea id=f enterkeyhint=search></textarea></form>"#,
         );
         let submits = |id| enter_submits(&doc, doc.get_element_by_id(id).unwrap());
-        assert_eq!(["a", "b", "c", "d", "e"].map(submits), [true, true, false, false, false]);
+        assert_eq!(["a", "b", "c", "d", "e", "f"].map(submits), [true, true, false, false, false, false]);
     }
 }
