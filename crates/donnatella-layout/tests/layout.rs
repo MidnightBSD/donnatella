@@ -4353,6 +4353,53 @@ fn vertical_ruby_annotation_margins_use_inline_edges_in_both_modes() {
 }
 
 #[test]
+fn ruby_inter_character_annotation_attaches_inline_and_is_vertical() {
+    for (align, expected_offset) in [("center", 5.0), ("start", 0.0)] {
+        let tree = layout(
+            "<p>before <ruby style='ruby-position:inter-character'><rb>漢</rb><rt>ㄏㄢ</rt></ruby> after</p>",
+            &format!("p {{ margin:0; font:20px/1 sans-serif }} rt {{ font-size:10px; ruby-align:{align} }}"),
+            300.0,
+        );
+        let text = |word| find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == word).unwrap();
+        let (base, annotation, after) = (text("漢"), text("ㄏㄢ"), text("after"));
+        assert!(annotation.vertical_text, "{align}: inter-character annotation uses vertical text layout");
+        assert!(annotation.x >= base.x + base.width, "{align}: annotation follows its base horizontally");
+        assert!(
+            (annotation.y - base.y - expected_offset).abs() < 0.01,
+            "{align}: annotation follows ruby-align along the base: base y={}, annotation y={}",
+            base.y,
+            annotation.y
+        );
+        assert!(after.x >= annotation.x + annotation.width,
+            "{align}: following inline text follows the attached annotation");
+    }
+}
+
+#[test]
+fn ruby_inter_character_falls_back_to_over_in_vertical_writing() {
+    for mode in ["vertical-rl", "vertical-lr"] {
+        let render = |position: &str| layout(
+            "<div><ruby><rb>甲</rb><rt>あ</rt></ruby></div>",
+            &format!("body {{ margin:0 }} div {{ writing-mode:{mode}; font:20px/1 sans-serif }} ruby {{ ruby-position:{position} }} rt {{ font-size:10px }}"),
+            100.0,
+        );
+        let inter = render("inter-character");
+        let over = render("over");
+        let text_geometry = |tree: &donnatella_layout::BoxTree, value| {
+            let b = find(&tree.root, &|b| b.kind == BoxKind::TextRun && b.text == value).unwrap();
+            (b.x, b.y, b.width, b.height, b.vertical_text)
+        };
+        for value in ["甲", "あ"] {
+            assert_eq!(
+                text_geometry(&inter, value),
+                text_geometry(&over, value),
+                "{mode}: inter-character falls back to over"
+            );
+        }
+    }
+}
+
+#[test]
 fn ruby_supports_legacy_annotation_levels_and_under_position() {
     let tree = layout(
         "<p><ruby><rb>AA<rb>BB<rtc><rt>one<rt>two<rtc class=under><rt>red<rt>blue</ruby></p>",

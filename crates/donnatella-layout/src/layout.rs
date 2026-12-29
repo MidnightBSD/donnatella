@@ -5968,7 +5968,7 @@ fn vertical_atomic_dimensions(p: &ResolvedProps) -> Option<[f64; 2]> {
 }
 
 fn is_vertical_ruby_atom(node: &BoxNode) -> bool {
-    node.kind == BoxKind::InlineBlock && node.ruby_base_row.is_some()
+    node.kind == BoxKind::InlineBlock && (node.ruby_base_row.is_some() || node.ruby_inter_character)
         && node.props.display == Display::InlineBlock && node.props.writing_mode.is_vertical()
 }
 
@@ -6044,7 +6044,9 @@ fn vertical_ruby_inline_extent(ruby: &BoxNode, l: &Layout) -> f64 {
 fn vertical_ruby_layout(
     ruby: &mut BoxNode, l: &Layout, cb: Cb,
 ) -> Option<[f64; 2]> {
-    if ruby.ruby_base_row.is_none() || !ruby.props.writing_mode.is_vertical() {
+    if (ruby.ruby_base_row.is_none() && !ruby.ruby_inter_character)
+        || !ruby.props.writing_mode.is_vertical()
+    {
         return None;
     }
     let mode = ruby.props.writing_mode;
@@ -7799,7 +7801,10 @@ fn inline_padding_and_border(props: &ResolvedProps, l: &Layout) -> f64 {
 /// The margins of an `inline-block`, which take room on its line. Percentages
 /// resolve against `base`; `auto` is zero.
 fn inline_block_margins(b: &BoxNode, base: Option<f64>, l: &Layout) -> [f64; 4] {
-    if b.kind != BoxKind::InlineBlock || b.props.display == Display::InlineTable || b.ruby_base_row.is_some() {
+    if b.kind != BoxKind::InlineBlock
+        || b.props.display == Display::InlineTable
+        || (b.ruby_base_row.is_some() && !b.ruby_inter_character)
+    {
         return [0.0; 4];
     }
     std::array::from_fn(|side| l.resolve_len(&b.props.margin[side], &b.props, base))
@@ -8756,6 +8761,34 @@ fn flatten_inline(
     vertical: bool, out: &mut Vec<InlineItem>,
 ) {
     for mut b in boxes {
+        if b.ruby_inter_character {
+            if let Some([block, inline]) = vertical_ruby_layout(&mut b, l, cb) {
+                let base_inline = b
+                    .props
+                    .height
+                    .map(|length| l.resolve_len(&length, &b.props, None))
+                    .unwrap_or(0.0);
+                let used_inline = inline.max(base_inline);
+                if used_inline > inline {
+                    let shift = if b.props.vertical_align == VAlign::Top {
+                        0.0
+                    } else {
+                        (used_inline - inline) / 2.0
+                    };
+                    for row in &mut b.children { translate(row, 0.0, shift); }
+                }
+                b.width = block;
+                b.height = used_inline;
+                let [top, right, bottom, left] = inline_block_margins(&b, Some(avail), l);
+                out.push(InlineItem::atomic(
+                    b,
+                    block + left + right,
+                    used_inline + top + bottom,
+                    parent_shift,
+                ));
+                continue;
+            }
+        }
         if vertical {
             if is_vertical_ruby_atom(&b) && vertical_atomic_dimensions(&b.props).is_some() {
                 let [block, inline] = vertical_ruby_layout(&mut b, l, cb).expect("vertical ruby atom");
@@ -9807,6 +9840,17 @@ impl<'f> LineBuilder<'f> {
                 w += extra;
             }
             if let Some(mut ib) = item.ibox {
+                if ib.ruby_inter_character {
+                    let [top, right, bottom, left] = inline_block_margins(&ib, Some(self.width), l);
+                    translate(&mut ib, cx + left, self.line_y + top);
+                    ib.used_inline_margin =
+                        (top != 0.0 || right != 0.0 || bottom != 0.0 || left != 0.0)
+                            .then(|| Box::new([top, right, bottom, left]));
+                    h = h.max(top + ib.height + bottom);
+                    placed.push(ib);
+                    cx += w + ruby_gap;
+                    continue;
+                }
                 if self.vertical_strut.is_some() {
                     if ib.ruby_base_row.is_some() && ib.props.writing_mode.is_vertical() {
                         run_heights[index] = ib.height;

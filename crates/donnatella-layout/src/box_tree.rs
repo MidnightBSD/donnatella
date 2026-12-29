@@ -1659,6 +1659,8 @@ pub struct BoxNode {
     pub(crate) ruby_base_row: Option<usize>,
     /// Unlaid rows for vertical Ruby layout, which can be measured more than once.
     pub(crate) ruby_source_rows: Option<Arc<[BoxNode]>>,
+    /// An inter-character annotation atom laid out in vertical writing.
+    pub(crate) ruby_inter_character: bool,
     /// Placement of cells on the segment's shared base and separator tracks.
     pub(crate) ruby_track_row: RubyTrackRow,
     pub element: Option<NodeId>,
@@ -1911,6 +1913,7 @@ impl BoxNode {
             legend_paint_parent_width: None,
             ruby_base_row: None,
             ruby_source_rows: None,
+            ruby_inter_character: false,
             ruby_track_row: RubyTrackRow::None,
             element,
             generated_from: None,

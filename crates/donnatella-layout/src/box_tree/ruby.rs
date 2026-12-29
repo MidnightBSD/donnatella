@@ -2,7 +2,7 @@
 
 use super::{
     group_inline_runs, only_collapsible_whitespace, BoxKind, BoxNode, Display, ResolvedProps,
-    RubySpacing, RubyTrackRow, TextAlign, Visibility, WhiteSpace,
+    RubySpacing, RubyTrackRow, TextAlign, VAlign, Visibility, WhiteSpace, WritingMode,
 };
 use donnatella_css::ComputedStyle;
 use donnatella_dom::{Document, NodeId};
@@ -74,6 +74,7 @@ struct Annotation {
     row: BoxNode,
     text: String,
     under: bool,
+    inter_character: bool,
     hidden: bool,
     span: usize,
 }
@@ -85,11 +86,12 @@ impl Annotation {
         props: &ResolvedProps,
         align: TextAlign,
         under: bool,
+        inter_character: bool,
     ) -> Self {
         let text = original_text(doc, &content);
         let mut row = row(content, props, align);
         row.props.margin = props.margin;
-        if props.writing_mode.is_vertical() {
+        if inter_character || props.writing_mode.is_vertical() {
             row.props.padding = props.padding;
             row.props.border_width = props.border_width;
             row.props.border_style = props.border_style;
@@ -101,6 +103,7 @@ impl Annotation {
             row,
             text,
             under,
+            inter_character,
             hidden: props.visibility == Visibility::Collapse,
             span: 1,
         }
@@ -331,10 +334,18 @@ impl Segment {
                 }
                 if let Some(first) = cells.first() {
                     let under = first.under;
+                    let inter_character = first.inter_character;
                     let mut row = row(Vec::new(), props, align);
                     row.ruby_track_row = RubyTrackRow::Spanning(tracks.into_boxed_slice());
                     row.children = cells.into_iter().map(|cell| cell.row).collect();
-                    annotations.push(Annotation { row, under, text: String::new(), hidden: false, span: 1 });
+                    annotations.push(Annotation {
+                        row,
+                        under,
+                        inter_character,
+                        text: String::new(),
+                        hidden: false,
+                        span: 1,
+                    });
                 }
             }
             if group.len() > 1 {
@@ -392,6 +403,7 @@ impl Segment {
                     Level::Span(annotation) => Some(annotation),
                     Level::Units(units) => {
                         let under = units.iter().find(|unit| !unit.hidden)?.under;
+                        let inter_character = units.iter().any(|unit| unit.inter_character);
                         let mut cells = units
                             .into_iter()
                             .map(|unit| (!unit.hidden).then_some(unit.row));
@@ -408,6 +420,7 @@ impl Segment {
                         Some(Annotation {
                             row,
                             under,
+                            inter_character,
                             text: String::new(),
                             hidden: false,
                             span: 1,
@@ -575,19 +588,32 @@ fn segments(
                     Some(annotation) => annotation.under,
                     None => segment.position(position),
                 };
+                let inter_character =
+                    position == Some("inter-character") && !props.writing_mode.is_vertical();
                 segment
                     .annotations
-                    .push(annotation(doc, child, under, align));
+                    .push(annotation(doc, child, under, align, inter_character));
             }
             Role::TextContainer => {
                 segment.finish_implicit_level();
                 let style = box_style(&child, styles);
-                let under = segment.position(style.and_then(|style| style.get("ruby-position")).or(position));
+                let position = style.and_then(|style| style.get("ruby-position")).or(position);
+                let under = segment.position(position);
+                let inter_character =
+                    position == Some("inter-character") && !props.writing_mode.is_vertical();
                 let align = alignment(style, true);
                 let props = child.props.clone();
                 let mut children = Vec::new();
                 split_container(child, &mut children);
-                let level = annotation_level(doc, children, &props, styles, under, align);
+                let level = annotation_level(
+                    doc,
+                    children,
+                    &props,
+                    styles,
+                    under,
+                    inter_character,
+                    align,
+                );
                 segment.levels.push(level);
             }
             kind => {
@@ -628,6 +654,7 @@ fn annotation_level(
     props: &ResolvedProps,
     styles: &BTreeMap<NodeId, ComputedStyle>,
     under: bool,
+    inter_character: bool,
     align: TextAlign,
 ) -> Level {
     if !children
@@ -637,7 +664,7 @@ fn annotation_level(
         return if only_collapsible_whitespace(&children) {
             Level::Units(Vec::new())
         } else {
-            Level::Span(Annotation::new(doc, children, props, align, under))
+            Level::Span(Annotation::new(doc, children, props, align, under, inter_character))
         };
     }
     let mut units = Vec::new();
@@ -654,17 +681,18 @@ fn annotation_level(
                 props,
                 align,
                 under,
+                inter_character,
             ));
         }
         anonymous.clear();
         let align = alignment(box_style(&child, styles), true);
         let span = child.element.and_then(|node| xhtml_annotation_span(doc, node)).unwrap_or(1);
-        let mut annotation = annotation(doc, child, under, align);
+        let mut annotation = annotation(doc, child, under, align, inter_character);
         annotation.span = span;
         units.push(annotation);
     }
     if !only_collapsible_whitespace(&anonymous) {
-        units.push(Annotation::new(doc, anonymous, props, align, under));
+        units.push(Annotation::new(doc, anonymous, props, align, under, inter_character));
     }
     Level::Units(units)
 }
@@ -680,9 +708,23 @@ fn xhtml_annotation_span(doc: &Document, annotation: NodeId) -> Option<usize> {
         .then_some(span)
 }
 
-fn annotation(doc: &Document, child: BoxNode, under: bool, align: TextAlign) -> Annotation {
+fn annotation(
+    doc: &Document,
+    child: BoxNode,
+    under: bool,
+    align: TextAlign,
+    inter_character: bool,
+) -> Annotation {
     let props = child.props.clone();
-    Annotation::new(doc, vec![child], &props, align, under)
+    Annotation::new(doc, vec![child], &props, align, under, inter_character)
+}
+
+fn force_inter_character_writing_mode(boxes: &mut [BoxNode]) {
+    for item in boxes {
+        item.props.writing_mode = WritingMode::VerticalRl;
+        item.props.mixed_vertical_text = true;
+        force_inter_character_writing_mode(&mut item.children);
+    }
 }
 
 fn ruby_column(
@@ -707,7 +749,12 @@ fn ruby_column(
     );
     let mut before = Vec::new();
     let mut after = Vec::new();
+    let mut inter_character = Vec::new();
     for annotation in annotations {
+        if annotation.inter_character && !props.writing_mode.is_vertical() {
+            inter_character.push(annotation);
+            continue;
+        }
         // Horizontal over is before the base. Vertical ruby over is on the
         // right and under on the left, independent of vertical-rl versus
         // vertical-lr block progression.
@@ -726,7 +773,47 @@ fn ruby_column(
     before.reverse();
     inline.children = before;
     inline.ruby_base_row = Some(inline.children.len());
+    let base_index = inline.children.len();
     inline.children.push(base);
+    for annotation in inter_character {
+        let mut row = annotation.row;
+        let mut atom_props = row.props.clone();
+        atom_props.display = Display::InlineBlock;
+        atom_props.writing_mode = WritingMode::VerticalRl;
+        atom_props.mixed_vertical_text = true;
+        atom_props.vertical_align = if atom_props.text_align == TextAlign::Start {
+            VAlign::Top
+        } else {
+            VAlign::Middle
+        };
+        atom_props.height = Some(match inline.children[base_index].props.line_height {
+            super::LineHeight::Length(length) => length,
+            super::LineHeight::Number(number) => {
+                super::Length::Px(number * inline.props.font.size_px)
+            }
+            super::LineHeight::Normal => super::Length::Px(inline.props.font.size_px * 1.2),
+        });
+        row.props.writing_mode = WritingMode::VerticalRl;
+        row.props.mixed_vertical_text = true;
+        row.props.margin = [super::Length::Px(0.0); 4];
+        row.props.padding = [super::Length::Px(0.0); 4];
+        row.props.border_width = [super::Length::Px(0.0); 4];
+        force_inter_character_writing_mode(&mut row.children);
+        let mut atom = BoxNode::new(BoxKind::InlineBlock, None, atom_props);
+        atom.ruby_inter_character = true;
+        atom.children = vec![row];
+        atom.ruby_source_rows = Some(atom.children.clone().into());
+        let base = &mut inline.children[base_index];
+        if let Some(container) = base
+            .children
+            .iter_mut()
+            .find(|child| child.kind == BoxKind::AnonymousBlock)
+        {
+            container.children.push(atom);
+        } else {
+            base.children.push(atom);
+        }
+    }
     inline.children.extend(after);
     if props.writing_mode.is_vertical() {
         inline.ruby_source_rows = Some(inline.children.clone().into());
