@@ -56,6 +56,20 @@ fn block_flex_width_uses_intrinsic_size_keywords() {
 }
 
 #[test]
+fn auto_flex_row_height_counts_each_items_edges_once() {
+    let boxes = rects(
+        "<div id=a style='display:flex;border:3px solid'>\
+           <div id=b style='width:80px;margin:3px 0 5px;padding:4px;border:2px solid'>\
+               <div style='height:20px'></div>\
+           </div>\
+           <div id=c style='width:80px;box-sizing:border-box;padding:4px;border:2px solid'></div>\
+         </div>",
+    );
+    let vertical: Vec<_> = boxes.iter().map(|rect| (rect[1], rect[3])).collect();
+    assert_eq!(vertical, [(0.0, 46.0), (6.0, 32.0), (3.0, 40.0)]);
+}
+
+#[test]
 fn grid_items_follow_justify_and_align_self() {
     let boxes = rects(
         "<div style='display:grid;grid-template-columns:200px;grid-template-rows:100px'>\

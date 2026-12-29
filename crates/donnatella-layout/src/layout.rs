@@ -1588,12 +1588,12 @@ fn layout_flex_f(
             let border_cross = match spec_cross {
                 Some(v) if p.box_sizing == BoxSizing::BorderBox
                     && (it.kind != BoxKind::Replaced || matches!(it.control_appearance.kind, ControlKind::Textarea { .. })) =>
-                    (v - info[i].c_pb).max(0.0),
-                Some(v) => v,
+                    v.max(info[i].c_pb),
+                Some(v) => v + info[i].c_pb,
                 None => {
                     if it.kind == BoxKind::Replaced {
                         let (w, h) = replaced_size(it, &item_layout);
-                        if row { h } else { w }
+                        (if row { h } else { w }) + info[i].c_pb
                     } else {
                         // dry-run at the resolved main size to measure content cross
                         let target = (info[i].target_main - info[i].m_pb).max(0.0);
@@ -1609,11 +1609,12 @@ fn layout_flex_f(
                             let width = if widest > available { min_content_width(it, l).max(available) } else { widest };
                             l.measure_trial(it, width, cb, Some(size))
                         };
-                        if row { trial.height } else { (trial.width - info[i].c_pb).max(0.0) }
+                        // Trial dimensions already include the item's padding and borders.
+                        if row { trial.height } else { trial.width.max(info[i].c_pb) }
                     }
                 }
             };
-            info[i].outer_cross = border_cross + info[i].c_pb + info[i].c_margin;
+            info[i].outer_cross = border_cross + info[i].c_margin;
             lc = lc.max(info[i].outer_cross);
         }
         line_cross.push(lc);

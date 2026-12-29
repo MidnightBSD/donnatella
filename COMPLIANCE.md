@@ -467,7 +467,8 @@ WPT static suite (`tools/wpt/run_css_lists.py`, revision `078ddfbdf50e1444e3de9f
 ### Flexbox
 
 - `flex`/`inline-flex`: basis, grow and shrink, wrapping, min/max clamping, `justify-content`, `align-*`, `place-*`, `order`, reverse directions, gaps, `flex-flow`, RTL row flow, anonymous items.
-- Block flex containers resolve `width: min-content`, `max-content`, and `fit-content` through the shared block width calculation, including box sizing, margins and width limits. At WPT revision `078ddfbdf`, this shrinks the first row of the `table-cell-width-0.html` reference from 784px to 26px at an 800px viewport. The comparison improves from 106,823 to 36,520 differing pixels and still fails with table and flex row height differences.
+- Block flex containers resolve `width: min-content`, `max-content`, and `fit-content` through the shared block width calculation, including box sizing, margins and width limits.
+- Flex rows with automatic height count their items' padding and borders once. At WPT revision `078ddfbdf`, `table-cell-width-0.html` now matches pixel for pixel at an 800px viewport. The preceding intrinsic flex width fix had reduced the difference from 106,823 to 36,520 pixels.
 - The block flex width change brings the pinned headless reftest sweep from 482/959 to 483/959. `intrinsic-size/col-wrap-017.html` matches pixel for pixel and all previous passes remain.
 - Incomplete: `flex-basis: content`, percentage margins, some nested-flex cases, and intrinsic size contributions in wrapping rows, columns and vertical writing modes.
 - `justify-content: start`/`end` ignore reversed directions.
