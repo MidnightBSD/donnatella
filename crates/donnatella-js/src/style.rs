@@ -316,8 +316,7 @@ fn computed_value(cap: &ElCap, name: &str) -> String {
         return cap.host.computed_transform_value(cap.node).unwrap_or_else(|| "none".to_string());
     }
     if matches!(name, "font-size" | "font-family") {
-        let initial = if name == "font-size" { "16px" } else { "sans-serif" };
-        if let Some(value) = cap.host.computed_cascaded_value(cap.node, name, initial) {
+        if let Some(value) = cap.host.computed_font_value(cap.node, name) {
             return value;
         }
     }

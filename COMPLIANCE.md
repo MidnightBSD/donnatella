@@ -70,7 +70,7 @@ or test-run logs; git history and commit messages hold those.
 - Default margins for paragraphs, headings, block quotes, preformatted blocks and horizontal rules follow the writing mode. An `address` has italic text without a default margin. HTML4, HTML5 and XHTML vertical fixtures match references with explicit physical margins in both vertical directions. At WPT revision `078ddfbdf`, all five `hr` reftests and both `br` reftests match pixel for pixel with scripts enabled on the test pages.
 - Overlong inline text stays aligned to the inline start, including wrapped bidi isolates. At WPT revision `078ddfbdf`, `bdi-neutral-wrapped.html` matches its reference pixel for pixel.
 - `search` and `hgroup` use `HTMLElement` with UA defaults of `display: block` and `unicode-bidi: isolate`.
-- `font` hints in all modes; `basefont` works only in HTML4 and XHTML Transitional/Frameset (inert in HTML5/Strict) and is applied during box construction.
+- `font` hints work in all modes. In HTML4 and XHTML Transitional/Frameset, `basefont` supplies document-order defaults for layout and for the color, font family and font size returned by `getComputedStyle()`. Updates to connected elements take effect on subsequent reads.
 - `title` tooltips (hover, Shift+F1; Escape dismisses), including embedded documents.
 - `q` quote marks are language-aware for a limited locale set (others use English). Gaps in inline spacing/baselines with fallback fonts.
 - `blink` alternates about every 500 ms (dump keeps the visible phase).

@@ -56,6 +56,79 @@ fn reflects_font_and_legacy_basefont_attributes() {
 }
 
 #[test]
+fn legacy_basefont_computed_style_matches_layout_after_attribute_changes() {
+    let html = r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+        <p id="early">M</p>
+        <basefont id="base" size="5" color="red" face="monospace"/>
+        <p id="regular"><span id="inline">M</span></p>
+        <font id="relative" size="+1"><span id="inherited">M</span></font>
+        <h1><span id="heading">M</span></h1>
+        <div style="font-size:20px;color:purple;font-family:serif"><p id="author">M</p></div>
+        <p id="hidden" style="display:none">M</p>
+        <p id="reference" style="font-size:24px;font-family:monospace">M</p>
+        <p id="updated" style="font-size:48px;font-family:serif">M</p>
+        </body></html>"#;
+    let xhtml = |dtd| {
+        donnatella_xml::parse(&format!("<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 {dtd}//EN' 'about:legacy-compat'>{html}"))
+            .unwrap()
+    };
+    for (legacy, doc) in [
+        (true, donnatella_html::parse_with_mode(html, donnatella_html::ParserMode::Html4)),
+        (true, xhtml("Transitional")),
+        (true, xhtml("Frameset")),
+        (false, donnatella_html::parse(html)),
+        (false, xhtml("Strict")),
+    ] {
+        let mut engine = JsEngine::new(doc).unwrap();
+        let value = engine.eval(&format!(r#"
+            (() => {{
+                const legacy = {legacy};
+                const get = id => document.getElementById(id);
+                const read = id => {{
+                    const css = getComputedStyle(get(id));
+                    return [css.fontSize, css.fontFamily, css.color].join('/');
+                }};
+                const initial = '16px/sans-serif/rgb(0, 0, 0)';
+                const before = legacy ? '24px/monospace/rgb(255, 0, 0)' : initial;
+                const after = legacy ? '48px/serif/rgb(0, 0, 255)' : initial;
+                function check(id, expected) {{
+                    if (read(id) !== expected) {{
+                        throw Error(id + ' expected ' + expected + ', got ' + read(id));
+                    }}
+                }}
+                check('early', initial);
+                check('author', '20px/serif/rgb(128, 0, 128)');
+                for (const id of ['regular', 'inline', 'hidden']) check(id, before);
+                if (legacy) {{
+                    check('relative', '32px/monospace/rgb(255, 0, 0)');
+                    check('inherited', '32px/monospace/rgb(255, 0, 0)');
+                    check('heading', '32px/monospace/rgb(255, 0, 0)');
+                    if (get('regular').offsetHeight !== get('reference').offsetHeight) {{
+                        throw Error('legacy layout differs from 24px author reference');
+                    }}
+                }}
+                get('base').setAttribute('size', '7');
+                get('base').setAttribute('color', 'blue');
+                get('base').setAttribute('face', 'serif');
+                check('early', initial);
+                check('author', '20px/serif/rgb(128, 0, 128)');
+                for (const id of ['regular', 'inline', 'hidden']) check(id, after);
+                if (legacy) {{
+                    check('relative', '48px/serif/rgb(0, 0, 255)');
+                    check('inherited', '48px/serif/rgb(0, 0, 255)');
+                    check('heading', '32px/serif/rgb(0, 0, 255)');
+                    if (get('regular').offsetHeight !== get('updated').offsetHeight) {{
+                        throw Error('updated legacy layout differs from 48px author reference');
+                    }}
+                }}
+                return true;
+            }})()
+        "#)).unwrap();
+        assert_eq!(value.as_boolean(), Some(true));
+    }
+}
+
+#[test]
 fn reflects_quote_edit_time_and_data_attributes() {
     let mut doc = donnatella_html::parse(
         "<base href='/references/'><q id='quote'></q><blockquote cite='source.html'></blockquote>\

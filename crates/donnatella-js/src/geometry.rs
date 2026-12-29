@@ -5,7 +5,7 @@
 use crate::host::{DomHost, Loader};
 use donnatella_css::selector::PseudoElement;
 use donnatella_dom::{DOCUMENT_NODE, Document, NodeId};
-use donnatella_layout::box_tree::{BorderStyle, BoxKind, BoxNode, BoxSizing, BoxTree, Display, Position};
+use donnatella_layout::box_tree::{BorderStyle, BoxKind, BoxNode, BoxSizing, BoxTree, Display, LegacyBaseFonts, Position};
 use donnatella_render::{ImageViewport, StylesheetResource};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -114,6 +114,7 @@ pub(crate) struct Geometry {
     cache: Option<Boxes>,
     embed_sizes: HashMap<NodeId, (u64, (u32, u32))>,
     pub(crate) styles: BTreeMap<NodeId, donnatella_css::ComputedStyle>,
+    legacy_basefonts: LegacyBaseFonts,
     pub(crate) pseudo_styles: donnatella_layout::box_tree::PseudoStyles,
     pub(crate) pseudo_boxes: PseudoBoxes,
     spent: Duration,
@@ -156,6 +157,7 @@ impl Default for Geometry {
             cache: None,
             embed_sizes: HashMap::new(),
             styles: BTreeMap::new(),
+            legacy_basefonts: LegacyBaseFonts::default(),
             pseudo_styles: BTreeMap::new(),
             pseudo_boxes: BTreeMap::new(),
             spent: Duration::ZERO,
@@ -628,6 +630,19 @@ impl DomHost {
         Some(style.get(name).unwrap_or(initial).to_owned())
     }
 
+    pub(crate) fn computed_font_value(&self, node: NodeId, name: &str) -> Option<String> {
+        self.element_boxes();
+        let geometry = self.geometry.borrow();
+        let style = geometry.styles.get(&node)?;
+        if name == "font-size" {
+            if let Some(size) = geometry.legacy_basefonts.font_size(&self.doc.borrow(), node, &geometry.styles) {
+                return Some(format!("{size}px"));
+            }
+            return Some(style.get(name).unwrap_or("16px").into());
+        }
+        Some(style.get(name).or_else(|| geometry.legacy_basefonts.face(node)).unwrap_or("sans-serif").into())
+    }
+
     pub(crate) fn physical_box_property(&self, node: NodeId, name: &str) -> Option<&'static str> {
         self.element_boxes();
         self.geometry.borrow().styles.get(&node)?.physical_box_property(name)
@@ -657,8 +672,14 @@ impl DomHost {
         self.element_boxes();
         let geometry = self.geometry.borrow();
         let style = geometry.styles.get(&node)?;
-        Some(crate::style::resolved_color(style.get("color").unwrap_or("black"))
-            .unwrap_or_else(|| "rgb(0, 0, 0)".into()))
+        if let Some(value) = style.get("color") {
+            if let Some(color) = crate::style::resolved_color(value) {
+                return Some(color);
+            }
+        } else if let Some(donnatella_css::Color { r, g, b, .. }) = geometry.legacy_basefonts.color(node) {
+            return Some(format!("rgb({r}, {g}, {b})"));
+        }
+        Some("rgb(0, 0, 0)".into())
     }
 
     /// The computed `transform` value for `getComputedStyle`: per spec the
@@ -800,6 +821,7 @@ impl DomHost {
             }
             boxes = visual;
         }
+        geometry.legacy_basefonts = LegacyBaseFonts::collect(&doc);
         geometry.styles = page.elements;
         geometry.tree = Some(tree);
         geometry.pseudo_styles = page.pseudo;

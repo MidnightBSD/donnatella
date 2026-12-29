@@ -3296,6 +3296,31 @@ pub fn build_box_tree_full_with_image_sizes(
     build_box_tree_full_with_counter_styles(doc, styles, pseudo, images, &CounterStyles::default())
 }
 
+fn document_layout_root(doc: &Document, styles: &BTreeMap<NodeId, ComputedStyle>) -> Option<NodeId> {
+    let document_element = doc.document_element();
+    // Keep the body shortcut only when it accounts for all of the root's
+    // renderable children. Script can insert boxes on either side of the body.
+    let body = doc.body();
+    let document_box = document_element.filter(|&node| {
+        styles.get(&node).is_some_and(ruby::is_container)
+            || doc.children(node).iter().copied().any(|child| {
+                if Some(child) == body {
+                    return false;
+                }
+                match doc.kind(child) {
+                    NodeKind::Element { name, .. } => !NEVER_RENDER.contains(&name.as_str())
+                        && !doc.is_dormant_object_declaration(child)
+                        && styles.get(&child).and_then(|style| style.get("display")) != Some("none"),
+                    NodeKind::Text { data } | NodeKind::Cdata { data } => {
+                        data.chars().any(|ch| !matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0c'))
+                    }
+                    _ => false,
+                }
+            })
+    });
+    document_box.or(body).or(document_element)
+}
+
 pub(crate) fn build_box_tree_full_with_counter_styles(
     doc: &Document,
     styles: &BTreeMap<NodeId, ComputedStyle>,
@@ -3304,11 +3329,7 @@ pub(crate) fn build_box_tree_full_with_counter_styles(
     counter_styles: &CounterStyles,
 ) -> BoxTree {
     let counters = crate::counters::resolve_counters(doc, styles, pseudo, counter_styles);
-    let legacy_basefonts = if doc.legacy_html_compatibility {
-        legacy_basefonts(doc)
-    } else {
-        BTreeMap::new()
-    };
+    let legacy_basefonts = LegacyBaseFonts::collect(doc);
     let root_props = ResolvedProps {
         display: Display::Block,
         ..Default::default()
@@ -3331,41 +3352,21 @@ pub(crate) fn build_box_tree_full_with_counter_styles(
         }
     }
     let document_element = doc.document_element();
-    // Keep the body shortcut only when it accounts for all of the root's
-    // renderable children. Script can insert boxes on either side of the body.
-    let body = doc.body();
-    let document_box = document_element.filter(|&node| {
-        styles.get(&node).is_some_and(ruby::is_container)
-            || doc.children(node).iter().copied().any(|child| {
-                if Some(child) == body {
-                    return false;
-                }
-                match doc.kind(child) {
-                    NodeKind::Element { name, .. } => !NEVER_RENDER.contains(&name.as_str())
-                        && !doc.is_dormant_object_declaration(child)
-                        && styles.get(&child).and_then(|style| style.get("display")) != Some("none"),
-                    NodeKind::Text { data } | NodeKind::Cdata { data } => {
-                        data.chars().any(|ch| !matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0c'))
-                    }
-                    _ => false,
-                }
-            })
-    });
-    if let Some(body) = document_box.or(body).or(document_element) {
+    if let Some(body) = document_layout_root(doc, styles) {
         // the body (or root element) box itself
         if let Some(style) = styles.get(&body) {
             let mut b = BoxNode::new(
                 BoxKind::Block,
                 Some(body),
-                resolve_props(&legacy_basefont_style(style.clone(), legacy_basefonts.get(&body)), &FontSpec::default(), Color::BLACK),
+                resolve_props(&legacy_basefont_style(style.clone(), legacy_basefonts.0.get(&body)), &FontSpec::default(), Color::BLACK),
             );
             // The document's body/root box is laid out directly against the
             // synthetic viewport. Keep its canvas margins separate.
             b.props.separate_margin_context = true;
             let author_font_size = has_author_font_size_ancestor(doc, body, styles);
             if !author_font_size {
-                if let Some(defaults) = legacy_basefonts.get(&body) {
-                    b.props.font.size_px = legacy_font_size_px(defaults.size);
+                if let Some(defaults) = legacy_basefonts.0.get(&body) {
+                    b.props.font.size_px = legacy_font_size_px(defaults.size.unwrap_or(3));
                 }
             }
             if document_element == Some(body) && doc.element_name(body) == Some("svg")
@@ -3399,7 +3400,7 @@ pub(crate) fn build_box_tree_full_with_counter_styles(
                     }
                 }
             }
-            children.extend(build_children_with(doc, body, styles, pseudo, &b.props, &images, &counters, counter_styles, &legacy_basefonts, author_font_size, false, false));
+            children.extend(build_children_with(doc, body, styles, pseudo, &b.props, &images, &counters, counter_styles, &legacy_basefonts, LegacyFontContext { author: author_font_size, ..Default::default() }));
             let children = ruby::fixup(doc, body, children, &b.props, styles);
             b.children = fixup_children(children, b.props.display, &b.props);
             root.children = vec![b];
@@ -4150,24 +4151,15 @@ fn build_children_with(
     images: &ImageSizes<'_>,
     counters: &crate::counters::CounterResults,
     counter_styles: &CounterStyles,
-    legacy_basefonts: &BTreeMap<NodeId, LegacyBaseFont>,
-    inherited_author_font_size: bool,
-    inherited_heading: bool,
-    inherited_legacy_font_size: bool,
+    legacy_basefonts: &LegacyBaseFonts,
+    legacy_font: LegacyFontContext,
 ) -> Vec<BoxNode> {
     let font = &parent.font;
-    let base_size = |node: NodeId| legacy_basefonts.get(&node).map_or(3, |defaults| defaults.size);
-    let base_size_px = |node: NodeId| legacy_font_size_px(base_size(node));
     let parent_style = styles.get(&node);
     if skips_until_found_content(doc, node, parent_style, parent) {
         return Vec::new();
     }
-    let css_size_px = |id: NodeId| styles.get(&id).and_then(|style| style.get("font-size"))
-        .and_then(|value| value.strip_suffix("px"))
-        .and_then(|value| value.parse::<f64>().ok());
-    let css_parent_size_px = css_size_px(node)
-        .filter(|size| *size > 0.0)
-        .unwrap_or_else(|| FontSpec::default().size_px);
+    let css_parent_size_px = css_parent_font_size(styles, node);
     let color = parent.color;
     if let Some(alt) = applet_alternate_text(doc, node) {
         return vec![inline_text(node, alt, parent, font.clone(), color)];
@@ -4239,7 +4231,7 @@ fn build_children_with(
                 if !data.is_empty() {
                     let mut text_font = font.clone();
                     let mut color = color;
-                    if let Some(defaults) = legacy_basefonts.get(&child) {
+                    if let Some(defaults) = legacy_basefonts.0.get(&child) {
                         if let Some(face) = &defaults.face {
                             if parent_style.and_then(|style| style.get("font-family")).is_none() {
                                 text_font.family = face.to_string();
@@ -4251,8 +4243,8 @@ fn build_children_with(
                             }
                         }
                     }
-                    if doc.legacy_html_compatibility && !inherited_heading && !inherited_author_font_size && !inherited_legacy_font_size {
-                        text_font.size_px *= base_size_px(child) / base_size_px(node);
+                    if doc.legacy_html_compatibility && !legacy_font.heading && !legacy_font.author && !legacy_font.hint {
+                        text_font.size_px *= legacy_basefonts.size_ratio(child, node);
                     }
                     out.push(inline_text(child, data, parent, text_font, color));
                 }
@@ -4270,7 +4262,7 @@ fn build_children_with(
                     continue;
                 }
                 let style = styles.get(&child).cloned().unwrap_or_default();
-                let style = legacy_basefont_style(style, legacy_basefonts.get(&child));
+                let style = legacy_basefont_style(style, legacy_basefonts.0.get(&child));
                 let mut props = resolve_props_inherited(&style, parent);
                 props.marquee_viewport = doc.is_html_element(child, "marquee");
                 if props.height.is_none_or(|height| height == Length::Auto)
@@ -4356,26 +4348,12 @@ fn build_children_with(
                     }
                     continue;
                 }
-                let author_font_size = inherited_author_font_size || style.author_font_size;
-                let heading = inherited_heading || ["h1", "h2", "h3", "h4", "h5", "h6"]
-                    .iter().any(|heading| doc.is_html_element(child, heading));
-                if doc.legacy_html_compatibility && !author_font_size {
-                    let css_size = css_size_px(child).unwrap_or(css_parent_size_px);
-                    if inherited_legacy_font_size {
-                        props.font.size_px = css_size * parent.font.size_px / css_parent_size_px;
-                    } else if !heading {
-                        // Keep relative UA sizes (for example small and big)
-                        // relative to the active legacy baseline.
-                        props.font.size_px = css_size * (parent.font.size_px / css_parent_size_px)
-                            * (base_size_px(child) / base_size_px(node));
-                    }
-                }
-                let base = base_size(child);
-                let legacy_font_hint = (doc.legacy_html_compatibility && doc.is_html_element(child, "font") && !author_font_size)
-                    .then(|| doc.get_attribute(child, "size").and_then(|value| legacy_font_size(value, base)))
-                    .flatten();
-                if let Some(size) = legacy_font_hint {
-                    props.font.size_px = legacy_font_size_px(size);
+                let mut child_font = legacy_font;
+                if doc.legacy_html_compatibility {
+                    child_font.apply_element(
+                        doc, child, legacy_basefonts.size(child), legacy_basefonts.size_ratio(child, node),
+                        &style, css_parent_size_px, parent.font.size_px, &mut props.font.size_px,
+                    );
                 }
                 let bidi_style = style.get("unicode-bidi").map(str::to_ascii_lowercase);
                 let bidi_scope = match bidi_style.as_deref() {
@@ -4431,7 +4409,7 @@ fn build_children_with(
                         continue;
                     }
                     out.extend(generated_box(child, PseudoElement::Before, &props, pseudo, counters));
-                    out.extend(build_children_with(doc, child, styles, pseudo, &props, images, counters, counter_styles, legacy_basefonts, author_font_size, heading, inherited_legacy_font_size || legacy_font_hint.is_some()));
+                    out.extend(build_children_with(doc, child, styles, pseudo, &props, images, counters, counter_styles, legacy_basefonts, child_font));
                     out.extend(generated_box(child, PseudoElement::After, &props, pseudo, counters));
                     continue;
                 }
@@ -4666,7 +4644,7 @@ fn build_children_with(
                         b.image_object_style = Some(Arc::new(ImageObjectStyle {
                             fit: fit.unwrap_or_default(),
                             position: position.unwrap_or_default(),
-                            root_font_size: doc.document_element().and_then(css_size_px).unwrap_or(16.0),
+                            root_font_size: doc.document_element().and_then(|root| styles.get(&root)).and_then(css_font_size).unwrap_or(16.0),
                         }));
                     }
                     if let Some(&(nw, nh)) = images.replaced.get(&child) {
@@ -4706,7 +4684,7 @@ fn build_children_with(
                 {
                     b.children.push(inline_text(child, label, &b.props, b.props.font.clone(), b.props.color));
                 } else if has_children {
-                    b.children = build_children_with(doc, child, styles, pseudo, &b.props, images, counters, counter_styles, legacy_basefonts, author_font_size, heading, inherited_legacy_font_size || legacy_font_hint.is_some());
+                    b.children = build_children_with(doc, child, styles, pseudo, &b.props, images, counters, counter_styles, legacy_basefonts, child_font);
                 }
                 if dropdown {
                     finish_dropdown(doc, child, &mut b, picker_style, pseudo, counters);
@@ -4898,14 +4876,29 @@ fn build_children_with(
 
 #[derive(Clone)]
 struct LegacyBaseFont {
-    size: u8,
+    size: Option<u8>,
     color: Option<Color>,
     face: Option<Arc<str>>,
 }
 
-/// Each valid attribute updates the active default independently for
-/// later text and elements in document order.
-fn legacy_basefonts(doc: &Document) -> BTreeMap<NodeId, LegacyBaseFont> {
+/// Legacy HTML defaults in document order, separate from the CSS cascade.
+#[derive(Default)]
+pub struct LegacyBaseFonts(BTreeMap<NodeId, LegacyBaseFont>);
+
+impl LegacyBaseFonts {
+    pub fn collect(doc: &Document) -> Self {
+        if !doc.legacy_html_compatibility {
+            return Self::default();
+        }
+        // Each valid attribute independently updates the active default.
+        let mut fonts = BTreeMap::new();
+        let mut current = LegacyBaseFont { size: None, color: None, face: None };
+        for &child in doc.children(DOCUMENT_NODE) {
+            Self::visit(doc, child, &mut current, &mut fonts);
+        }
+        Self(fonts)
+    }
+
     fn visit(doc: &Document, node: NodeId, current: &mut LegacyBaseFont, out: &mut BTreeMap<NodeId, LegacyBaseFont>) {
         if doc.is_dormant_object_declaration(node) {
             return;
@@ -4916,7 +4909,7 @@ fn legacy_basefonts(doc: &Document) -> BTreeMap<NodeId, LegacyBaseFont> {
                 .and_then(|value| value.trim().parse::<u8>().ok())
                 .filter(|size| (1..=7).contains(size))
             {
-                current.size = size;
+                current.size = Some(size);
             }
             if let Some(color) = doc.get_attribute(node, "color").and_then(donnatella_css::parse_legacy_color) {
                 current.color = Some(color);
@@ -4928,16 +4921,109 @@ fn legacy_basefonts(doc: &Document) -> BTreeMap<NodeId, LegacyBaseFont> {
             }
         }
         for &child in doc.children(node) {
-            visit(doc, child, current, out);
+            Self::visit(doc, child, current, out);
         }
     }
 
-    let mut fonts = BTreeMap::new();
-    let mut current = LegacyBaseFont { size: 3, color: None, face: None };
-    for &child in doc.children(DOCUMENT_NODE) {
-        visit(doc, child, &mut current, &mut fonts);
+    fn size(&self, node: NodeId) -> u8 {
+        self.0.get(&node).and_then(|defaults| defaults.size).unwrap_or(3)
     }
-    fonts
+
+    fn size_ratio(&self, node: NodeId, parent: NodeId) -> f64 {
+        legacy_font_size_px(self.size(node)) / legacy_font_size_px(self.size(parent))
+    }
+
+    pub fn color(&self, node: NodeId) -> Option<Color> {
+        self.0.get(&node)?.color
+    }
+
+    pub fn face(&self, node: NodeId) -> Option<&str> {
+        self.0.get(&node)?.face.as_deref()
+    }
+
+    /// Resolve the legacy size through the same inherited font rules as
+    /// layout, including elements that have no box of their own.
+    pub fn font_size(
+        &self, doc: &Document, node: NodeId, styles: &BTreeMap<NodeId, ComputedStyle>,
+    ) -> Option<f64> {
+        self.0.get(&node)?.size?;
+        let root = document_layout_root(doc, styles)?;
+        let parent_of = |node| doc.flat_parent(node).or_else(|| doc.parent(node));
+        let mut path: Vec<_> = std::iter::successors(Some(node), |&node| parent_of(node))
+            .take_while(|&node| node != root && node != DOCUMENT_NODE)
+            .collect();
+        // The body shortcut can omit the root box and head entirely. Use the
+        // document element as the starting point for elements outside the body.
+        let root = if path.last().is_some_and(|&node| parent_of(node) == Some(DOCUMENT_NODE)) {
+            path.pop()?
+        } else {
+            root
+        };
+        let mut context = LegacyFontContext {
+            author: has_author_font_size_ancestor(doc, root, styles),
+            ..Default::default()
+        };
+        let mut font_px = if context.author {
+            styles.get(&root).and_then(css_font_size).unwrap_or(16.0)
+        } else {
+            legacy_font_size_px(self.size(root))
+        };
+        let mut parent = root;
+        for child in path.into_iter().rev() {
+            let style = styles.get(&child)?;
+            let mut size = css_font_size(style).unwrap_or(font_px);
+            context.apply_element(
+                doc, child, self.size(child), self.size_ratio(child, parent), style,
+                css_parent_font_size(styles, parent), font_px, &mut size,
+            );
+            font_px = size;
+            parent = child;
+        }
+        Some(font_px)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct LegacyFontContext {
+    author: bool,
+    heading: bool,
+    hint: bool,
+}
+
+impl LegacyFontContext {
+    fn apply_element(
+        &mut self, doc: &Document, node: NodeId, base: u8, ratio: f64, style: &ComputedStyle,
+        css_parent_px: f64, parent_px: f64, font_px: &mut f64,
+    ) {
+        self.author |= style.author_font_size;
+        self.heading |= ["h1", "h2", "h3", "h4", "h5", "h6"]
+            .iter().any(|heading| doc.is_html_element(node, heading));
+        if self.author {
+            return;
+        }
+        let css_size = css_font_size(style).unwrap_or(css_parent_px);
+        if self.hint {
+            *font_px = css_size * parent_px / css_parent_px;
+        } else if !self.heading {
+            // UA sizes such as small and big are relative to the active baseline.
+            *font_px = css_size * (parent_px / css_parent_px) * ratio;
+        }
+        if doc.is_html_element(node, "font") {
+            if let Some(size) = doc.get_attribute(node, "size").and_then(|value| legacy_font_size(value, base)) {
+                *font_px = legacy_font_size_px(size);
+                self.hint = true;
+            }
+        }
+    }
+}
+
+fn css_font_size(style: &ComputedStyle) -> Option<f64> {
+    style.get("font-size")?.strip_suffix("px")?.parse().ok()
+}
+
+fn css_parent_font_size(styles: &BTreeMap<NodeId, ComputedStyle>, node: NodeId) -> f64 {
+    styles.get(&node).and_then(css_font_size).filter(|size| *size > 0.0)
+        .unwrap_or_else(|| FontSpec::default().size_px)
 }
 
 fn legacy_basefont_style(mut style: ComputedStyle, defaults: Option<&LegacyBaseFont>) -> ComputedStyle {
