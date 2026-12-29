@@ -83,6 +83,8 @@ pub(super) fn install(cap: &Cap, document: &JsObject, ctx: &mut Context) -> JsRe
         }
     });
     install_getter(&root, "activeElement", active_element, ctx)?;
+    install_method(&root, "elementFromPoint", 2, |this, args, ctx| from_point(this, args, false, ctx), ctx)?;
+    install_method(&root, "elementsFromPoint", 2, |this, args, ctx| from_point(this, args, true, ctx), ctx)?;
     let get = NativeFunction::from_fn_ptr(|this, _, ctx| {
         let cap = element_receiver(this, ctx)?;
         let root = cap.host.doc.borrow().shadow_root(cap.node)
@@ -160,6 +162,11 @@ fn element_receiver(this: &JsValue, ctx: &mut Context) -> JsResult2<ElCap> {
     element_cap(this, ctx).filter(|cap| !cap.host.doc.borrow().is_document_fragment(cap.node)
         && cap.host.doc.borrow().is_element(cap.node))
         .ok_or_else(|| JsNativeError::typ().with_message("Invalid Element receiver").into())
+}
+
+fn from_point(this: &JsValue, args: &[JsValue], all: bool, ctx: &mut Context) -> JsResult2<JsValue> {
+    let (cap, _) = root_receiver(this, ctx)?;
+    super::geometry::from_point(args, &super::Cap { host: cap.host.clone() }, cap.node, all, ctx)
 }
 
 fn root_receiver(this: &JsValue, ctx: &mut Context) -> JsResult2<(ElCap, donnatella_dom::NodeId)> {

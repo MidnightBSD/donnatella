@@ -437,7 +437,11 @@ pub(super) fn scroll_into_view(
 
 /// `elementFromPoint` and, with `all`, `elementsFromPoint`: the hit element
 /// and its ancestors, ignoring what else lies underneath.
-fn from_point(args: &[JsValue], cap: &Cap, all: bool, ctx: &mut Context) -> JsResult<JsValue> {
+/// The elements at a point as `scope`, the document or a shadow root, sees
+/// them: one inside another shadow tree appears as that tree's host.
+pub(super) fn from_point(
+    args: &[JsValue], cap: &Cap, scope: NodeId, all: bool, ctx: &mut Context,
+) -> JsResult<JsValue> {
     if args.len() < 2 {
         return Err(boa_engine::JsNativeError::typ().with_message("A point is required").into());
     }
@@ -460,6 +464,20 @@ fn from_point(args: &[JsValue], cap: &Cap, all: bool, ctx: &mut Context) -> JsRe
             None => root.filter(|_| viewport).into_iter().collect(),
         }
     };
+    let elements = {
+        let doc = cap.host.doc.borrow();
+        let mut seen: Vec<NodeId> = elements.into_iter().map(|mut node: NodeId| {
+            loop {
+                let tree = doc.tree_root(node);
+                match doc.shadow_host(tree) {
+                    Some(host) if !doc.is_shadow_including_descendant(scope, tree) => node = host,
+                    _ => return node,
+                }
+            }
+        }).collect();
+        seen.dedup();
+        seen
+    };
     if all {
         let array = boa_engine::object::builtins::JsArray::new(ctx)?;
         for node in elements {
@@ -475,11 +493,11 @@ fn from_point(args: &[JsValue], cap: &Cap, all: bool, ctx: &mut Context) -> JsRe
 }
 
 pub(super) fn element_from_point(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult<JsValue> {
-    from_point(args, cap, false, ctx)
+    from_point(args, cap, DOCUMENT_NODE, false, ctx)
 }
 
 pub(super) fn elements_from_point(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult<JsValue> {
-    from_point(args, cap, true, ctx)
+    from_point(args, cap, DOCUMENT_NODE, true, ctx)
 }
 
 pub(super) fn document_scrolling_element(

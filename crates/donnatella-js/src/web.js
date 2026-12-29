@@ -840,6 +840,7 @@
     }
   };
   getter(html, 'outerText', function () { return innerText(this); }, function (value) {
+    value = value === null ? '' : value;
     const parent = this.parentNode;
     if (!parent) throw new global.DOMException('The element has no parent', 'NoModificationAllowedError');
     const next = this.nextSibling;
