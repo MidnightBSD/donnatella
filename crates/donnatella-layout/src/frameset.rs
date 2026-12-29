@@ -1,8 +1,10 @@
 //! Viewport track geometry for legacy HTML framesets.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use donnatella_dom::{Document, Namespace, NodeId};
+use donnatella_css::Color;
+use donnatella_dom::{Document, Namespace, NodeId, parse_html_integer};
 
 pub fn frameset(doc: &Document) -> Option<NodeId> {
     let root = doc.document_element()?;
@@ -29,15 +31,13 @@ pub struct FrameDivider {
     pub frameset: NodeId,
     pub axis: DividerAxis,
     pub boundary: usize,
-    /// The line where adjacent tracks meet, in parent viewport coordinates.
+    /// Center of the gutter, in parent viewport coordinates.
     pub coordinate: f64,
-    /// Span of the other axis, in parent viewport coordinates.
-    pub start: f64,
-    pub end: f64,
-    pub track_sizes: Vec<f64>,
+    track_sizes: Arc<[f64]>,
     pub container: [f64; 4],
     pub resizable: bool,
     pub bounds: [f64; 4],
+    preceding_track_start: f64,
     /// Border strips requested by at least one adjacent frame, split at
     /// nested frame boundaries where inherited settings differ.
     pub border_segments: Vec<[f64; 4]>,
@@ -55,15 +55,15 @@ impl FrameDivider {
         }
         let axis = usize::from(self.axis == DividerAxis::Rows);
         let previous = self.boundary - 1;
-        let mut tracks = self.track_sizes.clone();
-        let start = self.container[axis] + tracks[..previous].iter().sum::<f64>();
+        let mut tracks = self.track_sizes.to_vec();
         let size = tracks[previous] + tracks[self.boundary];
         // Keep distant boundaries fixed and prevent either pane collapsing.
         const MIN_TRACK_SIZE: f64 = 8.0;
         if size < 2.0 * MIN_TRACK_SIZE {
             return false;
         }
-        let before = (coordinate - start).clamp(MIN_TRACK_SIZE, size - MIN_TRACK_SIZE);
+        let before = (coordinate - self.bounds[axis + 2] / 2.0 - self.preceding_track_start)
+            .clamp(MIN_TRACK_SIZE, size - MIN_TRACK_SIZE);
         tracks[previous] = before;
         tracks[self.boundary] = size - before;
         let entry = overrides.entry(self.frameset).or_default();
@@ -72,6 +72,17 @@ impl FrameDivider {
             DividerAxis::Rows => entry.rows = Some(tracks),
         }
         true
+    }
+
+    pub fn paint_strips(&self) -> impl Iterator<Item = ([f64; 4], Color)> + '_ {
+        self.border_segments.iter().flat_map(|&[x, y, width, height]| {
+            let strips = match self.axis {
+                DividerAxis::Columns => [[x, y, width / 2.0, height], [x + width / 2.0, y, width / 2.0, height]],
+                DividerAxis::Rows => [[x, y, width, height / 2.0], [x, y + height / 2.0, width, height / 2.0]],
+            };
+            let colors = [Color { r: 219, g: 222, b: 224, a: 1.0 }, Color { r: 140, g: 145, b: 153, a: 1.0 }];
+            strips.into_iter().zip(colors)
+        })
     }
 }
 
@@ -146,37 +157,131 @@ fn explicit_frameborder(doc: &Document, node: NodeId) -> Option<bool> {
 }
 
 #[derive(Clone, Copy)]
-struct FrameBorderMode { value: bool, frameset_override: bool }
+struct GutterStyle { enabled: bool, width: f64 }
 
-fn frameset_border_mode(doc: &Document, node: NodeId, inherited: FrameBorderMode) -> FrameBorderMode {
-    if inherited.frameset_override { inherited }
-    else { explicit_frameborder(doc, node).map_or(inherited, |value| FrameBorderMode { value, frameset_override: true }) }
-}
+impl GutterStyle {
+    fn for_frameset(self, doc: &Document, node: NodeId) -> Self {
+        let width = doc.get_attribute(node, "border").and_then(parse_html_integer).filter(|&width| width >= 0)
+            .map_or(self.width, f64::from);
+        let enabled = self.enabled && explicit_frameborder(doc, node) != Some(false);
+        Self { enabled, width }
+    }
 
-fn frame_border_mode(doc: &Document, node: NodeId, inherited: FrameBorderMode) -> FrameBorderMode {
-    if inherited.frameset_override { inherited }
-    else { FrameBorderMode { value: explicit_frameborder(doc, node).unwrap_or(inherited.value), frameset_override: false } }
+    fn width(self) -> f64 {
+        if self.enabled { self.width } else { 0.0 }
+    }
 }
 
 #[derive(Clone, Copy)]
 enum FrameEdge { Left, Right, Top, Bottom }
 
-fn frame_cell(bounds: [f64; 4], cols: &[f64], rows: &[f64], index: usize) -> [f64; 4] {
-    let column = index % cols.len();
-    let row = index / cols.len();
-    [bounds[0] + cols[..column].iter().sum::<f64>(), bounds[1] + rows[..row].iter().sum::<f64>(), cols[column], rows[row]]
+struct GridAxis {
+    starts: Vec<f64>,
+    sizes: Arc<[f64]>,
+    gutter: f64,
+}
+
+impl GridAxis {
+    fn new(spec: Option<&str>, start: f64, extent: f64, gutter: f64, overrides: Option<&[f64]>) -> Self {
+        let spec = tracks(spec);
+        let splits = spec.len().saturating_sub(1);
+        let gutter = if splits == 0 { 0.0 } else { gutter.min(extent / splits as f64) };
+        let sizes = track_sizes_overridden(&spec, extent - gutter * splits as f64, overrides);
+        let mut position = start;
+        let starts = sizes.iter().map(|size| {
+            let track_start = position;
+            position += size + gutter;
+            track_start
+        }).collect();
+        Self { starts, sizes: sizes.into(), gutter }
+    }
+
+    fn len(&self) -> usize { self.sizes.len() }
+
+    fn crosses_gutter(&self, before: f64, after: f64) -> bool {
+        if self.gutter <= 0.0 { return false; }
+        let Ok(index) = self.starts.binary_search_by(|start| start.total_cmp(&after)) else {
+            return false;
+        };
+        index > 0 && before == self.starts[index - 1] + self.sizes[index - 1]
+    }
+}
+
+struct FrameGrid { cols: GridAxis, rows: GridAxis }
+
+impl FrameGrid {
+    fn new(doc: &Document, node: NodeId, [x, y, width, height]: [f64; 4],
+        gutter: GutterStyle, overrides: &HashMap<NodeId, TrackOverride>,
+    ) -> Self {
+        let custom = overrides.get(&node);
+        let cols = GridAxis::new(doc.get_attribute(node, "cols"), x, width, gutter.width(),
+            custom.and_then(|override_| override_.columns.as_deref()));
+        let rows = GridAxis::new(doc.get_attribute(node, "rows"), y, height, gutter.width(),
+            custom.and_then(|override_| override_.rows.as_deref()));
+        Self { cols, rows }
+    }
+
+    fn cell(&self, index: usize) -> [f64; 4] {
+        let column = index % self.cols.len();
+        let row = index / self.cols.len();
+        [self.cols.starts[column], self.rows.starts[row], self.cols.sizes[column], self.rows.sizes[row]]
+    }
+
+    fn children(&self, doc: &Document, node: NodeId) -> Vec<NodeId> {
+        doc.children(node).iter().copied().filter(|&id| {
+            doc.is_html_element(id, "frame") || doc.is_html_element(id, "frameset")
+        }).take(self.cols.len().saturating_mul(self.rows.len())).collect()
+    }
 }
 
 #[derive(Default)]
 struct FrameEdgeState {
-    border_segments: Vec<[f64; 4]>,
+    spans: Vec<(f64, f64)>,
     resize_locked: bool,
+}
+
+impl FrameEdgeState {
+    fn into_divider(
+        mut self, frameset: NodeId, axis: DividerAxis, boundary: usize,
+        tracks: &GridAxis, cross_tracks: &GridAxis, container: [f64; 4],
+    ) -> FrameDivider {
+        let start = tracks.starts[boundary] - tracks.gutter;
+        let coordinate = start + tracks.gutter / 2.0;
+        let bounds = match axis {
+            DividerAxis::Columns => [start, container[1], tracks.gutter, container[3]],
+            DividerAxis::Rows => [container[0], start, container[2], tracks.gutter],
+        };
+        let mut border_segments: Vec<[f64; 4]> = Vec::new();
+        if tracks.gutter > 0.0 {
+            self.spans.sort_unstable_by(|left, right| left.0.total_cmp(&right.0));
+            let cross = usize::from(axis == DividerAxis::Columns);
+            for (start, end) in self.spans {
+                if end <= start { continue; }
+                if let Some(last) = border_segments.last_mut() {
+                    let last_end = last[cross] + last[cross + 2];
+                    if start <= last_end || cross_tracks.crosses_gutter(last_end, start) {
+                        last[cross + 2] = last[cross + 2].max(end - last[cross]);
+                        continue;
+                    }
+                }
+                let mut segment = bounds;
+                segment[cross] = start;
+                segment[cross + 2] = end - start;
+                border_segments.push(segment);
+            }
+        }
+        FrameDivider {
+            frameset, axis, boundary, coordinate, track_sizes: tracks.sizes.clone(), container,
+            resizable: tracks.gutter > 0.0 && !self.resize_locked,
+            bounds, preceding_track_start: tracks.starts[boundary - 1], border_segments,
+        }
+    }
 }
 
 fn collect_frame_edge(
     doc: &Document,
     node: NodeId,
-    inherited: FrameBorderMode,
+    gutter: GutterStyle,
     bounds: [f64; 4],
     edge: FrameEdge,
     overrides: &HashMap<NodeId, TrackOverride>,
@@ -184,40 +289,32 @@ fn collect_frame_edge(
 ) {
     if doc.is_html_element(node, "frame") {
         state.resize_locked |= doc.has_attribute(node, "noresize");
-        if frame_border_mode(doc, node, inherited).value {
-            state.border_segments.push(match edge {
-                FrameEdge::Left => [bounds[0] - 2.0, bounds[1], 4.0, bounds[3]],
-                FrameEdge::Right => [bounds[0] + bounds[2] - 2.0, bounds[1], 4.0, bounds[3]],
-                FrameEdge::Top => [bounds[0], bounds[1] - 2.0, bounds[2], 4.0],
-                FrameEdge::Bottom => [bounds[0], bounds[1] + bounds[3] - 2.0, bounds[2], 4.0],
-            });
+        if gutter.enabled && explicit_frameborder(doc, node) != Some(false) {
+            let cross = usize::from(matches!(edge, FrameEdge::Left | FrameEdge::Right));
+            state.spans.push((bounds[cross], bounds[cross] + bounds[cross + 2]));
         }
         return;
     }
     if !doc.is_html_element(node, "frameset") { return; }
-    let inherited = frameset_border_mode(doc, node, inherited);
-    let custom = overrides.get(&node);
-    let cols = track_sizes_overridden(&tracks(doc.get_attribute(node, "cols")), bounds[2], custom.and_then(|v| v.columns.as_deref()));
-    let rows = track_sizes_overridden(&tracks(doc.get_attribute(node, "rows")), bounds[3], custom.and_then(|v| v.rows.as_deref()));
-    let children = doc.children(node).iter().copied().filter(|&id| {
-        doc.is_html_element(id, "frame") || doc.is_html_element(id, "frameset")
-    }).take(cols.len().saturating_mul(rows.len())).collect::<Vec<_>>();
+    let gutter = gutter.for_frameset(doc, node);
+    let grid = FrameGrid::new(doc, node, bounds, gutter, overrides);
+    let children = grid.children(doc, node);
     match edge {
         FrameEdge::Left | FrameEdge::Right => {
-            let column = if matches!(edge, FrameEdge::Left) { 0 } else { cols.len() - 1 };
-            for row in 0..rows.len() {
-                let index = row * cols.len() + column;
+            let column = if matches!(edge, FrameEdge::Left) { 0 } else { grid.cols.len() - 1 };
+            for row in 0..grid.rows.len() {
+                let index = row * grid.cols.len() + column;
                 if let Some(&child) = children.get(index) {
-                    collect_frame_edge(doc, child, inherited, frame_cell(bounds, &cols, &rows, index), edge, overrides, state);
+                    collect_frame_edge(doc, child, gutter, grid.cell(index), edge, overrides, state);
                 }
             }
         }
         FrameEdge::Top | FrameEdge::Bottom => {
-            let row = if matches!(edge, FrameEdge::Top) { 0 } else { rows.len() - 1 };
-            for column in 0..cols.len() {
-                let index = row * cols.len() + column;
+            let row = if matches!(edge, FrameEdge::Top) { 0 } else { grid.rows.len() - 1 };
+            for column in 0..grid.cols.len() {
+                let index = row * grid.cols.len() + column;
                 if let Some(&child) = children.get(index) {
-                    collect_frame_edge(doc, child, inherited, frame_cell(bounds, &cols, &rows, index), edge, overrides, state);
+                    collect_frame_edge(doc, child, gutter, grid.cell(index), edge, overrides, state);
                 }
             }
         }
@@ -244,58 +341,47 @@ fn frame_layout_with_containers(
     container: &mut dyn FnMut(NodeId, [f64; 4]),
 ) -> (Vec<FrameSlot>, Vec<FrameDivider>) {
     fn visit(
-        doc: &Document, set: NodeId, bounds: [f64; 4], inherited_border: FrameBorderMode, overrides: &HashMap<NodeId, TrackOverride>,
+        doc: &Document, set: NodeId, bounds: [f64; 4],
+        gutter: GutterStyle, overrides: &HashMap<NodeId, TrackOverride>,
         out: &mut Vec<FrameSlot>, dividers: &mut Vec<FrameDivider>,
         container: &mut dyn FnMut(NodeId, [f64; 4]),
     ) {
         container(set, bounds);
-        let inherited_border = frameset_border_mode(doc, set, inherited_border);
-        let custom = overrides.get(&set);
-        let column_tracks = tracks(doc.get_attribute(set, "cols"));
-        let row_tracks = tracks(doc.get_attribute(set, "rows"));
-        let cols = track_sizes_overridden(&column_tracks, bounds[2], custom.and_then(|v| v.columns.as_deref()));
-        let rows = track_sizes_overridden(&row_tracks, bounds[3], custom.and_then(|v| v.rows.as_deref()));
-        let children = doc.children(set).iter().copied().filter(|&id| {
-            doc.is_html_element(id, "frame") || doc.is_html_element(id, "frameset")
-        }).take(cols.len().saturating_mul(rows.len())).collect::<Vec<_>>();
-        for boundary in 1..cols.len() {
+        let gutter = gutter.for_frameset(doc, set);
+        let grid = FrameGrid::new(doc, set, bounds, gutter, overrides);
+        let children = grid.children(doc, set);
+        let columns = grid.cols.len();
+        let rows = grid.rows.len();
+        for boundary in 1..columns {
             let mut edge = FrameEdgeState::default();
-            for row in 0..rows.len() {
-                let left_index = row * cols.len() + boundary - 1;
+            for row in 0..rows {
+                let left_index = row * columns + boundary - 1;
                 let right_index = left_index + 1;
                 let (Some(&left), Some(&right)) = (children.get(left_index), children.get(right_index)) else { continue };
-                collect_frame_edge(doc, left, inherited_border,
-                    frame_cell(bounds, &cols, &rows, left_index), FrameEdge::Right, overrides, &mut edge);
-                collect_frame_edge(doc, right, inherited_border,
-                    frame_cell(bounds, &cols, &rows, right_index), FrameEdge::Left, overrides, &mut edge);
+                collect_frame_edge(doc, left, gutter,
+                    grid.cell(left_index), FrameEdge::Right, overrides, &mut edge);
+                collect_frame_edge(doc, right, gutter,
+                    grid.cell(right_index), FrameEdge::Left, overrides, &mut edge);
             }
-            let coordinate = bounds[0] + cols[..boundary].iter().sum::<f64>();
-            dividers.push(FrameDivider { frameset: set, axis: DividerAxis::Columns, boundary, coordinate,
-                start: bounds[1], end: bounds[1] + bounds[3], resizable: !edge.resize_locked,
-                track_sizes: cols.clone(), container: bounds,
-                bounds: [coordinate - 3.0, bounds[1], 6.0, bounds[3]], border_segments: edge.border_segments });
+            dividers.push(edge.into_divider(set, DividerAxis::Columns, boundary, &grid.cols, &grid.rows, bounds));
         }
-        for boundary in 1..rows.len() {
+        for boundary in 1..rows {
             let mut edge = FrameEdgeState::default();
-            for column in 0..cols.len() {
-                let above_index = (boundary - 1) * cols.len() + column;
-                let below_index = above_index + cols.len();
+            for column in 0..columns {
+                let above_index = (boundary - 1) * columns + column;
+                let below_index = above_index + columns;
                 let (Some(&above), Some(&below)) = (children.get(above_index), children.get(below_index)) else { continue };
-                collect_frame_edge(doc, above, inherited_border,
-                    frame_cell(bounds, &cols, &rows, above_index), FrameEdge::Bottom, overrides, &mut edge);
-                collect_frame_edge(doc, below, inherited_border,
-                    frame_cell(bounds, &cols, &rows, below_index), FrameEdge::Top, overrides, &mut edge);
+                collect_frame_edge(doc, above, gutter,
+                    grid.cell(above_index), FrameEdge::Bottom, overrides, &mut edge);
+                collect_frame_edge(doc, below, gutter,
+                    grid.cell(below_index), FrameEdge::Top, overrides, &mut edge);
             }
-            let coordinate = bounds[1] + rows[..boundary].iter().sum::<f64>();
-            dividers.push(FrameDivider { frameset: set, axis: DividerAxis::Rows, boundary, coordinate,
-                start: bounds[0], end: bounds[0] + bounds[2], resizable: !edge.resize_locked,
-                track_sizes: rows.clone(), container: bounds,
-                bounds: [bounds[0], coordinate - 3.0, bounds[2], 6.0], border_segments: edge.border_segments });
+            dividers.push(edge.into_divider(set, DividerAxis::Rows, boundary, &grid.rows, &grid.cols, bounds));
         }
         for (index, child) in children.into_iter().enumerate() {
-            let cell = frame_cell(bounds, &cols, &rows, index);
+            let cell = grid.cell(index);
             if doc.is_html_element(child, "frameset") {
-                visit(doc, child, cell, inherited_border, overrides, out, dividers, container);
+                visit(doc, child, cell, gutter, overrides, out, dividers, container);
             } else {
                 out.push(FrameSlot { node: child, name: doc.frame_target_name(child).filter(|name| !name.is_empty()).map(str::to_owned), src: doc.get_attribute(child, "src").map(str::to_owned), bounds: cell });
             }
@@ -304,7 +390,8 @@ fn frame_layout_with_containers(
     let mut out = Vec::new();
     let mut dividers = Vec::new();
     visit(doc, root, [0.0, 0.0, width.max(0.0), height.max(0.0)],
-        FrameBorderMode { value: true, frameset_override: false }, overrides, &mut out, &mut dividers, container);
+        GutterStyle { enabled: true, width: 6.0 },
+        overrides, &mut out, &mut dividers, container);
     (out, dividers)
 }
 
@@ -323,7 +410,6 @@ pub fn frame_box_tree(
 pub fn frame_box_tree_with_dividers(
     doc: &Document, width: f64, height: f64, overrides: &HashMap<NodeId, TrackOverride>,
 ) -> Option<(crate::BoxTree, Vec<FrameDivider>)> {
-    use donnatella_css::Color;
     use crate::{BoxKind, BoxNode, BoxTree, Display, ResolvedProps};
 
     let frameset_root = frameset(doc)?;
@@ -344,19 +430,12 @@ pub fn frame_box_tree_with_dividers(
         root.children.push(child);
     }
     for divider in &dividers {
-        for &[x, y, width, height] in &divider.border_segments {
-            let strips = match divider.axis {
-                DividerAxis::Columns => [[x, y, 2.0, height], [x + 2.0, y, 2.0, height]],
-                DividerAxis::Rows => [[x, y, width, 2.0], [x, y + 2.0, width, 2.0]],
-            };
-            let colors = [Color { r: 219, g: 222, b: 224, a: 1.0 }, Color { r: 140, g: 145, b: 153, a: 1.0 }];
-            for ([x, y, width, height], background) in strips.into_iter().zip(colors) {
-                let mut props = ResolvedProps::default();
-                props.background = Some(background);
-                let mut strip = BoxNode::new(BoxKind::Block, None, props);
-                (strip.x, strip.y, strip.width, strip.height) = (x, y, width, height);
-                root.children.push(strip);
-            }
+        for ([x, y, width, height], background) in divider.paint_strips() {
+            let mut props = ResolvedProps::default();
+            props.background = Some(background);
+            let mut strip = BoxNode::new(BoxKind::Block, None, props);
+            (strip.x, strip.y, strip.width, strip.height) = (x, y, width, height);
+            root.children.push(strip);
         }
     }
     Some((BoxTree { root }, dividers))

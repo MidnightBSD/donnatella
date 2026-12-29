@@ -1320,7 +1320,7 @@ mod tests {
     #[test]
     fn frame_slot_rectangles_match_track_layout_after_resize_and_drag() {
         let doc = donnatella_html::parse(
-            "<frameset id=outer cols='120,*' frameborder=0><frame id=left>
+            "<frameset id=outer cols='120,*'><frame id=left>
              <frameset id=right rows='50%,50%'><frame id=upper><frame id=lower></frameset></frameset>",
         );
         let outer = doc.get_element_by_id("outer").unwrap();
@@ -1336,17 +1336,17 @@ mod tests {
                     throw Error(id + ' has inconsistent geometry');
                 return [x, y, width, height].join(',');
             }).join(';');
-            if (measure() !== '0,0,320,180;0,0,120,180;120,0,200,180;120,0,200,90;120,90,200,90')
+            if (measure() !== '0,0,320,180;0,0,120,180;126,0,194,180;126,0,194,87;126,93,194,87')
                 throw Error(measure());
         "#).unwrap();
         engine.set_viewport(430.0, Some(224.0));
         engine.eval(r#"
-            if (measure() !== '0,0,430,224;0,0,120,224;120,0,310,224;120,0,310,112;120,112,310,112')
+            if (measure() !== '0,0,430,224;0,0,120,224;126,0,304,224;126,0,304,109;126,115,304,109')
                 throw Error(measure());
         "#).unwrap();
-        assert!(engine.resize_frameset_divider(outer, DividerAxis::Columns, 1, 200.0));
+        assert!(engine.resize_frameset_divider(outer, DividerAxis::Columns, 1, 203.0));
         engine.eval(r#"
-            if (measure() !== '0,0,430,224;0,0,200,224;200,0,230,224;200,0,230,112;200,112,230,112')
+            if (measure() !== '0,0,430,224;0,0,200,224;206,0,224,224;206,0,224,109;206,115,224,109')
                 throw Error(measure());
         "#).unwrap();
         engine.eval("document.getElementById('left').setAttribute('noresize', '')").unwrap();

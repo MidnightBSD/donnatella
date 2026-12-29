@@ -133,21 +133,22 @@ mod geometry_tests {
         let slots = frame_slots(&doc, 800., 600.).unwrap();
         assert_eq!(slots.len(), 4);
         assert_eq!(slots[0].bounds, [0., 0., 100., 600.]);
-        assert_eq!(slots[1].bounds, [100., 0., 200., 200.]);
-        assert_eq!(slots[2].bounds, [100., 200., 200., 400.]);
-        assert_eq!(slots[3].bounds, [300., 0., 500., 600.]);
+        assert_eq!(slots[1].bounds, [106., 0., 197., 198.]);
+        assert_eq!(slots[2].bounds, [106., 204., 197., 396.]);
+        assert_eq!(slots[3].bounds, [309., 0., 491., 600.]);
     }
     #[test]
     fn excessive_fixed_sizes_stay_inside_viewport() {
         let doc = donnatella_html::parse("<frameset cols='200,200,*'><frame><frame><frame></frameset>");
         let slots = frame_slots(&doc, 100., 60.).unwrap();
-        assert_eq!(slots.iter().map(|f| f.bounds[2]).collect::<Vec<_>>(), vec![50., 50., 0.]);
+        assert_eq!(slots.iter().map(|f| f.bounds[2]).collect::<Vec<_>>(), vec![44., 44., 0.]);
+        assert_eq!(slots[2].bounds[0], 100.);
     }
     #[test]
     fn xhtml_frame_tree_is_recognized() {
         let doc = donnatella_xml::parse("<html xmlns='http://www.w3.org/1999/xhtml'><frameset rows='50%,50%'><frame name='a'/><frame name='b'/></frameset></html>").unwrap();
         let slots = frame_slots(&doc, 400., 200.).unwrap();
-        assert_eq!(slots[1].bounds, [0., 100., 400., 100.]);
+        assert_eq!(slots[1].bounds, [0., 103., 400., 97.]);
         assert_eq!(slots[1].name.as_deref(), Some("b"));
     }
 
@@ -160,7 +161,7 @@ mod geometry_tests {
         assert!(!dividers.iter().find(|d| d.axis == DividerAxis::Columns).unwrap().resizable);
         let nested = dividers.iter().find(|d| d.axis == DividerAxis::Rows).unwrap();
         assert!(nested.resizable);
-        assert_eq!(nested.container, [100.0, 0.0, 400.0, 300.0]);
+        assert_eq!(nested.container, [106.0, 0.0, 394.0, 300.0]);
     }
 
     #[test]
@@ -175,13 +176,13 @@ mod geometry_tests {
                     (axis_name, true, false),
                     (cross_axis, false, false),
                 ] {
-                    let lock = "<frame noresize='noresize' />";
-                    let free = "<frame />";
+                    let lock = "<frame frameborder='0' noresize='noresize' />";
+                    let free = "<frame frameborder='0' />";
                     let lock_first = if nested_first { !locked_touches_divider } else { locked_touches_divider };
                     let (first, second) = if lock_first { (lock, free) } else { (free, lock) };
                     let nested = format!("<frameset id='inner' {inner_axis}='*,100'>{first}{second}</frameset>");
                     let (before, after) = if nested_first { (nested.as_str(), free) } else { (free, nested.as_str()) };
-                    let markup = format!("<frameset id='outer' {axis_name}='*,*' frameborder='0'>
+                    let markup = format!("<frameset id='outer' {axis_name}='*,*'>
                         {before}{after}</frameset>");
                     let documents = [
                         donnatella_html::parse_with_mode(&markup, donnatella_html::ParserMode::Html4),
@@ -216,14 +217,14 @@ mod geometry_tests {
             .map(|d| (d.frameset, d.axis, d.boundary)).unwrap();
         let mut state = FrameState { generation: 9, presented: 9, dividers, ..Default::default() };
         let drag = DividerDrag { frameset, axis, boundary, pointer_offset: 0.0, generation: 9 };
-        assert!(state.resize_divider(drag, 180.0));
+        assert!(state.resize_divider(drag, 183.0));
         let (slots, _) = frame_layout(&doc, 800.0, 600.0, &state.track_overrides).unwrap();
         let bounds: Vec<_> = slots.iter().map(|slot| slot.bounds).collect();
         assert_eq!(bounds, [
             [0.0, 0.0, 180.0, 600.0],
-            [180.0, 0.0, 120.0, 300.0],
-            [180.0, 300.0, 120.0, 300.0],
-            [300.0, 0.0, 500.0, 600.0],
+            [186.0, 0.0, 117.0, 297.0],
+            [186.0, 303.0, 117.0, 297.0],
+            [309.0, 0.0, 491.0, 600.0],
         ]);
     }
 
@@ -251,11 +252,11 @@ mod geometry_tests {
                 assert!(!state.resize_divider(DividerDrag { boundary: 1, ..drag }, 150.0));
                 assert!(!state.resize_divider(DividerDrag { boundary: 3, ..drag }, 550.0));
                 for (pointer, expected) in [
-                    (302.0, [100.0, 200.0, 200.0, 300.0]),
-                    (362.0, [100.0, 260.0, 140.0, 300.0]),
-                    (10.0, [100.0, 8.0, 392.0, 300.0]),
-                    (750.0, [100.0, 392.0, 8.0, 300.0]),
-                    (362.0, [100.0, 260.0, 140.0, 300.0]),
+                    (302.0, [100.0, 191.0, 191.0, 300.0]),
+                    (362.0, [100.0, 251.0, 131.0, 300.0]),
+                    (10.0, [100.0, 8.0, 374.0, 300.0]),
+                    (750.0, [100.0, 374.0, 8.0, 300.0]),
+                    (362.0, [100.0, 251.0, 131.0, 300.0]),
                 ] {
                     assert!(state.resize_divider(drag, pointer));
                     let (slots, dividers) = frame_layout(&doc, 800.0, 800.0, &state.track_overrides).unwrap();
@@ -270,7 +271,10 @@ mod geometry_tests {
     #[test]
     fn frameborder_requests_are_inherited_and_shared_separators_are_unioned() {
         let hidden = donnatella_html::parse("<frameset cols='*,*'><frame frameborder='0'><frame frameborder='0'></frameset>");
-        let (_, dividers) = frame_layout(&hidden, 400.0, 300.0, &HashMap::new()).unwrap();
+        let (slots, dividers) = frame_layout(&hidden, 400.0, 300.0, &HashMap::new()).unwrap();
+        assert_eq!(slots[0].bounds[2], 197.0);
+        assert_eq!(slots[1].bounds[0], 203.0);
+        assert!(dividers[0].resizable);
         assert!(dividers[0].border_segments.is_empty());
 
         let one_side = donnatella_html::parse("<frameset cols='*,*'><frame frameborder='0'><frame></frameset>");
@@ -282,23 +286,43 @@ mod geometry_tests {
         let outer = dividers.iter().find(|divider| divider.axis == DividerAxis::Columns).unwrap();
         assert_eq!(outer.border_segments.len(), 1);
         assert_eq!(outer.border_segments[0][1], 0.0);
-        assert!((outer.border_segments[0][3] - 150.0).abs() < 0.001);
+        assert!((outer.border_segments[0][3] - 147.0).abs() < 0.001);
         let inner = dividers.iter().find(|divider| divider.axis == DividerAxis::Rows).unwrap();
         assert_eq!(inner.border_segments.len(), 1);
 
-        for (set_border, child_border, visible) in [("0", "1", false), ("1", "0", true)] {
+        for (set_border, child_border, visible) in [("0", "1", false), ("1", "0", false), ("1", "1", true)] {
             let source = format!("<frameset cols='*,*' frameborder='{set_border}'><frame frameborder='{child_border}'><frame frameborder='{child_border}'></frameset>");
             let doc = donnatella_html::parse(&source);
             let (_, dividers) = frame_layout(&doc, 400.0, 300.0, &HashMap::new()).unwrap();
             assert_eq!(!dividers[0].border_segments.is_empty(), visible, "{source}");
+            assert_eq!(dividers[0].resizable, set_border == "1", "{source}");
         }
         let nested_override = donnatella_html::parse("<frameset cols='*,*' frameborder='1'><frame><frameset rows='*,*' frameborder='0'><frame><frame></frameset></frameset>");
         let (_, dividers) = frame_layout(&nested_override, 400.0, 300.0, &HashMap::new()).unwrap();
         assert!(!dividers.iter().find(|d| d.axis == DividerAxis::Columns).unwrap().border_segments.is_empty());
-        assert!(!dividers.iter().find(|d| d.axis == DividerAxis::Rows).unwrap().border_segments.is_empty());
+        assert!(dividers.iter().find(|d| d.axis == DividerAxis::Rows).unwrap().border_segments.is_empty());
         let outer_override = donnatella_html::parse("<frameset cols='*,*' frameborder='0'><frame><frameset rows='*,*' frameborder='1'><frame><frame></frameset></frameset>");
         let (_, dividers) = frame_layout(&outer_override, 400.0, 300.0, &HashMap::new()).unwrap();
         assert!(dividers.iter().all(|divider| divider.border_segments.is_empty()));
+    }
+
+    #[test]
+    fn nested_framesets_inherit_border_width_and_respect_frameborder_suppression() {
+        for (outer, inner, expected) in [
+            ("border='12'", "", [12.0, 12.0]),
+            ("border='0'", "border='12'", [0.0, 12.0]),
+            ("frameborder='0'", "border='12' frameborder='1'", [0.0, 0.0]),
+            ("frameborder='1'", "frameborder='0'", [6.0, 0.0]),
+            ("framespacing='12'", "", [6.0, 6.0]),
+        ] {
+            let doc = donnatella_html::parse(&format!("<frameset cols='120,*' {outer}>
+                <frame><frameset rows='90,*' {inner}><frame><frame></frameset></frameset>"));
+            let (slots, dividers) = frame_layout(&doc, 400.0, 240.0, &HashMap::new()).unwrap();
+            assert_eq!(slots[1].bounds, [120.0 + expected[0], 0.0, 280.0 - expected[0], 90.0]);
+            assert_eq!(slots[2].bounds[1], 90.0 + expected[1]);
+            assert_eq!([dividers[0].bounds[2], dividers[1].bounds[3]], expected);
+            assert_eq!([dividers[0].resizable, dividers[1].resizable], expected.map(|gap| gap > 0.0));
+        }
     }
 }
 

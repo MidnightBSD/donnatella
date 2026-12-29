@@ -8,7 +8,7 @@ use donnatella_layout::BoxTree;
 use donnatella_render::{Image, ImageResources, MarkerImages, PangoMetrics};
 use gtk4::cairo::{self, ImageSurface};
 
-use crate::frames::{DividerAxis, FormPaint, FrameContent, FrameDivider, FrameState};
+use crate::frames::{FormPaint, FrameContent, FrameDivider, FrameState};
 
 pub(crate) type Offsets = HashMap<NodeId, (Option<String>, Arc<()>, [f64; 2])>;
 pub(crate) type Rect = (f64, f64, f64, f64);
@@ -423,22 +423,10 @@ fn paint_dividers(surface: &ImageSurface, dividers: &[FrameDivider]) -> Result<(
     if dividers.is_empty() { return Ok(()); }
     let cr = cairo::Context::new(surface)?;
     for divider in dividers {
-        for &[x, y, width, height] in &divider.border_segments {
-            if divider.axis == DividerAxis::Columns {
-                cr.set_source_rgb(0.86, 0.87, 0.88);
-                cr.rectangle(x, y, 2.0, height);
-                cr.fill()?;
-                cr.set_source_rgb(0.55, 0.57, 0.60);
-                cr.rectangle(x + 2.0, y, 2.0, height);
-                cr.fill()?;
-            } else {
-                cr.set_source_rgb(0.86, 0.87, 0.88);
-                cr.rectangle(x, y, width, 2.0);
-                cr.fill()?;
-                cr.set_source_rgb(0.55, 0.57, 0.60);
-                cr.rectangle(x, y + 2.0, width, 2.0);
-                cr.fill()?;
-            }
+        for ([x, y, width, height], color) in divider.paint_strips() {
+            cr.set_source_rgb(f64::from(color.r) / 255.0, f64::from(color.g) / 255.0, f64::from(color.b) / 255.0);
+            cr.rectangle(x, y, width, height);
+            cr.fill()?;
         }
     }
     Ok(())
