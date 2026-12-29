@@ -4670,6 +4670,100 @@ fn absolute_top_bottom_gives_flex_a_definite_height() {
 }
 
 #[test]
+fn flex_static_positions_use_its_content_box_only_on_auto_inset_axes() {
+    let doc = donnatella_html::parse(r#"
+        <!doctype html>
+        <div class=frame><div class=flex><div class=flow></div>
+            <div class=target id=bottom style="bottom:9px;left:auto;right:auto"></div>
+        </div></div>
+        <div class=frame><div class=flex style="position:static;flex-direction:row-reverse;justify-content:flex-start;align-items:flex-end">
+            <div class=flow></div><div class=target id=outer></div>
+        </div></div>
+        <div class=frame><div class=flex style="direction:rtl;flex-direction:column;justify-content:flex-end;align-items:flex-start">
+            <div class=target id=right style="align-self:center;right:24px"></div>
+        </div></div>
+        <div class=frame><div class=flex style="flex-direction:column-reverse;justify-content:start;align-items:flex-end">
+            <img class=target id=fixed alt="" style="position:fixed;align-self:flex-start">
+        </div></div>
+        <div class=frame><div class=flex style="writing-mode:vertical-rl;direction:rtl;justify-content:flex-start;align-items:flex-end">
+            <div class=target id=vertical></div>
+        </div></div>
+        <div class=frame><div class=flex style="flex-wrap:wrap-reverse;justify-content:space-between">
+            <div class=target id=logical style="align-self:start"></div>
+        </div></div>
+        <div class=frame><div class=flex style="flex-wrap:wrap-reverse;justify-content:space-around">
+            <div class=target id=wrap style="align-self:flex-start"></div>
+        </div></div>
+        <div class=frame><div class=flex style="height:auto;min-height:100px;width:100px;flex-direction:column">
+            <div class=flow></div><div class=target id=overflow style="width:200px"></div>
+        </div></div>
+    "#);
+    let css = "body { margin:0 }
+        .frame { position:relative; margin-left:25px; width:400px; height:200px }
+        .flex { display:flex; position:relative; margin-left:10px; width:200px; height:100px;
+                padding:7px 12px 5px 8px; border:3px solid; align-items:center; justify-content:center }
+        .flow { width:80px; height:40px }
+        .target { position:absolute; width:30px; height:20px; margin:2px 6px 4px 10px; border:2px solid }";
+    let tree = build_and_layout(&doc, css, 600.0, &MockMetrics);
+    for (id, x, y, width) in [
+        ("bottom", 96.0, 78.0, 34.0),
+        ("outer", 171.0, 82.0, 34.0),
+        ("right", 159.0, 82.0, 34.0),
+        ("fixed", 21.0, 12.0, 34.0),
+        ("vertical", 21.0, 82.0, 34.0),
+        ("logical", 21.0, 12.0, 34.0),
+        ("wrap", 96.0, 82.0, 34.0),
+        ("overflow", -39.0, 47.0, 204.0),
+    ] {
+        let node = doc.get_element_by_id(id).unwrap();
+        let parent = doc.parent(node).unwrap();
+        let target = find(&tree.root, &|b| b.element == Some(node)).unwrap();
+        let flex = find(&tree.root, &|b| b.element == Some(parent)).unwrap();
+        assert_eq!([target.x - flex.x, target.y - flex.y, target.width, target.height], [x, y, width, 24.0], "{id}");
+    }
+}
+
+#[test]
+fn flex_static_safe_alignment_only_adjusts_cross_axis_overflow() {
+    let doc = donnatella_html::parse(r#"
+        <!doctype html>
+        <div class=flex><div id=fits class=target style="height:25px;align-self:safe end"></div></div>
+        <div class=flex><div id=safe class=target style="align-self:safe center"></div></div>
+        <div class=flex><div id=unsafe class=target style="align-self:unsafe center"></div></div>
+        <div class=flex><div id=explicit class=target style="align-self:safe center;bottom:10px"></div></div>
+        <div class=frame><div class=static><div id=outer class=wide></div></div></div>
+        <div class=frame><div class=static><div id=oversized class=wide style="width:225px"></div></div></div>
+        <div class=frame><div class=static style="writing-mode:vertical-rl;flex-direction:row">
+            <div id=orthogonal class=wide style="width:225px"></div>
+        </div></div>
+    "#);
+    let css = "body { margin:0 }
+        .flex { position:relative; display:flex; width:50px; height:50px;
+                padding:3px 9px 15px 20px; border:3px solid }
+        .target { position:absolute; width:75px; height:80px; margin:2px 4px 3px 5px }
+        .frame { position:relative; width:200px; border:3px solid }
+        .static { display:flex; flex-direction:column; width:50px; height:50px;
+                  margin-left:125px; border:3px solid }
+        .wide { position:absolute; width:60px; height:40px; border:2px dotted; align-self:safe center }";
+    let tree = build_and_layout(&doc, css, 800.0, &MockMetrics);
+    for (id, x, y) in [
+        ("fits", 28.0, 28.0),
+        ("safe", 28.0, 5.0),
+        ("unsafe", 28.0, -9.5),
+        ("explicit", 28.0, -22.0),
+        ("outer", -4.0, 3.0),
+        ("oversized", -19.0, 3.0),
+        ("orthogonal", -86.5, 3.0),
+    ] {
+        let node = doc.get_element_by_id(id).unwrap();
+        let target = find(&tree.root, &|b| b.element == Some(node)).unwrap();
+        let parent = doc.parent(node).unwrap();
+        let flex = find(&tree.root, &|b| b.element == Some(parent)).unwrap();
+        assert_eq!((target.x - flex.x, target.y - flex.y), (x, y), "{id}");
+    }
+}
+
+#[test]
 fn absolute_descendants_cross_static_flex_grid_and_table_boxes() {
     for (markup, css) in [
         ("<div id=outer><div id=container><div><i id=target></i></div></div></div>", "#container {display:flex}"),

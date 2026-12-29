@@ -33,6 +33,7 @@ pub mod webvtt;
 mod control_text;
 pub use control_text::control_text_offset_at;
 mod gradient;
+mod shadow;
 pub mod image;
 pub mod svg;
 mod table_border;
@@ -579,6 +580,10 @@ fn ink_band(b: &BoxNode) -> Option<[f64; 2]> {
         let margin = 4.0 * em * lines as f64 + 16.0;
         band[0] = band[0].min(b.y - margin);
         band[1] = band[1].max(b.y + b.height + margin);
+        if let Some([top, bottom]) = shadow::outer_vertical_extent(b) {
+            band[0] = band[0].min(top);
+            band[1] = band[1].max(bottom);
+        }
         if b.outside_marker.as_ref().is_some_and(|marker| !grow_child(marker, band)) {
             return false;
         }
@@ -603,17 +608,19 @@ fn paint_outlines(cr: &Context, b: &BoxNode) {
             let [x, y, width, height] = group.rect;
             let mut outline = group.outline;
             outline.color.a *= group.opacity;
-            paint_outline(cr, [b.x + x, b.y + y, width, height], &outline, group.em);
+            paint_outline(cr, [b.x + x, b.y + y, width, height], &outline, group.em, [0.0; 4]);
         }
     }
     if !matches!(b.kind, BoxKind::TextRun | BoxKind::Marker) {
         if let Some(outline) = b.props.outline.as_deref() {
-            paint_outline(cr, [b.x, b.y, b.width, b.height], outline, b.props.font.size_px);
+            paint_outline(cr, [b.x, b.y, b.width, b.height], outline, b.props.font.size_px, radius_px(&b.props));
         }
     }
 }
 
-fn paint_outline(cr: &Context, [x, y, width, height]: [f64; 4], outline: &Outline, em: f64) {
+fn paint_outline(
+    cr: &Context, [x, y, width, height]: [f64; 4], outline: &Outline, em: f64, radius: [f64; 4],
+) {
     let w = outline.width.to_px(em, 16.0, None);
     let offset = match outline.offset {
         OutlineOffset::Length(offset) => offset.to_px(em, 16.0, None),
@@ -625,11 +632,24 @@ fn paint_outline(cr: &Context, [x, y, width, height]: [f64; 4], outline: &Outlin
     let dx = offset.max(-width / 2.0);
     let dy = offset.max(-height / 2.0);
     let inner = [x - dx, y - dy, width + 2.0 * dx, height + 2.0 * dy];
+    let radius = radius.map(|corner| corner.min(width.min(height) / 2.0));
+    let rounded = radius.iter().any(|&corner| corner > 0.0);
     cr.save().unwrap();
     set_color(cr, outline.color);
     let stroke = |distance: f64, line_width: f64| {
-        cr.rectangle(inner[0] - distance, inner[1] - distance,
-            inner[2] + 2.0 * distance, inner[3] + 2.0 * distance);
+        let x = inner[0] - distance;
+        let y = inner[1] - distance;
+        let width = inner[2] + 2.0 * distance;
+        let height = inner[3] + 2.0 * distance;
+        if rounded {
+            // Stroke parallel to the border edge at the outline band's center.
+            // Keep square corners square when offsetting the rounded ones.
+            let outset = dx.min(dy) + distance;
+            let radius = radius.map(|corner| if corner > 0.0 { (corner + outset).max(0.0) } else { 0.0 });
+            rounded_rect(cr, x, y, width, height, radius);
+        } else {
+            cr.rectangle(x, y, width, height);
+        }
         cr.set_line_width(line_width);
         cr.stroke().unwrap();
     };
@@ -1154,6 +1174,7 @@ fn paint_box_decoration(cr: &Context, b: &BoxNode, containing: f64, images: &Ima
         paint_box_background_image(cr, b, images, border, any_radius.then_some(radius), [x, y, width, height]);
     }
     paint_table_backgrounds(cr, b, images);
+    shadow::paint_inner(cr, b, [x, y, width, height], radius);
     let cutout = b.fieldset.as_ref().and_then(|fieldset| fieldset.legend_gap).and_then(|[left, top, w, h]| {
         let right = (b.x + left + w).min(x + width);
         let bottom = (b.y + top + h).min(y + height);
@@ -1411,6 +1432,7 @@ fn paint_box_inner(
         }
         _ => {}
     }
+    if decorate { shadow::paint_outer(cr, b); }
     let clip = clip_overflow(cr, b);
     if decorate {
         paint_box_decoration(cr, b, containing, images);

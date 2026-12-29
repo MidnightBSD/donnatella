@@ -12,9 +12,9 @@ use crate::box_tree::DialogBox;
 use crate::box_tree::{
     is_collapsible_space,
     AlignContent, AlignItems, AlignSelf, BoxKind, BoxNode, BoxSizing, BoxTree, CaptionSide,
-    ClearSide, ControlAppearance, ControlKind, ControlPlaceholderStyle, Display, FlexBasis, FlexDirection, FlexWrap, FloatSide, JustifyContent, LineHeight, Overflow, Position,
+    ClearSide, ControlAppearance, ControlKind, ControlPlaceholderStyle, Display, FlexBasis, FlexDirection, FlexStaticAlign, FlexWrap, FloatSide, JustifyContent, LineHeight, Overflow, Position,
     ResolvedProps, RubySpacing, StaticEdge, TableCellBackground, TableLayout, TableRowGroupKind,
-    TableBackgroundImage, TableBackgroundLayer, TableBackgroundSource, TableTrackStyle, TextAlign, VAlign, Visibility,
+    TableBackgroundImage, TableBackgroundLayer, TableBackgroundSource, TableTrackStyle, TextAlign, VAlign, Visibility, WritingMode,
 };
 use crate::table_border::{CollapsedGrid, Origin as BorderOrigin};
 use crate::table_axes::TableAxes;
@@ -287,12 +287,12 @@ impl<'a> Layout<'a> {
         let viewport = (0.0, 0.0, viewport_width, viewport_height.unwrap_or(f64::INFINITY));
         let picker = tree.root.children.iter().position(|child| child.select_picker_owner().is_some())
             .map(|index| (index, tree.root.children.remove(index)));
-        finalize_positioned_descendants(&mut tree.root, viewport, &context);
+        finalize_positioned_descendants(&mut tree.root, viewport, WritingMode::HorizontalTb, &context);
         if let Some((index, mut picker)) = picker {
             if let Some(anchor) = picker.select_picker_owner().and_then(|owner| element_box_rect(&tree.root, owner)) {
                 let height = viewport_height.unwrap_or(tree.root.height.max(600.0));
                 layout_select_picker(&mut picker, anchor, viewport_width, height, &context);
-                finalize_positioned_descendants(&mut picker, viewport, &context);
+                finalize_positioned_descendants(&mut picker, viewport, WritingMode::HorizontalTb, &context);
                 tree.root.height = tree.root.height.max(picker.y + picker.height);
                 tree.root.children.insert(index, picker);
             }
@@ -1803,6 +1803,9 @@ fn layout_flex_f(
     b.children = items;
 
     // Position out-of-flow children after the container's final height exists.
+    b.flex_static_insets = (!abs.is_empty()).then(|| {
+        Box::new(std::array::from_fn(|side| border[side] + padding[side]))
+    });
     b.children.extend(abs);
 
     let content_height = if row { container_cross.max(sum_lines.min(container_cross)) } else { content_main_total };
@@ -5848,6 +5851,12 @@ fn table_cell_backgrounds(
         column_layers.push([column_group.clone(), column]);
     }
 
+    // In the separate model a row's background must follow its outer shadow
+    // in row paint order. Keep the lower layers on the table, and retain cell
+    // clipping when moving the row layer to the row itself.
+    let paint_rows_in_order = !table.props.border_collapse && rows.iter().any(|row| {
+        row.props.box_shadows.as_ref().is_some_and(|shadows| shadows.iter().any(|shadow| !shadow.inset))
+    });
     let mut backgrounds = Vec::new();
     let mut first = 0;
     while first < rows.len() {
@@ -5862,27 +5871,30 @@ fn table_cell_backgrounds(
             ]),
         );
         for (row, placement) in rows[first..end].iter_mut().zip(&placements[first..end]) {
-            let row_layer = layer(&row.props, row.element, [
-                grid_x - table.x, row.y - table.y, grid_width, row.height,
-            ]);
+            let row_area = if paint_rows_in_order {
+                [grid_x - row.x, 0.0, grid_width, row.height]
+            } else {
+                [grid_x - table.x, row.y - table.y, grid_width, row.height]
+            };
+            let row_layer = layer(&row.props, row.element, row_area);
+            let lower_row_layer = if paint_rows_in_order { TableBackgroundLayer::default() } else { row_layer.clone() };
             row.table_paints_row_color = true;
+            row.table_cell_backgrounds.clear();
             for (cell, &(col, span, _)) in row.children.iter().zip(placement) {
-                if cell.suppress_empty_cell_paint || cell.table_cell_fully_collapsed {
+                if cell.suppress_empty_cell_paint || cell.table_cell_fully_collapsed || cell.width <= 0.0 || cell.height <= 0.0 {
                     continue;
                 }
                 let origin = if table.props.direction_rtl { col + span - 1 } else { col };
                 let [column_group, column] = &column_layers[origin];
-                let layers = [column_group.clone(), column.clone(), group.clone(), row_layer.clone()];
-                if cell.width > 0.0 && cell.height > 0.0
-                    && layers.iter().any(|layer| layer.color.is_some() || layer.image.is_some())
-                {
-                    backgrounds.push(TableCellBackground {
-                        x: cell.x,
-                        y: cell.y,
-                        width: cell.width,
-                        height: cell.height,
-                        layers,
-                    });
+                let background = |layers| TableCellBackground { x: cell.x, y: cell.y, width: cell.width, height: cell.height, layers };
+                let layers = [column_group.clone(), column.clone(), group.clone(), lower_row_layer.clone()];
+                if layers.iter().any(|layer| layer.color.is_some() || layer.image.is_some()) {
+                    backgrounds.push(background(layers));
+                }
+                if paint_rows_in_order && (row_layer.color.is_some() || row_layer.image.is_some()) {
+                    let mut layers = std::array::from_fn(|_| TableBackgroundLayer::default());
+                    layers[3] = row_layer.clone();
+                    row.table_cell_backgrounds.push(background(layers));
                 }
             }
         }
@@ -6599,7 +6611,17 @@ fn outer_max_content_width(b: &BoxNode, l: &Layout) -> f64 {
 
 /// Place out-of-flow descendants against their nearest positioned ancestor.
 /// Normal flow has already established the ancestor's final padding box.
-fn finalize_positioned_descendants(b: &mut BoxNode, inherited: Cb, l: &Layout) {
+fn finalize_positioned_descendants(
+    b: &mut BoxNode,
+    inherited: Cb,
+    inherited_mode: WritingMode,
+    l: &Layout,
+) {
+    let containing_mode = if b.props.position == Position::Static {
+        inherited_mode
+    } else {
+        b.props.writing_mode
+    };
     let cb = if b.props.position == Position::Static {
         inherited
     } else {
@@ -6617,6 +6639,14 @@ fn finalize_positioned_descendants(b: &mut BoxNode, inherited: Cb, l: &Layout) {
     let mut child_context = l.with_containing_height(l.containing_height);
     child_context.inside_table_cell |= b.kind == BoxKind::TableCell;
     child_context.inside_fieldset |= b.fieldset.is_some();
+    let flex_static = b.flex_static_insets.as_ref().map(|insets| FlexStaticPosition {
+        content: [
+            b.x + insets[3], b.y + insets[0],
+            (b.width - insets[3] - insets[1]).max(0.0),
+            (b.height - insets[0] - insets[2]).max(0.0),
+        ],
+        container: &b.props,
+    });
     for child in &mut b.children {
         if matches!(child.props.position, Position::Absolute | Position::Fixed)
             && !matches!(
@@ -6624,9 +6654,102 @@ fn finalize_positioned_descendants(b: &mut BoxNode, inherited: Cb, l: &Layout) {
                 Some(DialogBox::Modal | DialogBox::Popover | DialogBox::SelectPicker | DialogBox::Backdrop)
             )
         {
-            layout_absolute(child, cb, &child_context, &mut Vec::new());
+            layout_absolute(child, cb, &child_context, &mut Vec::new(), flex_static, containing_mode);
         }
-        finalize_positioned_descendants(child, cb, &child_context);
+        finalize_positioned_descendants(child, cb, containing_mode, &child_context);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FlexStaticPosition<'a> {
+    content: [f64; 4],
+    container: &'a ResolvedProps,
+}
+
+impl FlexStaticPosition<'_> {
+    fn position(
+        self,
+        axis: usize,
+        size: f64,
+        margins: (f64, f64),
+        child: &ResolvedProps,
+        containing: (f64, f64),
+        containing_mode: WritingMode,
+    ) -> f64 {
+        let container = self.container;
+        let row = matches!(container.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
+        let inline = (axis == 0) != container.writing_mode.is_vertical();
+        let main = row == inline;
+        let reverse_logical = |props: &ResolvedProps| {
+            if (axis == 0) != props.writing_mode.is_vertical() {
+                props.direction_rtl ^ (props.writing_mode == WritingMode::SidewaysLr)
+            } else {
+                matches!(props.writing_mode, WritingMode::VerticalRl | WritingMode::SidewaysRl)
+            }
+        };
+        let logical_reverse = reverse_logical(container);
+        let extent = self.content[axis + 2];
+        let origin = self.content[axis];
+        let outer = size + margins.0 + margins.1;
+        let (keyword, align, reversed) = if main {
+            let align = match container.justify_content {
+                JustifyContent::FlexEnd => 1.0,
+                JustifyContent::Center | JustifyContent::SpaceAround | JustifyContent::SpaceEvenly => 0.5,
+                JustifyContent::FlexStart | JustifyContent::SpaceBetween => 0.0,
+            };
+            let reverse_direction = matches!(
+                container.flex_direction, FlexDirection::RowReverse | FlexDirection::ColumnReverse
+            );
+            (container.static_justify_content, align, logical_reverse ^ reverse_direction)
+        } else {
+            let (keyword, align) = match child.align_self {
+                AlignSelf::Auto => (container.static_align_items, container.align_items),
+                AlignSelf::Items(align) => (child.static_align_self, align),
+            };
+            let align = match align {
+                AlignItems::FlexEnd => 1.0,
+                AlignItems::Center => 0.5,
+                _ => 0.0,
+            };
+            (keyword, align, logical_reverse ^ (container.flex_wrap == FlexWrap::WrapReverse))
+        };
+        let (align, reversed) = match keyword.position {
+            FlexStaticAlign::Start => (0.0, logical_reverse),
+            FlexStaticAlign::End => (1.0, logical_reverse),
+            FlexStaticAlign::SelfStart => (0.0, reverse_logical(child)),
+            FlexStaticAlign::SelfEnd => (1.0, reverse_logical(child)),
+            FlexStaticAlign::Left if axis == 0 => (0.0, false),
+            FlexStaticAlign::Right if axis == 0 => (1.0, false),
+            FlexStaticAlign::Left | FlexStaticAlign::Right => (0.0, logical_reverse),
+            FlexStaticAlign::FlexStart => (0.0, reversed),
+            FlexStaticAlign::FlexEnd => (1.0, reversed),
+            FlexStaticAlign::Center => (0.5, false),
+            FlexStaticAlign::Flex => (align, reversed),
+        };
+        let align = if reversed { 1.0 - align } else { align };
+        if !main
+            && child.static_align_self.overflow == crate::box_tree::AlignmentOverflow::Safe
+            && containing_mode.is_vertical() == container.writing_mode.is_vertical()
+        {
+            // Safe self-alignment uses the available space around the
+            // requested static anchor in the actual containing block.
+            let anchor = origin + extent * align;
+            let (start, length) = containing;
+            let end = start + length;
+            let (before, after) = match align {
+                0.0 => (anchor, end.max(anchor)),
+                1.0 => (start.min(anchor), anchor),
+                _ => {
+                    let half = (anchor - start).min(end - anchor).max(0.0);
+                    (anchor - half, anchor + half)
+                }
+            };
+            if outer > after - before {
+                let start = if logical_reverse { after - outer } else { before };
+                return start + margins.0;
+            }
+        }
+        origin + (extent - outer) * align + margins.0
     }
 }
 
@@ -6657,7 +6780,14 @@ fn layout_absolute(
     cb: Cb,
     l: &Layout,
     floats: &mut Vec<FloatRect>,
+    flex_static: Option<FlexStaticPosition<'_>>,
+    containing_mode: WritingMode,
 ) {
+    let containing_mode = if b.props.position == Position::Fixed {
+        WritingMode::HorizontalTb
+    } else {
+        containing_mode
+    };
     let (cbx, cby, cbw, cbh) = if b.props.position == Position::Fixed {
         (
             0.0,
@@ -6675,7 +6805,9 @@ fn layout_absolute(
     let mr = l.resolve_len(&props.margin[1], &props, Some(cbw));
     let mt = l.resolve_len(&props.margin[0], &props, Some(cbw));
     let mb = l.resolve_len(&props.margin[2], &props, Some(cbw));
-    let off = |i: usize, base: Option<f64>| props.offset[i].map(|v| l.resolve_len(&v, &props, base));
+    let off = |i: usize, base: Option<f64>| {
+        props.offset[i].filter(|v| *v != Length::Auto).map(|v| l.resolve_len(&v, &props, base))
+    };
     let left = off(3, Some(cbw));
     let right = off(1, Some(cbw));
     let h_base = if cbh.is_infinite() { None } else { Some(cbh) };
@@ -6686,10 +6818,23 @@ fn layout_absolute(
             cbx + ml + lo
         } else if let Some(ro) = right {
             cbx + cbw - mr - ro - width
+        } else if let Some(flex) = flex_static {
+            flex.position(0, width, (ml, mr), &props, (cbx, cbw), containing_mode)
         } else if matches!(static_edge, Some(StaticEdge::Right)) {
             static_x - mr - width
         } else {
             static_x + ml
+        }
+    };
+    let position_y = |height| {
+        if let Some(to) = top {
+            cby + mt + to
+        } else if let Some(bo) = bottom.filter(|_| cbh.is_finite()) {
+            cby + cbh - mb - bo - height
+        } else if let Some(flex) = flex_static.filter(|_| bottom.is_none()) {
+            flex.position(1, height, (mt, mb), &props, (cby, cbh), containing_mode)
+        } else {
+            static_y + mt
         }
     };
 
@@ -6709,19 +6854,7 @@ fn layout_absolute(
             )
         };
         let x = position_x(w);
-        let y = if let Some(to) = top {
-            cby + mt + to
-        } else if let Some(bo) = bottom {
-            if cbh.is_finite() {
-                cby + cbh - mb - bo - h
-            } else {
-                // indefinite containing-block height: `bottom` cannot be
-                // resolved; use the static position instead of infinity
-                static_y + mt
-            }
-        } else {
-            static_y + mt
-        };
+        let y = position_y(h);
         b.x = x;
         b.y = y;
         b.width = w;
@@ -6763,19 +6896,7 @@ fn layout_absolute(
     let specified_h = props
         .height
         .map(|h| l.clamp_height(l.resolve_len(&h, &props, h_base), &props, h_base.or(l.viewport_height.get())));
-    let y = if let Some(to) = top {
-        cby + mt + to
-    } else if let Some(bo) = bottom {
-        if cbh.is_finite() {
-            cby + cbh - mb - bo - specified_h.unwrap_or(0.0)
-        } else {
-            // indefinite containing-block height: `bottom` cannot be
-            // resolved; use the static position instead of infinity
-            static_y + mt
-        }
-    } else {
-        static_y + mt
-    };
+    let y = position_y(specified_h.unwrap_or(0.0));
     // With top and bottom both definite and height auto, the used height is
     // determined by the containing block. Feed that height into block/flex/
     // grid layout so percentage and stretched children see a definite size.
@@ -6816,13 +6937,7 @@ fn layout_absolute(
     // height can be content-dependent, so right/bottom anchoring must use
     // the final laid-out size rather than the content width or zero height.
     let final_x = position_x(b.width);
-    let final_y = if let Some(to) = top {
-        cby + mt + to
-    } else if let Some(bo) = bottom.filter(|_| cbh.is_finite()) {
-        cby + cbh - mb - bo - b.height
-    } else {
-        static_y + mt
-    };
+    let final_y = position_y(b.height);
     // with both offsets set, auto margins share what the box leaves free
     let final_x = auto_margin_position(&props, (3, 1), (left, right), cbx, cbw, b.width)
         .unwrap_or(final_x);

@@ -5,6 +5,34 @@ use donnatella_layout::{BoxNode, FontMetrics};
 use donnatella_render::{render_to_png, PangoMetrics};
 
 #[test]
+fn outline_offsets_follow_rounded_border_corners() {
+    let doc = donnatella_html::parse("<!doctype html><div></div>");
+    let purple = [128, 0, 128, 255];
+    let white = [255; 4];
+    for (radius, offset, corner, top) in [
+        (100, -2, (21, 21, white), (70, 21)),
+        (100, 0, (19, 19, white), (70, 19)),
+        (100, 3, (16, 16, white), (70, 16)),
+        (0, -2, (21, 21, purple), (70, 21)),
+    ] {
+        let css = format!("body {{ margin: 20px }} div {{
+            width: 100px; height: 40px; background: yellow; border-radius: {radius}px;
+            outline: 2px solid purple; outline-offset: {offset}px;
+        }}");
+        let tree = donnatella_layout::build_and_layout(&doc, &css, 150.0, &PangoMetrics::new());
+        let mut surface = donnatella_render::render_to_surface(150, 100, &tree).unwrap();
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        let pixel = |x: usize, y: usize| {
+            let start = y * stride + x * 4;
+            &data[start..start + 4]
+        };
+        assert_eq!(pixel(corner.0, corner.1), corner.2, "radius {radius}, offset {offset}");
+        assert_eq!(pixel(top.0, top.1), purple, "radius {radius}, offset {offset}");
+    }
+}
+
+#[test]
 fn range_datalist_ticks_filter_values_follow_the_track_and_respect_clipping() {
     fn range_box(node: &BoxNode) -> Option<&BoxNode> {
         if node.range_track().is_some() {
@@ -256,6 +284,37 @@ fn solid_background_clips_to_the_cascaded_geometry_box() {
         });
         assert_eq!(actual, expected, "{declarations}");
     }
+}
+
+#[test]
+fn box_shadows_paint_in_order_and_respect_the_box_edges() {
+    let doc = donnatella_html::parse("<!doctype html><div id=pill></div><div id=inset></div><div id=blur></div>");
+    let css = "body { margin:0 } div { position:absolute }
+        #pill { left:15px; top:15px; width:30px; height:16px; border-radius:8px;
+                color:red; overflow:hidden; --shadows:0 0 0 3px, 2px 2px 0 5px blue;
+                box-shadow:var(--shadows); box-shadow:none, 0 0 0 6px yellow }
+        #inset { left:62px; top:15px; width:28px; height:16px; border:2px solid black;
+                 background:white; box-shadow:inset 3px 0 red }
+        #blur { left:20px; top:45px; width:20px; height:12px; box-shadow:0 0 8px blue }";
+    let tree = donnatella_layout::build_and_layout(&doc, css, 100.0, &donnatella_layout::MockMetrics);
+    let mut surface = donnatella_render::render_to_surface(100, 72, &tree).unwrap();
+    let stride = surface.stride() as usize;
+    let data = surface.data().unwrap();
+    let pixel = |x: usize, y: usize| {
+        let start = y * stride + x * 4;
+        u32::from_ne_bytes(data[start..start + 4].try_into().unwrap()) & 0x00ff_ffff
+    };
+    assert_eq!(pixel(13, 23), 0xff0000, "first shadow is on top and escapes own overflow clip");
+    assert_eq!(pixel(49, 23), 0x0000ff, "second shadow extends farther right");
+    assert_eq!(pixel(12, 12), 0xffffff, "the shadows round the outside corner");
+    assert_eq!(pixel(25, 23), 0xffffff, "the transparent border box knocks the shadow out");
+    assert_eq!(pixel(63, 23), 0x000000, "inset shadow stays inside the border");
+    assert_eq!(pixel(65, 23), 0xff0000);
+    assert_eq!(pixel(72, 23), 0xffffff);
+    assert_ne!(pixel(17, 50), 0xffffff, "blur extends beyond the unblurred box");
+    assert_ne!(pixel(17, 50), 0x0000ff, "the blur edge is translucent");
+    assert_eq!(pixel(8, 50), 0xffffff);
+    assert_eq!(pixel(23, 50), 0xffffff, "blur cannot leak into the transparent box");
 }
 
 #[test]

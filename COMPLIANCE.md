@@ -382,7 +382,7 @@ Layout measurements (`offset*`, `client*`, `getBoundingClientRect`, `getClientRe
 
 - Adjacent and subsequent sibling selectors ignore intervening text and comments, including indentation between table rows.
 - Logical margins and size constraints cascade against their physical equivalents and follow direction and writing mode.
-- Rectangular outlines on painted boxes support width, line style, color, and positive, negative or inset offsets. Automatic outline colors use the accent color when available. Outlines on flattened inline boxes and native automatic focus-ring shapes remain incomplete.
+- Outlines on painted boxes support width, line style, color, and positive, negative or inset offsets. Solid, dashed, dotted and double outlines follow the supported circular border radii. Relief outlines use rectangular edges. Automatic outline colors use the accent color when available. Outlines on flattened inline boxes and native automatic focus-ring shapes remain incomplete.
 - `display` participates in origin ranking, so normal author declarations override normal UA defaults even when the UA selector is more specific. The UA-important `input[type=hidden]` rule preserves that input state; the generic `[hidden]` rule stays author-overridable.
 - `font` shorthand: the line height after `/` is ignored.
 - Percentage and `em` `line-height` compute to a length on the declaring element.
@@ -402,7 +402,7 @@ Supported: block and inline flow, `inline-block` (shrink-to-fit), `list-item`, `
 - `relative`, `absolute` and `fixed` with offsets. Absolute boxes use the padding box of the nearest positioned block, including flex, grid, table and cell ancestors; `auto` margins center between offsets; opposite offsets stretch an `auto` size.
 - `position: sticky` is unsupported.
 - Positioned inline elements do not form containing blocks.
-- Block-level absolute and fixed boxes in horizontal block flow use their normal-flow cursor and the parent's inline-start edge for auto insets. Explicit insets still resolve against the positioned containing block or viewport. Inline, flex, grid, and vertical static positioning remain limited.
+- Block-level absolute and fixed boxes in horizontal block flow use their normal-flow cursor and the parent's inline-start edge for auto insets. Explicit insets still resolve against the positioned containing block or viewport. Inline, grid, and vertical block-flow static placement remain limited.
 - At WPT revision `078ddfbdf`, this makes eight CSS table references pixel exact and gains eleven matches across CSS Position and the CSS2 `abspos` and `positioning` directories. The scripted list-marker reference matches before and after with scripts enabled. It loses its accidental match in the scripts-off sweep.
 - `bottom` against an indefinite containing-block height falls back to that position.
 - `position: fixed` is positioned against the viewport at the document origin.
@@ -414,8 +414,9 @@ Supported: block and inline flow, `inline-block` (shrink-to-fit), `list-item`, `
 Supported: background color; one image layer (`url()`, linear and radial gradients, repeating forms) with repeat, position and size; per-side border width, style and color; `border-radius`; `opacity`; `visibility`; `overflow` clipping and scrolling; `clip-path: inset()`; `text-decoration` (underline, overline, line-through).
 
 - Solid backgrounds support rectangular `background-clip` using `border-box`, `padding-box`, or `content-box`, including the geometry keywords in a single-layer `background` shorthand. Image layers, background origins and rounded inner clip edges remain open.
+- `box-shadow` supports layered outer and inset shadows, offsets, blur, spread, current color, and circular corner radii. Blur uses a bounded mask and a Gaussian approximation. Inline fragments do not yet paint shadows.
 - Logical border shorthands and longhands map to physical sides using the element's writing mode and direction. Logical and physical declarations share the cascade.
-- No multiple background layers, conic gradients, `box-shadow`, `text-shadow`, `filter` or CSS `outline`.
+- No multiple background layers, conic gradients, `text-shadow` or `filter`.
 - Explicit radial centers and radii and gradient interpolation hints are incomplete.
 - Rectangular `inset`, `outset`, `ridge`, and `groove` borders use relief shading, including the outset table edge and inset cell edges from the HTML `border` attribute. At WPT revision `078ddfbdf`, `ridge-default.html` differs from its solid-border mismatch reference as expected. `dashed`, `dotted` and `double` are drawn.
 - Rounded borders are stroked as a curve only for uniform widths and equal radii.
@@ -469,9 +470,11 @@ WPT static suite (`tools/wpt/run_css_lists.py`, revision `078ddfbdf50e1444e3de9f
 
 - `flex`/`inline-flex`: basis, grow and shrink, wrapping, min/max clamping, `justify-content`, `align-*`, `place-*`, `order`, reverse directions, gaps, `flex-flow`, RTL row flow, anonymous items.
 - Block flex containers resolve `width: min-content`, `max-content`, and `fit-content` through the shared block width calculation, including box sizing, margins and width limits.
+- Absolutely positioned direct children use the flex content box and sole-item alignment for static positions on axes with two `auto` insets. Explicit insets use the positioned containing block. Static alignment supports reversed directions and vertical writing modes.
+- Static cross-axis placement honors `safe` and `unsafe` self-alignment. Explicit safe alignment limits overflow using the positioned containing block when its writing mode is parallel to the flex container's.
 - Flex rows with automatic height count their items' padding and borders once. At WPT revision `078ddfbdf`, `table-cell-width-0.html` now matches pixel for pixel at an 800px viewport. The preceding intrinsic flex width fix had reduced the difference from 106,823 to 36,520 pixels.
 - The block flex width change brings the pinned headless reftest sweep from 482/959 to 483/959. `intrinsic-size/col-wrap-017.html` matches pixel for pixel and all previous passes remain.
-- Incomplete: `flex-basis: content`, percentage margins, some nested-flex cases, and intrinsic size contributions in wrapping rows, columns and vertical writing modes.
+- Incomplete: `flex-basis: content`, percentage margins, automatic overflow alignment in static positions, some nested-flex cases, and intrinsic size contributions in wrapping rows, columns and vertical writing modes.
 - `justify-content: start`/`end` ignore reversed directions.
 
 ### Grid and subgrid
@@ -592,10 +595,10 @@ Still open compared with Firefox:
 | General | Font metrics differ slightly |
 | midnightbsd.org, justjournal.com | Only the general differences are known |
 | cnn.com | No container query units; baselines of lines mixing text and inline blocks; the opening dialog appears about half a minute after opening; lead stories that are videos show an empty box without the `media` feature |
-| yahoo.com | The search and Mail controls draw square outlines around rounded boxes. Header spacing differs even with site scripts disabled. Startup scripts can scroll after the reader has begun scrolling. |
-| duckduckgo.com | The search pill and cards rely on layered `box-shadow`, which is unsupported. The isolated headless run with site scripts enabled did not finish within 38 seconds. |
+| yahoo.com | Header spacing differs even with site scripts disabled. Startup scripts can scroll after the reader has begun scrolling. |
+| duckduckgo.com | The search pill and cards show their layered shadows in the saved homepage. The isolated headless run with site scripts enabled did not finish within 38 seconds. |
 | bing.com | In the captured homepage, the search field now occupies its intended grid row and fits within the search bar. The live headless run still logs an inline script error. |
-| mistral.ai | The hero CTA uses a flex container's static position for an absolutely positioned child and renders too far left. Individual `translate` and portions of the live hero rendering remain open. |
+| mistral.ai | An absolutely positioned hero CTA can center against its flex container while keeping its explicit bottom inset. Individual `translate` and portions of the live hero rendering remain open. |
 | apple.com | Carousel content positioned by its scroll-animation scripts may be missing |
 
 Related general limits: the `font` shorthand ignores line height; `rem` outside `font-size` can assume a 16px root; `::placeholder` borders and background images are not painted; `<select>` is always 300px wide.
@@ -639,6 +642,14 @@ An independent seven-run repeat of positioned boxes measured 2.049 and 2.056 CPU
 
 A five-run follow-up against `8bcb258` with the physical viewport unit and generated grid item fixes measured CPU differences under 2% and elapsed differences under 5% on all three workloads. Peak resident memory varied by at most 0.1 MiB.
 
+The next seven-run comparison used the same host, core, and build profile.
+
+| Workload | `2b0e35c` | Live-site fixes |
+|---|---:|---:|
+| Tables | 1.796 / 1.797 / 198.2 | 1.853 / 1.873 / 198.4 |
+| Mixed flow | 1.479 / 1.480 / 165.8 | 1.486 / 1.487 / 166.1 |
+| Positioned boxes | 1.307 / 1.328 / 138.4 | 1.308 / 1.326 / 138.5 |
+
 After the HTML tag audit work is complete, repeat the performance comparison with release builds and check browser startup, live page load, and interaction. Review the audited tag paths for security issues, including parsing, form submission, navigation, and embedded document boundaries.
 
 ### Web Platform Tests
@@ -666,7 +677,7 @@ Most recent recorded score per directory. Rows were measured at different times 
 | `css/css-position` | 52/259 |
 | `css/css-ruby` | 53/141 |
 | `css/css-shadow` (scripts on) | 22/69 |
-| `css/css-tables` | 136/188 |
+| `css/css-tables` | 137/188 |
 | `css/css-text` | 382/1292 |
 | `css/css-ui` | 867/908 |
 | `css/css-values` | 35/106 |
@@ -682,6 +693,8 @@ At the same WPT revision, the table row height and percentage width fixes bring 
 `absolute-tables-008` through `absolute-tables-011` match their references pixel for pixel. The pinned script test `percentage-sizing-of-table-cell-children.html` passes all ten assertions.
 
 Cell widths, flex cross sizes, automatic absolute table widths, and vertical cell baselines with background clipping bring the same CSS Tables sweep from 129/188 to 136/188. The HTML table sweep remains at 35/37. The cell-width and flex fixes improve the Flexbox sweep from 523/959 to 529/959. Each comparison retains all previous passes.
+
+Layered shadows bring CSS Tables to 137/188 and the focused CSS Backgrounds shadow sweep from 13/39 to 28/39. The focused CSS UI outline sweep remains at 31/48. The scripts-off Flexbox absolute-position sweep improves from 10/19 to 16/19. Its dynamic `align-self` fixture loses an accidental scripts-off match and remains pixel exact with scripts enabled on both builds. Chromium matches the tentative safe alignment cases with an outer containing block. Firefox uses different positioning for those cases.
 
 At WPT revision `078ddfbdf`, the disclosure and vertical table updates kept the same passing references in all three suites. In `display-contents-details.html`, the number of differing pixels fell from 16,519 to 190. The remaining differences are in the text raster, above the 150-pixel match threshold for that fixture.
 

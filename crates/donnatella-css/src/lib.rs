@@ -39,6 +39,7 @@ pub mod parser;
 pub mod selector;
 pub mod tokenizer;
 pub mod values;
+mod shadows;
 
 pub use cascade::{compute_styles, matches_screen_media, parse_ruby_align, ComputedStyle, StyleEngine};
 pub use parse::{
@@ -47,6 +48,7 @@ pub use parse::{
     split_shorthand, Color, FontShorthand, FontSpec, Length,
 };
 pub use parser::{parse_declarations, parse_stylesheet, ParseError, Parser};
+pub use shadows::{parse_box_shadows, BoxShadow};
 pub use presentational::{html_align_keyword, parse_legacy_color};
 pub use selector::{
     matches_selector, parse_an_plus_b, parse_selector_list, AnPlusB, AttrSelector, Combinator,

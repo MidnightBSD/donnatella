@@ -1617,7 +1617,7 @@ fn apply_table_alignment_defaults(
 fn has_origin_rank(name: &str) -> bool {
     matches!(name, "display" | "color" | "font-family" | "font-size" | "empty-cells" | "visibility" | "width" | "min-width"
         | "contain" | "contain-intrinsic-size" | "border-collapse" | "vertical-align" | "text-align" | "white-space"
-        | "content-visibility" | "object-fit" | "object-position" | "overflow-x" | "overflow-y")
+        | "content-visibility" | "object-fit" | "object-position" | "overflow-x" | "overflow-y" | "box-shadow")
         // any author `* { margin: 0 }` beats a more specific built-in rule
         || name.starts_with("margin")
         || name.starts_with("padding")
@@ -1644,6 +1644,9 @@ fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
     }) {
         return vec![declaration];
     }
+    if declaration.name == "box-shadow" && !crate::shadows::valid_box_shadow(&declaration.value) {
+        return Vec::new();
+    }
     if declaration.name == "all"
         && matches!(declaration.value.as_slice(), [Token::Ident(value)] if value.eq_ignore_ascii_case("initial"))
     {
@@ -1658,6 +1661,7 @@ fn cascade_declarations(declaration: Declaration) -> Vec<Declaration> {
             ("border", Token::Ident("initial".into())),
             ("outline", Token::Ident("initial".into())),
             ("outline-offset", Token::Ident("initial".into())),
+            ("box-shadow", Token::Ident("none".into())),
             ("background-clip", Token::Ident("initial".into())),
             ("min-width", Token::Ident("auto".into())),
             ("object-fit", Token::Ident("initial".into())),
@@ -2213,6 +2217,7 @@ fn resolve_inherited_keywords(style: &mut ComputedStyle, parent: Option<&Compute
         ("vertical-align", "baseline"),
         ("object-fit", "fill"),
         ("object-position", "50% 50%"),
+        ("box-shadow", "none"),
         ("grid-template-rows", "none"),
         ("grid-template-columns", "none"),
         ("grid-template-areas", "none"),

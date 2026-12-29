@@ -75,6 +75,53 @@ pub enum JustifyContent {
     SpaceEvenly,
 }
 
+/// Alignment keywords whose reference edges differ from flex-start and flex-end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum FlexStaticAlign {
+    #[default]
+    Flex,
+    FlexStart,
+    FlexEnd,
+    Center,
+    Start,
+    End,
+    SelfStart,
+    SelfEnd,
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FlexStaticAlignment {
+    pub position: FlexStaticAlign,
+    pub overflow: AlignmentOverflow,
+}
+
+impl FlexStaticAlignment {
+    fn parse(value: &str) -> Self {
+        let (overflow, value) = if let Some(value) = value.strip_prefix("safe ") {
+            (AlignmentOverflow::Safe, value.trim_start())
+        } else if let Some(value) = value.strip_prefix("unsafe ") {
+            (AlignmentOverflow::Unsafe, value.trim_start())
+        } else {
+            (AlignmentOverflow::Default, value)
+        };
+        let position = match value {
+            "start" | "baseline" | "first baseline" => FlexStaticAlign::Start,
+            "end" | "last baseline" => FlexStaticAlign::End,
+            "self-start" => FlexStaticAlign::SelfStart,
+            "self-end" => FlexStaticAlign::SelfEnd,
+            "left" => FlexStaticAlign::Left,
+            "right" => FlexStaticAlign::Right,
+            "flex-start" => FlexStaticAlign::FlexStart,
+            "flex-end" => FlexStaticAlign::FlexEnd,
+            "center" => FlexStaticAlign::Center,
+            _ => FlexStaticAlign::Flex,
+        };
+        Self { position, overflow }
+    }
+}
+
 /// CSS `align-items` / `align-self` values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AlignItems {
@@ -1053,6 +1100,7 @@ pub struct ResolvedProps {
     /// per-side border styles: [top, right, bottom, left]
     pub border_style: [BorderStyle; 4],
     pub outline: Option<Box<Outline>>,
+    pub box_shadows: Option<std::sync::Arc<[donnatella_css::BoxShadow]>>,
     /// `background-image` url + repeat mode (painted over background-color)
     pub background_image: Option<(String, BgRepeat)>,
     pub background_gradient: Option<(std::sync::Arc<[donnatella_css::Token]>, BgRepeat)>,
@@ -1120,7 +1168,9 @@ pub struct ResolvedProps {
     pub flex_direction: FlexDirection,
     pub flex_wrap: FlexWrap,
     pub justify_content: JustifyContent,
+    pub(crate) static_justify_content: FlexStaticAlignment,
     pub align_items: AlignItems,
+    pub(crate) static_align_items: FlexStaticAlignment,
     pub align_content: AlignContent,
     pub(crate) align_content_overflow: AlignmentOverflow,
     // ---- flex item properties ----
@@ -1128,6 +1178,7 @@ pub struct ResolvedProps {
     pub flex_shrink: f64,
     pub flex_basis: FlexBasis,
     pub align_self: AlignSelf,
+    pub(crate) static_align_self: FlexStaticAlignment,
     pub order: i64,
     // ---- grid (phase 9); container properties ----
     pub grid_template_columns: GridTemplate,
@@ -1211,6 +1262,7 @@ impl Default for ResolvedProps {
             border_color: [Color::BLACK; 4],
             border_style: [BorderStyle::None; 4],
             outline: None,
+            box_shadows: None,
             background_image: None,
             background_gradient: None,
             background_position: [Length::Percent(0.0); 2],
@@ -1246,13 +1298,16 @@ impl Default for ResolvedProps {
             flex_direction: FlexDirection::Row,
             flex_wrap: FlexWrap::Nowrap,
             justify_content: JustifyContent::FlexStart,
+            static_justify_content: FlexStaticAlignment::default(),
             align_items: AlignItems::Stretch,
+            static_align_items: FlexStaticAlignment::default(),
             align_content: AlignContent::Normal,
             align_content_overflow: AlignmentOverflow::Default,
             flex_grow: 0.0,
             flex_shrink: 1.0,
             flex_basis: FlexBasis::Auto,
             align_self: AlignSelf::Auto,
+            static_align_self: FlexStaticAlignment::default(),
             order: 0,
             grid_template_columns: GridTemplate::default(),
             grid_template_rows: GridTemplate::default(),
@@ -1583,6 +1638,8 @@ pub struct BoxNode {
     /// For an unlaid positioned box, whether x is its right or left static edge.
     /// Its y is the static top edge. Subtree translation moves both coordinates.
     pub(crate) static_edge: Option<StaticEdge>,
+    /// Resolved content insets when this flex box provides a static-position rectangle.
+    pub(crate) flex_static_insets: Option<Box<[f64; 4]>>,
     pub props: ResolvedProps,
     /// Margins applied by the inline formatter before it lays out the box
     /// contents with zero margins.
@@ -1788,6 +1845,7 @@ impl BoxNode {
             width: 0.0,
             height: 0.0,
             static_edge: None,
+            flex_static_insets: None,
             props,
             used_inline_margin: None,
             horizontal_marquee: false,
@@ -2487,6 +2545,10 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
         .and_then(|value| parse_color(&Tokenizer::tokenize(value)))
         .or_else(|| background.iter().find_map(|component| parse_color(component)));
     p.background_declared = get("background").is_some() || get("background-color").is_some();
+    p.box_shadows = get("box-shadow")
+        .and_then(|value| donnatella_css::parse_box_shadows(&Tokenizer::tokenize(value)))
+        .filter(|shadows| !shadows.is_empty())
+        .map(Into::into);
     resolve_background_image(&mut p, style, &background);
     p.background_clip = match get("background-clip") {
         Some("padding-box") => BackgroundClip::PaddingBox,
@@ -2768,7 +2830,9 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
         "wrap-reverse" => FlexWrap::WrapReverse,
         _ => FlexWrap::Nowrap,
     };
-    p.justify_content = match get("justify-content").unwrap_or("flex-start") {
+    let justify = get("justify-content").unwrap_or("flex-start");
+    p.static_justify_content = FlexStaticAlignment::parse(justify);
+    p.justify_content = match justify {
         // `start` and `end` follow the writing direction, not the flex one
         "end" | "right" if !p.flex_direction.is_reverse() => JustifyContent::FlexEnd,
         "start" | "left" if p.flex_direction.is_reverse() => JustifyContent::FlexEnd,
@@ -2788,8 +2852,12 @@ pub fn resolve_props(style: &ComputedStyle, parent_font: &FontSpec, parent_color
             _ => AlignItems::FlexStart,
         }
     };
-    p.align_items = get("align-items").map(parse_align_items).unwrap_or(AlignItems::Stretch);
-    p.align_self = match get("align-self").unwrap_or("auto") {
+    let align_items = get("align-items").unwrap_or("stretch");
+    p.static_align_items = FlexStaticAlignment::parse(align_items);
+    p.align_items = parse_align_items(align_items);
+    let align_self = get("align-self").unwrap_or("auto");
+    p.static_align_self = FlexStaticAlignment::parse(align_self);
+    p.align_self = match align_self {
         "auto" => AlignSelf::Auto,
         other => AlignSelf::Items(parse_align_items(other)),
     };
@@ -4734,6 +4802,9 @@ fn build_children_with(
                 {
                     b.kind = BoxKind::Block;
                     b.props.display = Display::Block;
+                    // The promoted wrapper is not an inline fragment with
+                    // a border box that can cast its own shadow.
+                    b.props.box_shadows = None;
                 }
                 if name == "caption"
                     && doc.element_namespace(child) == Some(&donnatella_dom::Namespace::Html)
