@@ -726,6 +726,8 @@ Against `f67fa00`, horizontal ruby alternation kept median CPU and elapsed time 
 
 Against `6a9f9d5`, the iframe overscroll and adjacent frameset divider build changed median CPU time by −0.4% for tables, +0.4% for mixed layout, and +2.2% for positioned layout in seven runs. Median peak resident memory differed by at most 0.1 MiB.
 
+Against `9520aed`, the combined physical and logical inset shorthand and relative inset sizing changes increased median CPU and elapsed time by less than 2% across all three headless workloads in seven runs. Median peak resident memory increased by at most 0.2 MiB.
+
 After the HTML tag audit work is complete, repeat the performance comparison with release builds and check browser startup, live page load, and interaction. Review the audited tag paths for security issues, including parsing, form submission, navigation, and embedded document boundaries.
 
 ### Web Platform Tests
