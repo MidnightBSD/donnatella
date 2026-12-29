@@ -516,7 +516,20 @@ pub fn hit_test_visible_overflow(b: &BoxNode, x: f64, y: f64) -> Option<NodeId> 
 /// The children of a box from bottom to top: by stack level, then tree order.
 pub fn paint_order(b: &BoxNode) -> Vec<&BoxNode> {
     let mut order: Vec<&BoxNode> = b.children.iter().collect();
-    order.sort_by_cached_key(|child| stack_level(child));
+    let item_container = b.fieldset.is_none() && matches!(
+        b.props.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid,
+    );
+    order.sort_by_cached_key(|child| {
+        let top_layer = matches!(child.dialog_box, Some(
+            box_tree::DialogBox::Modal | box_tree::DialogBox::Popover
+                | box_tree::DialogBox::SelectPicker | box_tree::DialogBox::Backdrop,
+        ));
+        let positioned = !item_container && child.props.position != Position::Static;
+        // Block layout appends out-of-flow children after laying out the
+        // in-flow children. The pre-layout index restores their tree order.
+        let source_index = if positioned && !top_layer { child.measure_id } else { 0 };
+        (top_layer, stack_level(child), positioned, source_index)
+    });
     order
 }
 

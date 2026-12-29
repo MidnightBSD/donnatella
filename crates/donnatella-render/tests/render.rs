@@ -909,6 +909,29 @@ fn fieldset_border_has_a_static_cutout_without_erasing_background() {
 }
 
 #[test]
+fn positioned_fieldset_covers_an_earlier_positioned_sibling() {
+    let doc = donnatella_html::parse(
+        "<!doctype html><div id=behind></div><fieldset><legend></legend><div id=content></div></fieldset>",
+    );
+    let tree = donnatella_layout::build_and_layout(&doc,
+        "body, fieldset { margin: 0; padding: 0; border: 0 }
+         fieldset { position: relative }
+         legend { width: 100px; height: 50px; background: lime; padding: 0 }
+         div { position: absolute; top: 0; width: 100px; height: 50px; background: lime }
+         #behind { height: 100px; background: red }",
+        200.0, &donnatella_layout::MockMetrics,
+    );
+    let mut surface = donnatella_render::render_to_surface(200, 120, &tree).unwrap();
+    let stride = surface.stride() as usize;
+    let data = surface.data().unwrap();
+    for y in [25, 75] {
+        let offset = y * stride + 4;
+        assert_eq!(u32::from_ne_bytes(data[offset..offset + 4].try_into().unwrap()), 0xff00ff00);
+    }
+    assert_eq!(donnatella_layout::hit_test_visible_overflow(&tree.root, 1.0, 75.0), doc.get_element_by_id("content"));
+}
+
+#[test]
 fn rtl_legacy_character_offset_uses_shaped_run_metrics() {
     fn find(node: &donnatella_layout::BoxNode, id: donnatella_dom::NodeId) -> Option<&donnatella_layout::BoxNode> {
         if node.element == Some(id) { return Some(node); }
