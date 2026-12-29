@@ -45,7 +45,7 @@ pub(crate) fn computed(element: ElCap, pseudo: &JsValue, ctx: &mut Context) -> J
         element: element.capture(),
         query,
     };
-    let target = JsObject::from_proto_and_data(None, view.clone());
+    let target = JsObject::from_proto_and_data(Some(super::declaration_prototype(ctx)?), view.clone());
     let get = NativeFunction::from_copy_closure_with_captures(
         |_, args, view: &View, ctx| {
             let name = text(args.get_or_undefined(0), ctx)?;
@@ -106,7 +106,7 @@ fn get_trap(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
         .ok_or_else(|| JsNativeError::typ().with_message("Missing computed style target"))?;
     let key = args.get_or_undefined(1);
     let property = key.to_property_key(ctx)?;
-    if key.is_symbol() || target.has_own_property(property.clone(), ctx)? {
+    if key.is_symbol() || target.has_property(property.clone(), ctx)? {
         return target.get(property, ctx);
     }
     let view = target
@@ -150,6 +150,11 @@ fn has_trap(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
         || (matches!(name.as_str(), "overscroll-behavior" | "overscrollBehavior")
             || donnatella_css::inset::properties(&css_name(&name)).is_some())
             && !matches!(view.query, Query::Invalid)
+    {
+        return Ok(true.into());
+    }
+    if target.has_property(key.to_property_key(ctx)?, ctx)?
+        || donnatella_css::properties::is_property(&css_name(&name))
     {
         return Ok(true.into());
     }

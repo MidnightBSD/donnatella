@@ -46,6 +46,7 @@ pub mod parser;
 pub mod selector;
 pub mod tokenizer;
 pub mod values;
+pub mod properties;
 mod shadows;
 
 pub use cascade::{

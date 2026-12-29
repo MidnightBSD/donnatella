@@ -281,6 +281,15 @@
     constructor() { [this.port1, this.port2] = MessagePort.pair(); }
   });
 
+  // ---- style declarations ----
+  // Declarations are made natively, with CSSStyleProperties.prototype.
+  class CSSStyleDeclaration {
+    constructor() { throw new TypeError('Illegal constructor'); }
+  }
+  class CSSStyleProperties extends CSSStyleDeclaration {}
+  define(global, 'CSSStyleDeclaration', CSSStyleDeclaration);
+  define(global, 'CSSStyleProperties', CSSStyleProperties);
+
   // ---- event interfaces ----
   if (typeof global.Event === 'function') {
     for (const name of ['KeyboardEvent', 'InputEvent', 'TouchEvent', 'MessageEvent',

@@ -504,3 +504,28 @@ fn engine_internals_survive_a_patched_iterator() {
     ).unwrap();
     assert_eq!(engine.eval("document.title").unwrap().as_string().unwrap().to_std_string_lossy(), "a=b 1 true");
 }
+
+#[test]
+fn style_declarations_answer_which_properties_exist() {
+    let mut engine = JsEngine::new(donnatella_html::parse("<p style='color: red'>x</p>")).unwrap();
+    let result = engine.eval(r#"
+        const inline = document.querySelector('p').style, computed = getComputedStyle(document.querySelector('p'));
+        const detached = document.createElement('div').style;
+        [inline, computed, detached].every(style => 'transform' in style && 'transformOrigin' in style &&
+            'margin-left' in style && !('noSuchThing' in style) && !('msTransform' in style) &&
+            style instanceof CSSStyleDeclaration && typeof style.getPropertyValue === 'function') &&
+            inline.color === 'red'
+    "#).unwrap();
+    assert_eq!(result.as_boolean(), Some(true));
+}
+
+#[test]
+fn assigning_class_list_sets_the_class() {
+    let mut engine = JsEngine::new(donnatella_html::parse("<p class='a'>x</p>")).unwrap();
+    let result = engine.eval(r#"
+        const p = document.querySelector('p'), list = p.classList;
+        p.classList = 'b c';
+        p.className === 'b c' && p.classList === list && [...list.values()].join() === 'b,c'
+    "#).unwrap();
+    assert_eq!(result.as_boolean(), Some(true));
+}

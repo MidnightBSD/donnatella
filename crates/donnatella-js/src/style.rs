@@ -29,7 +29,7 @@ pub(crate) fn object(element: &JsObject, cap: &ElCap, ctx: &mut Context) -> JsRe
         return Ok(cached);
     }
     let target = JsObject::from_proto_and_data(
-        Some(ctx.intrinsics().constructors().object().prototype()),
+        Some(declaration_prototype(ctx)?),
         ElementData {
             identity: cap.identity.clone(),
         },
@@ -49,10 +49,20 @@ pub(crate) fn object(element: &JsObject, cap: &ElCap, ctx: &mut Context) -> JsRe
         let function = FunctionObjectBuilder::new(ctx.realm(), function).build();
         target.create_data_property_or_throw(JsString::from(name), function, ctx)?;
     }
-    let proxy = JsProxyBuilder::new(target).get(get_trap).set(set_trap).build(ctx)?;
+    let proxy = JsProxyBuilder::new(target).get(get_trap).has(has_trap).set(set_trap).build(ctx)?;
     let style = JsValue::from(JsObject::from(proxy));
     styles.set(element, style.clone(), ctx)?;
     Ok(style)
+}
+
+fn declaration_prototype(ctx: &mut Context) -> JsResult<JsObject> {
+    let global = ctx.global_object();
+    let interface = global.get(js_string!("CSSStyleProperties"), ctx)?;
+    let prototype = match interface.as_object() {
+        Some(interface) => interface.get(js_string!("prototype"), ctx)?.as_object(),
+        None => None,
+    };
+    Ok(prototype.unwrap_or_else(|| ctx.intrinsics().constructors().object().prototype()))
 }
 
 type Method = fn(&JsValue, &[JsValue], &ElCap, &mut Context) -> JsResult<JsValue>;
@@ -303,6 +313,23 @@ fn get_trap(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
         value_of(&cap, &css_name(&key))
     };
     Ok(JsValue::from(JsString::from(value)))
+}
+
+/// `'transform' in element.style`: how pages ask which properties exist.
+fn has_trap(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let Some((target, _)) = target_cap(args.get_or_undefined(0)) else {
+        return Ok(false.into());
+    };
+    let key = args.get_or_undefined(1);
+    let property = key.to_property_key(ctx)?;
+    if target.has_property(property, ctx)? {
+        return Ok(true.into());
+    }
+    if key.is_symbol() {
+        return Ok(false.into());
+    }
+    let name = text(key, ctx)?;
+    Ok((name == "cssText" || donnatella_css::properties::is_property(&css_name(&name))).into())
 }
 
 fn computed_value(cap: &ElCap, name: &str) -> String {
