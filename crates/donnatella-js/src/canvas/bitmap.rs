@@ -1,6 +1,6 @@
 //! Immutable ImageBitmap snapshots and their asynchronous creation tasks.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -56,6 +56,8 @@ impl Snapshot {
 struct ImageBitmap {
     #[unsafe_ignore_trace]
     snapshot: RefCell<Option<Snapshot>>,
+    #[unsafe_ignore_trace]
+    transfer_target: Cell<bool>,
 }
 
 impl Class for ImageBitmap {
@@ -136,7 +138,7 @@ fn bitmap_size(value: &JsValue) -> JsResult<(u32, u32)> {
     Ok(size)
 }
 
-pub(super) fn is_bitmap(value: &JsValue) -> bool {
+pub(crate) fn is_bitmap(value: &JsValue) -> bool {
     value
         .as_object()
         .is_some_and(|object| object.is::<ImageBitmap>())
@@ -149,6 +151,70 @@ pub(super) fn snapshot(value: &JsValue, ctx: &mut Context) -> JsResult<Snapshot>
         .expect("checked receiver");
     let snapshot = data.snapshot.borrow().clone();
     snapshot.ok_or_else(|| invalid(ctx))
+}
+
+fn clone_error(ctx: &mut Context) -> boa_engine::JsError {
+    new_error(
+        "DataCloneError",
+        "ImageBitmap is detached or contains cross-origin pixels",
+        ctx,
+    )
+}
+
+pub(crate) fn clone_bitmap(value: &JsValue, ctx: &mut Context) -> JsResult<JsValue> {
+    let object = receiver(value)?;
+    let data = object
+        .downcast_ref::<ImageBitmap>()
+        .expect("checked receiver");
+    let snapshot = data
+        .snapshot
+        .borrow()
+        .as_ref()
+        .filter(|snapshot| snapshot.origin_clean)
+        .cloned()
+        .ok_or_else(|| clone_error(ctx))?;
+    // Snapshots have no pixel mutation API. Sharing the surface keeps the
+    // allocation reservation alive while each ImageBitmap can close independently.
+    Ok(into_object(snapshot, ctx)?.into())
+}
+
+pub(crate) fn stage_transfer(ctx: &mut Context) -> JsResult<JsValue> {
+    Ok(ImageBitmap::from_data(
+        ImageBitmap {
+            snapshot: RefCell::new(None),
+            transfer_target: Cell::new(true),
+        },
+        ctx,
+    )?
+    .into())
+}
+
+pub(crate) fn transfer(
+    sender: &JsValue,
+    receiver_value: &JsValue,
+    ctx: &mut Context,
+) -> JsResult<()> {
+    let source = receiver(sender)?;
+    let target = receiver(receiver_value)?;
+    let source = source
+        .downcast_ref::<ImageBitmap>()
+        .expect("checked source");
+    let destination = target
+        .downcast_ref::<ImageBitmap>()
+        .expect("checked destination");
+    if !destination.transfer_target.get() {
+        return Err(clone_error(ctx));
+    }
+    let mut current = source.snapshot.borrow_mut();
+    if !current
+        .as_ref()
+        .is_some_and(|snapshot| snapshot.origin_clean)
+    {
+        return Err(clone_error(ctx));
+    }
+    *destination.snapshot.borrow_mut() = current.take();
+    destination.transfer_target.set(false);
+    Ok(())
 }
 
 fn invalid(ctx: &mut Context) -> boa_engine::JsError {
@@ -556,6 +622,7 @@ pub(super) fn into_object(snapshot: Snapshot, ctx: &mut Context) -> JsResult<boa
     ImageBitmap::from_data(
         ImageBitmap {
             snapshot: RefCell::new(Some(snapshot)),
+            transfer_target: Cell::new(false),
         },
         ctx,
     )

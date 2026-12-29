@@ -47,14 +47,14 @@ pub(crate) fn install(host: &std::rc::Rc<crate::host::DomHost>, ctx: &mut Contex
     let define = ctx.eval(Source::from_bytes(include_str!("web.js")))?;
     if let Some(define) = define.as_callable() {
         let pi_attributes = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(parse_pi_attributes)).build();
-        let is_canvas = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(clone::is_canvas)).build();
+        let copy_platform = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(clone::copy_platform)).build();
         let stage_transfer = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(clone::stage)).build();
         let commit_transfers = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(clone::commit)).build();
         define.call(
             &JsValue::undefined(),
             &[
                 random.into(), supports.into(), mutations.clone(), decoder.into(), pi_attributes.into(),
-                is_canvas.into(), stage_transfer.into(), commit_transfers.into(),
+                copy_platform.into(), stage_transfer.into(), commit_transfers.into(),
             ],
             ctx,
         )?;

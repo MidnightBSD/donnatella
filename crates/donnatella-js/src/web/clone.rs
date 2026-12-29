@@ -5,21 +5,31 @@ use std::collections::HashSet;
 use boa_engine::object::builtins::{AlignedVec, JsArray, JsArrayBuffer};
 use boa_engine::{Context, JsResult, JsValue};
 
-use crate::canvas::offscreen;
+use crate::canvas::{bitmap, offscreen};
 use crate::dom_exception::new_error;
 
 fn clone_error(ctx: &mut Context) -> boa_engine::JsError {
     new_error("DataCloneError", "The value cannot be transferred", ctx)
 }
 
-pub(super) fn is_canvas(_: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-    Ok(args.first().is_some_and(offscreen::is_offscreen).into())
+pub(super) fn copy_platform(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let value = args.first().cloned().unwrap_or_default();
+    if bitmap::is_bitmap(&value) {
+        return bitmap::clone_bitmap(&value, ctx);
+    }
+    if offscreen::is_offscreen(&value) {
+        return Err(clone_error(ctx));
+    }
+    Ok(JsValue::undefined())
 }
 
 pub(super) fn stage(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let value = args.first().cloned().unwrap_or_default();
     if offscreen::is_offscreen(&value) {
         return offscreen::stage_transfer(ctx);
+    }
+    if bitmap::is_bitmap(&value) {
+        return bitmap::stage_transfer(ctx);
     }
     let buffer = array_buffer(&value, ctx)?;
     if args.get(1).is_some_and(JsValue::to_boolean) {
@@ -67,6 +77,8 @@ pub(super) fn commit(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResu
     for (sender, receiver) in entries {
         if offscreen::is_offscreen(&sender) {
             offscreen::PreparedTransfer::validate(&sender, &receiver, ctx)?.commit();
+        } else if bitmap::is_bitmap(&sender) {
+            bitmap::transfer(&sender, &receiver, ctx)?;
         } else {
             array_buffer(&sender, ctx)?
                 .detach(&JsValue::undefined())

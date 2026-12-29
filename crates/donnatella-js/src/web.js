@@ -2,7 +2,7 @@
 // bindings already installed. `random(n)` returns n random bytes; `supports` is
 // `CSS.supports`; `mutations` is the log of DOM changes (see mutation.rs);
 // `decoder` makes the decoder behind a `TextDecoder` (see text_decoder.rs).
-(function (random, supports, mutations, decoder, parsePiAttributes, isOffscreenCanvas, stageTransfer, commitTransfers) {
+(function (random, supports, mutations, decoder, parsePiAttributes, copyPlatform, stageTransfer, commitTransfers) {
   'use strict';
   const global = globalThis;
   const define = (target, name, value) => {
@@ -132,8 +132,9 @@
         if (seenGet(seen, v) === null) seenSet(seen, v, stageTransfer(v, true));
         return seenGet(seen, v);
       }
-      if (isOffscreenCanvas(v)) throw cloneError('OffscreenCanvas must be transferred');
       const keep = (out) => { seenSet(seen, v, out); return out; };
+      const platform = copyPlatform(v);
+      if (platform !== undefined) return keep(platform);
       const properties = (out) => {
         for (const k of Object.keys(v)) {
           // a getter run for an earlier property may have removed this one

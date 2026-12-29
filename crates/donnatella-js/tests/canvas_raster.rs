@@ -225,7 +225,13 @@ fn unclean_image_pixels_block_all_readback_and_taint_canvas_copies() {
             pattern.fillStyle = pattern.createPattern(await createImageBitmap(copied), 'repeat');
             const before = !expectedSecurityError(patternCanvas);
             pattern.fillRect(0, 0, 1, 1);
-            bitmapGuarded = expectedSecurityError(drawCanvas) && before && expectedSecurityError(patternCanvas);
+            const rejectsClone = transfer => {
+                try { structuredClone(direct, transfer ? {transfer: [direct]} : undefined); }
+                catch (error) { return error.name === 'DataCloneError'; }
+                return false;
+            };
+            bitmapGuarded = expectedSecurityError(drawCanvas) && before && expectedSecurityError(patternCanvas) &&
+                rejectsClone(false) && rejectsClone(true) && direct.width === 1;
         });
     "#).unwrap();
     engine.pump_timers_until_quiet(5).unwrap();
@@ -806,6 +812,68 @@ fn structured_clone_executes_transfers_in_order_after_serialization() {
         missing === 'DataCloneError' && duplicate === 'DataCloneError' && badPayload === 'DataCloneError' &&
             lateContext === 'InvalidStateError' && retained && committedEarlier && branded === 'DataCloneError' &&
             value === 'discarded' && detachedWidth === 0;
+    "#).unwrap();
+    assert_eq!(result.as_boolean(), Some(true));
+}
+
+#[test]
+fn structured_clone_copies_and_transfers_bitmap_identity_and_pixels() {
+    let mut engine = engine();
+    engine.eval(r#"
+        const ctx = document.getElementById('source').getContext('2d');
+        const dest = document.getElementById('dest').getContext('2d');
+        const pixel = () => String(dest.getImageData(0, 0, 1, 1).data);
+        const error = fn => { try { fn(); return ''; } catch(e) { return e.name; } };
+        ctx.fillStyle = '#0f0';
+        ctx.fillRect(0, 0, 6, 4);
+        let passed = false;
+        createImageBitmap(ctx.canvas).then(bitmap => {
+            const original = {a: bitmap, b: bitmap};
+            original.loop = original;
+            const copy = structuredClone(original);
+            const duplicate = error(() => structuredClone(bitmap, {transfer: [bitmap, bitmap]}));
+            const badPayload = error(() => structuredClone({bad(){}}, {transfer: [bitmap]}));
+            const retained = bitmap.width === 6 && bitmap.height === 4;
+            const moved = structuredClone(original, {transfer: [bitmap]});
+            const detached = bitmap.width === 0 && bitmap.height === 0 &&
+                error(() => structuredClone(bitmap)) === 'DataCloneError' &&
+                error(() => structuredClone(bitmap, {transfer: [bitmap]})) === 'DataCloneError' &&
+                error(() => dest.drawImage(bitmap, 0, 0)) === 'InvalidStateError';
+
+            copy.a.close();
+            dest.drawImage(moved.a, 0, 0);
+            const shared = moved.a === moved.b && moved.loop === moved && moved.a instanceof ImageBitmap &&
+                moved.a.width === 6 && moved.a.height === 4 && copy.a === copy.b &&
+                copy.loop === copy && copy.a.width === 0 && pixel() === '0,255,0,255';
+
+            const later = structuredClone(moved.a);
+            const buffer = new ArrayBuffer(8);
+            const lateFailure = error(() => structuredClone({
+                get entry() { later.close(); return moved.a; }
+            }, {transfer: [buffer, moved.a, later]}));
+            passed = duplicate === 'DataCloneError' && badPayload === 'DataCloneError' &&
+                retained && detached && shared && lateFailure === 'DataCloneError' &&
+                buffer.byteLength === 0 && moved.a.width === 0;
+        });
+    "#).unwrap();
+    engine.pump_timers_until_quiet(5).unwrap();
+    assert_eq!(engine.eval("passed").unwrap().as_boolean(), Some(true));
+}
+
+#[test]
+fn structured_clone_shares_a_budgeted_bitmap_until_the_last_copy_closes() {
+    let result = engine().eval(r#"
+        const canvas = new OffscreenCanvas(4096, 4096);
+        canvas.getContext('2d');
+        const source = canvas.transferToImageBitmap();
+        const copy = structuredClone(source);
+        const moved = structuredClone(source, {transfer: [source]});
+        const reserve = new OffscreenCanvas(1, 1);
+        const full = reserve.getContext('2d') === null;
+        moved.close();
+        const retained = reserve.getContext('2d') === null && copy.width === 4096;
+        copy.close();
+        full && retained && source.width === 0 && reserve.getContext('2d') !== null;
     "#).unwrap();
     assert_eq!(result.as_boolean(), Some(true));
 }
