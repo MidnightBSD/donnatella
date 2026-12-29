@@ -512,6 +512,28 @@ fn table_cell_percentage_scroll_height_measures_its_minimum_before_resolving() {
 }
 
 #[test]
+fn vertical_simple_cells_align_their_synthesized_block_end_baselines() {
+    let html = "<!doctype html><table id=table><tr><td id=first><div id=a></div></td>
+                <td id=second><div id=b></div></td></tr></table>";
+    for mode in ["vertical-lr", "vertical-rl"] {
+        for property in ["vertical-align", "align-content"] {
+            let css = format!("table {{ writing-mode:{mode}; border-spacing:0 }}
+                td {{ {property}:baseline; padding-inline:0 }}
+                #first {{ padding-block:17px 40px }} #second {{ padding-block:2px 3px }}
+                #a {{ width:20px; height:40px }} #b {{ width:50px; height:40px }}");
+            let doc = donnatella_html::parse(html);
+            let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+            let table = element_box(&tree.root, &doc, "table");
+            let a = element_box(&tree.root, &doc, "a");
+            let b = element_box(&tree.root, &doc, "b");
+            assert_eq!((table.width, table.height), (92.0, 80.0), "{mode}, {property}");
+            let expected = if mode == "vertical-lr" { (32.0, 2.0) } else { (40.0, 40.0) };
+            assert_eq!((a.x - table.x, b.x - table.x), expected, "{mode}, {property}");
+        }
+    }
+}
+
+#[test]
 fn vertical_table_tracks_inherit_the_exact_writing_mode() {
     use donnatella_layout::WritingMode;
     for (mode, expected) in [("vertical-rl", WritingMode::VerticalRl), ("vertical-lr", WritingMode::VerticalLr)] {

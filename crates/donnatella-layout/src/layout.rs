@@ -5337,6 +5337,12 @@ fn layout_table_f(
     (b.y - y) + b.height + margin[2]
 }
 
+fn vertical_cell_baseline_alignment(cell: &BoxNode) -> bool {
+    cell.props.align_content == AlignContent::Baseline
+        || (cell.props.align_content == AlignContent::Normal
+            && cell.props.table_vertical_align == Some(VAlign::Baseline))
+}
+
 /// Intrinsic content we can currently measure on physical axes without a
 /// vertical text or multi-block formatting implementation.
 fn vertical_simple_intrinsic(cell: &BoxNode) -> Option<[f64; 2]> {
@@ -5347,7 +5353,8 @@ fn vertical_simple_intrinsic(cell: &BoxNode) -> Option<[f64; 2]> {
     };
     let p = &child.props;
     let zero = |lengths: &[Length]| lengths.iter().all(|v| *v == Length::Px(0.0));
-    if (cell.props.vertical_align != VAlign::Middle && cell.element.is_some())
+    if (cell.props.vertical_align != VAlign::Middle && cell.element.is_some()
+        && !vertical_cell_baseline_alignment(cell))
         || child.kind != BoxKind::Block || p.display != Display::Block
         || child.outside_marker.is_some() || !child.children.is_empty()
         || p.position != Position::Static || p.float != FloatSide::None
@@ -5453,8 +5460,11 @@ fn layout_vertical_measured_grid(
         !plain_track(&row.props) || !simple_row_width(row.props.width)
             || row.table_row_group_style.as_ref().is_some_and(|g| !plain_track(&g.props) || !auto(g.props.width))
             || row.children.iter().any(|cell| {
+                let baseline = vertical_cell_baseline_alignment(cell);
                 cell.props.visibility != Visibility::Visible
-                    || cell.props.position != Position::Static || cell.props.table_vertical_align.is_some()
+                    || cell.props.position != Position::Static
+                    || (cell.props.table_vertical_align.is_some() && !baseline)
+                    || (baseline && (cell.rowspan != 1 || vertical_simple_intrinsic(cell).is_none()))
                     || cell.props.writing_mode != p.writing_mode
                     || !(auto(cell.props.width) || cyclic_cell_width(cell.props.width)
                         || matches!(cell.props.width, Some(Length::Px(_))))
@@ -5473,7 +5483,7 @@ fn layout_vertical_measured_grid(
     // When intrinsic cells participate, align every simple block child in
     // the resulting tracks, including children of explicitly sized cells.
     let has_intrinsic = rows.iter().flat_map(|row| &row.children)
-        .any(|cell| intrinsic_cell(&cell.props));
+        .any(|cell| intrinsic_cell(&cell.props) || vertical_cell_baseline_alignment(cell));
     let mut occupied = vec![Vec::new(); rows.len()];
     let mut placements = vec![Vec::new(); rows.len()];
     let mut ncols = 0;
@@ -5539,6 +5549,16 @@ fn layout_vertical_measured_grid(
         std::array::from_fn(|side| l.resolve_len(&p.padding[side], &p, Some(containing_width)))
     };
     let margin: [f64; 4] = std::array::from_fn(|side| l.resolve_len(&p.margin[side], &p, Some(containing_width)));
+    let baseline_sides = |cell: &BoxNode| {
+        // Empty cells do not contribute a shared baseline for their row.
+        if !vertical_cell_baseline_alignment(cell) || cell.children.is_empty() { return None; }
+        let [width, _] = vertical_simple_intrinsic(cell)?;
+        let (start, end) = if reverse_block { (1, 3) } else { (3, 1) };
+        let edge = |side: usize| l.resolve_len(&cell.props.padding[side], &cell.props, None)
+            + l.resolve_len(&cell.props.border_width[side], &cell.props, None);
+        // Without a line box the baseline is the block-end content edge.
+        Some([edge(start) + width, edge(end)])
+    };
     let outer_width = |cell: &BoxNode| {
         let edges = horizontal_edges(cell, None, l);
         let intrinsic = if has_intrinsic {
@@ -5555,10 +5575,17 @@ fn layout_vertical_measured_grid(
     let mut row_widths: Vec<_> = rows.iter().map(|row| {
         table_height_value(row.props.width, &row.props, None, l).unwrap_or(0.0)
     }).collect();
+    let mut row_baselines = vec![0.0_f64; nrows];
     for (r, row) in rows.iter().enumerate() {
+        let mut after_baseline = 0.0_f64;
         for (cell, &(_, _, rs)) in row.children.iter().zip(&placements[r]) {
             if rs == 1 { row_widths[r] = row_widths[r].max(outer_width(cell)); }
+            if let Some([before, after]) = baseline_sides(cell) {
+                row_baselines[r] = row_baselines[r].max(before);
+                after_baseline = after_baseline.max(after);
+            }
         }
+        row_widths[r] = row_widths[r].max(row_baselines[r] + after_baseline);
     }
     // Row-spanning minima contribute in row and cell order, as in the
     // horizontal table row sizing pass.
@@ -5704,7 +5731,10 @@ fn layout_vertical_measured_grid(
                         }
                     }
                 } else {
-                    let dx = if cell.props.vertical_align == VAlign::Middle { block_extra / 2.0 }
+                    let dx = if let Some([before, _]) = baseline_sides(cell) {
+                        let offset = row_baselines[row_index] - before;
+                        if reverse_block { block_extra - offset } else { offset }
+                    } else if cell.props.vertical_align == VAlign::Middle { block_extra / 2.0 }
                         else if reverse_block { block_extra } else { 0.0 };
                     for child in &mut cell.children { translate(child, dx, dy); }
                 }
