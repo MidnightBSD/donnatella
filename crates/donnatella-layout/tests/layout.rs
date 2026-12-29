@@ -1454,7 +1454,7 @@ fn table_fixed_width_distributes_columns() {
     let mut cells = Vec::new();
     collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::TableCell, &mut cells);
     let total: f64 = cells.iter().map(|c| c.width).sum();
-    assert!((total - 400.0).abs() < 0.01, "columns fill 400, got {}", total);
+    assert!((total - (400.0 - 3.0 * 2.0)).abs() < 0.01, "columns and three gutters fill 400, got {}", total);
     // wider content gets more width: "bbbb" col > "aa" col
     assert!(cells[1].width > cells[0].width, "col2 {} > col1 {}", cells[1].width, cells[0].width);
 }
@@ -1483,9 +1483,9 @@ fn table_colspan_spans_columns() {
     let mut cells = Vec::new();
     collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::TableCell, &mut cells);
     assert_eq!(cells.len(), 3);
-    // bottom row defines 2 cols of 10 each (8px char + 2px padding); top cell spans both
-    assert!((cells[0].width - (cells[1].width + cells[2].width)).abs() < 0.01,
-        "colspan cell spans both columns: {} vs {} + {}", cells[0].width, cells[1].width, cells[2].width);
+    // The spanning cell covers both columns and their internal gutter.
+    assert!((cells[0].width - (cells[1].width + cells[2].width + 2.0)).abs() < 0.01,
+        "colspan cell spans both columns and the gutter: {} vs {} + {} + 2", cells[0].width, cells[1].width, cells[2].width);
 }
 
 #[test]
@@ -1596,8 +1596,8 @@ fn table_rowspan_stretches_cell_over_rows() {
     let mut rows = Vec::new();
     collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::TableRow, &mut rows);
     assert_eq!(rows.len(), 2);
-    let span_h = rows[0].height + rows[1].height;
-    assert!((cells[0].height - span_h).abs() < 0.01, "rowspan cell height {} == rows sum {}", cells[0].height, span_h);
+    let span_h = rows[0].height + rows[1].height + 2.0;
+    assert!((cells[0].height - span_h).abs() < 0.01, "rowspan cell height {} == rows plus gutter {}", cells[0].height, span_h);
     // row 1's only cell lands in column 1 (col 0 occupied by the rowspan cell)
     assert!((cells[2].x - cells[1].x).abs() < 0.01, "row1 cell under col1: {} vs {}", cells[2].x, cells[1].x);
     assert!(cells[2].y > cells[1].y, "row 2 below row 1");
@@ -1612,7 +1612,7 @@ fn table_col_width_attribute() {
     let mut cells = Vec::new();
     collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::TableCell, &mut cells);
     assert!((cells[0].width - 100.0).abs() < 0.01, "col0 = 100px, got {}", cells[0].width);
-    assert!((cells[1].width - 300.0).abs() < 0.01, "col1 gets the rest = 300, got {}", cells[1].width);
+    assert!((cells[1].width - 294.0).abs() < 0.01, "col1 gets the rest after three gutters, got {}", cells[1].width);
 }
 
 #[test]
@@ -1623,10 +1623,9 @@ fn table_col_width_attr_and_span() {
     let tree = donnatella_layout::build_and_layout(&doc, "", 600.0, &donnatella_layout::MockMetrics);
     let mut cells = Vec::new();
     collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::TableCell, &mut cells);
-    // colgroup span=2 width=50 -> both cols 50; leftover 200 of the 300px table
-    // width is distributed evenly: 50 + 100 = 150 each
-    assert!((cells[0].width - 150.0).abs() < 0.01, "col0 = 150, got {}", cells[0].width);
-    assert!((cells[1].width - 150.0).abs() < 0.01, "col1 = 150, got {}", cells[1].width);
+    // Both columns receive the same hint and split the remaining 294px evenly.
+    assert!((cells[0].width - 147.0).abs() < 0.01, "col0 = 147, got {}", cells[0].width);
+    assert!((cells[1].width - 147.0).abs() < 0.01, "col1 = 147, got {}", cells[1].width);
 }
 
 #[test]
@@ -1641,8 +1640,8 @@ fn table_layout_fixed_uses_col_and_first_row_widths() {
     collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::TableCell, &mut cells);
     assert_eq!(cells.len(), 2);
     assert!((cells[0].width - 100.0).abs() < 0.01, "col0 = 100 (col), got {}", cells[0].width);
-    // col1 gets the remaining 300 even though its content is 60 chars = 480px
-    assert!((cells[1].width - 300.0).abs() < 0.01, "col1 = 300, content ignored, got {}", cells[1].width);
+    // col1 uses the available width after the first column and three gutters.
+    assert!((cells[1].width - 294.0).abs() < 0.01, "col1 = 294, content ignored, got {}", cells[1].width);
 }
 
 #[test]
@@ -1693,8 +1692,8 @@ fn fixed_table_content_width_excludes_outer_edges_but_includes_spacing() {
 
 #[test]
 fn table_layout_fixed_ignores_content_width() {
-    // two unspecified columns split the remaining width evenly regardless
-    // of content: 400 - 100 = 300 -> 150 each, even though col1 is wider
+    // The two unspecified columns split the remaining width equally after
+    // reserving the first column and four gutters.
     let doc = donnatella_html::parse(
         "<body><table style=\"table-layout: fixed; width: 400px\"><col style=\"width: 100px\"><tr><td style=\"width: 150px\">a</td><td>b</td><td>cccccccccccccccccccccccccccc</td></tr></table></body>",
     );
@@ -1703,8 +1702,8 @@ fn table_layout_fixed_ignores_content_width() {
     collect(&tree.root, &|b| b.kind == donnatella_layout::BoxKind::TableCell, &mut cells);
     assert_eq!(cells.len(), 3);
     assert!((cells[0].width - 100.0).abs() < 0.01, "col0 = 100, got {}", cells[0].width);
-    assert!((cells[1].width - 150.0).abs() < 0.01, "col1 = 150 (cell width), got {}", cells[1].width);
-    assert!((cells[2].width - 150.0).abs() < 0.01, "col2 = 150 (even split, content ignored), got {}", cells[2].width);
+    assert!((cells[1].width - 146.0).abs() < 0.01, "col1 = 146 (even split), got {}", cells[1].width);
+    assert!((cells[2].width - 146.0).abs() < 0.01, "col2 = 146 (even split, content ignored), got {}", cells[2].width);
 }
 
 #[test]

@@ -372,6 +372,60 @@ fn definite_spanning_cell_width_includes_internal_gutters() {
 }
 
 #[test]
+fn html_tables_default_to_two_pixel_gutters_at_ua_origin() {
+    let markup = "<table id='table'><tr><td id='first'></td><td id='next'></td></tr></table>";
+    let css = "td { width:30px; height:20px; padding:0 }";
+    for doc in [
+        donnatella_html::parse(&format!("<!doctype html>{markup}")),
+        donnatella_html::parse(markup),
+        donnatella_html::parse_with_mode(markup, donnatella_html::ParserMode::Html4),
+        donnatella_xml::parse(&format!(
+            "<html xmlns='http://www.w3.org/1999/xhtml'><body>{markup}</body></html>"
+        )).unwrap(),
+    ] {
+        let cell = doc.get_element_by_id("first").unwrap();
+        for (override_css, spacing, width, height, gutter) in [
+            ("", "2px", 66.0, 24.0, 2.0),
+            ("table { border-spacing: 5px 3px }", "5px 3px", 75.0, 26.0, 5.0),
+            ("table { border-spacing: initial }", "0px", 60.0, 20.0, 0.0),
+            ("table { border-spacing: revert }", "2px", 66.0, 24.0, 2.0),
+            ("table { border-collapse: collapse }", "2px", 60.0, 20.0, 0.0),
+        ] {
+            let css = format!("{css} {override_css}");
+            let styles = donnatella_layout::style_document(&doc, &css);
+            let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+            let table = element_box(&tree.root, &doc, "table");
+            let first = element_box(&tree.root, &doc, "first");
+            let next = element_box(&tree.root, &doc, "next");
+            assert_eq!(styles[&cell].get("border-spacing"), Some(spacing), "{override_css}");
+            assert_eq!((table.width, table.height), (width, height), "{override_css}");
+            assert_eq!(first.x - table.x, gutter, "{override_css}");
+            assert_eq!(next.x - (first.x + first.width), gutter, "{override_css}");
+        }
+    }
+}
+
+#[test]
+fn table_spacing_defaults_are_scoped_to_html_elements() {
+    let doc = donnatella_xml::parse(
+        "<html xmlns='http://www.w3.org/1999/xhtml'><body>
+            <table id='html'><tr><td><table id='nested' cellspacing='-5'/></td></tr></table>
+            <table xmlns='urn:example' id='foreign'/>
+            <div id='css-table'/>
+        </body></html>",
+    ).unwrap();
+    let css = "#html { border-collapse:collapse; border-spacing:8px }
+               #css-table, #foreign { display:table }";
+    let style = donnatella_layout::style_document(&doc, css);
+    let style_of = |id| &style[&doc.get_element_by_id(id).unwrap()];
+    assert_eq!(style_of("nested").get("border-spacing"), Some("2px"));
+    assert_eq!(style_of("nested").get("border-collapse"), Some("separate"));
+    for id in ["css-table", "foreign"] {
+        assert_ne!(style_of(id).get("border-spacing"), Some("2px"), "{id}");
+    }
+}
+
+#[test]
 fn cellspacing_participates_in_the_cascade_and_inheritance() {
     let html = "<!doctype html><table id=table cellspacing=' 10.5px'><tr><td id=cell></td></tr></table>";
     let css = "td { width:30px; height:20px; padding:0; font-size:30px }";

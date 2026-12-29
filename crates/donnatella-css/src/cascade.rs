@@ -685,27 +685,37 @@ impl StyleEngine {
             let mut matched: Vec<MatchedDeclaration> = Vec::new();
             let mut pseudo_matched: Vec<(selector::PseudoElement, MatchedDeclaration, &OwnedRule)> = Vec::new();
             let flat_parent = if shadow_dom { doc.flat_parent(el).or_else(|| doc.parent(el)) } else { doc.parent(el) };
-            // The UA marquee rule applies only to HTML elements.
-            if doc.is_html_element(el, "marquee") {
-                for (name, value, important) in [
-                    ("display", "inline-block", false),
-                    ("width", "stretch", false),
-                    ("text-align", "initial", false),
-                    ("overflow-x", "hidden", true),
-                    ("overflow-y", "hidden", true),
-                ] {
-                    matched.push(MatchedDeclaration {
-                        decl: Cow::Owned(Declaration {
-                            name: name.into(), value: vec![Token::Ident(value.into())], important,
-                        }),
-                        specificity: Specificity::ZERO,
-                        order: 0,
-                        important,
-                        inline: false,
-                        user_agent: true,
-                        encapsulation_depth: depth,
-                    });
+            // These UA defaults apply to HTML elements, including XHTML.
+            let mut add_ua_default = |name: &str, value: Token, important| {
+                matched.push(MatchedDeclaration {
+                    decl: Cow::Owned(Declaration {
+                        name: name.into(), value: vec![value], important,
+                    }),
+                    specificity: Specificity::ZERO,
+                    order: 0,
+                    important,
+                    inline: false,
+                    user_agent: true,
+                    encapsulation_depth: depth,
+                });
+            };
+            match doc.element_name(el) {
+                Some("marquee") if doc.is_html_element(el, "marquee") => {
+                    for (name, value, important) in [
+                        ("display", "inline-block", false),
+                        ("width", "stretch", false),
+                        ("text-align", "initial", false),
+                        ("overflow-x", "hidden", true),
+                        ("overflow-y", "hidden", true),
+                    ] {
+                        add_ua_default(name, Token::Ident(value.into()), important);
+                    }
                 }
+                Some("table") if doc.is_html_element(el, "table") => {
+                    add_ua_default("border-collapse", Token::Ident("separate".into()), false);
+                    add_ua_default("border-spacing", Token::Dimension(2.0, "px".into()), false);
+                }
+                _ => {}
             }
             let hints = crate::presentational::for_element(
                 doc, el, self.viewport_width.get().unwrap_or(800.0), self.viewport_height.get(),
@@ -1616,7 +1626,7 @@ fn apply_table_alignment_defaults(
 
 fn has_origin_rank(name: &str) -> bool {
     matches!(name, "display" | "color" | "font-family" | "font-size" | "empty-cells" | "visibility" | "width" | "min-width"
-        | "contain" | "contain-intrinsic-size" | "border-collapse" | "vertical-align" | "text-align" | "white-space"
+        | "contain" | "contain-intrinsic-size" | "border-collapse" | "border-spacing" | "vertical-align" | "text-align" | "white-space"
         | "content-visibility" | "object-fit" | "object-position" | "overflow-x" | "overflow-y" | "box-shadow")
         // any author `* { margin: 0 }` beats a more specific built-in rule
         || name.starts_with("margin")
