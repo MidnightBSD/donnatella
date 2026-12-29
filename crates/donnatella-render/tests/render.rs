@@ -1036,6 +1036,33 @@ fn table_grid_border_and_background_do_not_enclose_caption() {
 }
 
 #[test]
+fn vertical_spanning_cells_clip_overflow_after_column_collapse() {
+    let doc = donnatella_html::parse("<!doctype html><table>
+        <col><col style='visibility:collapse'><col>
+        <tr><td colspan=3><div></div><tr><td><td><td>
+        </table>");
+    for (mode, direction, visible_x) in [
+        ("vertical-rl", "ltr", 30),
+        ("vertical-lr", "rtl", 10),
+        ("sideways-lr", "ltr", 10),
+    ] {
+        let css = format!("body {{margin:0}} table {{writing-mode:{mode};direction:{direction};border-spacing:0}}
+            td {{width:20px;height:28px;padding:0;background:lime}}
+            div {{width:10px;height:84px;background:blue}}");
+        let tree = donnatella_layout::build_and_layout(&doc, &css, 120.0, &donnatella_layout::MockMetrics);
+        let mut surface = donnatella_render::render_to_surface(120, 120, &tree).unwrap();
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        let rgb = |x: usize, y: usize| {
+            let index = y * stride + x * 4;
+            u32::from_ne_bytes(data[index..index + 4].try_into().unwrap()) & 0x00ff_ffff
+        };
+        assert_eq!(rgb(visible_x, 28), 0x0000ff, "{mode} {direction}");
+        assert_eq!(rgb(visible_x, 60), 0xffffff, "{mode} {direction}");
+    }
+}
+
+#[test]
 fn vertical_table_paints_the_grid_independently_of_its_caption() {
     let doc = donnatella_html::parse(
         "<!doctype html><table><caption></caption><tr><td></td></tr></table>",

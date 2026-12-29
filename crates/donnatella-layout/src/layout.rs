@@ -4158,6 +4158,17 @@ impl TableTracks {
         if self.removed.iter().all(|removed| *removed) { 0.0 } else { self.spacing }
     }
 
+    /// A fully removed range has a zero-sized box at the previous
+    /// surviving track's end, before the spacing to the next track.
+    fn compacted_span(&self, range: std::ops::Range<usize>) -> (f64, f64, bool) {
+        let offset = self.offsets[range.start];
+        if self.removed[range.clone()].iter().all(|&removed| removed) {
+            ((offset - self.spacing).max(0.0), 0.0, true)
+        } else {
+            (offset, self.extent(range), false)
+        }
+    }
+
     fn extent(&self, range: std::ops::Range<usize>) -> f64 {
         let start = range.start;
         self.removed[range].iter().rposition(|removed| !removed).map_or(0.0, |last| {
@@ -5962,7 +5973,7 @@ fn layout_vertical_measured_grid(
     let cyclic_cell_width = |v| auto_block_size && matches!(v, Some(Length::Percent(_)));
     let intrinsic_cell = |p: &ResolvedProps| auto(p.width) || cyclic_cell_width(p.width) || auto(p.height);
     let supported_row_track = |style: &ResolvedProps| {
-        style.visibility == Visibility::Visible
+        matches!(style.visibility, Visibility::Visible | Visibility::Collapse)
             && matches!(style.position, Position::Static | Position::Relative)
             && style.opacity == 1.0 && style.transform.is_empty()
             && style.table_vertical_align.is_none() && style.html_align_hint.is_none() && !style.html_align_char
@@ -5974,7 +5985,7 @@ fn layout_vertical_measured_grid(
         || p.clear != ClearSide::None
         || table.table_columns.iter().any(|track| {
             [&track.column, &track.group].into_iter().flatten().any(|part| {
-                part.props.visibility == Visibility::Collapse || part.props.html_align_hint.is_some()
+                part.props.html_align_hint.is_some()
                     || part.props.table_vertical_align.is_some() || part.props.html_align_char
             })
         })
@@ -6007,8 +6018,7 @@ fn layout_vertical_measured_grid(
             || row.table_row_group_style.as_ref().is_some_and(|g| !supported_row_track(&g.props))
             || row.children.iter().any(|cell| {
                 let baseline = vertical_cell_baseline_alignment(cell);
-                cell.props.visibility != Visibility::Visible
-                    || cell.props.position != Position::Static
+                cell.props.position != Position::Static
                     || (cell.props.table_vertical_align.is_some() && !baseline)
                     || (baseline && (cell.rowspan != 1 || (vertical_simple_intrinsic(cell).is_none()
                         && vertical_cell_inline_intrinsic(cell, l).is_none())))
@@ -6026,11 +6036,6 @@ fn layout_vertical_measured_grid(
                     || cell.props.padding.iter().any(|v| v.has_percent())
             })
     }) { return None; }
-    // When intrinsic cells participate, align every simple block child in
-    // the resulting tracks, including children of explicitly sized cells.
-    let has_intrinsic = rows.iter().flat_map(|row| &row.children)
-        .any(|cell| intrinsic_cell(&cell.props) || vertical_cell_baseline_alignment(cell)
-            || vertical_cell_inline_intrinsic(cell, l).is_some());
     let mut occupied = vec![Vec::new(); rows.len()];
     let mut placements = vec![Vec::new(); rows.len()];
     let mut ncols = 0;
@@ -6062,6 +6067,25 @@ fn layout_vertical_measured_grid(
     let physical_rows = |start: usize, end: usize| {
         if reverse_inline { ncols - end..ncols - start } else { start..end }
     };
+    let mut removed_rows = vec![false; nrows];
+    for group in &groups {
+        let group_collapsed = rows[group.start].table_row_group_style.as_ref()
+            .is_some_and(|style| style.props.visibility == Visibility::Collapse);
+        for row in group.clone() {
+            removed_rows[row] = group_collapsed || rows[row].props.visibility == Visibility::Collapse;
+        }
+    }
+    let removed_columns = (0..ncols).map(|column| {
+        table.table_columns.get(column).and_then(|track| track.column.as_ref().or(track.group.as_ref()))
+            .is_some_and(|style| style.props.visibility == Visibility::Collapse)
+    }).collect::<Vec<_>>();
+    // Collapsed grids also need the cells' original intrinsic alignment
+    // information, even when every cell has explicit dimensions.
+    let has_intrinsic = removed_rows.iter().chain(&removed_columns).any(|&removed| removed)
+        || rows.iter().flat_map(|row| &row.children).any(|cell| {
+            intrinsic_cell(&cell.props) || vertical_cell_baseline_alignment(cell)
+                || vertical_cell_inline_intrinsic(cell, l).is_some()
+        });
     // Rows of the physical border grid are logical columns, and its columns
     // are logical rows. Offer physical sides without rotating their styles.
     for cell in rows.iter_mut().flat_map(|row| &mut row.children) {
@@ -6353,8 +6377,10 @@ fn layout_vertical_measured_grid(
         // row minima and baselines before distributing extra block size.
         (row_widths, row_baselines) = size_rows(&rows, &intrinsic_content);
     }
-    let block_size = row_widths.iter().sum::<f64>() + hs * rows.len().saturating_sub(1) as f64;
-    let inline_size = col_heights.iter().sum::<f64>() + vs * ncols.saturating_sub(1) as f64;
+    let row_tracks = TableTracks::new(&row_widths, removed_rows, hs);
+    let column_tracks = TableTracks::new(&col_heights, removed_columns, vs);
+    let block_size = row_tracks.extent(0..nrows);
+    let inline_size = column_tracks.extent(0..ncols);
     let width = block_size + block_edges;
     let height = inline_size + inline_edges;
     let grid_x = place_vertical_table_wrapper(
@@ -6362,41 +6388,54 @@ fn layout_vertical_measured_grid(
     );
     let origin = [grid_x + border[3] + padding[3] + hs, table.y + border[0] + padding[0] + vs];
     let axes = TableAxes::new(p.writing_mode, direction_rtl);
-    let row_tracks = TableTracks::new(&row_widths, vec![false; nrows], hs);
     let mut group_offsets = vec![[0.0, 0.0]; nrows];
     for group in &groups {
         if let Some(style) = &rows[group.start].table_row_group_style {
             group_offsets[group.clone()].fill(vertical_row_relative_offset(&style.props, height, l));
         }
     }
-    let mut block = 0.0;
     for (row_index, row) in rows.iter_mut().enumerate() {
-        let [row_x, row_y, row_w, row_h] = axes.rect(origin, [inline_size, block_size], [0.0, block, inline_size, row_widths[row_index]]);
+        let (block, row_width, _) = row_tracks.compacted_span(row_index..row_index + 1);
+        let [row_x, row_y, row_w, row_h] = axes.rect(origin, [inline_size, block_size], [0.0, block, inline_size, row_width]);
         row.x = row_x;
         row.y = row_y;
         row.width = row_w;
         row.height = row_h;
         row.suppress_border_paint = true;
         for (i, (cell, &(column, cs, rs))) in row.children.iter_mut().zip(&placements[row_index]).enumerate() {
-            let inline = col_heights[..column].iter().sum::<f64>() + vs * column as f64;
-            let inline_extent = inline_extent(column, cs);
-            let block_extent = row_widths[row_index..row_index + rs].iter().sum::<f64>() + hs * (rs - 1) as f64;
-            let [cx, cy, cw, ch] = axes.rect(origin, [inline_size, block_size], [inline, block, inline_extent, block_extent]);
+            let columns = column..column + cs;
+            let cell_rows = row_index..row_index + rs;
+            let (inline, visible_inline, all_columns_removed) = column_tracks.compacted_span(columns.clone());
+            let (block, visible_block, all_rows_removed) = row_tracks.compacted_span(cell_rows.clone());
+            let [cx, cy, cw, ch] = axes.rect(
+                origin, [inline_size, block_size], [inline, block, visible_inline, visible_block],
+            );
+            let collapsed_columns = column_tracks.removed[columns].iter().any(|&removed| removed);
+            let collapsed_rows = row_tracks.removed[cell_rows.clone()].iter().any(|&removed| removed);
+            cell.table_cell_fully_collapsed = all_columns_removed || all_rows_removed;
+            cell.table_cell_clip = collapsed_rows || collapsed_columns;
+            let uncollapsed_inline = inline_extent(column, cs);
+            let uncollapsed_block = row_widths[cell_rows].iter().sum::<f64>() + hs * (rs - 1) as f64;
+            // Line breaking keeps the uncollapsed measure. The logical
+            // inline start of that content follows the compacted cell.
+            let inline_y = if reverse_inline { cy + ch - uncollapsed_inline } else { cy };
             let content = intrinsic_content[row_index][i];
             if has_inline && !content.is_some_and(VerticalIntrinsic::is_inline) {
-                layout_cell_content(cell, 0.0, 0.0, cw, &context, cb);
+                layout_cell_content(cell, 0.0, 0.0, uncollapsed_block, &context, cb);
             }
             if content.is_some_and(VerticalIntrinsic::is_inline) {
-                (cell.x, cell.y) = (cx, cy);
+                (cell.x, cell.y) = (cx, inline_y);
             } else {
-                translate(cell, cx - cell.x, cy - cell.y);
+                translate(cell, cx - cell.x, inline_y - cell.y);
             }
             cell.width = cw;
-            cell.height = ch;
+            cell.height = uncollapsed_inline;
             if let Some(content) = content {
                 let [content_width, content_height] = content.size;
-                let block_extra = (cw - horizontal_edges(cell, None, l) - content_width).max(0.0);
-                let cell_inline_content = (ch - cell_vertical_edges(cell, l)).max(0.0);
+                let block_free = cw - horizontal_edges(cell, None, l) - content_width;
+                let block_extra = block_free.max(0.0);
+                let block_overflow = if reverse_block && collapsed_rows { block_free.min(0.0) } else { 0.0 };
+                let cell_inline_content = (uncollapsed_inline - cell_vertical_edges(cell, l)).max(0.0);
                 let inline_extra = (cell_inline_content - content_height).max(0.0);
                 let dy = if cell.props.writing_mode.inline_reversed(cell.props.direction_rtl) { inline_extra } else { 0.0 };
                 if let VerticalCellContent::Image(id) = content.content {
@@ -6404,7 +6443,7 @@ fn layout_vertical_measured_grid(
                         + l.resolve_len(&cell.props.border_width[3], &cell.props, None);
                     let top = l.resolve_len(&cell.props.padding[0], &cell.props, Some(cw))
                         + l.resolve_len(&cell.props.border_width[0], &cell.props, None);
-                    let target = [cell.x + left + block_extra / 2.0, cell.y + top + dy];
+                    let target = [cell.x + left + block_extra / 2.0 + block_overflow, cell.y + top + dy];
                     if let Some(wrapper) = cell.children.first_mut() {
                         if let Some(image_y) = vertical_find_image(wrapper, id).map(|image| image.y) {
                             translate(wrapper, 0.0, target[1] - image_y);
@@ -6419,6 +6458,7 @@ fn layout_vertical_measured_grid(
                         if reverse_block { block_extra - offset } else { offset }
                     } else if cell.props.vertical_align == VAlign::Middle { block_extra / 2.0 }
                         else if reverse_block { block_extra } else { 0.0 };
+                    let dx = dx + block_overflow;
                     if content.is_inline() {
                         place_vertical_table_inline(cell, dx, content_width, l);
                     } else if let [child] = cell.children.as_mut_slice() {
@@ -6434,21 +6474,30 @@ fn layout_vertical_measured_grid(
                     }
                 }
             }
+            (cell.x, cell.y, cell.width, cell.height) = (cx, cy, cw, ch);
         }
         let [group_x, group_y] = group_offsets[row_index];
         let [row_x, row_y] = vertical_row_relative_offset(&row.props, height, l);
         if group_x + row_x != 0.0 || group_y + row_y != 0.0 {
             translate(row, group_x + row_x, group_y + row_y);
         }
-        block += row_widths[row_index] + hs;
     }
     if let Some(grid) = collapsed {
-        let mut physical_widths = row_widths.clone();
-        if reverse_block { physical_widths.reverse(); }
-        let mut physical_heights = col_heights.clone();
-        if reverse_inline { physical_heights.reverse(); }
-        table.collapsed_borders = grid.paint_segments(
-            &physical_widths, &physical_heights, origin[0] - table.x, origin[1] - table.y,
+        let mut physical_widths = row_tracks.sizes.clone();
+        let mut physical_heights = column_tracks.sizes.clone();
+        let mut removed_widths = row_tracks.removed.clone();
+        let mut removed_heights = column_tracks.removed.clone();
+        if reverse_block {
+            physical_widths.reverse();
+            removed_widths.reverse();
+        }
+        if reverse_inline {
+            physical_heights.reverse();
+            removed_heights.reverse();
+        }
+        table.collapsed_borders = grid.paint_compacted_segments(
+            (&physical_widths, &removed_widths), (&physical_heights, &removed_heights),
+            [origin[0] - table.x, origin[1] - table.y],
         );
     }
     let group_area = |group: std::ops::Range<usize>| {
@@ -6458,9 +6507,13 @@ fn layout_vertical_measured_grid(
             [0.0, row_tracks.offsets[group.start], inline_size, row_tracks.extent(group)],
         )
     };
-    table.table_group_outlines = table_group_outlines(&rows, &groups, |group| Some(group_area(group.clone())));
+    table.table_group_outlines = table_group_outlines(&rows, &groups, |group| {
+        (!row_tracks.removed[group.clone()].iter().all(|&removed| removed)
+            && !column_tracks.removed.iter().all(|&removed| removed))
+            .then(|| group_area(group.clone()))
+    });
     table.table_cell_backgrounds = vertical_table_backgrounds(
-        table, &mut rows, &placements, axes, origin, [inline_size, block_size], &col_heights, vs, group_area,
+        table, &mut rows, &placements, axes, origin, [inline_size, block_size], &column_tracks, group_area,
     );
     // Captions are outside the table grid. Paint their visible overflow
     // above the grid's row backgrounds and contents.
@@ -6558,11 +6611,10 @@ fn table_column_background_layers(
 
 fn vertical_table_backgrounds(
     table: &BoxNode, rows: &mut [BoxNode], placements: &[Vec<(usize, usize, usize)>],
-    axes: TableAxes, [x, y]: [f64; 2], grid: [f64; 2], heights: &[f64], spacing: f64,
+    axes: TableAxes, [x, y]: [f64; 2], grid: [f64; 2], tracks: &TableTracks,
     group_area: impl Fn(std::ops::Range<usize>) -> [f64; 4],
 ) -> Vec<TableCellBackground> {
-    let tracks = TableTracks::new(heights, vec![false; heights.len()], spacing);
-    let styles: Vec<_> = (0..heights.len()).map(|index| table.table_columns.get(index)).collect();
+    let styles: Vec<_> = (0..tracks.sizes.len()).map(|index| table.table_columns.get(index)).collect();
     let origin = [x - table.x, y - table.y];
     let layers = table_column_background_layers(&styles, |range| {
         let offset = tracks.offsets[range.start];

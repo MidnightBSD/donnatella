@@ -1214,6 +1214,69 @@ fn vertical_table_block_budget_resolves_row_percentages_and_relative_offsets() {
 }
 
 #[test]
+fn vertical_tables_compact_collapsed_tracks_and_clip_spans_on_physical_axes() {
+    let doc = donnatella_html::parse("<!doctype html><table id=table>
+        <col><col style='visibility:collapse'><col>
+        <tr><td id=start><td id=column><td id=end>
+        <tr style='visibility:collapse'><td id=row><td><td>
+        <tr><td id=span colspan=3><div id=ink></div>
+        </table>");
+    for mode in ["vertical-rl", "vertical-lr", "sideways-rl", "sideways-lr"] {
+        for direction in ["ltr", "rtl"] {
+            for borders in ["separate", "collapse"] {
+                let css = format!("table {{writing-mode:{mode};direction:{direction};
+                        border-collapse:{borders};border-spacing:3px 7px}}
+                    td {{width:20px;height:28px;padding:0}}
+                    #ink {{width:10px;height:95px}}");
+                let mut tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+                let geometry = |tree: &donnatella_layout::BoxTree| {
+                    ["table", "start", "end", "span", "ink"].map(|id| {
+                        let b = element_box(&tree.root, &doc, id);
+                        [b.x, b.y, b.width, b.height]
+                    })
+                };
+                let before = geometry(&tree);
+                let [table, start, end, span, ink] = before;
+                assert_eq!(table[2], if borders == "collapse" { 40.0 } else { 61.0 });
+                assert_eq!(span[2], 20.0);
+                assert!(span[3] < ink[3]);
+                assert_eq!(start[0] > span[0], matches!(mode, "vertical-rl" | "sideways-rl"));
+                let reverse_inline = (direction == "rtl") != (mode == "sideways-lr");
+                assert_eq!(start[1] > end[1], reverse_inline);
+                let start_edge = |b: [f64; 4]| b[1] + if reverse_inline { b[3] } else { 0.0 };
+                assert!((start_edge(span) - start_edge(ink)).abs() < 0.01);
+                for id in ["row", "column"] {
+                    assert!(element_box(&tree.root, &doc, id).table_cell_fully_collapsed);
+                }
+                assert!(element_box(&tree.root, &doc, "span").table_cell_clip);
+                let out = if reverse_inline { span[1] - 1.0 } else { span[1] + span[3] + 1.0 };
+                assert_ne!(donnatella_layout::hit_test_visible_overflow(&tree.root, ink[0] + 2.0, out),
+                    doc.get_element_by_id("ink"));
+                donnatella_layout::Layout::new(&MockMetrics).run_with_viewport(&mut tree, 600.0, Some(480.0));
+                assert_eq!(geometry(&tree), before, "{mode} {direction} {borders}");
+            }
+        }
+    }
+}
+
+#[test]
+fn vertical_table_group_collapse_keeps_explicit_visibility_and_uncovered_tracks() {
+    let doc = donnatella_html::parse("<!doctype html><table id=table>
+        <colgroup style='visibility:collapse'><col style='visibility:visible'><col></colgroup><col>
+        <thead style='visibility:collapse'><tr style='visibility:visible'><td id=header><td><td></thead>
+        <tbody><tr><td id=a><td id=b><td id=c></tbody>
+        </table>");
+    let css = "table {writing-mode:vertical-rl;border-spacing:0} td {width:20px;height:28px;padding:0}";
+    let tree = build_and_layout_vh(&doc, css, 640.0, Some(480.0), &MockMetrics);
+    let node = |id| element_box(&tree.root, &doc, id);
+    assert_eq!((node("table").width, node("table").height), (20.0, 56.0));
+    assert!(node("header").table_cell_fully_collapsed);
+    assert!(!node("a").table_cell_fully_collapsed);
+    assert!(node("b").table_cell_fully_collapsed);
+    assert!(!node("c").table_cell_fully_collapsed);
+}
+
+#[test]
 fn vertical_collapsed_rows_use_physical_block_boundaries() {
     for mode in ["vertical-rl", "vertical-lr"] {
         let html = "<table id=table><tr><td id=a></td><td id=b></td></tr><tr><td id=c></td><td id=d></td></tr></table>";
