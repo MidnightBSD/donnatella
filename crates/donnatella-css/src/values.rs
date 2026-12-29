@@ -284,21 +284,21 @@ fn expand_imports_depth<C: Copy>(
         }
         let mut buf = String::new();
         let mut rule = rule.clone();
-        resolve_list_image_urls(&mut rule, base_url, resolve);
+        resolve_style_image_urls(&mut rule, base_url, resolve);
         serialize_rule(&rule, &mut buf);
         out.push_str(&buf);
     }
     out
 }
 
-fn resolve_list_image_urls(rule: &mut Rule, base_url: &str, resolve: &dyn Fn(&str, &str) -> String) {
+fn resolve_style_image_urls(rule: &mut Rule, base_url: &str, resolve: &dyn Fn(&str, &str) -> String) {
     let declarations = match rule {
         Rule::Qualified(rule) => &mut rule.block,
         Rule::At(rule) => match &mut rule.block {
             AtRuleBlock::Declarations(declarations) => declarations,
             AtRuleBlock::Rules(rules) => {
                 for rule in rules {
-                    resolve_list_image_urls(rule, base_url, resolve);
+                    resolve_style_image_urls(rule, base_url, resolve);
                 }
                 return;
             }
@@ -306,11 +306,23 @@ fn resolve_list_image_urls(rule: &mut Rule, base_url: &str, resolve: &dyn Fn(&st
         },
     };
     for decl in declarations {
-        if matches!(decl.name.as_str(), "list-style" | "list-style-image") {
+        if matches!(decl.name.as_str(), "list-style" | "list-style-image" | "cursor") {
+            let cursor = decl.name == "cursor";
+            let mut quoted_cursor_url = false;
             for token in &mut decl.value {
-                if let Token::Url(url) = token {
-                    *url = resolve(base_url, url);
+                match token {
+                    Token::Url(url) if !cursor || !url.is_empty() => {
+                        *url = resolve(base_url, url);
+                    }
+                    Token::Str(url) if quoted_cursor_url => {
+                        if !url.is_empty() {
+                            *url = resolve(base_url, url);
+                        }
+                    }
+                    Token::WhiteSpace => continue,
+                    _ => {}
                 }
+                quoted_cursor_url = cursor && matches!(token, Token::Function(name) if name.eq_ignore_ascii_case("url"));
             }
         }
     }
