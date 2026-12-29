@@ -427,7 +427,7 @@ Layout measurements (`offset*`, `client*`, `getBoundingClientRect`, `getClientRe
 |---|---|---|
 | Selectors | `:not()`, `:is()`, `:where()`, `:has()` with descendant, child, and sibling relations, `::before`/`::after`, `::marker`, foreground color on `::first-letter` and `::first-line` in normal inline flow, `:dir()`, `:lang()`, `:link`, `:active`, `:hover` in live GTK documents, `\|name` for no namespace; each element ranks a selector list by its most specific match | `:focus` parses but never matches in documents. The visited state only affects foreground text paint in the browser, while selector and computed-style APIs report the unvisited state. Non-color `::first-letter` and `::first-line` properties remain unsupported. |
 | At-rules | `@import` (each sheet resolves against its own URL), `@media` (`not`/`only`/`and`, range syntax, `all`/`screen`, width, height, orientation, `device-*`), `@supports`, `@container` size queries, `@font-face` | No `@keyframes`/CSS animations or transitions, no `@page`. `@layer` blocks apply without layer ordering. Container query units are unsupported. |
-| Custom properties | Case-sensitive names, inheritance, nested fallbacks, cycle detection; an unresolvable `var()` is invalid at computed-value time | No `@property`, no `var()` in `@media`/`@supports` preludes, no animation of custom properties. |
+| Custom properties | Case-sensitive names, inheritance, nested fallbacks, cycle detection; an unresolvable `var()` is invalid at computed-value time | `@property` supplies `inherits` and `initial-value` (document stylesheets only; `syntax` is not enforced). No `var()` in `@media`/`@supports` preludes, no animation of custom properties. |
 | Lengths | `px`, `em`, `rem`, `ex`, `pt`, `pc`, `in`, `cm`, `mm`, `%`, `vw`/`vh`/`vmin`/`vmax` and their small, large, and dynamic variants, `calc()`/`min()`/`max()`/`clamp()` | The desktop uses one page viewport for the physical viewport units. Logical viewport units, `ch`, and `lh` are unsupported. Unitless lengths parse as px in every mode. |
 
 - Adjacent and subsequent sibling selectors ignore intervening text and comments, including indentation between table rows.
@@ -620,7 +620,8 @@ Other vertical tables still place rows and columns on horizontal-table axes; aut
 - A GIF the decoder rejects becomes a transparent bitmap of its logical screen size.
 - Inline `<svg>` is sized from `width`/`height`/`viewBox` and painted with the page's `color`, `fill`, `stroke` and `fill-rule`; full path grammar.
 - The SVG rasterizer (inline and image) draws basic shapes and paths only: no text, gradients, masks or `<use>`.
-- The default intrinsic width of an SVG with only a `viewBox` is capped at 300px.
+- An inline SVG with only a `viewBox` fills the containing block's width; with no definite width its intrinsic width is capped at 300px.
+- `oklab()`, `oklch()`, `lab()`, `lch()`, `hwb()` and `color-mix()` (mixed in `srgb`, `srgb-linear`, `oklab` or `oklch`) are converted to sRGB; out-of-gamut channels are clipped.
 
 ### Scrolling and large pages
 

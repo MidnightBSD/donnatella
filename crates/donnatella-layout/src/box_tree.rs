@@ -1735,6 +1735,9 @@ pub struct BoxNode {
     pub outside_marker: Option<Box<BoxNode>>,
     /// CSS natural size of replaced content, including responsive density.
     pub natural_size: Option<(f64, f64)>,
+    /// `natural_size` only stands for an aspect ratio (an `<svg>` with a
+    /// `viewBox` and no size): the width then fills the containing block.
+    pub ratio_only: bool,
     /// Fitting and positioning affect image painting without changing layout.
     pub image_object_style: Option<Arc<ImageObjectStyle>>,
     /// An `<svg>` element inside HTML, copied into a document of its own with
@@ -1975,6 +1978,7 @@ impl BoxNode {
             soft_break: false,
             outside_marker: None,
             natural_size: None,
+            ratio_only: false,
             image_object_style: None,
             inline_svg: None,
             attr_size: None,
@@ -4807,6 +4811,8 @@ fn build_children_with(
                     b.inline_svg = Some(copy_inline_svg(doc, child, styles));
                     let (natural, attributes) = inline_svg_size(doc, child);
                     b.natural_size = Some(natural);
+                    b.ratio_only = attributes == (0.0, 0.0) && doc.get_attribute(child, "width").is_none()
+                        && doc.get_attribute(child, "height").is_none() && doc.has_attribute(child, "viewBox");
                     b.attr_size = Some(attributes);
                 } else if b.kind == BoxKind::Replaced && name != "img" && !loaded_object && !embed {
                     apply_control_appearance(doc, child, name, &mut b);

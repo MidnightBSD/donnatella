@@ -7655,7 +7655,19 @@ fn replaced_size_with_width_base(b: &BoxNode, l: &Layout, width_base: Option<f64
     } else {
         (300.0 * zoom, 150.0 * zoom)
     };
-    let (natural_w, natural_h) = natural_size.unwrap_or(fallback);
+    let stretched = width_base.filter(|_| {
+        b.ratio_only && spec_w.is_none() && spec_h.is_none() && b.props.aspect_ratio.is_none()
+    });
+    let (natural_w, natural_h) = match (stretched, aspect) {
+        (Some(base), Some(ratio)) => {
+            let margins: f64 = [1, 3].iter()
+                .map(|&i| l.resolve_len(&b.props.margin[i], &b.props, Some(base)))
+                .sum();
+            let width = (base - margins).max(0.0);
+            (width, width * ratio)
+        }
+        _ => natural_size.unwrap_or(fallback),
+    };
     let mut w = spec_w
         .or_else(|| Some(spec_h? / aspect?))
         .unwrap_or(natural_w);
