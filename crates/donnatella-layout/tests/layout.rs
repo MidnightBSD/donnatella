@@ -1617,6 +1617,28 @@ fn table_layout_fixed_uses_col_and_first_row_widths() {
 }
 
 #[test]
+fn fixed_table_content_width_excludes_outer_edges_but_includes_spacing() {
+    let doc = donnatella_html::parse("<!doctype html><table id='table'><tr><td id='cell'></td><td></td></tr></table>");
+    for (collapse, sizing, table_width, cell_width) in [
+        ("separate", "content-box", 144.0, 51.0),
+        ("separate", "border-box", 120.0, 39.0),
+        ("collapse", "content-box", 128.0, 60.0),
+        ("collapse", "border-box", 120.0, 56.0),
+    ] {
+        let css = format!(
+            "table {{ table-layout:fixed; width:120px; border:8px solid; padding:4px;
+                      border-spacing:6px; border-collapse:{collapse}; box-sizing:{sizing} }}
+             td {{ padding:0 }}"
+        );
+        let tree = build_and_layout(&doc, &css, 400.0, &MockMetrics);
+        let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("table")).unwrap();
+        let cell = find(&tree.root, &|b| b.element == doc.get_element_by_id("cell")).unwrap();
+        assert_eq!(table.width, table_width, "{collapse}, {sizing}");
+        assert_eq!(cell.width, cell_width, "{collapse}, {sizing}");
+    }
+}
+
+#[test]
 fn table_layout_fixed_ignores_content_width() {
     // two unspecified columns split the remaining width evenly regardless
     // of content: 400 - 100 = 300 -> 150 each, even though col1 is wider

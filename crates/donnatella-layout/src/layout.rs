@@ -4462,16 +4462,17 @@ fn layout_table_f(
     // pass 2: column widths
     let spacing_total = (ncols + 1) as f64 * hs;
     let table_edges = spacing_total + padding[1] + padding[3] + border[1] + border[3];
+    let size_edges = if props.box_sizing == BoxSizing::BorderBox { table_edges } else { spacing_total };
     let mut cols: Vec<f64> = if fixed {
         // A min-content table starts with no space assigned to its tracks.
         // Definite column and first-row cell widths establish its minimum.
         let width = specified.unwrap_or_else(|| {
             let intrinsic = if intrinsic_width == Some(FitContent) {
-                avail + padding[1] + padding[3] + border[1] + border[3]
-            } else { table_edges };
+                avail + size_edges - spacing_total
+            } else { size_edges };
             l.clamp_width(intrinsic, &props, containing_width)
         });
-        let col_space = (width - table_edges).max(0.0);
+        let col_space = (width - size_edges).max(0.0);
         // Keep the resolved length and percentage contributions separate:
         // percentage widths yield to length widths if the budget is tight.
         let hint = |width: Length, style: &ResolvedProps, resolved: f64| {
@@ -4696,7 +4697,6 @@ fn layout_table_f(
             Some(MaxContent) => preferred,
             Some(FitContent) | None => preferred.min(available),
         };
-        let size_edges = if props.box_sizing == BoxSizing::BorderBox { table_edges } else { spacing_total };
         let width = specified.unwrap_or_else(|| {
             l.clamp_width(tracks + size_edges, &props, containing_width)
         });
