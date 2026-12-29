@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 use donnatella_dom::{Document, NodeId};
 use donnatella_js::{JsEngine, NavigationRequest};
 
-use super::ChildDocuments;
+use super::{Child, ChildDocuments, Navigation};
+use crate::child_events::RoutedNestedLink;
 use crate::child_history::{Commit, Entry, Histories, Update};
 use crate::embedded::{
     self, EmbeddedDocument, EmbeddedKind, EmbeddedResponse, LiveSource, ObjectResourceCache,
@@ -22,6 +23,7 @@ pub(super) struct NestedNavigation {
     context_names: HashMap<NodeId, Option<String>>,
     parent_request: Option<ParentRequest>,
     validation: Option<crate::child_events::NestedValidation>,
+    links: Vec<RoutedNestedLink>,
     posts: HashMap<NodeId, PendingPost>,
     completed_posts: Arc<Mutex<Vec<CompletedPost>>>,
     next_post: u64,
@@ -91,7 +93,19 @@ impl NestedNavigation {
         }
     }
 
-    pub(super) fn has_parent_request(&self) -> bool { self.parent_request.is_some() || self.validation.is_some() }
+    pub(super) fn has_pending_output(&self) -> bool {
+        self.parent_request.is_some() || self.validation.is_some() || !self.links.is_empty()
+    }
+
+    pub(super) fn take_links(&mut self, document: &Document, children: &ChildDocuments) -> Vec<RoutedNestedLink> {
+        let mut links = std::mem::take(&mut self.links);
+        links.retain(|link| {
+            let Some(hop) = link.path.first() else { return false };
+            self.current(document, hop.node) && hop.matches(document)
+                && children.slots.get(&hop.node).is_some_and(|child| Arc::ptr_eq(&child.token, &hop.token))
+        });
+        links
+    }
 
     pub(super) fn take_validation(&mut self, document: &Document, children: &ChildDocuments) -> Option<crate::child_events::NestedValidation> {
         let validation = self.validation.take()?;
@@ -210,6 +224,36 @@ impl NestedNavigation {
         self.apply_outputs(children, document, security_url, containing_name, fetch, outputs, agent)
     }
 
+    fn route_external_links(&mut self, document: &Document, child: &Child, navigation: &mut Navigation) -> bool {
+        let own_link = match navigation.output.action.as_ref() {
+            Some(ControlAction::FollowLink(link))
+                if super::nested_input::external_destination(link.target.as_deref()).is_some() =>
+            {
+                let resolved = super::nested_input::scripted_external_link(
+                    link, navigation.node, &child.security_url, child.scripts.link_policy,
+                );
+                navigation.output.action = None;
+                resolved
+            }
+            _ => None,
+        };
+        let links = &mut navigation.output.nested_links;
+        if own_link.is_none() && links.is_empty() {
+            return false;
+        }
+        let Some(hop) = embedded::LiveHop::from_runtime(document, navigation.node, navigation.token.clone()) else {
+            return false;
+        };
+        self.links.extend(links.drain(..).map(|mut pending| {
+            pending.path.insert(0, hop.clone());
+            pending
+        }));
+        if let Some(link) = own_link {
+            self.links.push(RoutedNestedLink { path: vec![hop], link });
+        }
+        true
+    }
+
     pub(super) fn apply_outputs(
         &mut self,
         children: &mut ChildDocuments,
@@ -252,6 +296,14 @@ impl NestedNavigation {
                     };
                     if validation.is_some() { self.validation = validation; changed = true; }
                 }
+            }
+            if navigation.output.request.is_none() {
+                let child = &children.slots[&node];
+                changed |= if let Some(engine) = agent.as_ref() {
+                    self.route_external_links(&engine.host.doc.borrow(), child, &mut navigation)
+                } else {
+                    self.route_external_links(document, child, &mut navigation)
+                };
             }
             let mut post_source = None;
             if navigation.output.request.is_none() && navigation.output.action.is_none() {
@@ -809,7 +861,42 @@ mod tests {
             url: "https://example.test/next".into(), replace: false, initiator: None,
         });
         assert!(navigation.take_parent_request(&doc, &ChildDocuments::default()).is_none());
-        assert!(!navigation.has_parent_request());
+        assert!(!navigation.has_pending_output());
+    }
+
+    #[test]
+    fn reserved_link_output_requires_the_current_child_document() {
+        let mut doc = donnatella_html::parse("<iframe id=child src=/first></iframe>");
+        let node = doc.get_element_by_id("child").unwrap();
+        let url = "https://example.test/first";
+        let mut navigation = NestedNavigation::default();
+        navigation.sources.insert(node, LiveSource::of(&doc, node).unwrap());
+        let mut children = ChildDocuments::default();
+        let render = |children: &mut ChildDocuments, epoch| {
+            children.render(
+                node, epoch, super::super::Source::Inline { markup: "<p>child", inherited_base: url },
+                url, None, super::super::ScriptSettings::for_frame(false, None), [160, 100],
+                (None, None), &|_| None, &|_| None,
+            ).unwrap().document_token
+        };
+        let first = render(&mut children, 0);
+        let queued = |document: &Document, token: Arc<()>| RoutedNestedLink {
+            path: vec![embedded::LiveHop::from_runtime(document, node, token).unwrap()],
+            link: crate::child_events::NestedLink { url: url.into(), destination: crate::frames::Target::Top },
+        };
+        navigation.links.push(queued(&doc, first.clone()));
+        assert!(navigation.has_pending_output());
+        assert_eq!(navigation.take_links(&doc, &children).len(), 1);
+
+        navigation.links.push(queued(&doc, first.clone()));
+        let current = render(&mut children, 1);
+        assert!(!Arc::ptr_eq(&first, &current));
+        assert!(navigation.take_links(&doc, &children).is_empty());
+
+        navigation.links.push(queued(&doc, current));
+        doc.set_attribute(node, "sandbox", "allow-scripts");
+        assert!(navigation.take_links(&doc, &children).is_empty());
+        assert!(!navigation.has_pending_output());
     }
 
     #[test]

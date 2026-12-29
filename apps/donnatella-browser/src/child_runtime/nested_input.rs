@@ -174,10 +174,8 @@ fn interact_in_child(
                     Effect::Control(ControlAction::FollowLink(ref scripted_link))
                         if external_destination(scripted_link.target.as_deref()).is_some() =>
                     {
-                        link = external_link(
-                            &scripted_link.url, scripted_link.target.as_deref(), hop.node, &leaf.security_url,
-                            leaf.scripts.link_policy.intersect(scripted_link.policy),
-                            scripted_link.user_activation,
+                        link = scripted_external_link(
+                            scripted_link, hop.node, &leaf.security_url, leaf.scripts.link_policy,
                         );
                     }
                     Effect::Control(action @ (ControlAction::FollowLink(_) | ControlAction::Navigate { .. }))
@@ -277,7 +275,7 @@ fn interact_in_child(
         .flatten()
 }
 
-fn external_destination(target: Option<&str>) -> Option<crate::frames::Target> {
+pub(super) fn external_destination(target: Option<&str>) -> Option<crate::frames::Target> {
     use crate::frames::Target;
     let target = target?;
     if target.eq_ignore_ascii_case("_top") {
@@ -287,6 +285,16 @@ fn external_destination(target: Option<&str>) -> Option<crate::frames::Target> {
     } else {
         None
     }
+}
+
+pub(super) fn scripted_external_link(
+    link: &crate::page_runtime::ScriptedLink, source: NodeId, security_url: &str,
+    policy: crate::page_runtime::LinkPolicy,
+) -> Option<NestedLink> {
+    external_link(
+        &link.url, link.target.as_deref(), source, security_url,
+        policy.intersect(link.policy), link.user_activation,
+    )
 }
 
 fn external_link(

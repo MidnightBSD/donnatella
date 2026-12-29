@@ -4024,10 +4024,14 @@ fn dispatch_child_interaction(
     if !accepts_interaction || !state.lock().unwrap().has_child_document(node, &target.token) {
         return;
     }
-    if let Some((mut result, output)) = children.interact(node, &target.token, action, input_time, Some(engine)) {
+    if let Some((mut result, mut output)) = children.interact(node, &target.token, action, input_time, Some(engine)) {
         let mut messages = inbox().lock().unwrap();
         if let Some((motion, resolved)) = result.cursor.take() {
             messages.push(InboxMsg::ImageMapCursor { tab_id, navigation, motion, resolved });
+        }
+        if output.request.is_none() {
+            enqueue_nested_links(&mut messages, tab_id, navigation, &engine.host.doc.borrow(), &target,
+                std::mem::take(&mut output.nested_links));
         }
         messages.push(InboxMsg::ChildInteraction { tab_id, navigation, target, result, output });
     }
@@ -4163,11 +4167,31 @@ fn report_child_navigations(
         return;
     }
     let mut inbox = inbox().lock().unwrap();
-    for child in pending {
+    for mut child in pending {
         let Some(host) = state.inline_posts.target(child.node).cloned() else { continue };
         let target = child_events::Target { source: source(child.node), host, token: child.token };
+        if child.output.request.is_none() {
+            enqueue_nested_links(&mut inbox, tab_id, navigation, &parent, &target,
+                std::mem::take(&mut child.output.nested_links));
+        }
         inbox.push(InboxMsg::ChildNavigate { tab_id, navigation, target, output: child.output });
     }
+}
+
+fn enqueue_nested_links(
+    messages: &mut Vec<InboxMsg>, tab_id: usize, navigation: u64, document: &Document,
+    outer: &child_events::Target, links: Vec<child_events::RoutedNestedLink>,
+) {
+    if links.is_empty() {
+        return;
+    }
+    let owner = outer.source.node();
+    let outer_resource = embedded::EmbeddedKind::of(document, owner).map(|kind| kind.revision(document, owner));
+    messages.extend(links.into_iter().map(|pending| InboxMsg::NestedLink {
+        tab_id, navigation,
+        target: child_events::NestedTarget { outer: outer.clone(), outer_resource, path: pending.path },
+        link: pending.link,
+    }));
 }
 
 fn scrolling_always(doc: &Document, node: NodeId) -> bool {

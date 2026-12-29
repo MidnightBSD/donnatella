@@ -221,6 +221,11 @@ pub(crate) enum Effect {
     Scroll(crate::frame_scroll::Motion),
 }
 
+pub(crate) struct RoutedNestedLink {
+    pub(crate) path: Vec<crate::embedded::LiveHop>,
+    pub(crate) link: NestedLink,
+}
+
 pub(crate) struct NestedLink {
     pub(crate) url: String,
     pub(crate) destination: frames::Target,
