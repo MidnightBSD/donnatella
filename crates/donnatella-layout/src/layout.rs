@@ -5793,9 +5793,8 @@ fn supports_parallel_vertical_block(child: &BoxNode, mode: WritingMode) -> bool 
         && supports_vertical_inline(p)
 }
 
-/// Physical border-box dimensions for supported atoms in vertical lines.
-fn vertical_atomic_size(node: &BoxNode, l: &Layout) -> Option<[f64; 2]> {
-    let p = &node.props;
+/// Definite content dimensions and eligibility for the vertical atomic path.
+fn vertical_atomic_dimensions(p: &ResolvedProps) -> Option<[f64; 2]> {
     let pixel_or_auto = |size: Option<Length>| match size {
         None | Some(Length::Auto) => Some(0.0),
         Some(Length::Px(px)) => Some(px.max(0.0)),
@@ -5812,12 +5811,19 @@ fn vertical_atomic_size(node: &BoxNode, l: &Layout) -> Option<[f64; 2]> {
     {
         return None;
     }
+    Some([content_width, content_height])
+}
+
+fn is_vertical_ruby_atom(node: &BoxNode) -> bool {
+    node.kind == BoxKind::InlineBlock && node.ruby_base_row.is_some()
+        && node.props.display == Display::InlineBlock && node.props.writing_mode.is_vertical()
+}
+
+/// Physical border-box dimensions for supported atoms in vertical lines.
+fn vertical_atomic_size(node: &BoxNode, l: &Layout) -> Option<[f64; 2]> {
+    let p = &node.props;
+    let [content_width, content_height] = vertical_atomic_dimensions(p)?;
     match node.kind {
-        BoxKind::InlineBlock if node.ruby_base_row.is_some() && p.display == Display::InlineBlock
-            && p.writing_mode.is_vertical() => {
-                let mut measured = node.clone();
-                vertical_ruby_layout(&mut measured, l, (0.0, 0.0, 0.0, 0.0))
-            }
         BoxKind::Replaced if p.is_html_image && p.display == Display::Inline && node.children.is_empty()
             && node.natural_size.is_some_and(|(width, height)| width > 0.0 && height > 0.0) =>
         {
@@ -5863,6 +5869,13 @@ fn vertical_atomic_size(node: &BoxNode, l: &Layout) -> Option<[f64; 2]> {
     }
 }
 
+fn vertical_ruby_inline_extent(ruby: &BoxNode, l: &Layout) -> f64 {
+    ruby.ruby_source_rows.as_deref().unwrap_or(&ruby.children)
+        .iter()
+        .map(|row| measure_inline_width_on_axis(&row.children, l, false, true))
+        .fold(0.0, f64::max)
+}
+
 /// Lay out the generated rows of a vertical Ruby inline atom. Ruby rows are
 /// independent vertical inline formatting contexts; measuring them as generic
 /// block children loses their inline-axis height and can collapse the atom.
@@ -5874,9 +5887,7 @@ fn vertical_ruby_layout(
     }
     let mode = ruby.props.writing_mode;
     let source_rows = ruby.ruby_source_rows.as_deref().unwrap_or(&ruby.children);
-    let inline = source_rows.iter()
-        .map(|row| measure_inline_width_on_axis(&row.children, l, false, true))
-        .fold(0.0, f64::max);
+    let inline = vertical_ruby_inline_extent(ruby, l);
     let mut rows = Vec::with_capacity(source_rows.len());
     let mut block_extent = 0.0;
     for mut row in source_rows.to_vec() {
@@ -5931,6 +5942,7 @@ fn vertical_inline_children(
                 vertical_inline_children(&node.children, mode, l, ascii_punctuation)?
             }
             BoxKind::AnonymousBlock => vertical_inline_children(&node.children, mode, l, ascii_punctuation)?,
+            BoxKind::InlineBlock if is_vertical_ruby_atom(node) && vertical_atomic_dimensions(p).is_some() => true,
             BoxKind::Replaced | BoxKind::InlineBlock if vertical_atomic_size(node, l).is_some() => true,
             _ => return None,
         };
@@ -7648,7 +7660,12 @@ impl PreferredInlineWidth {
 
     fn measure(&mut self, b: &BoxNode, l: &Layout) {
         if self.vertical {
-            if let Some([_, inline]) = vertical_atomic_size(b, l) {
+            let inline = if is_vertical_ruby_atom(b) {
+                vertical_atomic_dimensions(&b.props).map(|_| vertical_ruby_inline_extent(b, l))
+            } else {
+                vertical_atomic_size(b, l).map(|size| size[1])
+            };
+            if let Some(inline) = inline {
                 let wrap = self.minimum && b.props.white_space.wraps();
                 if wrap { self.end_line(); }
                 self.push(inline);
@@ -8545,6 +8562,13 @@ fn flatten_inline(
 ) {
     for mut b in boxes {
         if vertical {
+            if is_vertical_ruby_atom(&b) && vertical_atomic_dimensions(&b.props).is_some() {
+                let [block, inline] = vertical_ruby_layout(&mut b, l, cb).expect("vertical ruby atom");
+                b.width = inline;
+                b.height = block;
+                out.push(InlineItem::atomic(b, inline, block, parent_shift));
+                continue;
+            }
             if let Some([block, inline]) = vertical_atomic_size(&b, l) {
                 if b.kind == BoxKind::Replaced {
                     resolve_replaced_edges(&mut b, None, l);
@@ -8754,6 +8778,8 @@ fn flatten_inline(
                     (width, height.max(line_height))
                 } else if b.ruby_base_row.is_some() && vertical {
                     if let Some([block, inline]) = vertical_ruby_layout(&mut b, l, cb) {
+                        b.width = inline;
+                        b.height = block;
                         (inline, block.max(line_height))
                     } else {
                         (max_content_width(&b, l), line_height)
@@ -9588,13 +9614,7 @@ impl<'f> LineBuilder<'f> {
             if let Some(mut ib) = item.ibox {
                 if self.vertical_strut.is_some() {
                     if ib.ruby_base_row.is_some() && ib.props.writing_mode.is_vertical() {
-                        if let Some([block, inline]) = vertical_ruby_layout(&mut ib, l, cb) {
-                            // The outer line maps this logical box to physical
-                            // coordinates and moves its locally laid-out rows.
-                            ib.width = inline;
-                            ib.height = block;
-                            run_heights[index] = block;
-                        }
+                        run_heights[index] = ib.height;
                     }
                     ib.x = cx;
                     ib.y = self.line_y;

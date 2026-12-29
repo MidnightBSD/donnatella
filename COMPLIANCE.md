@@ -660,7 +660,7 @@ Related general limits: the `font` shorthand ignores line height; `rem` outside 
 
 ### Headless render performance
 
-`tools/bench_render.py` renders the same local table-heavy, mixed-flow, and positioned-box pages at 900×768 with each build. It warms the executable file pages and renders each workload before measurement, rotates run order, and reports median CPU time, elapsed time, and per-process peak resident memory. Use the same build profile, machine, and CPU affinity for both builds. The JSON output retains individual samples so large changes can be distinguished from run-to-run variation.
+`tools/bench_render.py` renders the same local table-heavy, mixed-flow, positioned-box and vertical ruby pages at 900×768 with each build. It warms the executable file pages and renders each workload before measurement, rotates run order, and reports median CPU time, elapsed time, and per-process peak resident memory. Use the same build profile, machine, and CPU affinity for both builds. The JSON output retains individual samples so large changes can be distinguished from run-to-run variation.
 
 ```sh
 python3 tools/bench_render.py --output /tmp/render-perf.json \
@@ -734,6 +734,8 @@ Against `6a9f9d5`, the iframe overscroll and adjacent frameset divider build cha
 Against `9520aed`, the combined physical and logical inset shorthand and relative inset sizing changes increased median CPU and elapsed time by less than 2% across all three headless workloads in seven runs. Median peak resident memory increased by at most 0.2 MiB.
 
 Against `0105b3e`, adding Canvas patterns changed median CPU time by less than 0.4% across the three standard headless workloads in seven runs. These workloads exercise ordinary rendering without Canvas pattern painting.
+
+Against `7d0f945`, reusing vertical ruby row layout lowered median debug CPU time from 0.164 s to 0.116 s on the 24-annotation benchmark in eleven runs. Median CPU changed by less than 1% on the other three workloads in seven runs. All per-test pixel differences stayed identical across 141 pinned static CSS Ruby references, with 49 passing, and the six focused geometry and parsing cases passed 53/53 assertions.
 
 After the HTML tag audit work is complete, repeat the performance comparison with release builds and check browser startup, live page load, and interaction. Review the audited tag paths for security issues, including parsing, form submission, navigation, and embedded document boundaries.
 

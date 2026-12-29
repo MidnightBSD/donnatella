@@ -42,10 +42,18 @@ def write_fixtures(directory):
         '<div class="badge end"></div><p>Following block</p></section>'
         for index in range(500)
     )
+    ruby_style = """<style>
+        .ruby { writing-mode: vertical-rl; font: 16px/1.2 sans-serif }
+        .ruby rt { font-size: 10px }
+        </style>"""
+    ruby = '<div class=ruby>' + ' '.join(
+        '<ruby><span>漢字</span><rt>かな</rt></ruby>' for _ in range(24)
+    ) + '</div>'
     workloads = {
         'tables': (table + '<p>Notes about this table.</p>') * 12,
         'mixed': ('<main class=cards>' + cards + '</main>' + table) * 5,
         'positioned': positioned,
+        'vertical-ruby': ruby_style + ruby,
     }
     for name, html in workloads.items():
         (directory / f'{name}.html').write_text(common + html, encoding='utf-8')
@@ -95,7 +103,7 @@ def main():
         builds[label] = binary
 
     results = {}
-    print(f"{'Workload':<12} {'Build':<12} {'CPU (s)':>9} {'Wall (s)':>9} {'RSS (MiB)':>10}", flush=True)
+    print(f"{'Workload':<14} {'Build':<12} {'CPU (s)':>9} {'Wall (s)':>9} {'RSS (MiB)':>10}", flush=True)
     with tempfile.TemporaryDirectory(prefix='donnatella-bench-') as directory:
         directory = Path(directory)
         for workload in write_fixtures(directory):
@@ -114,7 +122,7 @@ def main():
             for label, runs in samples.items():
                 median = {key: statistics.median(run[key] for run in runs) for key in runs[0]}
                 summary[label] = {'median': median, 'samples': runs}
-                print(f"{workload:<12} {label:<12} {median['cpu_s']:9.3f} "
+                print(f"{workload:<14} {label:<12} {median['cpu_s']:9.3f} "
                       f"{median['wall_s']:9.3f} {median['peak_rss_kib'] / 1024:10.1f}", flush=True)
             results[workload] = summary
 
