@@ -652,6 +652,36 @@ fn sideways_table_text_uses_the_alphabetic_baseline() {
 }
 
 #[test]
+fn formatted_vertical_cells_preserve_runs_and_wrap_between_words() {
+    let doc = donnatella_html::parse("<!doctype html><table id=table><tr>
+        <td id=cell>A<mark>B</mark><strong>C</strong> D<br><em>E</em></td></tr></table>");
+    for mode in ["vertical-rl", "vertical-lr", "sideways-rl", "sideways-lr"] {
+        let css = format!("table {{ writing-mode:{mode};height:30px;border-spacing:0;
+                font-size:20px;line-height:20px }}
+            td {{padding:0}} mark {{color:red}} strong {{font-size:40px;line-height:40px}}");
+        let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+        let table = element_box(&tree.root, &doc, "table");
+        let cell = element_box(&tree.root, &doc, "cell");
+        let lines = &cell.children[0].children;
+        assert_eq!((table.width, table.height), (80.0, 40.0), "{mode}");
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].children.iter().map(|run| run.text.as_str()).collect::<String>(), "ABC");
+        assert_eq!(lines[1].children[0].text, "D");
+        assert_eq!(lines[2].children[0].text, "E");
+        let (mark, strong) = (&lines[0].children[1], &lines[0].children[2]);
+        assert_eq!((mark.width, strong.width), (20.0, 40.0));
+        assert_eq!(strong.props.font.weight, 700);
+        assert!(mark.props.background.is_some());
+        assert_eq!((mark.props.color.r, mark.props.color.g, mark.props.color.b), (255, 0, 0));
+        assert_eq!(lines[0].x > lines[1].x, matches!(mode, "vertical-rl" | "sideways-rl"));
+        assert_eq!(mark.y > strong.y, mode == "sideways-lr");
+        if mode.starts_with("vertical") {
+            assert_eq!(mark.x + mark.width / 2.0, strong.x + strong.width / 2.0);
+        }
+    }
+}
+
+#[test]
 fn vertical_table_baseline_aligns_plain_text_line_centers() {
     for mode in ["vertical-lr", "vertical-rl"] {
         for (text, table_size, second_font, lines, expected) in [

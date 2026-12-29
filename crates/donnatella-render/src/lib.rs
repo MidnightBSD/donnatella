@@ -279,15 +279,16 @@ impl FontMetrics for PangoMetrics {
     }
 
     fn natural_line_height(&self, font: &FontSpec) -> f64 {
-        self.with_cache(font, |cache| *cache.line_height.get_or_insert_with(|| {
-            let desc = font_description(font);
-            if let Some(f) = self.context.load_font(&desc) {
-                let m = f.metrics(None);
-                return (m.ascent() + m.descent()) as f64 / SCALE as f64;
-            }
-            font.size_px * 1.2
-        }))
+        self.with_cache(font, |cache| *cache.line_height.get_or_insert_with(|| font_line_height(&self.context, font)))
     }
+}
+
+fn font_line_height(context: &pango::Context, font: &FontSpec) -> f64 {
+    let Some(font_face) = context.load_font(&font_description(font)) else {
+        return font.size_px * 1.2;
+    };
+    let metrics = font_face.metrics(None);
+    (metrics.ascent() + metrics.descent()) as f64 / SCALE as f64
 }
 
 // Pango itemization has already resolved every character in this run to the
@@ -1379,7 +1380,7 @@ fn paint_box_inner(
             if b.text.is_empty() {
                 return;
             }
-            if decorate && b.props.background.is_some() {
+            if decorate && b.props.background.is_some() && !b.vertical_text {
                 paint_box_decoration(cr, b, containing, images);
             }
             let (x, y) = if b.vertical_text {
@@ -1401,6 +1402,22 @@ fn paint_box_inner(
             let directional = b.props.bidi_overrides.last().map(|scope| override_text(&b.text, scope.1))
                 .or_else(|| b.props.resolved_bidi_level.map(|level| bidi_level_text(&b.text, level)));
             let layout = make_layout(cr, directional.as_deref().unwrap_or(&b.text), &b.props.font, if directional.is_some() { 0.0 } else { ls }, ws);
+            // Rotated runs carry their own line-height boxes in physical
+            // coordinates. Apply half-leading in the glyph coordinate space.
+            let y = if b.vertical_text {
+                let font_height = font_line_height(&layout.context(), &b.props.font);
+                let glyph_top = y + (b.width - font_height) / 2.0;
+                if let Some(background) = b.props.background.filter(|_| decorate) {
+                    // An inline background covers the font box. Leading
+                    // contributes to line layout without expanding that box.
+                    set_color(cr, background);
+                    cr.rectangle(x, glyph_top, b.height, font_height);
+                    cr.fill().unwrap();
+                }
+                glyph_top
+            } else {
+                y
+            };
             if let Some(text) = directional.as_deref().filter(|_| ls != 0.0) {
                 set_override_letter_spacing(&layout, text, ls);
             }

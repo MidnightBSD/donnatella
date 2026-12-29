@@ -1015,7 +1015,7 @@ fn layout_block_with_child_height_context(
                 0.0
             };
             first_content = false;
-            let (lines, run_height) = layout_inline_run_f(
+            let (lines, run_height, _) = layout_inline_run_f(
                 run,
                 content_x,
                 cursor_y,
@@ -1031,6 +1031,7 @@ fn layout_block_with_child_height_context(
                 floats,
                 indent,
                 cb,
+                None,
             );
             let line_count = lines.len();
             b.children.splice(start..start, lines);
@@ -5396,6 +5397,36 @@ impl VerticalIntrinsic {
     }
 }
 
+fn vertical_text_children(nodes: &[BoxNode], mode: WritingMode) -> Option<bool> {
+    use crate::box_tree::{LineBreak, WhiteSpace, WordBreak};
+    nodes.iter().try_fold(false, |has_text, node| {
+        let p = &node.props;
+        let content = match node.kind {
+            BoxKind::TextRun if matches!(p.white_space, WhiteSpace::Normal | WhiteSpace::Nowrap)
+                && p.word_break != WordBreak::BreakAll && p.line_break != LineBreak::Anywhere
+                && p.bidi_overrides.is_empty()
+                && node.text.chars().all(|ch| ch.is_ascii_alphanumeric() || is_collapsible_space(ch) || ch == '\u{a0}') =>
+            {
+                node.forced_break || !node.text.chars().all(is_collapsible_space)
+            }
+            BoxKind::Inline if p.writing_mode == mode
+                && (p.mixed_vertical_text || mode.is_sideways())
+                && p.position == Position::Static && p.float == FloatSide::None
+                && p.opacity == 1.0 && p.transform.is_empty()
+                && p.margin.iter().chain(&p.padding).chain(&p.border_width).all(|edge| *edge == Length::Px(0.0))
+                && p.background_image.is_none() && p.background_gradient.is_none()
+                && p.box_shadows.is_none()
+                && matches!(p.vertical_align, VAlign::Baseline | VAlign::Sub | VAlign::Super) =>
+            {
+                vertical_text_children(&node.children, mode)?
+            }
+            BoxKind::AnonymousBlock => vertical_text_children(&node.children, mode)?,
+            _ => return None,
+        };
+        Some(has_text || content)
+    })
+}
+
 fn vertical_cell_text_intrinsic(cell: &BoxNode, l: &Layout) -> Option<VerticalIntrinsic> {
     use crate::box_tree::WhiteSpace;
     if (!cell.props.mixed_vertical_text && !cell.props.writing_mode.is_sideways()) || cell.props.bidi_plaintext
@@ -5407,17 +5438,12 @@ fn vertical_cell_text_intrinsic(cell: &BoxNode, l: &Layout) -> Option<VerticalIn
         return None;
     }
     let [wrapper] = cell.table_cell_source_content.as_deref().unwrap_or(&cell.children) else { return None };
-    let [run] = wrapper.children.as_slice() else { return None };
-    if wrapper.kind != BoxKind::AnonymousBlock || run.kind != BoxKind::TextRun
-        || run.forced_break || run.soft_break || !run.props.bidi_overrides.is_empty()
-        || !run.text.chars().all(|c| c.is_ascii_alphanumeric() || is_collapsible_space(c) || c == '\u{a0}')
-        || run.text.chars().all(is_collapsible_space)
-    {
+    if wrapper.kind != BoxKind::AnonymousBlock || !vertical_text_children(&wrapper.children, cell.props.writing_mode)? {
         return None;
     }
     let preferred = measure_inline_width(&wrapper.children, l, false);
     let minimum = measure_inline_width(&wrapper.children, l, true).min(preferred);
-    let first_line = l.line_height_px(&run.props);
+    let first_line = l.line_height_px(&cell.props);
     Some(VerticalIntrinsic {
         size: [first_line, preferred],
         content: VerticalCellContent::Text { min_inline: minimum, first_baseline: first_line / 2.0 },
@@ -5464,20 +5490,13 @@ fn measure_vertical_table_text(cell: &mut BoxNode, inline: f64, l: &Layout, cb: 
     let p = &cell.props;
     let inline = (inline - cell_vertical_edges(cell, l)).max(0.0);
     let wrapper = &mut cell.children[0];
-    let (lines, block_size) = layout_inline_run_f(
+    let (lines, block_size, first_baseline) = layout_inline_run_f(
         std::mem::take(&mut wrapper.children),
         0.0, 0.0, inline, l, p.text_align, p.text_align_last, p.direction,
-        false, false, p.white_space, &[], 0.0, cb,
+        false, false, p.white_space, &[], 0.0, cb, Some(p),
     );
-    let first_baseline = lines.first().map_or(0.0, |line| {
-        if p.writing_mode.is_sideways() {
-            first_in_flow_baseline(line, l).map_or(line.height, |baseline| baseline - line.y)
-        } else {
-            line.height / 2.0
-        }
-    });
     wrapper.children = lines;
-    (block_size, first_baseline)
+    (block_size, first_baseline.unwrap_or_default())
 }
 
 fn place_vertical_table_text(
@@ -8154,6 +8173,24 @@ fn align_inline_embedded(
     height
 }
 
+#[derive(Clone, Copy)]
+struct VerticalLineStrut {
+    height: f64,
+    baseline: f64,
+    alphabetic: bool,
+}
+
+impl VerticalLineStrut {
+    fn run_baseline(self, text: &str, font: &FontSpec, height: f64, l: &Layout) -> f64 {
+        if self.alphabetic {
+            let leading = (height - l.metrics.natural_line_height(font)) / 2.0;
+            leading + l.metrics.text_baseline(text, font)
+        } else {
+            height / 2.0
+        }
+    }
+}
+
 struct LineBuilder<'f> {
     lines: Vec<BoxNode>,
     cur: Vec<(InlineItem, f64)>,
@@ -8177,6 +8214,8 @@ struct LineBuilder<'f> {
     floats: &'f [FloatRect],
     /// `text-indent`: extra space at the start of the first line only
     first_indent: f64,
+    vertical_strut: Option<VerticalLineStrut>,
+    first_vertical_baseline: Option<f64>,
 }
 
 impl<'f> LineBuilder<'f> {
@@ -8209,6 +8248,8 @@ impl<'f> LineBuilder<'f> {
             can_wrap,
             floats,
             first_indent,
+            vertical_strut: None,
+            first_vertical_baseline: None,
         }
     }
 
@@ -8479,7 +8520,23 @@ impl<'f> LineBuilder<'f> {
         let text_only = placed.iter().all(|item| {
             matches!(item.kind, BoxKind::TextRun | BoxKind::Marker) && item.natural_size.is_none()
         });
-        if ruby {
+        if let Some(strut) = self.vertical_strut {
+            let baselines: Vec<_> = placed.iter().zip(&run_heights).map(|(item, &height)| {
+                strut.run_baseline(&item.text, &item.props.font, height, l) - item.inline_baseline_shift
+            }).collect();
+            let mut before = strut.baseline;
+            let mut after = strut.height - strut.baseline;
+            for (&baseline, &height) in baselines.iter().zip(&run_heights) {
+                before = before.max(baseline);
+                after = after.max(height - baseline);
+            }
+            self.first_vertical_baseline.get_or_insert(before);
+            h = (before + after).max(h);
+            for ((item, baseline), &height) in placed.iter_mut().zip(baselines).zip(&run_heights) {
+                item.y += before - baseline;
+                item.height = height;
+            }
+        } else if ruby {
             h = h.max(align_ruby_line(&mut placed, self.line_y, l));
         } else if text_only {
             // Each run's resolved font can have a different ascent, even when
@@ -8517,19 +8574,21 @@ impl<'f> LineBuilder<'f> {
                 }
             }
         }
-        if !ruby {
+        if !ruby && self.vertical_strut.is_none() {
             if let Some(height) = align_inline_tables_with_neighbors(&mut placed, &run_heights, &run_margins, self.line_y, l) {
                 h = h.max(height);
             } else {
                 h = align_inline_embedded(&mut placed, self.line_y, h, other_strut, &run_heights, l);
             }
         }
-        for item in &mut placed {
-            if item.kind == BoxKind::TextRun && item.inline_baseline_shift != 0.0 {
-                translate(item, 0.0, item.inline_baseline_shift);
+        if self.vertical_strut.is_none() {
+            for item in &mut placed {
+                if item.kind == BoxKind::TextRun && item.inline_baseline_shift != 0.0 {
+                    translate(item, 0.0, item.inline_baseline_shift);
+                }
             }
         }
-        if placed.iter().any(|item| item.kind == BoxKind::TextRun && item.inline_baseline_shift != 0.0) {
+        if self.vertical_strut.is_none() && placed.iter().any(|item| item.kind == BoxKind::TextRun && item.inline_baseline_shift != 0.0) {
             let mut line_top = 0.0f64;
             let mut line_bottom = h;
             for (item, &run_height) in placed.iter().zip(&run_heights)
@@ -8557,7 +8616,7 @@ impl<'f> LineBuilder<'f> {
         for mut b in placed {
             // text runs take the (possibly inline-block-grown) line height;
             // replaced/inline-block boxes keep their own height
-            if matches!(b.kind, BoxKind::TextRun | BoxKind::Marker) && b.natural_size.is_none() {
+            if self.vertical_strut.is_none() && matches!(b.kind, BoxKind::TextRun | BoxKind::Marker) && b.natural_size.is_none() {
                 b.height = if text_only && !ruby {
                     (h - (b.y - self.line_y)).max(0.0)
                 } else {
@@ -8687,7 +8746,7 @@ pub fn layout_inline_run(
     l: &Layout,
     align: TextAlign,
 ) -> (Vec<BoxNode>, f64) {
-    layout_inline_run_f(
+    let (lines, height, _) = layout_inline_run_f(
         run,
         x,
         y,
@@ -8702,7 +8761,9 @@ pub fn layout_inline_run(
         &[],
         0.0,
         (0.0, 0.0, width, f64::INFINITY),
-    )
+        None,
+    );
+    (lines, height)
 }
 
 fn layout_inline_run_f(
@@ -8720,7 +8781,8 @@ fn layout_inline_run_f(
     floats: &[FloatRect],
     first_indent: f64,
     cb: Cb,
-) -> (Vec<BoxNode>, f64) {
+    vertical: Option<&ResolvedProps>,
+) -> (Vec<BoxNode>, f64, Option<f64>) {
     let mut items = Vec::new();
     flatten_inline(run, l, width, cb, &mut items);
     // A non-wrapping line context (for example a synthetic ruby row) already
@@ -8754,6 +8816,15 @@ fn layout_inline_run_f(
     });
     let can_wrap = white_space.wraps();
     let mut lb = LineBuilder::new(x, y, width, align, align_last, direction, break_all, can_wrap, floats, first_indent);
+    lb.vertical_strut = vertical.map(|p| {
+        let mut strut = VerticalLineStrut {
+            height: l.line_height_px(p),
+            baseline: 0.0,
+            alphabetic: p.writing_mode.is_sideways(),
+        };
+        strut.baseline = strut.run_baseline("", &p.font, strut.height, l);
+        strut
+    });
     let mut pending_space = None;
     for (item, base, resolved) in paragraphs.flatten() {
         lb.direction = base;
@@ -8870,7 +8941,7 @@ fn layout_inline_run_f(
     lb.flush_word(&mut pending_space, l, cb);
     lb.flush_last(l, cb, None);
     let total = lb.total_height(y);
-    (lb.lines, total)
+    (lb.lines, total, lb.first_vertical_baseline)
 }
 
 #[cfg(test)]

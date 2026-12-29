@@ -45,6 +45,39 @@ fn simple_vertical_table_text_rotates_glyph_ink() {
 }
 
 #[test]
+fn vertical_inline_background_excludes_half_leading() {
+    let doc = donnatella_html::parse("<!doctype html><table><tr><td><mark>XYZ</mark></td></tr></table>");
+    for mode in ["vertical-rl", "sideways-lr"] {
+        let css = format!("body {{margin:0}} table {{writing-mode:{mode};border-spacing:0}}
+            td {{padding:0;font:24px monospace;line-height:60px}}
+            mark {{background-color:red;color:white}}");
+        let metrics = PangoMetrics::new();
+        let tree = donnatella_layout::build_and_layout(&doc, &css, 100.0, &metrics);
+        fn find_run(node: &BoxNode) -> Option<&BoxNode> {
+            if node.vertical_text { Some(node) } else { node.children.iter().find_map(find_run) }
+        }
+        let run = find_run(&tree.root).unwrap();
+        let expected = metrics.natural_line_height(&run.props.font);
+        let mut surface = donnatella_render::render_to_surface(100, 100, &tree).unwrap();
+        let stride = surface.stride() as usize;
+        let pixels = surface.data().unwrap();
+        let (mut left, mut right) = (100, 0);
+        for y in 0..100 {
+            for x in 0..100 {
+                let pixel = &pixels[y * stride + x * 4..][..4];
+                if pixel == [0, 0, 255, 255] {
+                    left = left.min(x);
+                    right = right.max(x);
+                }
+            }
+        }
+        assert_eq!(run.width, 60.0);
+        assert!(left > 0 && right < 60 && left < right, "{mode}: {left}..{right}");
+        assert!(((right + 1 - left) as f64 - expected).abs() <= 2.0);
+    }
+}
+
+#[test]
 fn outline_offsets_follow_rounded_border_corners() {
     let doc = donnatella_html::parse("<!doctype html><div></div>");
     let purple = [128, 0, 128, 255];
