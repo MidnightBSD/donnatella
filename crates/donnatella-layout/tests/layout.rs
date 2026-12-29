@@ -4455,6 +4455,48 @@ fn xhtml_fieldset_flex_items_redistribute_after_min_max_clamping() {
 }
 
 #[test]
+fn empty_nested_blocks_collapse_margins_inside_anonymous_table_cells() {
+    let tree = layout(
+        "<div id='table'>
+           <div class='row'><div class='empty' style='width:100px'><div class='empty'></div></div>
+             <div class='empty'></div></div>
+           <div class='row'><div class='empty'></div></div>
+           <div class='row'></div>
+         </div>",
+        "body {margin:0} #table {display:table; height:100px} .row {display:table-row}
+         .empty {margin:50px 0}",
+        400.0,
+    );
+    let mut rows = Vec::new();
+    collect(&tree.root, &|b| b.kind == BoxKind::TableRow, &mut rows);
+    assert_eq!(rows.iter().map(|row| row.height).collect::<Vec<_>>(), [50.0, 50.0, 0.0]);
+}
+
+#[test]
+fn adjoining_siblings_share_the_strut_of_an_empty_block() {
+    let doc = donnatella_html::parse(
+        "<div id=frame><div id=before></div><div id=empty><div id=nested></div></div><div id=after></div></div>",
+    );
+    let tree = build_and_layout(
+        &doc,
+        "body {margin:0}
+         #frame {border:1px solid}
+         #before {height:10px; margin-bottom:12px}
+         #empty {margin:20px 0 -8px}
+         #nested {margin:30px 0 5px}
+         #after {height:10px; margin-top:18px}",
+        400.0,
+        &MockMetrics,
+    );
+    let block = |id| {
+        let node = doc.get_element_by_id(id).unwrap();
+        find(&tree.root, &|b| b.element == Some(node) && b.kind == BoxKind::Block).unwrap()
+    };
+    assert_eq!(block("empty").height, 0.0);
+    assert_eq!(block("after").y - (block("before").y + block("before").height), 22.0);
+}
+
+#[test]
 fn adjacent_nonempty_block_margins_collapse_for_all_signs() {
     for (bottom, top, expected) in [(16, 16, 16), (8, 24, 24), (-8, -16, -16), (20, -8, 12), (-20, 8, -12)] {
         let doc = donnatella_html::parse("<body><p id=a>A</p><p id=b>B</p><p id=c>C</p></body>");

@@ -513,10 +513,11 @@ struct CollapsingMargins {
     bottom: MarginStrut,
     joins_first: bool,
     joins_last: bool,
+    through: Option<MarginStrut>,
 }
 
 fn is_in_flow_block(child: &BoxNode) -> bool {
-    child.kind == BoxKind::Block && !child.children.is_empty()
+    child.kind == BoxKind::Block && participates_in_flow(child)
 }
 
 fn participates_in_flow(child: &BoxNode) -> bool {
@@ -532,44 +533,76 @@ fn can_join_child_margins(b: &BoxNode) -> bool {
         && participates_in_flow(b)
 }
 
-// Inline boxes, including any generated line, separate the adjoining edge.
-// Out-of-flow boxes do not supply a margin to the chain.
-fn adjoining_block<'a>(children: impl Iterator<Item = &'a BoxNode>) -> Option<&'a BoxNode> {
-    children.filter(|child| participates_in_flow(child)).next()
-        .filter(|child| is_in_flow_block(child) && child.props.clear == ClearSide::None)
-}
-
-fn adjoining_margin(b: &BoxNode, containing_width: f64, l: &Layout, top: bool) -> (MarginStrut, bool) {
-    let edge = if top { 0 } else { 2 };
-    let own = MarginStrut::from_value(l.resolve_len(&b.props.margin[edge], &b.props, Some(containing_width)));
-    if !can_join_child_margins(b)
-        || l.resolve_len(&b.props.padding[edge], &b.props, Some(containing_width)) != 0.0
-        || l.resolve_len(&b.props.border_width[edge], &b.props, None) != 0.0
-    {
-        return (own, false);
-    }
-    let child = if top {
-        adjoining_block(b.children.iter())
-    } else if b.props.height.is_none_or(|height| height == Length::Auto)
-        && b.props.min_height.is_none_or(|height| {
-            l.resolve_height(&height, &b.props, containing_width).unwrap_or(0.0) == 0.0
-        })
-    {
-        adjoining_block(b.children.iter().rev())
-    } else {
-        None
-    };
-    let Some(child) = child else { return (own, false) };
-    let width = block_geometry(b, containing_width, l).content_width();
-    let child_context = l.with_containing_height(None);
-    let (descendant, _) = adjoining_margin(child, width, &child_context, top);
-    (own.merge(descendant), true)
-}
-
 fn collapsing_margins(b: &BoxNode, containing_width: f64, l: &Layout) -> CollapsingMargins {
-    let (top, joins_first) = adjoining_margin(b, containing_width, l, true);
-    let (bottom, joins_last) = adjoining_margin(b, containing_width, l, false);
-    CollapsingMargins { top, bottom, joins_first, joins_last }
+    let margin = |side| MarginStrut::from_value(l.resolve_len(&b.props.margin[side], &b.props, Some(containing_width)));
+    let mut result = CollapsingMargins {
+        top: margin(0), bottom: margin(2), joins_first: false, joins_last: false, through: None,
+    };
+    if !can_join_child_margins(b) {
+        return result;
+    }
+    let geometry = block_geometry(b, containing_width, l);
+    let width = geometry.content_width();
+    let height = b.props.height.and_then(|height| l.resolve_height(&height, &b.props, containing_width));
+    let min_height = b.props.min_height.and_then(|height| l.resolve_height(&height, &b.props, containing_width));
+    let child_context = l.with_containing_height(height);
+    let joins_edge = |side| geometry.padding[side] == 0.0 && geometry.border[side] == 0.0;
+    let top_open = joins_edge(0);
+    let no_min_height = min_height.unwrap_or(0.0) == 0.0;
+    let bottom_open = joins_edge(2) && height.is_none() && no_min_height;
+
+    // Measure from the first edge to the first box that stops collapse-through.
+    // Keep that box's bottom strut for the reverse scan if the two scans meet.
+    let mut through_children = MarginStrut::from_value(0.0);
+    let mut stop = None;
+    if top_open {
+        for (index, child) in b.children.iter().enumerate().filter(|(_, child)| participates_in_flow(child)) {
+            if !is_in_flow_block(child) || child.props.clear != ClearSide::None {
+                stop = Some((index, None));
+                break;
+            }
+            let margins = collapsing_margins(child, width, &child_context);
+            result.joins_first = true;
+            if let Some(through) = margins.through {
+                through_children = through_children.merge(through);
+            } else {
+                result.top = result.top.merge(margins.top);
+                stop = Some((index, Some(margins.bottom)));
+                break;
+            }
+        }
+        result.top = result.top.merge(through_children);
+    }
+    if bottom_open {
+        if top_open && stop.is_none() {
+            result.bottom = result.bottom.merge(through_children);
+            result.joins_last = result.joins_first;
+        } else {
+            for (index, child) in b.children.iter().enumerate().rev().filter(|(_, child)| participates_in_flow(child)) {
+                if let Some((_, margin)) = stop.filter(|(first_stop, _)| index == *first_stop) {
+                    if let Some(margin) = margin {
+                        result.bottom = result.bottom.merge(margin);
+                        result.joins_last = true;
+                    }
+                    break;
+                }
+                if !is_in_flow_block(child) || child.props.clear != ClearSide::None {
+                    break;
+                }
+                let margins = collapsing_margins(child, width, &child_context);
+                result.joins_last = true;
+                result.bottom = result.bottom.merge(margins.through.unwrap_or(margins.bottom));
+                if margins.through.is_none() { break; }
+            }
+        }
+    }
+    if top_open && joins_edge(2) && stop.is_none() && height.unwrap_or(0.0) == 0.0 && no_min_height
+        && b.props.clear == ClearSide::None
+        && b.outside_marker.is_none() && b.props.aspect_ratio.is_none()
+    {
+        result.through = Some(result.top.merge(result.bottom));
+    }
+    result
 }
 
 fn layout_block_f(
@@ -884,6 +917,7 @@ fn layout_block_with_child_height_context(
     let mut previous_block_margin: Option<MarginStrut> = None;
     let mut adjoining_bottom = 0.0;
     let mut first_content = true;
+    let mut at_collapsible_start = true;
     let mut i = 0;
     while i < b.children.len() {
         if b.children[i].props.float != FloatSide::None
@@ -903,7 +937,8 @@ fn layout_block_with_child_height_context(
         ) {
             let child = &b.children[i];
             let margins = is_in_flow_block(child).then(|| collapsing_margins(child, content_width, &child_context));
-            let joins_parent_top = first_content && collapsing.is_some_and(|margin| margin.joins_first);
+            let through = margins.and_then(|margins| margins.through);
+            let joins_parent_top = at_collapsible_start && collapsing.is_some_and(|margin| margin.joins_first);
             let joins_parent_bottom = collapsing.is_some_and(|margin| margin.joins_last)
                 && b.children[i + 1..].iter().all(|child| !participates_in_flow(child));
             let mut child_y = cursor_y;
@@ -926,20 +961,31 @@ fn layout_block_with_child_height_context(
             let h = layout_block_with_child_height(
                 &mut b.children[i], content_x, child_y, content_width, &child_context, floats, cb, None, margins,
             );
-            previous_block_margin = margins.filter(|_| b.children[i].height > 0.0).map(|margins| margins.bottom);
+            if let Some(through) = through {
+                if !joins_parent_top {
+                    let old = previous_block_margin;
+                    let joined = old.map_or(through, |margin| margin.merge(through));
+                    cursor_y += joined.value() - old.map_or(0.0, MarginStrut::value);
+                    previous_block_margin = Some(joined);
+                }
+            } else {
+                previous_block_margin = margins.map(|margins| margins.bottom);
+                cursor_y = child_y + h;
+                at_collapsible_start = false;
+            }
             if joins_parent_bottom {
-                adjoining_bottom = margins.map_or(0.0, |margins| margins.bottom.value());
+                adjoining_bottom = previous_block_margin.map_or(0.0, MarginStrut::value);
             }
             if b.children[i].props.position == Position::Relative {
                 let (dx, dy) = relative_offset(&b.children[i].props, l, content_width);
                 translate(&mut b.children[i], dx, dy);
             }
-            cursor_y = child_y + h;
             first_content = false;
             i += 1;
         } else {
             // Inline content separates adjoining block margins.
             previous_block_margin = None;
+            at_collapsible_start = false;
             // gather inline run
             let start = i;
             while i < b.children.len()
