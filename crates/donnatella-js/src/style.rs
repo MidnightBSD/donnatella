@@ -191,6 +191,28 @@ fn get_trap(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
 }
 
 fn computed_value(cap: &ElCap, name: &str) -> String {
+    if matches!(name, "overflow" | "overflow-x" | "overflow-y") {
+        cap.host.element_boxes();
+        let geometry = cap.host.geometry.borrow();
+        let style = geometry.styles.get(&cap.node);
+        let axes = ["overflow-x", "overflow-y"].map(|axis| {
+            style.and_then(|style| style.get(axis))
+                .filter(|value| !matches!(*value, "initial" | "unset"))
+                .unwrap_or("visible")
+        });
+        let [x, y] = [0, 1].map(|axis| match (axes[axis], axes[1 - axis]) {
+            (value, "visible" | "clip") => value,
+            ("visible", _) => "auto",
+            ("clip", _) => "hidden",
+            (value, _) => value,
+        });
+        return match name {
+            "overflow-x" => x.into(),
+            "overflow-y" => y.into(),
+            _ if x != y => format!("{x} {y}"),
+            _ => x.into(),
+        };
+    }
     let sides = match name {
         "padding" => Some(["padding-top", "padding-right", "padding-bottom", "padding-left"]),
         "border-color" => Some(["border-top-color", "border-right-color", "border-bottom-color", "border-left-color"]),
