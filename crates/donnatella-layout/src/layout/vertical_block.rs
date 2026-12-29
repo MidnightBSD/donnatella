@@ -12,6 +12,7 @@ use super::{
 pub(super) fn supported(b: &BoxNode, l: &Layout) -> bool {
     let p = &b.props;
     if !p.writing_mode.is_vertical() || l.inside_table_cell || b.fieldset.is_some()
+        || !(p.mixed_vertical_text || p.writing_mode.is_sideways())
         || !matches!(b.kind, BoxKind::Block | BoxKind::InlineBlock | BoxKind::AnonymousBlock)
         || !matches!(p.display, Display::Block | Display::InlineBlock)
         || p.float != FloatSide::None || p.clear != ClearSide::None
