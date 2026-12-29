@@ -401,20 +401,22 @@ impl LiveForms {
         geometry: Option<TextareaGeometry>,
     ) -> Option<bool> {
         use crate::text_edit::{Action, anchor_focus};
-        let Action::Vertical { down, extend } = action else {
-            return self.edit_text(engine, node, action);
+        let extend = match action {
+            Action::Vertical { extend, .. } => extend,
+            Action::Home { extend } | Action::End { extend } if geometry.is_some() => extend,
+            _ => return self.edit_text(engine, node, action),
         };
         let previous = self.vertical.take();
         if engine.focused_node() != Some(node) {
             return Some(false);
         }
         let geometry = geometry?;
-        let (value, selection) = {
+        let (value, selection, upstream) = {
             let doc = engine.host.doc.borrow();
             if !doc.is_html_element(node, "textarea") {
                 return Some(false);
             }
-            (doc.text_control_edit_value(node)?, doc.text_selection(node)?)
+            (doc.text_control_edit_value(node)?, doc.text_selection(node)?, doc.text_caret_upstream(node))
         };
         let units = anchor_focus(selection).1 as usize;
         let mut consumed = 0;
@@ -422,15 +424,25 @@ impl LiveForms {
             consumed += ch.len_utf16();
             (consumed > units).then_some(byte)
         }).unwrap_or(value.len());
-        let preferred_x = previous.filter(|previous| {
-            previous.node == node && previous.value == value
-                && previous.selection == selection && previous.geometry == geometry
-        }).map(|previous| previous.x);
-        let (offset, x) = geometry.vertical_caret(&PangoMetrics::new(), &value, offset, down, preferred_x);
+        let caret = (offset, upstream);
+        let metrics = PangoMetrics::new();
+        let (offset, upstream, preferred_x) = if let Action::Vertical { down, .. } = action {
+            let preferred_x = previous.filter(|previous| {
+                previous.node == node && previous.value == value && previous.selection == selection
+                    && previous.geometry == geometry
+            }).map(|previous| previous.x);
+            let (offset, x) = geometry.vertical_caret(&metrics, &value, caret, down, preferred_x);
+            (offset, false, Some(x))
+        } else {
+            let (offset, upstream) = geometry.line_edge(&metrics, &value, caret, matches!(action, Action::End { .. }));
+            (offset, upstream, None)
+        };
         let offset = value[..offset].encode_utf16().count() as u32;
-        let changed = self.edit_text(engine, node, Action::MoveTo { offset, extend })?;
-        let selection = engine.host.doc.borrow().text_selection(node)?;
-        self.vertical = Some(VerticalCaret { node, value, selection, geometry, x });
+        let changed = self.edit_text(engine, node, Action::MoveTo { offset, extend, upstream })?;
+        if let Some(x) = preferred_x {
+            let selection = engine.host.doc.borrow().text_selection(node)?;
+            self.vertical = Some(VerticalCaret { node, value, selection, geometry, x });
+        }
         Some(changed)
     }
 
@@ -469,10 +481,14 @@ impl LiveForms {
             if !visible_target(&doc, node) || !doc.dialog_allows_interaction(node) { return Some(false); }
             let Some(edit) = plan(&doc, node, action.clone()) else { return Some(false); };
             if matches!(&action, Action::Cut) && edit != initial_edit { return Some(false); }
-            if !edit.value_changed && !edit.selection_changed { return Some(false); }
+            let upstream = matches!(&action, Action::MoveTo { upstream: true, .. });
+            let affinity_changed = matches!(&action, Action::MoveTo { .. } | Action::Place(_) | Action::Drag { .. })
+                && upstream != doc.text_caret_upstream(node);
+            if !edit.value_changed && !edit.selection_changed && !affinity_changed { return Some(false); }
             let previous = doc.text_selection(node)?;
             let value = doc.text_control_edit_value(node)?;
             if !edit.apply(&mut doc, node) { return Some(false); }
+            doc.set_text_caret_upstream(node, upstream);
             let changed = doc.text_control_edit_value(node).as_deref() != Some(value.as_str());
             if changed {
                 self.values.entry(node_path(&doc, node)).or_insert(value);
@@ -1292,6 +1308,55 @@ mod tests {
         let doc = page.host.doc.borrow();
         let input = doc.get_element_by_id("i").unwrap();
         assert!(text_key_action(&doc, input, Key::Down, false, false).is_none());
+    }
+
+    #[test]
+    fn native_textarea_home_end_preserve_soft_wrap_edges_and_shift_anchor() {
+        use donnatella_dom::SelectionDirection::{Backward, Forward};
+        use donnatella_layout::{BoxKind, BoxNode, ResolvedProps, box_tree::ControlKind};
+        use gtk4::gdk::Key;
+
+        let mut page = engine(
+            "<textarea id=t readonly>éééééééééééééééééééé\nnext</textarea><input id=i value=hello>",
+            "var t=document.getElementById('t'), i=document.getElementById('i'); t.focus(); t.setSelectionRange(1, 1);",
+        );
+        let node = page.host.doc.borrow().get_element_by_id("t").unwrap();
+        let mut field = BoxNode::new(BoxKind::Replaced, Some(node), ResolvedProps::default());
+        field.width = 60.0;
+        field.height = 60.0;
+        field.control_appearance.kind = ControlKind::Textarea { cols: 10, rows: 3 };
+        let geometry = TextareaGeometry::from_box(&field).unwrap();
+        let value = page.host.doc.borrow().text_control_edit_value(node).unwrap();
+        let (byte, upstream) = geometry.line_edge(&PangoMetrics::new(), &value, (2, false), true);
+        let edge = value[..byte].encode_utf16().count() as u32;
+        assert!(upstream && edge > 1 && edge < 20);
+
+        let mut forms = LiveForms::default();
+        let mut edit = |page: &mut JsEngine, key, extend| {
+            let action = text_key_action(&page.host.doc.borrow(), node, key, extend, false).unwrap();
+            assert_eq!(forms.edit_text_key(page, node, action, Some(geometry.clone())), Some(false));
+            let doc = page.host.doc.borrow();
+            (doc.text_selection(node).unwrap(), doc.text_caret_upstream(node))
+        };
+        let (selected, upstream) = edit(&mut page, Key::KP_End, true);
+        assert_eq!(selected, TextSelection { start: 1, end: edge, direction: Forward });
+        assert!(upstream);
+        let (selected, upstream) = edit(&mut page, Key::Home, true);
+        assert_eq!(selected, TextSelection { start: 0, end: 1, direction: Backward });
+        assert!(!upstream);
+        let (selected, upstream) = edit(&mut page, Key::End, false);
+        assert_eq!((selected.start, selected.end, upstream), (edge, edge, true));
+        page.eval("t.setSelectionRange(t.selectionStart, t.selectionEnd)").unwrap();
+        let (selected, upstream) = edit(&mut page, Key::KP_Home, false);
+        assert_eq!((selected.start, selected.end, upstream), (edge, edge, false));
+
+        page.eval("i.focus(); i.setSelectionRange(2, 2)").unwrap();
+        let input = page.host.doc.borrow().get_element_by_id("i").unwrap();
+        let action = text_key_action(&page.host.doc.borrow(), input, Key::End, true, false).unwrap();
+        assert_eq!(forms.edit_text_key(&mut page, input, action, None), Some(false));
+        assert_eq!(page.host.doc.borrow().text_selection(input).unwrap(), TextSelection {
+            start: 2, end: 5, direction: Forward,
+        });
     }
 
     #[test]

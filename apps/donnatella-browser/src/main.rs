@@ -3276,7 +3276,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                             _ if listbox_handled => Some(false),
                             Activation::KeyDown { path, key, shift, control } if !canceled => {
                                 text_target.map(|(node, action)| {
-                                    let geometry = if matches!(action, text_edit::Action::Vertical { .. }) {
+                                    let geometry = if matches!(action, text_edit::Action::Vertical { .. }
+                                        | text_edit::Action::Home { .. } | text_edit::Action::End { .. })
+                                    {
                                         tree_slot.lock().unwrap().as_ref()
                                             .and_then(|tree| control_box(&tree.root, node))
                                             .and_then(donnatella_render::TextareaGeometry::from_box)
@@ -7267,7 +7269,9 @@ fn textarea_key_geometry(
     field: Option<&donnatella_layout::BoxNode>,
 ) -> Option<Box<donnatella_render::TextareaGeometry>> {
     use gtk4::gdk::Key;
-    if matches!(key, Key::Up | Key::KP_Up | Key::Down | Key::KP_Down) {
+    if matches!(key, Key::Up | Key::KP_Up | Key::Down | Key::KP_Down
+        | Key::Home | Key::KP_Home | Key::End | Key::KP_End)
+    {
         field.and_then(donnatella_render::TextareaGeometry::from_box).map(Box::new)
     } else {
         None

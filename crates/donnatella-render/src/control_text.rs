@@ -39,15 +39,15 @@ impl TextareaGeometry {
         &self,
         metrics: &PangoMetrics,
         value: &str,
-        offset: usize,
+        (offset, upstream): (usize, bool),
         down: bool,
         preferred_x: Option<i32>,
     ) -> (usize, i32) {
         let layout = metrics.layout_for(value, &self.font);
         wrap_layout(&layout, self.wrap_width);
         let index = value.floor_char_boundary(offset.min(value.len())) as i32;
-        let (line, _) = layout.index_to_line_x(index, false);
-        let x = preferred_x.unwrap_or_else(|| layout.cursor_pos(index).0.x());
+        let line = caret_line(&layout, index, upstream);
+        let x = preferred_x.unwrap_or_else(|| caret_rect(&layout, index, upstream).x());
         let next = line + if down { 1 } else { -1 };
         if next < 0 {
             return (0, x);
@@ -67,6 +67,52 @@ impl TextareaGeometry {
         }
         (offset, x)
     }
+
+    /// Return the byte offset and visual affinity at the selected line edge.
+    pub fn line_edge(
+        &self,
+        metrics: &PangoMetrics,
+        value: &str,
+        (offset, upstream): (usize, bool),
+        end: bool,
+    ) -> (usize, bool) {
+        let layout = metrics.layout_for(value, &self.font);
+        wrap_layout(&layout, self.wrap_width);
+        let index = value.floor_char_boundary(offset.min(value.len())) as i32;
+        let row = caret_line(&layout, index, upstream);
+        let Some(line) = layout.line_readonly(row) else { return (offset, upstream) };
+        let start = line.start_index() as usize;
+        if !end { return (start, false); }
+        let end = start + line.length() as usize;
+        let end = end - usize::from(end > start && value.as_bytes()[end - 1] == b'\n');
+        (end, caret_line(&layout, end as i32, false) > row)
+    }
+}
+
+fn caret_line(layout: &pango::Layout, index: i32, upstream: bool) -> i32 {
+    let (row, _) = layout.index_to_line_x(index, false);
+    if upstream && row > 0 && layout.line_readonly(row - 1)
+        .is_some_and(|line| line.start_index() + line.length() == index)
+    {
+        return row - 1;
+    }
+    row
+}
+
+fn caret_rect(layout: &pango::Layout, index: i32, upstream: bool) -> pango::Rectangle {
+    if !upstream { return layout.cursor_pos(index).0; }
+    let (row, _) = layout.index_to_line_x(index, false);
+    let line = caret_line(layout, index, upstream);
+    if line == row {
+        return layout.cursor_pos(index).0;
+    }
+    let Some(line_layout) = layout.line_readonly(line) else { return layout.cursor_pos(index).0 };
+    let mut iter = layout.iter();
+    for _ in 0..line {
+        iter.next_line();
+    }
+    let (_, bounds) = iter.line_extents();
+    pango::Rectangle::new(bounds.x() + line_layout.index_to_x(index, false), bounds.y(), 0, bounds.height())
 }
 
 fn wrap_width(control: &BoxNode, width: f64) -> Option<i32> {
@@ -151,7 +197,7 @@ impl LabelLayout {
         let mut origin = [x + start + indent, text_y];
         let selection = text_selection(control, label);
         if let Some([_, focus]) = selection {
-            let (cursor, _) = layout.cursor_pos(focus);
+            let cursor = caret_rect(&layout, focus, control.control_appearance.caret_upstream);
             if textarea {
                 // Keep the last selected line visible for long values.
                 let bottom = origin[1] + pixels(cursor.y() + cursor.height());
@@ -255,7 +301,7 @@ pub(crate) fn paint_label(
     }
     pangocairo::functions::show_layout(cr, &text.layout);
     if let Some([start, _]) = text.selection.filter(|[start, end]| start == end) {
-        let (cursor, _) = text.layout.cursor_pos(start);
+        let cursor = caret_rect(&text.layout, start, control.control_appearance.caret_upstream);
         let caret_x = (x + pixels(cursor.x()))
             .floor()
             .clamp(left, left + (width - 1.0).max(0.0));
@@ -380,11 +426,11 @@ mod tests {
         let geometry = TextareaGeometry::from_box(&control).unwrap();
         let text = LabelLayout::new(&control, label, metrics.layout_for(label, &control.props.font));
         assert!(text.layout.line_count() > 2);
-        let (second, x) = geometry.vertical_caret(&metrics, label, 1, true, None);
-        let (third, _) = geometry.vertical_caret(&metrics, label, second, true, Some(x));
+        let (second, x) = geometry.vertical_caret(&metrics, label, (1, false), true, None);
+        let (third, _) = geometry.vertical_caret(&metrics, label, (second, false), true, Some(x));
         assert_eq!(text.layout.index_to_line_x(second as i32, false).0, 1);
         assert_eq!(text.layout.index_to_line_x(third as i32, false).0, 2);
-        assert_eq!(geometry.vertical_caret(&metrics, label, second, false, Some(x)).0, 1);
+        assert_eq!(geometry.vertical_caret(&metrics, label, (second, false), false, Some(x)).0, 1);
     }
 
     #[test]
@@ -395,7 +441,42 @@ mod tests {
         let geometry = TextareaGeometry::from_box(&control).unwrap();
         let left = 20 * SCALE;
         let second_end = label.rfind('\n').unwrap();
-        assert_eq!(geometry.vertical_caret(&metrics, label, 1, true, Some(left)).0, second_end);
+        assert_eq!(geometry.vertical_caret(&metrics, label, (1, false), true, Some(left)).0, second_end);
+    }
+
+    #[test]
+    fn visual_line_edges_keep_the_exact_shared_caret_offset() {
+        let metrics = PangoMetrics::new();
+        let label = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nβ\n";
+        let mut control = control(ControlKind::Textarea { cols: 6, rows: 2 }, label, [0, 0]);
+        let geometry = TextareaGeometry::from_box(&control).unwrap();
+        let label_layout = || metrics.layout_for(label, &control.props.font);
+        let text = LabelLayout::new(&control, label, label_layout());
+        let boundary = text.layout.line_readonly(1).unwrap().start_index();
+        assert!(boundary > 1);
+        let end = geometry.line_edge(&metrics, label, (1, false), true);
+        assert_eq!(end, (boundary as usize, true));
+        assert_eq!(geometry.line_edge(&metrics, label, end, false), (0, false));
+        assert_eq!(
+            geometry.line_edge(&metrics, label, (end.0, false), false),
+            (end.0, false)
+        );
+        let earlier = caret_rect(&text.layout, boundary, true);
+        let later = caret_rect(&text.layout, boundary, false);
+        assert!(earlier.y() < later.y());
+        assert!(earlier.x() > later.x());
+        control.control_text_selection = Some([end.0; 2]);
+        control.control_appearance.caret_upstream = true;
+        let upstream = paint_pixels(&control, &metrics);
+        control.control_appearance.caret_upstream = false;
+        assert_ne!(upstream, paint_pixels(&control, &metrics));
+
+        control.props.white_space = donnatella_layout::box_tree::WhiteSpace::Pre;
+        let unwrapped = TextareaGeometry::from_box(&control).unwrap();
+        let newline = label.find('\n').unwrap();
+        assert_eq!(unwrapped.line_edge(&metrics, label, (1, false), true), (newline, false));
+        assert_eq!(unwrapped.line_edge(&metrics, label, (newline + 1, false), false), (newline + 1, false));
+        assert_eq!(unwrapped.line_edge(&metrics, label, (label.len(), false), true), (label.len(), false));
     }
 
     #[test]

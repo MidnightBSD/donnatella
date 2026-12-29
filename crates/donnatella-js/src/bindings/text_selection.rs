@@ -244,10 +244,13 @@ fn set_selection(
     direction: SelectionDirection,
     ctx: &mut Context,
 ) {
-    cap.host
-        .doc
-        .borrow_mut()
-        .set_text_selection(cap.node, start, end, direction);
+    let upstream = {
+        let mut doc = cap.host.doc.borrow_mut();
+        let upstream = doc.text_caret_upstream(cap.node);
+        doc.set_text_selection(cap.node, start, end, direction);
+        upstream
+    };
+    if upstream { cap.host.mark_dirty(); }
     queue_if_changed(cap, Some(previous), true, ctx);
 }
 

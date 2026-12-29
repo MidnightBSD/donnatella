@@ -18,6 +18,12 @@ pub struct TextSelection {
     pub direction: SelectionDirection,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct StoredTextSelection {
+    range: TextSelection,
+    upstream: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SelectionMode {
     Select,
@@ -157,7 +163,7 @@ impl Document {
     pub fn text_selection(&self, node: NodeId) -> Option<TextSelection> {
         if !self.text_selection_applies(node) { return None; }
         let length = utf16_len(&self.text_control_edit_value(node)?);
-        let mut selection = self.text_selections.get(&node).copied().unwrap_or_default();
+        let mut selection = self.text_selections.get(&node).map(|stored| stored.range).unwrap_or_default();
         selection.end = selection.end.min(length);
         selection.start = selection.start.min(selection.end);
         Some(selection)
@@ -186,13 +192,25 @@ impl Document {
         let end = end.min(utf16_len(&value));
         self.text_selections.insert(
             node,
-            TextSelection {
-                start: start.min(end),
-                end,
-                direction,
+            StoredTextSelection {
+                range: TextSelection { start: start.min(end), end, direction },
+                upstream: false,
             },
         );
         true
+    }
+
+    /// Whether the native focus endpoint belongs to the earlier visual line
+    /// when two wrapped lines share the same logical offset.
+    pub fn text_caret_upstream(&self, node: NodeId) -> bool {
+        self.text_selections.get(&node).is_some_and(|stored| stored.upstream)
+    }
+
+    /// Visual affinity is private to native editing, outside the HTML range APIs.
+    pub fn set_text_caret_upstream(&mut self, node: NodeId, upstream: bool) {
+        if let Some(stored) = self.text_selections.get_mut(&node) {
+            stored.upstream = upstream;
+        }
     }
 
     pub(crate) fn clamp_text_selection(&mut self, node: NodeId) {
@@ -200,7 +218,7 @@ impl Document {
             return;
         }
         if let Some(selection) = self.text_selection(node) {
-            self.text_selections.insert(node, selection);
+            self.text_selections.insert(node, StoredTextSelection { range: selection, upstream: false });
         }
     }
 
@@ -238,10 +256,9 @@ impl Document {
             let end = utf16_len(&value);
             self.text_selections.insert(
                 node,
-                TextSelection {
-                    start: end,
-                    end,
-                    direction: SelectionDirection::None,
+                StoredTextSelection {
+                    range: TextSelection { start: end, end, direction: SelectionDirection::None },
+                    upstream: false,
                 },
             );
         }

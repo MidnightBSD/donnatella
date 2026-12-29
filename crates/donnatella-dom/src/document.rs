@@ -103,7 +103,7 @@ pub struct Document {
     pub(crate) open_popovers: Vec<crate::popover::OpenPopover>,
     pub(crate) open_select_picker: Option<NodeId>,
     pub(crate) textarea_values: BTreeMap<NodeId, crate::forms::TextareaValue>,
-    pub(crate) text_selections: BTreeMap<NodeId, crate::text_selection::TextSelection>,
+    pub(crate) text_selections: BTreeMap<NodeId, crate::text_selection::StoredTextSelection>,
     pub(crate) radio_inputs: BTreeSet<NodeId>,
     pub(crate) input_check_states: BTreeMap<NodeId, crate::forms::InputCheckState>,
     pub(crate) live_input_values: BTreeMap<NodeId, String>,
