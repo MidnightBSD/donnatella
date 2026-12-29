@@ -103,6 +103,7 @@ pub(crate) enum Action {
     Focus(Option<NodeId>),
     AccessKey(char),
     CssWheel { hit: NodeId, wheel: crate::frame_scroll::WheelInput, viewport: Option<bool> },
+    ResizeFrameset { frameset: NodeId, axis: frames::DividerAxis, boundary: usize, coordinate: f64 },
     PointerPress(u64, Box<Action>, Option<NativeFocus>),
     PointerRelease(Option<PointerHit>),
     PointerReleaseOutside { id: u64, input: PointerClick },
@@ -276,6 +277,7 @@ impl State {
         let mut suggest = false;
         let mut datalist_changed = false;
         let mut pointer_changed = false;
+        let mut frame_resized = false;
         let mut focus_update = None;
         let mut cursor = None;
         let mouse_motion = matches!(&action, Action::MouseMotion(..));
@@ -381,6 +383,10 @@ impl State {
                 let remainder = engine.scroll_child_wheel(hit, wheel.delta, viewport, wheel.discrete)
                     .map(|delta| crate::frame_scroll::WheelInput { delta, ..wheel });
                 Effect::CssWheel(remainder)
+            }
+            Action::ResizeFrameset { frameset, axis, boundary, coordinate } => {
+                frame_resized = engine.resize_frameset_divider(frameset, axis, boundary, coordinate);
+                Effect::None
             }
             Action::MouseMotion(motion, sequence) => {
                 self.mouse.dispatch(engine, motion.as_ref());
@@ -609,7 +615,7 @@ impl State {
             document: engine.host.doc.borrow().clone(),
             forms: self.forms.clone(),
             effect,
-            dirty: engine.take_dirty() || datalist_changed || pointer_changed,
+            dirty: engine.take_dirty() || datalist_changed || pointer_changed || frame_resized,
             suggest,
             cursor,
             mouse_motion,

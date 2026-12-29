@@ -6,7 +6,7 @@ use crate::host::{DomHost, Loader};
 use donnatella_css::selector::PseudoElement;
 use donnatella_dom::{DOCUMENT_NODE, Document, NodeId};
 use donnatella_layout::box_tree::{BorderStyle, BoxKind, BoxNode, BoxSizing, BoxTree, Display, LegacyBaseFonts, Position};
-use donnatella_layout::frameset::{TrackOverride, frame_box_tree};
+use donnatella_layout::frameset::{DividerAxis, TrackOverride, frame_box_tree, frame_layout};
 use donnatella_render::{ImageViewport, StylesheetResource};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -252,6 +252,29 @@ impl Geometry {
 }
 
 impl crate::JsEngine {
+    pub fn frameset_track_overrides(&self) -> HashMap<NodeId, TrackOverride> {
+        self.host.geometry.borrow().frameset_overrides.clone()
+    }
+
+    pub fn resize_frameset_divider(&self, frameset: NodeId, axis: DividerAxis, boundary: usize, coordinate: f64) -> bool {
+        let doc = self.host.doc.borrow();
+        let mut geometry = self.host.geometry.borrow_mut();
+        let Some((_, dividers)) = frame_layout(&doc, geometry.width, geometry.height, &geometry.frameset_overrides) else {
+            return false;
+        };
+        let Some(divider) = dividers.iter().find(|divider| {
+            divider.frameset == frameset && divider.axis == axis && divider.boundary == boundary
+        }) else { return false };
+        if divider.coordinate == coordinate {
+            return false;
+        }
+        if !divider.resize_tracks(coordinate, &mut geometry.frameset_overrides) {
+            return false;
+        }
+        geometry.cache = None;
+        true
+    }
+
     /// Synchronize the track sizes selected by native divider drags.
     pub fn set_frameset_track_overrides(&self, overrides: &HashMap<NodeId, TrackOverride>) {
         let mut geometry = self.host.geometry.borrow_mut();
@@ -1321,13 +1344,13 @@ mod tests {
             if (measure() !== '0,0,430,224;0,0,120,224;120,0,310,224;120,0,310,112;120,112,310,112')
                 throw Error(measure());
         "#).unwrap();
-        engine.set_frameset_track_overrides(&HashMap::from([(
-            outer, TrackOverride { columns: Some(vec![200.0, 230.0]), rows: None },
-        )]));
+        assert!(engine.resize_frameset_divider(outer, DividerAxis::Columns, 1, 200.0));
         engine.eval(r#"
             if (measure() !== '0,0,430,224;0,0,200,224;200,0,230,224;200,0,230,112;200,112,230,112')
                 throw Error(measure());
         "#).unwrap();
+        engine.eval("document.getElementById('left').setAttribute('noresize', '')").unwrap();
+        assert!(!engine.resize_frameset_divider(outer, DividerAxis::Columns, 1, 300.0));
     }
 
     #[test]

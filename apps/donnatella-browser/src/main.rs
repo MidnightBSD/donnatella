@@ -1934,7 +1934,9 @@ fn make_tab(
                     handle_motion(&page, &widget, x, y, input, &status);
                 } else {
                     offer_mouse_motion(&page, None);
-                    widget.set_cursor_from_name(None);
+                    if page.borrow().divider_drag.is_none() {
+                        widget.set_cursor_from_name(None);
+                    }
                 }
             }
         }
@@ -1946,6 +1948,13 @@ fn make_tab(
         let widget = webview.downgrade();
         move |x, y| {
             page.borrow_mut().scrollbar_drag = None;
+            if let Some(widget) = widget.upgrade() {
+                if drag_frame_divider(&page, &widget, [x, y]) {
+                    page.borrow_mut().divider_drag = None;
+                    widget.set_cursor_from_name(None);
+                    return;
+                }
+            }
             page.borrow_mut().divider_drag = None;
             dialog_input::release(&page, x, y);
             if let Some(widget) = widget.upgrade() {
@@ -2180,6 +2189,7 @@ fn load_request_with_visit(
         page.navigation_seq += 1;
         page.range_pointer = None;
         page.link_press = None;
+        page.divider_drag = None;
         page.loading_document = true;
         page.navigation_seq
     };
@@ -2666,7 +2676,7 @@ fn render_request(page: &Rc<RefCell<PageState>>, width: f64, icon_navigation: Op
     p.render_seq.set(seq);
     p.render_asked.set(Instant::now());
     p.repaint_waiting.set(false);
-    if let Some(drag) = p.divider_drag.as_mut() { drag.generation = seq; }
+    if let Some(FrameDividerCapture::Top(drag)) = p.divider_drag.as_mut() { drag.generation = seq; }
     let mut visible_child_lazy_images = {
         let mut state = p.frames.lock().unwrap();
         state.generation = seq;
@@ -4228,6 +4238,7 @@ fn dispatch_nested_interaction(
     if !state.lock().unwrap().has_child_document(target.outer.source.node(), &target.outer.token) {
         return false;
     }
+    let divider_resize = matches!(&action, child_events::Action::ResizeFrameset { .. });
     let Some(result) = children.interact_nested(&target, action, time, engine) else {
         return false;
     };
@@ -4247,6 +4258,17 @@ fn dispatch_nested_interaction(
     }
     if let Some(picker) = result.picker {
         inbox().lock().unwrap().push(InboxMsg::NestedPicker { tab_id, navigation, pointer, target, picker });
+    }
+    if divider_resize && result.dirty {
+        // Use the coalesced native repaint path. The script timer throttle can
+        // otherwise keep the old frame pixels visible throughout the gesture.
+        let mut messages = inbox().lock().unwrap();
+        if !messages.iter().any(|message| {
+            matches!(message, InboxMsg::Rerender { tab_id: id, navigation: nav } if *id == tab_id && *nav == navigation)
+        }) {
+            messages.push(InboxMsg::Rerender { tab_id, navigation });
+        }
+        return false;
     }
     result.dirty
 }
@@ -6968,52 +6990,125 @@ fn child_scrollbar_at(
     Some((frames::Focus::Inline(hit.node), state.generation, hit))
 }
 
-fn frame_divider_at(page: &Rc<RefCell<PageState>>, x: f64, y: f64) -> Option<(frames::FrameDivider, u64)> {
-    let state = page.borrow().frames.clone();
-    let state = state.lock().unwrap();
-    (state.presented == state.generation).then(|| {
-        state.dividers.iter().find(|divider| divider.resizable
-            && x >= divider.bounds[0] && y >= divider.bounds[1]
-            && x <= divider.bounds[0] + divider.bounds[2]
-            && y <= divider.bounds[1] + divider.bounds[3])
-            .cloned().map(|divider| (divider, state.generation))
-    }).flatten()
+#[derive(Clone)]
+pub(crate) enum FrameDividerCapture {
+    Top(frames::DividerDrag),
+    Embedded { target: child_events::NestedTarget, divider: frames::DividerDrag },
+}
+
+impl FrameDividerCapture {
+    fn cursor(&self) -> &'static str {
+        let drag = match self {
+            Self::Top(drag) | Self::Embedded { divider: drag, .. } => drag,
+        };
+        match drag.axis {
+            frames::DividerAxis::Columns => "col-resize",
+            frames::DividerAxis::Rows => "row-resize",
+        }
+    }
+}
+
+fn frame_divider_at(page: &Rc<RefCell<PageState>>, point: [f64; 2]) -> Option<FrameDividerCapture> {
+    let [x, y] = point;
+    let top_focus = {
+        let page = page.borrow();
+        let state = page.frames.lock().unwrap();
+        if state.presented == state.generation {
+            if let Some(divider) = state.dividers.iter().find(|divider| divider.resizable && divider.contains(point)) {
+                return Some(FrameDividerCapture::Top(divider_drag(divider, point, state.generation)));
+            }
+        }
+        state.content.iter().find(|frame| frame.contains(x, y))
+            .map(|frame| frames::Focus::Frameset(frame.slot.node))
+    };
+    let source = if let Some(source) = top_focus {
+        source
+    } else {
+        if page.borrow().iframe_frames.lock().unwrap().content.is_empty() {
+            return None;
+        }
+        frames::Focus::Inline(page_hit(page, x, y)?)
+    };
+    let node = source.node();
+    let (host, outer_resource) = with_document(page, |doc| {
+        if !doc.dialog_allows_interaction(node) || !disclosure_visible(doc, node) {
+            return None;
+        }
+        Some((frames::InlineTarget::from_document(doc, node)?,
+            embedded::EmbeddedKind::of(doc, node).map(|kind| kind.revision(doc, node))))
+    }).flatten()?;
+    let page = page.borrow();
+    let state = page.child_frames(source).lock().unwrap();
+    if state.presented != state.generation { return None; }
+    let frame = state.child(node).filter(|frame| frame.scripted && state.child_was_presented(frame))?;
+    let point = frame.child_position(x, y)?;
+    let (path, divider, point) = embedded::live_divider_at(&frame.document, &frame.tree, &frame.paint, &frame.nested, point)?;
+    let outer = child_events::Target { source, host, token: frame.document_token.clone() };
+    Some(FrameDividerCapture::Embedded {
+        target: child_events::NestedTarget { outer, outer_resource, path },
+        divider: divider_drag(&divider, point, state.generation),
+    })
+}
+
+fn divider_drag(divider: &frames::FrameDivider, point: [f64; 2], generation: u64) -> frames::DividerDrag {
+    let axis = usize::from(divider.axis == frames::DividerAxis::Rows);
+    frames::DividerDrag {
+        frameset: divider.frameset, axis: divider.axis, boundary: divider.boundary,
+        pointer_offset: point[axis] - divider.coordinate, generation,
+    }
 }
 
 fn begin_frame_divider_drag(page: &Rc<RefCell<PageState>>, widget: &WebView, x: f64, y: f64) -> bool {
-    let Some((divider, generation)) = frame_divider_at(page, x, y) else { return false };
-    let pointer = match divider.axis {
-        frames::DividerAxis::Columns => x,
-        frames::DividerAxis::Rows => y,
-    };
-    page.borrow_mut().divider_drag = Some(frames::DividerDrag {
-        frameset: divider.frameset,
-        axis: divider.axis,
-        boundary: divider.boundary,
-        pointer_offset: pointer - divider.coordinate,
-        generation,
-    });
-    widget.set_cursor_from_name(Some(match divider.axis {
-        frames::DividerAxis::Columns => "col-resize",
-        frames::DividerAxis::Rows => "row-resize",
-    }));
+    let Some(capture) = frame_divider_at(page, [x, y]) else { return false };
+    widget.set_cursor_from_name(Some(capture.cursor()));
+    page.borrow_mut().divider_drag = Some(capture);
     true
 }
 
-fn drag_frame_divider(page: &Rc<RefCell<PageState>>, widget: &WebView, x: f64, y: f64) -> bool {
-    let Some(drag) = page.borrow().divider_drag else { return false };
-    let coordinate = match drag.axis { frames::DividerAxis::Columns => x, frames::DividerAxis::Rows => y };
-    let changed = page.borrow().frames.lock().unwrap().resize_divider(drag, coordinate);
-    if changed {
-        rerender_page(page);
-    } else {
+fn drag_frame_divider(page: &Rc<RefCell<PageState>>, widget: &WebView, point: [f64; 2]) -> bool {
+    let Some(capture) = page.borrow().divider_drag.clone() else { return false };
+    let current = match &capture {
+        FrameDividerCapture::Top(drag) => {
+            let axis = usize::from(drag.axis == frames::DividerAxis::Rows);
+            let changed = page.borrow().frames.lock().unwrap().resize_divider(*drag, point[axis]);
+            if changed { rerender_page(page); }
+            changed
+        }
+        FrameDividerCapture::Embedded { target, divider } => move_embedded_divider(page, target, *divider, point),
+    };
+    if !current {
         page.borrow_mut().divider_drag = None;
     }
-    widget.set_cursor_from_name(Some(match drag.axis {
-        frames::DividerAxis::Columns => "col-resize",
-        frames::DividerAxis::Rows => "row-resize",
-    }));
+    widget.set_cursor_from_name(current.then(|| capture.cursor()));
     true
+}
+
+fn move_embedded_divider(
+    page: &Rc<RefCell<PageState>>, target: &child_events::NestedTarget, divider: frames::DividerDrag, point: [f64; 2],
+) -> bool {
+    let state = page.borrow();
+    let Some(live) = state.live.as_ref().filter(|live| live.navigation == state.navigation_seq) else { return false };
+    let frames = state.child_frames(target.outer.source).lock().unwrap();
+    let Some(frame) = frames.child(target.outer.source.node())
+        .filter(|frame| Arc::ptr_eq(&frame.document_token, &target.outer.token)) else { return false };
+    let translated = if target.path.is_empty() {
+        frame.child_point(point)
+    } else {
+        frame.live_leaf_at(&target.path, Some(point)).and_then(|(_, point)| point)
+    };
+    let Some(point) = translated else { return false };
+    let axis = usize::from(divider.axis == frames::DividerAxis::Rows);
+    let action = child_events::Action::ResizeFrameset {
+        frameset: divider.frameset, axis: divider.axis, boundary: divider.boundary,
+        coordinate: point[axis] - divider.pointer_offset,
+    };
+    let time = Instant::now();
+    let command = if target.path.is_empty() {
+        PageCmd::ChildInteraction(target.outer.clone(), action, time)
+    } else {
+        PageCmd::NestedInteraction(target.clone(), action, time, None)
+    };
+    live.sender.send(command).is_ok()
 }
 
 fn begin_child_scrollbar_action(
@@ -8825,6 +8920,9 @@ fn clear_active_pointer(
 ) -> (Option<LinkPress>, Option<(frames::Focus, frames::FrameLink)>) {
     let (press, changed, child, id, input) = {
         let mut state = page.borrow_mut();
+        if release.is_none() {
+            state.divider_drag = None;
+        }
         let (active, child, id, input) = state.range_pointer.as_mut().map_or((None, None, 0, PointerClick::default()), |pointer| {
             if release.is_none() {
                 pointer.text = None;
@@ -9364,7 +9462,7 @@ fn handle_motion(
         widget.set_cursor_from_name(Some("ew-resize"));
         return;
     }
-    if drag_frame_divider(page, widget, x, y) {
+    if page.borrow().divider_drag.is_some() {
         offer_mouse_motion(page, None);
         return;
     }
@@ -9377,12 +9475,9 @@ fn handle_motion(
         widget.set_cursor_from_name(Some(hit.axis.cursor()));
         return;
     }
-    if let Some((divider, _)) = frame_divider_at(page, x, y) {
+    if let Some(capture) = frame_divider_at(page, [x, y]) {
         offer_mouse_motion(page, None);
-        widget.set_cursor_from_name(Some(match divider.axis {
-            frames::DividerAxis::Columns => "col-resize",
-            frames::DividerAxis::Rows => "row-resize",
-        }));
+        widget.set_cursor_from_name(Some(capture.cursor()));
         return;
     }
     let frameset_hover = {

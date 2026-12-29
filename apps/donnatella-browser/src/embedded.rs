@@ -156,6 +156,31 @@ pub(crate) fn live_nested_hit<'a>(
     Some(LiveHit { path: vec![hop], document: child, node, point })
 }
 
+/// Test the containing document's divider before entering a neighboring frame.
+pub(crate) fn live_divider_at(
+    doc: &Document, tree: &BoxTree, paint: &ChildPaint, nested: &HashMap<NodeId, EmbeddedDocument>,
+    point: [f64; 2],
+) -> Option<(Vec<LiveHop>, crate::frames::FrameDivider, [f64; 2])> {
+    if let Some(divider) = paint.frameset.iter().flat_map(|frameset| &frameset.dividers)
+        .find(|divider| divider.resizable && divider.contains(point))
+    {
+        return Some((Vec::new(), divider.clone(), point));
+    }
+    let node = donnatella_layout::hit_test_visible_overflow(&tree.root, point[0], point[1])?;
+    let child = nested.get(&node)?;
+    let hop = LiveHop::from_presented(doc, node, child)?;
+    let point = child.point_from_parent(tree, node, point)?;
+    if !(0..2).all(|axis| {
+        let size = [child.image.width, child.image.height][axis];
+        (0.0..f64::from(size)).contains(&(point[axis] - child.offset[axis]))
+    }) {
+        return None;
+    }
+    let (mut path, divider, point) = live_divider_at(&child.document, &child.tree, &child.paint, &child.nested, point)?;
+    path.insert(0, hop);
+    Some((path, divider, point))
+}
+
 /// Status preview for a map in a retained live descendant. `Some(None)`
 /// means the pointer is over a mapped image without an eligible region.
 pub(crate) fn live_nested_map_preview(
@@ -988,6 +1013,7 @@ pub(crate) struct EmbeddedImageRequests {
 pub(crate) struct EmbeddedScroll {
     pub(crate) elements: HashMap<NodeId, [f64; 2]>,
     pub(crate) viewport: Option<[f64; 2]>,
+    pub(crate) frameset_tracks: HashMap<NodeId, crate::frames::TrackOverride>,
 }
 
 fn admit_preview_response(
@@ -1206,19 +1232,18 @@ fn paint_embedded_document_bounded(
     } else {
         (HashSet::new(), HashSet::new())
     };
-    let frameset = crate::frames::embedded_frame_tree(layout_document, viewport.width, viewport.height.unwrap_or(f64::from(height)));
-    let (mut tree, mut markers) = frameset.map(|tree| (tree, Default::default())).unwrap_or_else(|| donnatella_render::layout_with_embedded_objects(
-        layout_document,
-        &css,
-        viewport.width,
-        viewport.height,
-        &metrics,
-        &natural,
-        &unavailable,
-        &loaded_objects,
-        &object_images,
-        &|url| safe_load(url),
-    ));
+    let mut frameset = None;
+    let (mut tree, mut markers) = donnatella_layout::frameset::frame_box_tree_with_dividers(
+        layout_document, f64::from(width), f64::from(height), &scroll.frameset_tracks,
+    ).map(|(tree, dividers)| {
+        frameset = Some(Box::new(FramesetPaint { dividers, tracks: scroll.frameset_tracks }));
+        (tree, Default::default())
+    }).unwrap_or_else(|| {
+        donnatella_render::layout_with_embedded_objects(
+            layout_document, &css, viewport.width, viewport.height, &metrics, &natural,
+            &unavailable, &loaded_objects, &object_images, &|url| safe_load(url),
+        )
+    });
     // Reserve each static document's actual laid-out viewport before treating
     // its object as loaded. Relayout after budget rejections so fallback is
     // visible and later viewport measurements reflect that fallback.
@@ -1264,6 +1289,7 @@ fn paint_embedded_document_bounded(
         unavailable,
         loaded_objects,
         object_images,
+        frameset,
         scrollports,
         viewport_scroll_requested: scroll.viewport.is_some(),
         lazy_images: crate::lazy_images::LazyImages {
@@ -1564,6 +1590,7 @@ pub(crate) struct ChildPaint {
     unavailable: HashSet<NodeId>,
     loaded_objects: HashSet<NodeId>,
     object_images: HashSet<NodeId>,
+    frameset: Option<Box<FramesetPaint>>,
     pub(crate) lazy_images: crate::lazy_images::LazyImages,
     pub(crate) lazy_iframes: crate::lazy_images::LazyLoads<u64>,
     pub(crate) lazy_live_iframes: crate::lazy_images::LazyLoads<u64>,
@@ -1574,6 +1601,11 @@ pub(crate) struct ChildPaint {
 struct MarqueePaint {
     base: Box<BoxTree>,
     offsets: HashMap<NodeId, [f64; 2]>,
+}
+
+struct FramesetPaint {
+    dividers: Vec<crate::frames::FrameDivider>,
+    tracks: HashMap<NodeId, crate::frames::TrackOverride>,
 }
 
 impl ChildPaint {
@@ -1669,7 +1701,9 @@ impl ChildPaint {
         metrics: &PangoMetrics,
     ) -> (BoxTree, HashMap<NodeId, donnatella_layout::Scrollport>) {
         let [width, height] = self.viewport.map(f64::from);
-        if let Some(tree) = crate::frames::embedded_frame_tree(doc, width, height) {
+        let empty = HashMap::new();
+        let tracks = self.frameset.as_ref().map_or(&empty, |frameset| &frameset.tracks);
+        if let Some(tree) = donnatella_layout::frameset::frame_box_tree(doc, width, height, tracks) {
             return (tree, HashMap::new());
         }
         let styles = donnatella_layout::style_page_for_layout(doc, &self.css, width, Some(height), metrics);

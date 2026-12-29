@@ -16,10 +16,6 @@ pub(crate) use donnatella_layout::frameset::{
     frame_slots, frameset,
 };
 
-pub(crate) fn embedded_frame_tree(doc: &Document, width: f64, height: f64) -> Option<donnatella_layout::BoxTree> {
-    donnatella_layout::frameset::frame_box_tree(doc, width, height, &HashMap::new())
-}
-
 pub(crate) fn noframes(doc: &Document, container: NodeId) -> Option<NodeId> {
     doc.children(container).iter().copied().find(|&node| doc.is_html_element(node, "noframes"))
 }
@@ -821,29 +817,7 @@ impl FrameState {
             divider.frameset == drag.frameset && divider.axis == drag.axis
                 && divider.boundary == drag.boundary && divider.resizable
         }) else { return false };
-        let axis = match drag.axis { DividerAxis::Columns => 0, DividerAxis::Rows => 1 };
-        let boundary = drag.boundary;
-        if boundary == 0 || boundary >= divider.track_sizes.len() {
-            return false;
-        }
-        let mut resized = divider.track_sizes.clone();
-        let previous = boundary - 1;
-        let pair_start = divider.container[axis] + resized[..previous].iter().sum::<f64>();
-        let pair_size = resized[previous] + resized[boundary];
-        // Keep the other boundaries fixed, including distant noresize
-        // frames. Clamp the dragged divider within its immediate neighbors.
-        const MIN_TRACK_SIZE: f64 = 8.0;
-        if pair_size < 2.0 * MIN_TRACK_SIZE {
-            return false;
-        }
-        let before = (coordinate - drag.pointer_offset - pair_start)
-            .clamp(MIN_TRACK_SIZE, pair_size - MIN_TRACK_SIZE);
-        resized[previous] = before;
-        resized[boundary] = pair_size - before;
-        let override_entry = self.track_overrides.entry(drag.frameset).or_default();
-        if drag.axis == DividerAxis::Columns { override_entry.columns = Some(resized); }
-        else { override_entry.rows = Some(resized); }
-        true
+        divider.resize_tracks(coordinate - drag.pointer_offset, &mut self.track_overrides)
     }
 
     /// Resolve form destinations from connected browsing contexts. Iframes

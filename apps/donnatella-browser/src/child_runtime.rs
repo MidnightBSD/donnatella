@@ -1588,12 +1588,12 @@ impl ChildDocuments {
                 }
                 snapshot
             });
-            (css, images, viewport_scroll, elements, engine.navigation_initiator())
+            (css, images, viewport_scroll, elements, engine.navigation_initiator(), engine.frameset_track_overrides())
         });
-        let (css, images_from_script, viewport_scroll, mut elements, initiator) = script.map_or_else(
-            || (None, None, None, HashMap::new(), None),
-            |(css, images, viewport_scroll, elements, initiator)| {
-                (Some(css), images, viewport_scroll, elements, Some(initiator))
+        let (css, images_from_script, viewport_scroll, mut elements, initiator, frameset_tracks) = script.map_or_else(
+            || (None, None, None, HashMap::new(), None, HashMap::new()),
+            |(css, images, viewport_scroll, elements, initiator, frameset_tracks)| {
+                (Some(css), images, viewport_scroll, elements, Some(initiator), frameset_tracks)
             },
         );
         let css = css.unwrap_or_else(|| {
@@ -1630,6 +1630,7 @@ impl ChildDocuments {
         let scroll = embedded::EmbeddedScroll {
             elements,
             viewport: viewport_scroll.map(|request| request.offset).or(restored_offset),
+            frameset_tracks,
         };
         child.nested_iframes.begin_paint(visible.map_or_else(Default::default, |requests| requests.iframes.clone()));
         let safe_fetch = |url: &str| {

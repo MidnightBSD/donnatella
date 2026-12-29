@@ -43,6 +43,38 @@ pub struct FrameDivider {
     pub border_segments: Vec<[f64; 4]>,
 }
 
+impl FrameDivider {
+    pub fn contains(&self, [x, y]: [f64; 2]) -> bool {
+        let [left, top, width, height] = self.bounds;
+        x >= left && x <= left + width && y >= top && y <= top + height
+    }
+
+    pub fn resize_tracks(&self, coordinate: f64, overrides: &mut HashMap<NodeId, TrackOverride>) -> bool {
+        if !self.resizable || self.boundary == 0 || self.boundary >= self.track_sizes.len() || !coordinate.is_finite() {
+            return false;
+        }
+        let axis = usize::from(self.axis == DividerAxis::Rows);
+        let previous = self.boundary - 1;
+        let mut tracks = self.track_sizes.clone();
+        let start = self.container[axis] + tracks[..previous].iter().sum::<f64>();
+        let size = tracks[previous] + tracks[self.boundary];
+        // Keep distant boundaries fixed and prevent either pane collapsing.
+        const MIN_TRACK_SIZE: f64 = 8.0;
+        if size < 2.0 * MIN_TRACK_SIZE {
+            return false;
+        }
+        let before = (coordinate - start).clamp(MIN_TRACK_SIZE, size - MIN_TRACK_SIZE);
+        tracks[previous] = before;
+        tracks[self.boundary] = size - before;
+        let entry = overrides.entry(self.frameset).or_default();
+        match self.axis {
+            DividerAxis::Columns => entry.columns = Some(tracks),
+            DividerAxis::Rows => entry.rows = Some(tracks),
+        }
+        true
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TrackOverride {
     pub columns: Option<Vec<f64>>,
@@ -285,6 +317,12 @@ pub fn frame_slots(doc: &Document, width: f64, height: f64) -> Option<Vec<FrameS
 pub fn frame_box_tree(
     doc: &Document, width: f64, height: f64, overrides: &HashMap<NodeId, TrackOverride>,
 ) -> Option<crate::BoxTree> {
+    frame_box_tree_with_dividers(doc, width, height, overrides).map(|(tree, _)| tree)
+}
+
+pub fn frame_box_tree_with_dividers(
+    doc: &Document, width: f64, height: f64, overrides: &HashMap<NodeId, TrackOverride>,
+) -> Option<(crate::BoxTree, Vec<FrameDivider>)> {
     use donnatella_css::Color;
     use crate::{BoxKind, BoxNode, BoxTree, Display, ResolvedProps};
 
@@ -305,8 +343,8 @@ pub fn frame_box_tree(
         (child.x, child.y, child.width, child.height) = (x, y, width, height);
         root.children.push(child);
     }
-    for divider in dividers {
-        for [x, y, width, height] in divider.border_segments {
+    for divider in &dividers {
+        for &[x, y, width, height] in &divider.border_segments {
             let strips = match divider.axis {
                 DividerAxis::Columns => [[x, y, 2.0, height], [x + 2.0, y, 2.0, height]],
                 DividerAxis::Rows => [[x, y, width, 2.0], [x, y + 2.0, width, 2.0]],
@@ -321,5 +359,5 @@ pub fn frame_box_tree(
             }
         }
     }
-    Some(BoxTree { root })
+    Some((BoxTree { root }, dividers))
 }

@@ -81,7 +81,7 @@ pub struct PageState {
     /// Child browsing contexts created by ordinary `<iframe>` elements.
     pub(crate) iframe_frames: std::sync::Arc<std::sync::Mutex<crate::frames::FrameState>>,
     pub(crate) scrollbar_drag: Option<crate::frame_scroll::ScrollbarDrag>,
-    pub(crate) divider_drag: Option<crate::frames::DividerDrag>,
+    pub(crate) divider_drag: Option<crate::FrameDividerCapture>,
     pub(crate) range_pointer: Option<crate::RangePointer>,
     pub(crate) link_press: Option<crate::LinkPress>,
     pub(crate) pointer_sequence: u64,
@@ -336,7 +336,10 @@ impl WebView {
             drag.connect_drag_update(move |gesture, dx, dy| {
                 if let Some((widget, (x, y))) = weak.upgrade().zip(gesture.start_point()) {
                     if let Some(page) = widget.page() {
-                        crate::track_selection_viewport_point(&page, [x + dx, y + dy]);
+                        let point = [x + dx, y + dy];
+                        if !crate::drag_frame_divider(&page, &widget, point) {
+                            crate::track_selection_viewport_point(&page, point);
+                        }
                     }
                 }
             });
