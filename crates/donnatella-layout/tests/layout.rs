@@ -1556,6 +1556,35 @@ fn table_cellspacing_attr_sets_spacing() {
 }
 
 #[test]
+fn spanning_minimum_uses_definite_column_room_before_automatic_tracks() {
+    for (span, gap, hints, widths) in [
+        (90, 0, [0, 50, 90], [10.0, 30.0, 50.0]),
+        (210, 0, [0, 50, 90], [70.0, 50.0, 90.0]),
+        (90, 8, [0, 50, 90], [10.0, 24.6666666667, 39.3333333333]),
+        (210, 0, [0, 0, 0], [70.0, 70.0, 70.0]),
+    ] {
+        for direction in ["ltr", "rtl"] {
+            let row = hints.into_iter().enumerate().map(|(index, preferred)| {
+                let width = if preferred > 0 { format!(" width='{preferred}'") } else { String::new() };
+                format!("<td id=c{index}{width}><div style='width:10px'></div></td>")
+            }).collect::<String>();
+            let html = format!("<!doctype html><table id=t dir={direction}><tr><td colspan=3><div style='width:{span}px'></div></td></tr><tr>{row}</tr></table>");
+            let doc = donnatella_html::parse(&html);
+            let css = format!("table {{width:1px;border-spacing:{gap}px}} td {{padding:0}}");
+            let tree = build_and_layout(&doc, &css, 800.0, &MockMetrics);
+            let width = |id| {
+                let node = doc.get_element_by_id(id).unwrap();
+                find(&tree.root, &|b| b.element == Some(node)).unwrap().width
+            };
+            assert!((width("t") - f64::from(span + 2 * gap)).abs() < 0.01);
+            for (id, expected) in ["c0", "c1", "c2"].into_iter().zip(widths) {
+                assert!((width(id) - expected).abs() < 0.01, "{direction} {span} {id}: {}", width(id));
+            }
+        }
+    }
+}
+
+#[test]
 fn table_rowspan_stretches_cell_over_rows() {
     let doc = donnatella_html::parse(
         "<body><table><tr><td rowspan=\"2\">x</td><td>a</td></tr><tr><td>b</td></tr></table></body>",

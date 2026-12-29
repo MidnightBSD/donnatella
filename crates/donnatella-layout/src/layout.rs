@@ -4048,6 +4048,33 @@ fn grow_table_column_span(tracks: &mut [f64], constrained: &[bool], width: f64, 
     }
 }
 
+fn grow_table_column_minimums(
+    minimums: &mut [f64], preferred: &[f64], constrained: &[bool], width: f64, spacing: f64,
+) {
+    let internal_spacing = (minimums.len() - 1) as f64 * spacing;
+    let deficit = width - internal_spacing - minimums.iter().sum::<f64>();
+    if deficit <= 0.0 {
+        return;
+    }
+    // Begin with the min-content guess and advance constrained columns
+    // toward their preferred widths. Auto tracks keep their minimums
+    // until the span needs more than this constrained-width guess.
+    let room = |minimum: f64, preferred: f64, constrained: bool| {
+        if constrained { (preferred - minimum).max(0.0) } else { 0.0 }
+    };
+    let available: f64 = minimums.iter().zip(preferred).zip(constrained)
+        .map(|((&minimum, &preferred), &constrained)| room(minimum, preferred, constrained)).sum();
+    if available > 0.0 {
+        let fraction = (deficit / available).min(1.0);
+        for ((minimum, &preferred), &constrained) in minimums.iter_mut().zip(preferred).zip(constrained) {
+            *minimum += fraction * room(*minimum, preferred, constrained);
+        }
+    }
+    if deficit > available {
+        grow_table_column_span(minimums, constrained, width, spacing);
+    }
+}
+
 struct SideCaption {
     box_node: BoxNode,
     outer_width: f64,
@@ -4702,7 +4729,7 @@ fn layout_table_f(
             let preferred = (outer_max_content_width(cell, l) - margins).max(minimum);
             let range = col..col + span;
             let constrained = &constrained[range.clone()];
-            grow_table_column_span(&mut minw[range.clone()], constrained, minimum, hs);
+            grow_table_column_minimums(&mut minw[range.clone()], &pref[range.clone()], constrained, minimum, hs);
             grow_table_column_span(&mut pref[range.clone()], constrained, preferred, hs);
             for (preferred, &minimum) in pref[range.clone()].iter_mut().zip(&minw[range]) {
                 *preferred = preferred.max(minimum);
