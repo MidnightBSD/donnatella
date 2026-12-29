@@ -5,6 +5,61 @@ use donnatella_layout::{BoxNode, FontMetrics};
 use donnatella_render::{render_to_png, PangoMetrics};
 
 #[test]
+fn first_letter_color_preserves_shaping_and_wrap_boundaries() {
+    fn runs(node: &BoxNode, out: &mut Vec<(String, [f64; 4])>) {
+        if node.kind == donnatella_layout::box_tree::BoxKind::TextRun {
+            out.push((node.text.clone(), [node.x, node.y, node.width, node.height]));
+        }
+        for child in &node.children {
+            runs(child, out);
+        }
+    }
+
+    let metrics = PangoMetrics::new();
+    for word in ["AV", "To"] {
+        let doc = donnatella_html::parse(&format!("<!doctype html><p>{word} {word}</p>"));
+        let build = |width: f64, first_letter: &str| {
+            let css = format!("body,p {{ margin:0; font:64px/1 'DejaVu Serif' }}
+                               p {{ width:{width}px }} {first_letter}");
+            donnatella_layout::build_and_layout(&doc, &css, 240.0, &metrics)
+        };
+        let mut natural = Vec::new();
+        runs(&build(240.0, "").root, &mut natural);
+        let width: f64 = natural.iter().map(|(_, rect)| rect[2]).sum();
+        for delta in [-1.0, 1.0] {
+            let plain = build(width + delta, "");
+            let colored = build(width + delta, "p::first-letter { color:red }");
+            let (mut expected, mut actual) = (Vec::new(), Vec::new());
+            runs(&plain.root, &mut expected);
+            runs(&colored.root, &mut actual);
+            assert_eq!(actual, expected, "{word} at {width} + {delta}");
+            let mut plain = donnatella_render::render_to_surface(240, 160, &plain).unwrap();
+            let mut colored = donnatella_render::render_to_surface(240, 160, &colored).unwrap();
+            let plain = plain.data().unwrap();
+            let colored = colored.data().unwrap();
+            let is_ink = |pixel: &[u8]| pixel[..3].iter().any(|&channel| channel < 255);
+            assert!(colored.chunks_exact(4).any(|pixel| pixel[2] > pixel[1]));
+            assert!(plain.chunks_exact(4).zip(colored.chunks_exact(4))
+                .all(|(plain, colored)| is_ink(plain) == is_ink(colored)));
+        }
+    }
+}
+
+#[test]
+fn transparent_first_letter_does_not_paint() {
+    let css = "p { font: 64px monospace; } p::first-letter, span { color: transparent; }";
+    let metrics = PangoMetrics::new();
+    let render = |html| {
+        let doc = donnatella_html::parse(html);
+        let tree = donnatella_layout::build_and_layout(&doc, css, 300.0, &metrics);
+        donnatella_render::render_to_surface(300, 240, &tree).unwrap()
+    };
+    let mut colored = render("<!doctype html><p>XX</p>");
+    let mut reference = render("<!doctype html><p><span>X</span>X</p>");
+    assert!(colored.data().unwrap().as_ref() == reference.data().unwrap().as_ref());
+}
+
+#[test]
 fn simple_vertical_table_text_rotates_glyph_ink() {
     let doc = donnatella_html::parse("<!doctype html><table><tr><td>LLLL</td></tr></table>");
     let mut extents = Vec::new();

@@ -13,6 +13,7 @@
 //! ```
 
 pub mod box_tree;
+mod first_letter;
 mod counter_style;
 mod counters;
 mod quote_delimiters;

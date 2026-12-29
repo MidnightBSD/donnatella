@@ -664,7 +664,7 @@ fn layout_block_f_with_subgrid(
 
 /// Whether a box contains its own floats and keeps clear of those outside: it
 /// establishes a block formatting context, or its layout is not block layout.
-fn has_own_floats(b: &BoxNode) -> bool {
+pub(crate) fn has_own_floats(b: &BoxNode) -> bool {
     b.fieldset.is_some()
         || b.props.separate_margin_context
         || aligns_block_contents(b)
@@ -1041,6 +1041,14 @@ fn layout_block_with_child_height_context(
             } else {
                 0.0
             };
+            let first_letter_color = if first_content {
+                match b.first_letter_color.as_deref() {
+                    Some(crate::box_tree::FirstLetterColor::Line(color)) => Some(*color),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             first_content = false;
             let (lines, run_height, _) = layout_inline_run_f(
                 run,
@@ -1059,6 +1067,7 @@ fn layout_block_with_child_height_context(
                 indent,
                 cb,
                 InlineFlow::Horizontal(Some(&b.props)),
+                first_letter_color,
             );
             let line_count = lines.len();
             b.children.splice(start..start, lines);
@@ -6311,10 +6320,15 @@ fn vertical_cell_intrinsic(cell: &BoxNode, l: &Layout) -> Option<VerticalIntrins
 fn measure_vertical_inline(
     wrapper: &mut BoxNode, p: &ResolvedProps, inline: f64, l: &Layout, cb: Cb,
 ) -> (f64, Option<f64>) {
+    let first_letter_color = match wrapper.first_letter_color.as_deref() {
+        Some(crate::box_tree::FirstLetterColor::Line(color)) => Some(*color),
+        _ => None,
+    };
     let (lines, block_size, first_baseline) = layout_inline_run_f(
         std::mem::take(&mut wrapper.children),
         0.0, 0.0, inline, l, p.text_align, p.text_align_last, p.direction,
         false, false, p.white_space, &[], 0.0, cb, InlineFlow::Vertical(p),
+        first_letter_color,
     );
     wrapper.children = lines;
     (block_size, first_baseline)
@@ -8744,6 +8758,7 @@ struct InlineItem {
     text: Option<String>,
     baseline_shift: f64,
     background: Option<donnatella_css::Color>,
+    first_letter_bytes: Option<Box<std::ops::Range<usize>>>,
     replaced: Option<(f64, f64)>, // (w, h)
     natural_size: Option<(f64, f64)>,
     image_object_style: Option<std::sync::Arc<crate::box_tree::ImageObjectStyle>>,
@@ -8788,6 +8803,7 @@ impl InlineItem {
             text: None,
             baseline_shift,
             background: None,
+            first_letter_bytes: None,
             replaced: None,
             natural_size: None,
             image_object_style: None,
@@ -8826,6 +8842,7 @@ impl InlineItem {
             text: Some(text),
             baseline_shift: self.baseline_shift,
             background: self.background,
+            first_letter_bytes: None,
             replaced: None,
             natural_size: None,
             image_object_style: None,
@@ -8981,6 +8998,7 @@ fn flatten_inline(
                         text: None,
                         baseline_shift: parent_shift,
                         background: parent_background,
+                        first_letter_bytes: None,
                         replaced: Some((w, h)),
                         natural_size: Some((w, h)),
                         image_object_style: None,
@@ -9026,6 +9044,7 @@ fn flatten_inline(
                     text: None,
                     baseline_shift: parent_shift,
                     background: parent_background,
+                    first_letter_bytes: None,
                     replaced: None,
                     natural_size: None,
                     image_object_style: None,
@@ -9104,6 +9123,7 @@ fn flatten_inline(
                     text: None,
                     baseline_shift: parent_shift,
                     background: None,
+                    first_letter_bytes: None,
                     replaced: Some((w, h)),
                     natural_size: b.natural_size,
                     image_object_style: b.image_object_style,
@@ -9784,6 +9804,44 @@ struct LineBuilder<'f> {
     horizontal_parent: Option<&'f ResolvedProps>,
     vertical_strut: Option<VerticalLineStrut>,
     first_vertical_baseline: Option<f64>,
+    first_letter_color: Option<donnatella_css::Color>,
+}
+
+/// Find the initial letter in logical order after line breaking, before
+/// bidi reorders the pieces. Only the paint range is recorded.
+fn mark_first_letter(items: &mut [(InlineItem, f64)]) {
+    use crate::first_letter::{InitialText, initial_text};
+    let mut prefix = None;
+    for index in 0..items.len() {
+        let item = &items[index].0;
+        if item.bidi_ghost || item.inside_marker {
+            continue;
+        }
+        let Some(text) = item.text.as_deref() else { return };
+        match initial_text(text) {
+            InitialText::Empty => {}
+            InitialText::Blocked => return,
+            InitialText::Prefix(bytes) => {
+                prefix.get_or_insert((index, bytes));
+            }
+            InitialText::Letter(bytes) => {
+                if let Some((start, punctuation)) = prefix {
+                    let opening = &items[start].0;
+                    let same_text = opening.element.is_some() && opening.element == item.element;
+                    let same_generated = opening.generated_from.is_some()
+                        && opening.generated_from == item.generated_from;
+                    // Choose the initial part when the text crosses inline
+                    // elements. Keep punctuation and letter from one text node.
+                    items[start].0.first_letter_bytes = Some(Box::new(punctuation));
+                    if !same_text && !same_generated {
+                        return;
+                    }
+                }
+                items[index].0.first_letter_bytes = Some(Box::new(bytes));
+                return;
+            }
+        }
+    }
 }
 
 impl<'f> LineBuilder<'f> {
@@ -9819,6 +9877,7 @@ impl<'f> LineBuilder<'f> {
             horizontal_parent: None,
             vertical_strut: None,
             first_vertical_baseline: None,
+            first_letter_color: None,
         }
     }
 
@@ -9914,6 +9973,9 @@ impl<'f> LineBuilder<'f> {
     fn flush_impl(&mut self, l: &Layout, cb: Cb, line_break: Option<&InlineItem>, is_last: bool) {
         if self.cur.is_empty() && line_break.is_none() {
             return;
+        }
+        if self.lines.is_empty() && self.first_letter_color.is_some() {
+            mark_first_letter(&mut self.cur);
         }
         let isolated = self.paragraph_bidi;
         if isolated {
@@ -10092,6 +10154,15 @@ impl<'f> LineBuilder<'f> {
                 b.inline_baseline_shift = item.baseline_shift;
                 if b.kind == BoxKind::TextRun {
                     b.props.background = item.background;
+                    if let (Some(bytes), Some(color)) = (item.first_letter_bytes, self.first_letter_color) {
+                        if *bytes == (0..b.text.len()) {
+                            b.props.color = color;
+                        } else if b.props.color != color {
+                            b.first_letter_color = Some(Box::new(crate::box_tree::FirstLetterColor::Fragment {
+                                bytes: *bytes, color,
+                            }));
+                        }
+                    }
                 }
                 b.alt_text = item.alt_text;
                 if let Some(control) = item.control {
@@ -10387,6 +10458,7 @@ pub fn layout_inline_run(
         0.0,
         (0.0, 0.0, width, f64::INFINITY),
         InlineFlow::Horizontal(None),
+        None,
     );
     (lines, height)
 }
@@ -10412,6 +10484,7 @@ fn layout_inline_run_f(
     first_indent: f64,
     cb: Cb,
     flow: InlineFlow<'_>,
+    first_letter_color: Option<donnatella_css::Color>,
 ) -> (Vec<BoxNode>, f64, Option<f64>) {
     let mut items = Vec::new();
     flatten_inline(run, l, width, cb, 0.0, None, None, matches!(flow, InlineFlow::Vertical(_)), &mut items);
@@ -10446,6 +10519,7 @@ fn layout_inline_run_f(
     });
     let can_wrap = white_space.wraps();
     let mut lb = LineBuilder::new(x, y, width, align, align_last, direction, break_all, can_wrap, floats, first_indent);
+    lb.first_letter_color = first_letter_color;
     match flow {
         InlineFlow::Horizontal(parent) => lb.horizontal_parent = parent,
         InlineFlow::Vertical(p) => {

@@ -1511,6 +1511,29 @@ fn paint_box_inner(
                     ink.b = visited.b;
                 }
             }
+            if let Some(donnatella_layout::box_tree::FirstLetterColor::Fragment { bytes, color }) =
+                b.first_letter_color.as_deref()
+            {
+                let offset = if directional.is_some() { 3 } else { 0 };
+                let start = (bytes.start + offset) as u32;
+                let end = (bytes.end + offset) as u32;
+                let attrs = layout.attributes().unwrap_or_else(pango::AttrList::new);
+                let channel = |value: u8| u16::from(value) * 257;
+                let mut foreground = pango::AttrColor::new_foreground(
+                    channel(color.r), channel(color.g), channel(color.b),
+                );
+                foreground.set_start_index(start);
+                foreground.set_end_index(end);
+                attrs.insert(foreground);
+                // Pango uses zero to mean the current drawing alpha.
+                // Its smallest nonzero alpha rounds to transparent on an 8-bit surface.
+                let alpha_value = ((color.a * 65535.0).round() as u16).max(1);
+                let mut alpha = pango::AttrInt::new_foreground_alpha(alpha_value);
+                alpha.set_start_index(start);
+                alpha.set_end_index(end);
+                attrs.insert(alpha);
+                layout.set_attributes(Some(&attrs));
+            }
             set_color(cr, ink);
             let baseline_offset = if directional.is_some() {
                 let logical = make_layout(cr, &b.text, &b.props.font, ls, ws);

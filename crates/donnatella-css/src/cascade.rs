@@ -182,10 +182,11 @@ impl ComputedStyle {
     }
 }
 
-const BOX_PSEUDOS: [PseudoElement; 12] = [
+const BOX_PSEUDOS: [PseudoElement; 13] = [
     PseudoElement::Before,
     PseudoElement::After,
     PseudoElement::Marker,
+    PseudoElement::FirstLetter,
     PseudoElement::Backdrop,
     PseudoElement::DetailsContent,
     PseudoElement::DetailsContentBefore,
@@ -1029,6 +1030,15 @@ impl StyleEngine {
                     props: resolve_winners(&ms),
                     ..Default::default()
                 };
+                // First-letter color inherits from the selected inline content.
+                if pe == PseudoElement::FirstLetter {
+                    resolve_variables(&mut pcs, out.get(&el), &mut custom_properties);
+                    pcs.props.retain(|name, _| name == "color");
+                    if !pcs.props.is_empty() {
+                        pseudo_out.insert((el, pe), pcs);
+                    }
+                    continue;
+                }
                 // Markers inherit the item's resolved font and color in
                 // box construction, where relative lengths are already known.
                 if pe == PseudoElement::Marker {

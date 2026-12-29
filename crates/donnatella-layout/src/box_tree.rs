@@ -1650,12 +1650,21 @@ impl RubyTrackRow {
     }
 }
 
+/// Paint data for the first typographic letter without splitting its text run.
+#[derive(Clone, Debug)]
+pub enum FirstLetterColor {
+    Line(Color),
+    Fragment { bytes: std::ops::Range<usize>, color: Color },
+}
+
 #[derive(Clone, Debug)]
 pub struct BoxNode {
     pub kind: BoxKind,
     /// Identifies this box and its copies during layout; 0 for boxes that
     /// layout itself creates.
     pub(crate) measure_id: usize,
+    /// First-letter styling on an unlaid inline run or a laid-out text fragment.
+    pub first_letter_color: Option<Box<FirstLetterColor>>,
     pub(crate) paint_containment_insets: Option<Box<[f64; 4]>>,
     pub(crate) dialog_box: Option<DialogBox>,
     pub fieldset: Option<FieldsetLayout>,
@@ -1912,6 +1921,7 @@ impl BoxNode {
     pub fn new(kind: BoxKind, element: Option<NodeId>, props: ResolvedProps) -> Self {
         BoxNode {
             measure_id: 0,
+            first_letter_color: None,
             paint_containment_insets: None,
             kind,
             dialog_box: None,
@@ -4958,6 +4968,9 @@ fn build_children_with(
                     }
                 } else {
                     b.children = fixup_children(b.children, b.props.display, &b.props);
+                }
+                if let Some(first_letter) = pseudo.get(&(child, PseudoElement::FirstLetter)) {
+                    crate::first_letter::apply_color(&mut b, first_letter);
                 }
                 if doc.is_input_type(child, "file") {
                     file_control_content(doc, child, &mut b, pseudo);

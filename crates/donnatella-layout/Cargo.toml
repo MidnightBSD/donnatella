@@ -10,6 +10,7 @@ donnatella-dom = { path = "../donnatella-dom" }
 donnatella-css = { path = "../donnatella-css" }
 unicode-linebreak = "0.1.5"
 unicode-segmentation = "1.12"
+icu_properties = "2.3"
 
 [dev-dependencies]
 donnatella-html = { path = "../donnatella-html" }

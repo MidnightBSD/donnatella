@@ -633,6 +633,7 @@ dependencies = [
  "donnatella-dom",
  "donnatella-html",
  "donnatella-xml",
+ "icu_properties",
  "unicode-linebreak",
  "unicode-segmentation",
 ]
