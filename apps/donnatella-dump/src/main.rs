@@ -94,8 +94,9 @@ fn frame_document(response: &donnatella_net::FetchResponse, scripting: bool) -> 
     if response.header("content-disposition").is_some_and(|value| value.trim_start().to_ascii_lowercase().starts_with("attachment")) {
         return None;
     }
-    let essence = response.header("content-type").unwrap_or("").split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-    let content_type = response.header("content-type").unwrap_or("");
+    // as in the browser, a response that names no type is read as HTML
+    let content_type = response.header("content-type").unwrap_or("text/html");
+    let essence = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     let xml = matches!(essence.as_str(), "application/xhtml+xml" | "text/xml" | "application/xml" | "image/svg+xml");
     if !xml && essence != "text/html" {
         return None;
@@ -189,7 +190,7 @@ impl Frames {
                 if self.navigations > 512 {
                     continue;
                 }
-            } else if self.seen.len() >= 64 || !self.seen.insert(frame.clone()) {
+            } else if self.seen.len() >= 256 || !self.seen.insert(frame.clone()) {
                 continue;
             }
             let target = src.as_deref().filter(|src| !src.is_empty() && *src != "about:blank").and_then(|src| {
