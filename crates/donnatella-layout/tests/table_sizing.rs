@@ -296,6 +296,33 @@ fn collapsed_column_group_removes_width_and_gutter_without_resizing_other_tracks
 }
 
 #[test]
+fn hidden_table_parts_collapse_their_tracks_and_retain_their_roles() {
+    let html = "<!doctype html><table id=table>
+        <col id=column hidden><col>
+        <tbody id=group hidden><tr><td class=wide></td><td></td></tr></tbody>
+        <tbody>
+            <tr id=row hidden><td></td><td></td></tr>
+            <tr><td id=collapsed></td><td id=visible></td></tr>
+        </tbody></table>";
+    let css = "table { border-spacing: 0 }
+               td { width: 30px; height: 20px; padding: 0 }
+               .wide { width: 60px }";
+    let doc = donnatella_html::parse(html);
+    let styles = donnatella_layout::style_document(&doc, css);
+    for (id, display) in [("column", "table-column"), ("group", "table-row-group"), ("row", "table-row")] {
+        let node = doc.get_element_by_id(id).unwrap();
+        assert_eq!(styles[&node].get("display"), Some(display));
+        assert_eq!(styles[&node].get("visibility"), Some("collapse"));
+    }
+    assert_eq!(geometry(html, css, "table"), (30.0, 20.0));
+    assert_eq!(geometry(html, css, "collapsed").0, 0.0);
+    assert_eq!(geometry(html, css, "visible"), (30.0, 20.0));
+
+    let shown = format!("{css} [hidden] {{ visibility: visible }}");
+    assert_eq!(geometry(html, &shown, "table"), (90.0, 60.0));
+}
+
+#[test]
 fn collapsed_cell_and_non_table_box_retain_their_geometry() {
     let html = "<table><tr><td id=cell></td></tr></table><div id=block></div>";
     let css = "#cell, #block { visibility: collapse; width: 40px; height: 20px; padding: 0 }";

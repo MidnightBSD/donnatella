@@ -155,7 +155,10 @@ progress, meter { display: inline-block; width: 10em; height: 1em; vertical-alig
 audio:not([controls]) { display: none }
 audio { width: 300px; height: 32px }
 input[type=hidden] { display: none !important }
-[hidden]:not([hidden="until-found" i]):not(embed) { display: none }
+[hidden]:not([hidden="until-found" i]):not(embed):not(:where(colgroup, col, thead, tbody, tfoot, tr)) {
+    display: none;
+}
+:is(colgroup, col, thead, tbody, tfoot, tr)[hidden] { visibility: collapse }
 [hidden="until-found" i]:not(embed) { content-visibility: hidden }
 embed[hidden] { display: inline; width: 0px; height: 0px }
 body { margin: 8px }
