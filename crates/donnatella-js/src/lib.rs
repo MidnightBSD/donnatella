@@ -949,6 +949,25 @@ impl JsEngine {
         viewport: donnatella_render::ImageViewport,
         load: &dyn Fn(&str) -> Option<donnatella_render::DecodedImageResource>,
     ) -> JsResult<()> {
+        self.pump_image_tasks_with_timers(viewport, load, true)
+    }
+
+    /// Process image requests, their events, and promise reactions in a
+    /// document that is about to be replaced by a pending navigation.
+    pub fn pump_image_tasks_before_navigation(
+        &mut self,
+        viewport: donnatella_render::ImageViewport,
+        load: &dyn Fn(&str) -> Option<donnatella_render::DecodedImageResource>,
+    ) -> JsResult<()> {
+        self.pump_image_tasks_with_timers(viewport, load, false)
+    }
+
+    fn pump_image_tasks_with_timers(
+        &mut self,
+        viewport: donnatella_render::ImageViewport,
+        load: &dyn Fn(&str) -> Option<donnatella_render::DecodedImageResource>,
+        pump_timers: bool,
+    ) -> JsResult<()> {
         let mut metrics = None;
         let started = Instant::now();
         for _ in 0..50 {
@@ -1004,7 +1023,9 @@ impl JsEngine {
             let decoded = crate::image_loading::settle_decodes(&self.host, &mut self.ctx)?;
             // Run image selection again after load handlers and their promise
             // jobs, before a timer can resume the newly selected lazy request.
-            if preloads == 0 && count == 0 && decoded == 0 && self.pump_timers()? == 0 || self.slice_is_over(started) {
+            if (preloads == 0 && count == 0 && decoded == 0
+                && (!pump_timers || self.pump_timers()? == 0)) || self.slice_is_over(started)
+            {
                 break;
             }
         }

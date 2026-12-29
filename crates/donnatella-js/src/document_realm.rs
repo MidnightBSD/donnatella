@@ -192,15 +192,26 @@ impl JsEngine {
         node: NodeId,
         connection: u64,
     ) -> Option<crate::NavigationRequest> {
-        if !Container::Frame(connection).is_current(&self.host.doc.borrow(), node) {
+        self.with_initial_frame(node, connection, |engine| engine.take_navigation_request()).flatten()
+    }
+
+    /// Run work in an already exposed initial frame without committing its navigation.
+    pub fn with_initial_frame<T>(
+        &mut self,
+        node: NodeId,
+        connection: u64,
+        run: impl FnOnce(&mut Self) -> T,
+    ) -> Option<T> {
+        let container = Container::Frame(connection);
+        if !container.is_current(&self.host.doc.borrow(), node) {
             return None;
         }
         let mut initial = self.host.initial_frames.borrow_mut().remove(&node)?;
-        let request = self.with_document(&mut initial.document, |engine| {
-            engine.take_navigation_request()
-        });
-        self.host.initial_frames.borrow_mut().insert(node, initial);
-        request
+        let result = self.with_document(&mut initial.document, run);
+        if container.is_current(&self.host.doc.borrow(), node) {
+            self.host.initial_frames.borrow_mut().insert(node, initial);
+        }
+        Some(result)
     }
 
     /// Register the live document committed by an object resource.

@@ -908,6 +908,26 @@ impl ChildDocuments {
         Self { image_client: Some(image_client), ..Self::default() }
     }
 
+    /// Parent scripts can enqueue image work before the srcdoc navigation
+    /// takes the initial realm away from the iframe.
+    pub(crate) fn pump_initial_frame_images(
+        &self, agent: &mut JsEngine, node: NodeId, connection: u64,
+        viewport: ChildViewport, security_url: &str,
+    ) {
+        let Some(client) = self.image_client.as_ref() else { return };
+        let viewport = image_viewport(viewport.size, viewport.device_pixel_ratio(self.dpr));
+        let _ = agent.with_initial_frame(node, connection, |engine| {
+            let security_url = if engine.allows_local_files() { security_url } else { "about:blank" };
+            let client = image_client_for_document(
+                Some(client), &engine.host.doc.borrow(), engine.origin().is_opaque(),
+            );
+            let cache = std::cell::RefCell::new(HashMap::new());
+            let _ = engine.pump_image_tasks_before_navigation(viewport, &|url| {
+                cached_image(&mut cache.borrow_mut(), client.as_deref(), security_url, url)
+            });
+        });
+    }
+
     pub(crate) fn set_object_wake(&mut self, wake: embedded::ObjectWake) {
         self.object_wake = Some(wake);
     }

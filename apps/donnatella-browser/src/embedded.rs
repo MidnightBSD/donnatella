@@ -1710,6 +1710,22 @@ pub(crate) fn render_iframe(
         |(_, scripts)| scripts.for_descendant_frame(sandbox),
     );
     let security = containing_child.map_or(parent_url, |(url, _)| url);
+    if let (Some(srcdoc), Some(engine)) = (parent.get_attribute(node, "srcdoc"), agent.as_deref_mut()) {
+        let matches = |doc: &Document| {
+            doc.is_frame_element(node) && doc.is_connected(node)
+                && doc.iframe_connection_epoch(node) == connection
+                && doc.get_attribute(node, "srcdoc") == Some(srcdoc)
+                && doc.get_attribute(node, "sandbox") == parent.get_attribute(node, "sandbox")
+        };
+        if !matches(&engine.host.doc.borrow()) {
+            return None;
+        }
+        children.pump_initial_frame_images(engine, node, connection, viewport, security);
+        // A load listener can replace the source or disconnect this frame.
+        if !matches(&engine.host.doc.borrow()) {
+            return None;
+        }
+    }
     loads.collect_initial_navigation(parent, node, agent.as_deref_mut());
     let selection = loads.select(parent, node, parent_url, base, navigated_url, posted_response.is_some(), epoch,
         children.restored_document_matches(node, parent));
@@ -3470,6 +3486,33 @@ mod tests {
         let iframe = parent.get_elements_by_tag_name("iframe")[0];
         assert_eq!(children[&iframe].url, "about:srcdoc");
         assert_eq!(children[&iframe].base_url, "https://example.test/shared/");
+    }
+
+    #[test]
+    fn initial_srcdoc_image_load_can_remove_its_frame_before_navigation_commits() {
+        let mut parent = donnatella_html::parse_document("<iframe id=frame srcdoc=child></iframe>");
+        parent.url = Some("https://example.test/".into());
+        let mut engine = donnatella_js::JsEngine::new(parent.clone()).unwrap();
+        engine.eval(r#"
+            let outcome = "pending";
+            const frame = document.getElementById("frame");
+            const initial = frame.contentDocument;
+            const image = initial.createElement("img");
+            image.onload = () => {
+                outcome = initial.URL;
+                frame.remove();
+            };
+            image.src = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABAQMAAAAl21bKAAAAA1BMVEUAgACc+aWRAAAACklEQVQI12NgAAAAAgAB4iG8MwAAAABJRU5ErkJggg==";
+        "#).unwrap();
+        let mut children = crate::child_runtime::ChildDocuments::with_image_client(donnatella_net::Client::default());
+        let documents = load_iframe_documents(
+            &parent, &HashSet::new(), &|_| None, &|_| None, &|_| None,
+            &HashMap::new(), &HashMap::new(), &HashMap::new(),
+            &mut children, &mut Default::default(), Some(&mut engine),
+        );
+        assert!(documents.is_empty());
+        assert_eq!(engine.eval("outcome").unwrap().as_string().unwrap().to_std_string_escaped(), "about:blank");
+        assert_eq!(engine.eval("frame.contentDocument === null").unwrap().as_boolean(), Some(true));
     }
 
     #[test]
