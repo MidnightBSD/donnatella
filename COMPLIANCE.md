@@ -110,7 +110,7 @@ or test-run logs; git history and commit messages hold those.
 
 ### Images
 
-- `picture`, `srcset`, `sizes` (including `auto`), density, `currentSrc`, `decode()`, legacy `align`/`hspace`/`vspace`/`border`, `loading=lazy` (tabs, live frames and live nested object/embed documents).
+- `picture`, `srcset`, `sizes` (including `auto`), density, `currentSrc`, `decode()`, legacy `align`/`hspace`/`vspace`/`border`, `loading=lazy` (tabs, live frames and live nested object/embed documents). Reflected HTML `img.src` and `input.src`, selected image requests and image preloads use the node document's encoding when parsing URL queries. This also applies to selected `srcset` and picture sources. URL paths and fragments use UTF-8.
 - Empty or unparseable image sources complete with an asynchronous error without making a request. An unconfigured image stays silent, and a detached lazy image with a failed source waits for connection. Images attached directly under `html` participate in layout and viewport-based lazy loading.
 - An image with no configured source or alternate text has zero intrinsic size. Authored CSS and HTML dimensions still size its box.
 - Baseline-aligned inline images use the containing block's font and line height for the line strut in standards mode, including empty-source and successfully loaded images whose own font and line height differ. In quirks and limited-quirks modes, an image-only line uses the image margin box. Text on the same line supplies its own baseline. Eight geometry checks match Chromium and Firefox, and all six pinned image-fallback WPT assertions pass.

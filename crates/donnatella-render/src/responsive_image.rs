@@ -61,7 +61,7 @@ pub fn image_preload_url(doc: &Document, node: NodeId, viewport: ImageViewport) 
     let url = select_image_preload_candidate(doc, node, viewport)?;
     let document_url = doc.url.as_deref().and_then(|url| Url::parse(url).ok());
     let base = resolve_document_base(doc, document_url.as_ref());
-    let url = Url::parse_with_base(url, base.as_ref()).ok()?;
+    let url = Url::parse_with_base_and_encoding(url, base.as_ref(), doc.character_encoding).ok()?;
     matches!(url.scheme(), "http" | "https" | "file" | "data").then(|| url.to_string())
 }
 
@@ -108,7 +108,7 @@ pub fn select_sized_image_requests(
             None
         };
         if let Some((url, density)) = candidate {
-            if let Some(url) = resolve_url(url, base.as_ref()) {
+            if let Some(url) = resolve_url(url, base.as_ref(), Some(doc.character_encoding)) {
                 sources.insert(node, SelectedImage { url, density });
             }
         }
@@ -125,7 +125,7 @@ pub fn select_sized_image_requests(
             doc.get_attribute(node, name)
                 .filter(|value| !value.is_empty())
         }) {
-            if let Some(url) = resolve_url(url, base.as_ref()) {
+            if let Some(url) = resolve_url(url, base.as_ref(), None) {
                 sources.insert(node, SelectedImage { url, density: 1.0 });
             }
         }
@@ -199,6 +199,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn responsive_image_and_preload_share_the_document_query_encoding() {
+        let mut doc = donnatella_html::parse(
+            "<!doctype html><base href='/images/'>
+             <link id=preload rel=preload as=image imagesrcset='picå.png?q=å 1x'>
+             <picture><source srcset='picå.png?q=å 1x'><img id=picture src=fallback.png></picture>
+             <img id=srcset srcset='imgå.png?q=å#å 1x'>",
+        );
+        doc.set_url(Some("https://example.test/page".into()));
+        doc.character_encoding = "windows-1251";
+        let viewport = ImageViewport { width: 800.0, height: None, device_pixel_ratio: 1.0 };
+        let sources = select_image_sources(&doc, viewport);
+        let source = |id| &sources[&doc.get_element_by_id(id).unwrap()].url;
+        assert_eq!(source("picture"), "https://example.test/images/pic%C3%A5.png?q=%26%23229%3B");
+        assert_eq!(source("srcset"), "https://example.test/images/img%C3%A5.png?q=%26%23229%3B#%C3%A5");
+        let preload = image_preload_url(&doc, doc.get_element_by_id("preload").unwrap(), viewport);
+        assert_eq!(preload.as_ref(), Some(source("picture")));
+    }
+
+    #[test]
     fn auto_sizes_uses_unrounded_content_edges_and_cascaded_fit() {
         let doc = donnatella_html::parse(
             "<img id=target loading=lazy sizes='auto, 1px'
@@ -260,8 +279,12 @@ pub fn select_video_posters(doc: &Document) -> HashMap<NodeId, SelectedImage> {
         .collect()
 }
 
-fn resolve_url(url: &str, base: Option<&Url>) -> Option<String> {
-    match Url::parse_with_base(url, base) {
+fn resolve_url(url: &str, base: Option<&Url>, encoding: Option<&str>) -> Option<String> {
+    let resolved = match encoding {
+        Some(encoding) => Url::parse_with_base_and_encoding(url, base, encoding),
+        None => Url::parse_with_base(url, base),
+    };
+    match resolved {
         Ok(url) => Some(url.to_string()),
         Err(donnatella_net::url::ParseError::RelativeWithoutBase) => Some(url.to_owned()),
         Err(_) => None,
