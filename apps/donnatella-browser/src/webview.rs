@@ -328,7 +328,20 @@ impl WebView {
                     }
                 }
             });
-            obj.add_controller(click);
+            obj.add_controller(click.clone());
+            // Unlike widget hover motion, the grab keeps reporting points
+            // outside the scroll viewport until the captured button is up.
+            let drag = gtk4::GestureDrag::new();
+            let weak = obj.downgrade();
+            drag.connect_drag_update(move |gesture, dx, dy| {
+                if let Some((widget, (x, y))) = weak.upgrade().zip(gesture.start_point()) {
+                    if let Some(page) = widget.page() {
+                        crate::track_selection_viewport_point(&page, [x + dx, y + dy]);
+                    }
+                }
+            });
+            obj.add_controller(drag.clone());
+            click.group_with(&drag);
         }
         #[cfg(feature = "media")]
         {

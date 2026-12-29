@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use donnatella_css::logical::PhysicalSide;
 use donnatella_dom::{Document, NodeId, TemporalInputKind};
-use donnatella_js::{JsEngine, PointerClick, UiEvent};
+use donnatella_js::{JsEngine, NativeFocus, PointerClick, UiEvent};
 use gtk4::gdk::Key;
 
 use crate::form_state::{FormState, hit_control, input_type, node_path, text_like};
@@ -102,7 +102,7 @@ pub(crate) enum Action {
     MouseMotion(Option<crate::mouse_motion::Motion>, Option<u64>),
     Focus(Option<NodeId>),
     AccessKey(char),
-    PointerPress(u64, Box<Action>),
+    PointerPress(u64, Box<Action>, Option<NativeFocus>),
     PointerRelease(Option<PointerHit>),
     FocusReveal { node: NodeId, offsets: Vec<[f64; 2]> },
     Click {
@@ -277,10 +277,12 @@ impl State {
         let mouse_motion = matches!(&action, Action::MouseMotion(..));
         let releasing = matches!(&action, Action::PointerRelease(_));
         let mut pointer_id = None;
+        let mut drag_focus = None;
         let action = match action {
-            Action::PointerPress(id, action) => {
+            Action::PointerPress(id, action, focus) => {
                 self.text_drag = None;
                 pointer_id = Some(id);
+                drag_focus = focus;
                 let link = action.pointer_link(&engine.host.doc.borrow());
                 self.pressed_link = link.map(|(link, _)| link);
                 if let Some((_, hit)) = link {
@@ -355,6 +357,9 @@ impl State {
                             && engine.focused_node() == Some(node)
                         {
                             self.text_drag = pointer_id.map(|id| (id, node, offset));
+                            if let Some(focus) = drag_focus {
+                                engine.publish_focus_to(focus);
+                            }
                         }
                     }
                 }
@@ -1191,7 +1196,7 @@ mod tests {
         let press = || Action::PointerPress(1, Box::new(Action::Click {
             hit: label, input: PointerClick::default(), focus: Some(link), coordinates: (0, 0),
             range: None, nested_fragment: None, caret: None,
-        }));
+        }), None);
         let release = |node| Action::PointerRelease(Some(PointerHit {
             node, point: [0.0; 2], viewport_offset: [0.0; 2], image: None, input: PointerClick::default(),
         }));
@@ -1218,13 +1223,15 @@ mod tests {
         let node = doc.get_element_by_id("t").unwrap();
         let mut engine = JsEngine::new(doc).unwrap();
         let mut state = State::default();
-        let press = |id, offset| Action::PointerPress(id, Box::new(Action::Click {
+        let press = |id, offset, focus| Action::PointerPress(id, Box::new(Action::Click {
             hit: node, focus: Some(node), input: PointerClick::default(), coordinates: (0, 0),
             range: None, nested_fragment: None, caret: Some((node, offset)),
-        }));
+        }), Some(focus));
         let drag = |id, offset| Action::TextDrag { id, offset, scroll: None };
 
-        state.interact(&mut engine, press(1, 6));
+        let accepted_focus = NativeFocus::default();
+        state.interact(&mut engine, press(1, 6, accepted_focus.clone()));
+        assert_eq!(accepted_focus.get(), Some(node));
         let selected = state.interact(&mut engine, Action::TextDrag {
             id: 1, offset: 1, scroll: Some([0, 12]),
         });
@@ -1239,7 +1246,9 @@ mod tests {
         assert_eq!(released.document.text_control_view_offset(node), Some([0, 12]));
 
         engine.eval("document.getElementById('t').onclick = e => e.preventDefault()").unwrap();
-        state.interact(&mut engine, press(2, 0));
+        let canceled_focus = NativeFocus::default();
+        state.interact(&mut engine, press(2, 0, canceled_focus.clone()));
+        assert_eq!(canceled_focus.get(), None);
         let canceled = state.interact(&mut engine, drag(2, 3));
         assert_eq!(canceled.document.text_selection(node), Some(selection));
     }
@@ -1253,7 +1262,7 @@ mod tests {
         let press = Action::PointerPress(1, Box::new(Action::Click {
             hit: node, focus: Some(node), input: PointerClick::default(), coordinates: (0, 0),
             range: None, nested_fragment: None, caret: Some((node, 3)),
-        }));
+        }), None);
         state.interact(&mut engine, press);
         let selected = state.interact(&mut engine, Action::TextDrag { id: 1, offset: 1, scroll: None });
         assert_eq!(selected.document.text_selection(node), Some(donnatella_dom::TextSelection {

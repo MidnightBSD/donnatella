@@ -5607,6 +5607,8 @@ pub(crate) struct RangePointer {
     input: PointerClick,
     id: u64,
     point: [f64; 2],
+    viewport_point: [f64; 2],
+    next_viewport_scroll: Option<Instant>,
     pressed: bool,
     drag: Option<RangeDrag>,
     child: Option<ChildRangeCapture>,
@@ -5624,13 +5626,40 @@ struct TextDragUpdate {
 #[derive(Clone)]
 struct TextPointer {
     target: TextPointerTarget,
+    focus: NativeFocus,
     last: Option<TextDragUpdate>,
     next_scroll: Option<Instant>,
 }
 
 impl TextPointer {
-    fn new(target: TextPointerTarget) -> Box<Self> {
-        Box::new(Self { target, last: None, next_scroll: None })
+    fn new(target: TextPointerTarget, focus: NativeFocus) -> Box<Self> {
+        Box::new(Self { target, focus, last: None, next_scroll: None })
+    }
+
+    fn is_current(&self, page: &Rc<RefCell<PageState>>) -> bool {
+        let node = match &self.target {
+            TextPointerTarget::Local { node, .. } | TextPointerTarget::Direct { node, .. }
+                | TextPointerTarget::Nested { node, .. } => *node,
+        };
+        if self.focus.get() != Some(node) {
+            return false;
+        }
+        let eligible = |doc: &Document| doc.is_connected(node) && doc.focus_allowed(node)
+            && disclosure_visible(doc, node) && doc.text_selection_applies(node);
+        match &self.target {
+            TextPointerTarget::Local { .. } => with_document(page, |doc| eligible(doc)).unwrap_or(false),
+            TextPointerTarget::Direct { target, .. } => {
+                if !scripted_child_is_current(page, target) { return false; }
+                let state = page.borrow();
+                let frames = state.child_frames(target.source).lock().unwrap();
+                frames.child(target.source.node()).is_some_and(|frame| eligible(&frame.document)
+                    && control_box(&frame.tree.root, node).is_some())
+            }
+            TextPointerTarget::Nested { target, .. } => {
+                let navigation = page.borrow().navigation_seq;
+                with_nested_document(page, navigation, target, |_, doc| eligible(doc)).unwrap_or(false)
+            }
+        }
     }
 
     fn update(&mut self, sample: Option<(TextDragUpdate, bool)>, now: Instant) {
@@ -5754,6 +5783,7 @@ fn begin_range_pointer(
 }
 
 fn move_range_pointer(page: &Rc<RefCell<PageState>>, widget: &WebView, point: [f64; 2], released: bool) -> bool {
+    track_selection_viewport_point(page, point);
     let (drag, child, text, id, moved) = {
         let mut state = page.borrow_mut();
         let Some(pointer) = state.range_pointer.as_mut().filter(|pointer| pointer.pressed) else {
@@ -5768,6 +5798,7 @@ fn move_range_pointer(page: &Rc<RefCell<PageState>>, widget: &WebView, point: [f
         (drag, child, text, pointer.id, moved)
     };
     if let Some(text) = text.filter(|_| moved) {
+        let point = clamp_selection_point(page, point);
         move_text_pointer(page, *text, id, point, Instant::now(), false);
     }
     if let Some(child) = child {
@@ -5798,17 +5829,58 @@ fn move_range_pointer(page: &Rc<RefCell<PageState>>, widget: &WebView, point: [f
     true
 }
 
-fn tick_text_autoscroll(page: &Rc<RefCell<PageState>>, now: Instant) {
-    let pending = {
-        let state = page.borrow();
-        state.range_pointer.as_ref().filter(|pointer| pointer.pressed).and_then(|pointer| {
-            let text = pointer.text.as_ref()?;
-            (now >= text.next_scroll?).then(|| (text.as_ref().clone(), pointer.id, pointer.point))
-        })
-    };
-    if let Some((capture, id, point)) = pending {
-        move_text_pointer(page, capture, id, point, now, true);
+fn track_selection_viewport_point(page: &Rc<RefCell<PageState>>, point: [f64; 2]) {
+    let viewport = viewport_point(page, point[0], point[1]);
+    if let Some(pointer) = page.borrow_mut().range_pointer.as_mut().filter(|pointer| pointer.pressed) {
+        pointer.viewport_point = viewport;
     }
+}
+
+fn viewport_edge_step(point: f64, size: f64) -> f64 {
+    let distance = point - point.clamp(0.0, size.max(0.0));
+    if distance == 0.0 { return 0.0; }
+    distance.signum() * (distance.abs() / 2.0).clamp(6.0, 48.0)
+}
+
+fn clamp_selection_point(page: &Rc<RefCell<PageState>>, point: [f64; 2]) -> [f64; 2] {
+    let Some(viewport) = page.borrow().viewport.upgrade() else { return point };
+    let clamp = |value: f64, axis: gtk4::Adjustment| {
+        let start = axis.value();
+        value.clamp(start, start + (axis.page_size() - 0.25).max(0.0))
+    };
+    [clamp(point[0], viewport.hadjustment()), clamp(point[1], viewport.vadjustment())]
+}
+
+fn tick_text_autoscroll(page: &Rc<RefCell<PageState>>, now: Instant) {
+    let (capture, id, point, viewport_due, viewport) = {
+        let state = page.borrow();
+        if state.loading_document || state.live.is_none() { return; }
+        let Some(pointer) = state.range_pointer.as_ref().filter(|pointer| pointer.pressed) else { return };
+        let Some(text) = pointer.text.as_deref() else { return };
+        (text.clone(), pointer.id, pointer.viewport_point, pointer.next_viewport_scroll, state.viewport.upgrade())
+    };
+    let Some(viewport) = viewport else { return };
+    let axes = [viewport.hadjustment(), viewport.vadjustment()];
+    let old = axes.each_ref().map(|axis| axis.value());
+    let next = std::array::from_fn(|i| {
+        let axis = &axes[i];
+        let step = viewport_edge_step(point[i], axis.page_size());
+        (old[i] + step).clamp(axis.lower(), (axis.upper() - axis.page_size()).max(axis.lower()))
+    });
+    let scroll_page = next != old && viewport_due.is_none_or(|due| now >= due)
+        && capture.is_current(page);
+    let advance_text = capture.next_scroll.is_some_and(|due| now >= due);
+    if !scroll_page && !advance_text { return; }
+    if scroll_page {
+        for (axis, target) in axes.iter().zip(next) {
+            axis.set_value(target);
+        }
+        if let Some(pointer) = page.borrow_mut().range_pointer.as_mut().filter(|p| p.id == id && p.pressed) {
+            pointer.next_viewport_scroll = Some(now + TEXT_AUTOSCROLL_INTERVAL);
+        }
+    }
+    let point = std::array::from_fn(|i| axes[i].value() + point[i]);
+    move_text_pointer(page, capture, id, clamp_selection_point(page, point), now, advance_text);
 }
 
 fn move_text_pointer(
@@ -7322,10 +7394,14 @@ fn offer_nested_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f
         clear_nested_focus(page);
     }
     let capture = range_node.map(|node| ChildRangeCapture::Nested { target: target.clone(), node });
-    let offered = send_nested_input(page, target.clone(), child_events::Action::PointerPress(pointer, Box::new(action)), Some(pointer));
+    let drag_focus = text_node.map(|_| NativeFocus::default());
+    let offered = send_nested_input(page, target.clone(),
+        child_events::Action::PointerPress(pointer, Box::new(action), drag_focus.clone()), Some(pointer));
     if offered {
         if let Some(state) = page.borrow_mut().range_pointer.as_mut().filter(|state| state.id == pointer && state.pressed) {
-            state.text = text_node.map(|node| TextPointer::new(TextPointerTarget::Nested { target: target.clone(), node }));
+            state.text = text_node.zip(drag_focus).map(|(node, focus)| {
+                TextPointer::new(TextPointerTarget::Nested { target: target.clone(), node }, focus)
+            });
             state.active_child = Some(ActiveChildPointer::Nested(target));
             state.child = capture;
         }
@@ -7346,6 +7422,7 @@ fn offer_child_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f6
     if !scripted { return false; }
     let mut child_pointer = None;
     let mut text_node = None;
+    let mut drag_focus = None;
     let offered = offer_child_input(page, source, |state, frame| {
         if !state.child_was_presented(frame) {
             return None;
@@ -7354,12 +7431,12 @@ fn offer_child_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f6
         let [client_x, client_y] = frame.child_position(x, y)?;
         let input = input.at([client_x - frame.offset[0], client_y - frame.offset[1]]);
         if let Some((image, area, point, rect)) = frame.map_at(x, y) {
-            return Some(child_events::Action::PointerPress(pointer, Box::new(child_events::Action::MapClick { image, area, point, rect })));
+            return Some(child_events::Action::PointerPress(pointer, Box::new(child_events::Action::MapClick { image, area, point, rect }), None));
         }
         if let Some((image, point, rect)) = frame.server_map_at(x, y) {
             return Some(child_events::Action::PointerPress(pointer, Box::new(child_events::Action::ServerMapClick {
                 image, focus: frame.link_node(image), point, rect, input,
-            })));
+            }), None));
         }
         let control = frame.control_at(x, y);
         let focus = control.map(|(node, _)| node).or_else(|| frame.link_node(hit));
@@ -7376,13 +7453,16 @@ fn offer_child_click(page: &Rc<RefCell<PageState>>, source: frames::Focus, x: f6
         };
         let caret = control.and_then(|(node, _)| frame.caret_at(node, [x, y]).map(|offset| (node, offset)));
         text_node = caret.map(|(node, _)| node);
+        drag_focus = text_node.map(|_| NativeFocus::default());
         Some(child_events::Action::PointerPress(pointer, Box::new(child_events::Action::Click {
             hit, focus, coordinates, range, nested_fragment: None, caret, input,
-        })))
+        }), drag_focus.clone()))
     });
     if let Some(target) = offered {
         if let Some(current) = page.borrow_mut().range_pointer.as_mut().filter(|current| current.id == pointer) {
-            current.text = text_node.map(|node| TextPointer::new(TextPointerTarget::Direct { target: target.clone(), node }));
+            current.text = text_node.zip(drag_focus).map(|(node, focus)| {
+                TextPointer::new(TextPointerTarget::Direct { target: target.clone(), node }, focus)
+            });
             current.active_child = Some(ActiveChildPointer::Direct(target));
             current.child = child_pointer.map(ChildRangeCapture::Direct);
         }
@@ -8405,12 +8485,14 @@ fn handle_click(
     #[cfg(feature = "media")]
     widget.clear_media_control();
     clear_active_pointer(page, widget, None);
+    let press_viewport_point = viewport_point(page, x, y);
     let pointer = {
         let mut state = page.borrow_mut();
         state.pointer_sequence += 1;
         let id = state.pointer_sequence;
         state.range_pointer = Some(RangePointer {
-            id, input, point: [x, y], pressed: true, drag: None, child: None, text: None,
+            id, input, point: [x, y], viewport_point: press_viewport_point, next_viewport_scroll: None,
+            pressed: true, drag: None, child: None, text: None,
             active_element: None, active_child: None,
         });
         id
@@ -8618,11 +8700,12 @@ fn click_default(
             if let Some(offset) = caret.filter(|_| state.forms.focus_target(doc) == Some(control)) {
                 if let Some(live) = state.live.as_ref().filter(|live| live.navigation == state.navigation_seq) {
                     let sender = live.sender.clone();
+                    let drag_focus = live.focus.clone();
                     let mut selection = text_edit::Action::Place(offset);
                     let tree = state.tree.clone();
                     if let Some(capture) = state.range_pointer.as_mut().filter(|capture| capture.id == pointer) {
                         let point = capture.point;
-                        let mut text = TextPointer::new(TextPointerTarget::Local { node: control, anchor: offset });
+                        let mut text = TextPointer::new(TextPointerTarget::Local { node: control, anchor: offset }, drag_focus);
                         if point != [x, y] {
                             // A fast drag can move or finish before the worker accepts the press.
                             let sample = with_control_box_tree(&tree, control, |box_node| {
