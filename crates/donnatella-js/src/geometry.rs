@@ -880,7 +880,8 @@ fn collect(
         ..ElementBox::default()
     };
     let measured = || ElementBox {
-        margin: std::array::from_fn(|i| px(&props.margin[i])),
+        margin: node.used_inline_margin.as_deref().copied()
+            .unwrap_or_else(|| std::array::from_fn(|i| px(&props.margin[i]))),
         padding: std::array::from_fn(|i| px(&props.padding[i])),
         border: std::array::from_fn(|i| px(&props.border_width[i])),
         display: Some(props.display),

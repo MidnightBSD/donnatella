@@ -685,6 +685,27 @@ impl StyleEngine {
             let mut matched: Vec<MatchedDeclaration> = Vec::new();
             let mut pseudo_matched: Vec<(selector::PseudoElement, MatchedDeclaration, &OwnedRule)> = Vec::new();
             let flat_parent = if shadow_dom { doc.flat_parent(el).or_else(|| doc.parent(el)) } else { doc.parent(el) };
+            // The UA marquee rule applies only to HTML elements.
+            if doc.is_html_element(el, "marquee") {
+                for (name, value, important) in [
+                    ("display", "inline-block", false),
+                    ("text-align", "initial", false),
+                    ("overflow-x", "hidden", true),
+                    ("overflow-y", "hidden", true),
+                ] {
+                    matched.push(MatchedDeclaration {
+                        decl: Cow::Owned(Declaration {
+                            name: name.into(), value: vec![Token::Ident(value.into())], important,
+                        }),
+                        specificity: Specificity::ZERO,
+                        order: 0,
+                        important,
+                        inline: false,
+                        user_agent: true,
+                        encapsulation_depth: depth,
+                    });
+                }
+            }
             let hints = crate::presentational::for_element(
                 doc, el, self.viewport_width.get().unwrap_or(800.0), self.viewport_height.get(),
             );
@@ -1542,7 +1563,7 @@ fn apply_table_alignment_defaults(
 fn has_origin_rank(name: &str) -> bool {
     matches!(name, "display" | "color" | "font-family" | "font-size" | "empty-cells" | "visibility" | "min-width"
         | "contain" | "contain-intrinsic-size" | "border-collapse" | "vertical-align" | "text-align" | "white-space"
-        | "content-visibility" | "object-fit" | "object-position")
+        | "content-visibility" | "object-fit" | "object-position" | "overflow-x" | "overflow-y")
         // any author `* { margin: 0 }` beats a more specific built-in rule
         || name.starts_with("margin")
         || name.starts_with("padding")

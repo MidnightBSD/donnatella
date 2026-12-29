@@ -1550,6 +1550,9 @@ pub struct BoxNode {
     pub width: f64,
     pub height: f64,
     pub props: ResolvedProps,
+    /// Margins applied by the inline formatter before it lays out the box
+    /// contents with zero margins.
+    pub used_inline_margin: Option<Box<[f64; 4]>>,
     /// Text content for TextRun boxes.
     pub text: String,
     /// Baseline displacement accumulated from inline ancestor boxes.
@@ -1734,6 +1737,7 @@ impl BoxNode {
             width: 0.0,
             height: 0.0,
             props,
+            used_inline_margin: None,
             text: String::new(),
             inline_baseline_shift: 0.0,
             forced_break: false,
@@ -4116,6 +4120,11 @@ fn build_children_with(
                 let style = styles.get(&child).cloned().unwrap_or_default();
                 let style = legacy_basefont_style(style, legacy_basefonts.get(&child));
                 let mut props = resolve_props_inherited(&style, parent);
+                if props.height.is_none_or(|height| height == Length::Auto)
+                    && doc.marquee(child).is_some_and(|marquee| marquee.direction.is_vertical())
+                {
+                    props.height = Some(Length::Px(200.0));
+                }
                 let display_contents = style.get("display").is_some_and(|value| value.eq_ignore_ascii_case("contents"));
                 let rendered_legend = fieldset_parent && !found_legend
                     && is_fieldset_legend(doc, node, child, &props)

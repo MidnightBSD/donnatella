@@ -7770,6 +7770,8 @@ impl<'f> LineBuilder<'f> {
                     }
                     let mut tmp_floats = Vec::new();
                     layout_block_f(&mut ib, cx + left, self.line_y + top, inner, l, &mut tmp_floats, cb);
+                    let margin = [top, right, bottom, left];
+                    ib.used_inline_margin = (margin != [0.0; 4]).then(|| Box::new(margin));
                     if ib.props.inline_embedded_alignment {
                         ib.props.margin[0] = Length::Px(top);
                         ib.props.margin[2] = Length::Px(bottom);

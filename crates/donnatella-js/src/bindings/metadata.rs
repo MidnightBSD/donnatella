@@ -768,9 +768,9 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
         (Interface::Directory, "HTMLDirectoryElement", &[compact][..]),
         (Interface::ListItem, "HTMLLIElement", &[("value", "value", Signed(0)), media_type][..]),
         (Interface::Marquee, "HTMLMarqueeElement", &[
-            ("behavior", "behavior", Enumerated(&["scroll", "slide", "alternate"], "scroll")),
+            ("behavior", "behavior", DomString),
             ("bgColor", "bgcolor", DomString),
-            ("direction", "direction", Enumerated(&["up", "right", "down", "left"], "left")),
+            ("direction", "direction", DomString),
             height, ("hspace", "hspace", Unsigned), ("scrollAmount", "scrollamount", UnsignedDefault(6)),
             ("scrollDelay", "scrolldelay", UnsignedDefault(85)), ("trueSpeed", "truespeed", Boolean),
             ("vspace", "vspace", Unsigned), width,
@@ -825,6 +825,8 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
         } else if interface == Interface::Textarea {
             super::textarea::install(prototype, ctx)?;
             super::text_selection::install(prototype, interface, ctx)?;
+        } else if interface == Interface::Marquee {
+            super::marquee::install(prototype, ctx)?;
         }
         let name = js_string!(name);
         let constructor = FunctionObjectBuilder::new(

@@ -79,6 +79,7 @@ pub struct Document {
     connected_navigable_containers: Vec<NodeId>,
     commandfor_revisions: BTreeMap<NodeId, u64>,
     popover_target_revisions: BTreeMap<NodeId, u64>,
+    pub(crate) stopped_marquees: BTreeSet<NodeId>,
     pub(crate) text_track_nodes: BTreeSet<NodeId>,
     pub(crate) text_track_changes: Option<Vec<(NodeId, NodeId, bool)>>,
     pub(crate) mutations: Option<Vec<crate::Mutation>>,
@@ -217,6 +218,7 @@ impl Document {
             connected_navigable_containers: Vec::new(),
             commandfor_revisions: BTreeMap::new(),
             popover_target_revisions: BTreeMap::new(),
+            stopped_marquees: BTreeSet::new(),
             text_track_nodes: BTreeSet::new(),
             text_track_changes: None,
             mutations: None,
@@ -1485,6 +1487,9 @@ impl Document {
             }
             if let Some(revision) = source.popover_target_revisions.remove(&id) {
                 self.popover_target_revisions.insert(mapped, revision);
+            }
+            if source.stopped_marquees.remove(&id) {
+                self.stopped_marquees.insert(mapped);
             }
             if source.text_track_nodes.remove(&id) {
                 self.text_track_nodes.insert(mapped);

@@ -2,6 +2,7 @@
 //! timer objects on top of a [`DomHost`].
 
 pub(crate) mod metadata;
+mod marquee;
 mod output;
 mod hyperlink;
 pub(crate) mod command;

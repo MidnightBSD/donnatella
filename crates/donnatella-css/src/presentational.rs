@@ -31,6 +31,7 @@ pub(crate) fn for_element(
         Some(tag @ ("object" | "embed")) => return embedded_hints(doc, node, tag),
         Some("applet") if doc.legacy_html_compatibility => return embedded_hints(doc, node, "applet"),
         Some("font") => return font_hints(doc, node),
+        Some("marquee") => return marquee_hints(doc, node),
         Some("hr") => return horizontal_rule(doc, node),
         Some(tag @ ("ol" | "ul" | "li")) => return list_hints(doc, node, tag),
         Some("table") => {
@@ -497,6 +498,29 @@ fn background_image_hint(doc: &Document, node: NodeId) -> Option<Declaration> {
         value: vec![Token::Url(url.to_owned())],
         important: false,
     })
+}
+
+fn marquee_hints(doc: &Document, node: NodeId) -> Vec<Declaration> {
+    let mut hints = Vec::new();
+    let mut add = |name: &str, value| hints.push(Declaration {
+        name: name.into(), value: vec![value], important: false,
+    });
+    for (attribute, properties) in [
+        ("width", &["width"][..]),
+        ("height", &["height"][..]),
+        ("hspace", &["margin-left", "margin-right"][..]),
+        ("vspace", &["margin-top", "margin-bottom"][..]),
+    ] {
+        if let Some(value) = doc.content_attribute(node, attribute).and_then(dimension) {
+            for property in properties {
+                add(property, value.clone());
+            }
+        }
+    }
+    if let Some(color) = doc.content_attribute(node, "bgcolor").and_then(parse_legacy_color) {
+        add("background-color", color_token(color));
+    }
+    hints
 }
 
 fn horizontal_rule(doc: &Document, node: NodeId) -> Vec<Declaration> {
