@@ -20,7 +20,7 @@
 
 use cairo::{Context, Format, ImageSurface};
 use donnatella_css::{Color, FontSpec};
-use donnatella_layout::box_tree::{Outline, OutlineOffset};
+use donnatella_layout::box_tree::{Outline, OutlineOffset, WritingMode};
 use donnatella_layout::{
     BorderStyle, BoxKind, BoxNode, BoxTree, FontMetrics, ResolvedProps, Visibility,
 };
@@ -733,13 +733,18 @@ fn paint_gauge(
     cr.clip();
     cr.set_source_rgb(0.86, 0.87, 0.89);
     cr.paint().unwrap();
-    let (offset, width) = match gauge.fraction {
-        Some(fraction) if b.props.direction_rtl => (1.0 - fraction, fraction),
+    let reverse = b.props.direction_rtl ^ (b.props.writing_mode == WritingMode::SidewaysLr);
+    let (offset, fill) = match gauge.fraction {
+        Some(fraction) if reverse => (1.0 - fraction, fraction),
         Some(fraction) => (0.0, fraction),
         None => (0.32, 0.36),
     };
     set_color(cr, gauge.accent);
-    cr.rectangle(x + w * offset, y, w * width, h);
+    if b.props.writing_mode.is_vertical() {
+        cr.rectangle(x, y + h * offset, w, h * fill);
+    } else {
+        cr.rectangle(x + w * offset, y, w * fill, h);
+    }
     cr.fill().unwrap();
     cr.restore().unwrap();
 }

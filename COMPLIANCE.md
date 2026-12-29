@@ -71,7 +71,7 @@ or test-run logs; git history and commit messages hold those.
 - `title` tooltips (hover, Shift+F1; Escape dismisses), including embedded documents.
 - `q` quote marks are language-aware for a limited locale set (others use English). Gaps in inline spacing/baselines with fallback fonts.
 - `blink` alternates about every 500 ms (dump keeps the visible phase).
-- `wbr` is an optional break point.
+- `wbr` is an optional break point. The pinned WPT reference matches pixel for pixel with Ahem loaded.
 - The legacy `nobr` element suppresses soft wrapping across its inline descendants; author `white-space` rules can restore wrapping.
 - `noscript` fallback (dump `--no-scripting`, sandboxed iframes). No browser-wide scripting toggle.
 
@@ -125,7 +125,7 @@ or test-run logs; git history and commit messages hold those.
 ### Forms-related display elements
 
 - `output` (value/defaultValue/reset, `htmlFor`, `labels`); native reset works from reconstructed page state.
-- `progress` and `meter` honor `appearance: none`. Indeterminate progress renders a static indicator.
+- `progress` and `meter` default to native appearance with 10em and 5em inline sizes respectively, and a 1em block size. The fill runs from inline start towards inline end in horizontal, vertical, and sideways writing modes. Both honor `appearance: none`. The 20 pinned WPT gauge comparisons cover native orientation, sizing, and appearance changes. Indeterminate progress renders a static indicator.
 - GTK exposes top-level `progress` and `meter` as read-only accessible ranges, including HTML labels, ARIA names and descriptions, and live value updates. Indeterminate progress omits the numeric GTK properties. The proxies are view children. Visible gauges in presented frames, iframes, and embedded HTML documents appear under named document groups, including nested groups. Position and visibility follow child viewport and CSS overflow clipping. Embedded documents with no visible gauges have no group in this gauge-specific accessibility view.
 - `datalist`, `optgroup` (with `legend`), `option`.
 - `fieldset`/`legend`: border gap, `align`, `justify-self`. The rendered legend uses blockified layout while keeping its computed `display` and its outer border box in CSSOM, including for `display: ruby`. The three pinned legend display fixtures pass 105/105 assertions with an extended debug harness timeout. The legend display reftest improved from 79,421 to 26,543 differing pixels, with a 960-pixel allowance. Ruby legend rows still differ. HTML4 and XHTML Transitional/Frameset support bottom and side-border legends. Side legends remain unrotated and reserve available fieldset content width; exceptionally wide legends can overflow. Flex fieldsets use their specified flex base before min/max constraints and redistribute free space after min/max clamping. Wrapping and automatic-height columns use the constrained hypothetical item size. The pinned horizontal XHTML fieldset reftest improved from AE 535 to 369 (threshold 328), with differences confined to the text-plus-fieldset and fractional-growth rows; its vertical counterpart improved from AE 362 to 82. Other gaps include vertical writing, advanced overflow, and positioned legend descendants (26/36 WPT static reftests).
@@ -441,7 +441,7 @@ Supported: `text-indent` (first line), `letter-spacing`, `word-spacing`, `text-t
 
 #### Legacy `blink`
 
-The browser toggles `blink` content (generated content and embedded documents included) about every 500 ms without relayout. Headless dumps show the visible phase.
+The browser toggles `blink` content (generated content and embedded documents included) about every 500 ms without relayout. GTK paint checks cover HTML4, HTML5, XHTML, and a live iframe, with adjacent content still visible in both phases. Headless dumps show the visible phase.
 
 ### CSS Lists
 

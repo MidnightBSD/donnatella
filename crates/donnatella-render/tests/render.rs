@@ -5,6 +5,55 @@ use donnatella_layout::{BoxNode, FontMetrics};
 use donnatella_render::{render_to_png, PangoMetrics};
 
 #[test]
+fn gauges_follow_the_inline_axis_and_keep_their_native_dimensions() {
+    let cases = [
+        ("horizontal-tb", "ltr", false, false),
+        ("horizontal-tb", "rtl", false, true),
+        ("vertical-rl", "ltr", true, false),
+        ("vertical-lr", "rtl", true, true),
+        ("sideways-rl", "rtl", true, true),
+        ("sideways-lr", "ltr", true, true),
+        ("sideways-lr", "rtl", true, false),
+    ];
+    let markup = "<!doctype html><div><meter value=.25></meter></div>
+        <div><progress value=.25></progress></div>";
+    fn collect_gauges<'a>(node: &'a BoxNode, gauges: &mut Vec<&'a BoxNode>) {
+        if node.gauge.is_some() {
+            gauges.push(node);
+        }
+        for child in &node.children {
+            collect_gauges(child, gauges);
+        }
+    }
+    for (writing_mode, direction, vertical, reverse) in cases {
+        let css = format!(
+            "meter, progress {{ writing-mode:{writing_mode}; direction:{direction}; font-size:16px }}"
+        );
+        let (tree, image) = render("gauge-inline-axis", markup, &css, 320.0);
+        let colors = [(40, 128, 65), (26, 115, 232)];
+        let mut gauges = Vec::new();
+        collect_gauges(&tree.root, &mut gauges);
+        assert_eq!(gauges.len(), 2, "{writing_mode} {direction}");
+        for ((node, length), (r, g, b)) in gauges.into_iter().zip([80.0, 160.0]).zip(colors) {
+            let expected = if vertical { (16.0, length) } else { (length, 16.0) };
+            assert_eq!((node.width, node.height), expected, "{writing_mode} {direction}");
+            let sample = |fraction: f64| {
+                let position = if reverse { 1.0 - fraction } else { fraction };
+                let (x, y) = if vertical {
+                    (node.x + node.width * 0.5, node.y + node.height * position)
+                } else {
+                    (node.x + node.width * position, node.y + node.height * 0.5)
+                };
+                has_color_in_rect(&image, r, g, b, [x, y, 1.0, 1.0])
+            };
+            assert!(sample(0.125), "{writing_mode} {direction} fill");
+            assert!(!sample(0.875), "{writing_mode} {direction} track");
+        }
+        std::fs::remove_file(image).unwrap();
+    }
+}
+
+#[test]
 fn css_images_use_the_document_base_without_adopting_a_remote_file_base() {
     let mut doc = donnatella_html::parse("<base id='base' href='assets/'><div id='img'></div>");
     doc.url = Some("https://example.test/docs/page.html".into());

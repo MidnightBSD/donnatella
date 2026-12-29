@@ -151,7 +151,8 @@ select::picker-icon { display: block; content: "▾"; margin-inline-start: auto 
 option::checkmark { content: "✓"; display: inline-block }
 option:not(:checked)::checkmark { visibility: hidden }
 selectedcontent > option:not(:checked) { display: none }
-progress, meter { display: inline-block; width: 10em; height: 1em; vertical-align: -0.2em }
+progress, meter { appearance: auto; display: inline-block; inline-size: 10em; block-size: 1em; vertical-align: -0.2em }
+meter { inline-size: 5em }
 audio:not([controls]) { display: none }
 audio { width: 300px; height: 32px }
 input[type=hidden] { display: none !important }
