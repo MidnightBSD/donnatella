@@ -5738,6 +5738,37 @@ fn definite_column_min_max_constrain_intrinsic_grid_tracks() {
 }
 
 #[test]
+fn automatic_tables_resolve_percentage_tracks_before_distributing_excess() {
+    for (table_width, hints, contents, expected_width, expected) in [
+        ("auto", ["1%", "20px", "auto"], [40, 0, 20], 500.0, [40.0, 20.0, 440.0]),
+        ("auto", ["50%", "auto", "0"], [120, 20, 0], 240.0, [120.0, 120.0, 0.0]),
+        ("auto", ["calc(50% + 0px)", "auto", "0"], [120, 20, 0], 240.0, [120.0, 120.0, 0.0]),
+        ("auto", ["50%", "auto", "0"], [20, 80, 0], 160.0, [80.0, 80.0, 0.0]),
+        ("auto", ["25%", "25%", "auto"], [40, 80, 50], 320.0, [80.0, 80.0, 160.0]),
+        ("200px", ["20px", "0", "1%"], [0, 0, 100], 200.0, [100.0, 0.0, 100.0]),
+        ("200px", ["70%", "70%", "auto"], [80, 35, 0], 200.0, [140.0, 60.0, 0.0]),
+    ] {
+        for direction in ["ltr", "rtl"] {
+            let cells = hints.into_iter().zip(contents).enumerate().map(|(i, (hint, content))| {
+                format!("<td id=c{i} style='width:{hint}'><div style='width:{content}px'></div></td>")
+            }).collect::<String>();
+            let html = format!("<!doctype html><table id=t dir={direction}><tr>{cells}</tr></table>");
+            let doc = donnatella_html::parse(&html);
+            let css = format!("body {{margin:0}} table {{width:{table_width};border-spacing:0}} td {{padding:0}}");
+            let tree = build_and_layout(&doc, &css, 500.0, &MockMetrics);
+            let width = |id| {
+                let node = doc.get_element_by_id(id).unwrap();
+                find(&tree.root, &|b| b.element == Some(node)).unwrap().width
+            };
+            assert!((width("t") - expected_width).abs() < 0.01, "{direction} {hints:?}");
+            for (id, expected) in ["c0", "c1", "c2"].into_iter().zip(expected) {
+                assert!((width(id) - expected).abs() < 0.01, "{direction} {hints:?} {id}: {}", width(id));
+            }
+        }
+    }
+}
+
+#[test]
 fn automatic_collapsed_table_cells_keep_intrinsic_width_above_small_hints() {
     for (table_css, preferred) in [("auto", None), ("100%", Some(300.0)), ("100px", Some(100.0))] {
         for (hint, cell_width) in [(0, 11.0), (2, 11.0), (20, 23.0)] {
