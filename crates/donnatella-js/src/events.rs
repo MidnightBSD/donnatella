@@ -593,6 +593,24 @@ fn invoke_path(
             {
                 continue;
             }
+            if id == WINDOW_TARGET && kind == "error" {
+                let arguments = event.downcast_ref::<crate::bindings::error_event::ErrorFields>()
+                    .map(|fields| fields.arguments());
+                if let Some(arguments) = arguments {
+                    let Some(global) = crate::bindings::document_global(host) else { continue };
+                    let handler = global.get(js_string!("onerror"), ctx);
+                    match handler.and_then(|handler| handler.as_callable().map_or(
+                        Ok(JsValue::undefined()), |handler| handler.call(&receiver, &arguments, ctx),
+                    )) {
+                        Ok(value) if value.as_boolean() == Some(true) && may_cancel(ctx, event)? => {
+                            event.set(js_string!("defaultPrevented"), true, true, ctx)?;
+                        }
+                        Ok(_) => {}
+                        Err(error) => crate::report_error(host, ctx, &error),
+                    }
+                    continue;
+                }
+            }
             let handler = host.element_handler_override(id, kind)
                 .unwrap_or_else(|| {
                     if id == DOCUMENT_NODE || id == WINDOW_TARGET {

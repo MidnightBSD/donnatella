@@ -81,10 +81,8 @@ pub use host::{DomHost, FocusStamp, ImageRequest, Loader, ModulePrefetch, Native
 pub use history_state::{HistoryEdit, HistoryPosition, HistoryScrollRestoration, HistoryState};
 pub use xhr::{network_requester, Credentials, Requester, ScriptRequest, ScriptResponse};
 
-/// Report an uncaught error to the console, appending the JS stack trace
-/// when the error value carries one (boa Error objects expose `.stack`,
-/// which includes the shadow stack of JS call sites).
-pub(crate) fn report_error(host: &Rc<DomHost>, ctx: &mut Context, error: &JsError) {
+/// Include a stack trace when Boa's exception supplies one.
+fn console_error(ctx: &mut Context, error: &JsError) -> String {
     let mut message = format!("Uncaught {error}");
     if let Ok(value) = error.clone().into_opaque(ctx) {
         if let Some(obj) = value.as_object() {
@@ -99,13 +97,52 @@ pub(crate) fn report_error(host: &Rc<DomHost>, ctx: &mut Context, error: &JsErro
             }
         }
     }
-    let summary = format!("Uncaught {error}");
-    host.push_console("error", message);
-    call_onerror(host, ctx, &summary, error);
+    message
+}
+
+pub(crate) fn report_error(host: &Rc<DomHost>, ctx: &mut Context, error: &JsError) {
+    host.push_console("error", console_error(ctx, error));
+    call_onerror(host, ctx, &format!("Uncaught {error}"), error);
+}
+
+/// Report a window timer exception through a trusted ErrorEvent. The caller
+/// selects the callback's own realm for function timers.
+fn report_timer_error(host: &Rc<DomHost>, ctx: &mut Context, error: &JsError, unknown_realm: bool) {
+    if host.reporting_error.replace(true) {
+        host.push_console("error", console_error(ctx, error));
+        return;
+    }
+    let opaque = unknown_realm || host.realm_agent.borrow().as_ref()
+        .and_then(|(agent, _)| agent.upgrade()).is_none_or(|agent| agent.loaded_opaque_classic.get());
+    let unhandled = bindings::in_document_realm(host, ctx, |ctx| {
+        let (message, filename, value) = if opaque {
+            ("Script error.".into(), boa_engine::JsString::default(), JsValue::null())
+        } else {
+            let url = host.doc.borrow().url.clone().unwrap_or_default();
+            (format!("Uncaught {error}"), boa_engine::JsString::from(url.as_str()),
+                error.clone().into_opaque(ctx).unwrap_or_default())
+        };
+        let detail = bindings::error_event::ErrorFields {
+            message: boa_engine::JsString::from(message.as_str()),
+            filename,
+            line: 0,
+            column: 0,
+            value,
+        };
+        let event = bindings::error_event::trusted(host, detail, ctx)?;
+        events::dispatch_object(ctx, host, hashchange::WINDOW_TARGET, &event)
+    });
+    host.reporting_error.set(false);
+    if unhandled.unwrap_or(true) {
+        host.push_console("error", console_error(ctx, error));
+    }
 }
 
 /// Tell `window.onerror`, if a script set one, about an uncaught error.
 fn call_onerror(host: &Rc<DomHost>, ctx: &mut Context, message: &str, error: &JsError) {
+    if host.reporting_error.get() {
+        return;
+    }
     let Some(global) = bindings::document_global(host) else { return };
     let Ok(handler) = global.get(js_string!("onerror"), ctx) else { return };
     let Some(handler) = handler.as_callable() else { return };
@@ -300,6 +337,7 @@ impl JsEngine {
         let agent = Rc::new(document_realm::RealmAgent {
             window_hooks,
             blob_urls: Default::default(),
+            loaded_opaque_classic: Default::default(),
             reflection: window_proxy::Reflection::new(&mut ctx)?,
         });
         let origin = Origin::for_url(doc.url.as_deref(), opaque_origin);

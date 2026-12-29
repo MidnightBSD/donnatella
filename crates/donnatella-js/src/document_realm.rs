@@ -1,5 +1,6 @@
 //! Document state parked outside the JavaScript engine while another realm runs.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::mem;
 use std::rc::{Rc, Weak};
@@ -17,6 +18,9 @@ use crate::{
 /// Realm creation services shared by the live documents in a JS context.
 pub(crate) struct RealmAgent {
     pub(crate) blob_urls: Rc<crate::blob_url::BlobUrlStore>,
+    /// Until Boa can identify the script that threw, protect timer errors
+    /// across the callable stack of all documents in this agent.
+    pub(crate) loaded_opaque_classic: Cell<bool>,
     pub(crate) window_hooks: Rc<crate::window_proxy::WindowHooks>,
     pub(crate) reflection: crate::window_proxy::Reflection,
 }

@@ -473,6 +473,11 @@ fn execute(host: &Rc<DomHost>, script: PreparedScript, ctx: &mut Context) -> JsR
                 .and_then(|charset| Encoding::for_label(&charset))
                 .unwrap_or(encoding);
             let base = classic_response_base(host, &url, &resource, cors_readable).to_owned();
+            if base == "about:blank" && http_url(&url).is_some() {
+                if let Some(agent) = host.realm_agent.borrow().as_ref().and_then(|(agent, _)| agent.upgrade()) {
+                    agent.loaded_opaque_classic.set(true);
+                }
+            }
             (Some(encoding.decode(&resource.body).0.into_owned()), base)
         }
     };

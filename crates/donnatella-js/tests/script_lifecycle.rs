@@ -198,6 +198,78 @@ fn custom_classic_loader_accepts_same_origin_crossorigin_scripts() {
 }
 
 #[test]
+fn timer_errors_dispatch_the_original_value_to_window_handlers() {
+    let mut doc = donnatella_html::parse("<script src=/local.js></script>");
+    doc.set_url(Some("https://example.test/app/index.html".into()));
+    let mut engine = JsEngine::new(doc).unwrap();
+    engine.set_script_resource_loader(Rc::new(|url| Some(ScriptResource {
+        body: b"globalThis.original = new Error('function failed');".to_vec(),
+        content_type: Some("text/javascript".into()),
+        final_url: Some(url.into()),
+        crossed_origin: false,
+    })));
+    engine.run_document_scripts().unwrap();
+    engine.eval(r#"
+        const seen = [], legacy = [];
+        let continued = false;
+        window.addEventListener('error', event => {
+            seen.push(event);
+            event.preventDefault();
+        });
+        window.onerror = function (message, filename, line, column, value) {
+            legacy.push(this === window && typeof message === 'string' && typeof filename === 'string' &&
+                line === 0 && column === 0 && value);
+            return true;
+        };
+        setTimeout(() => { throw original; }, 0);
+        setTimeout("throw new Error('string failed')", 0);
+        setTimeout(function () { throw original; }.bind(null), 0);
+        setTimeout(() => { continued = true; }, 0);
+    "#).unwrap();
+    engine.pump_timers_until_quiet(5).unwrap();
+    assert_eq!(engine.eval(r#"
+        continued && seen.length === 3 && legacy.length === 3 &&
+        seen.every(e => e instanceof ErrorEvent && e.isTrusted && e.cancelable &&
+            e.defaultPrevented && e.target === window) &&
+        seen[0].error === original && legacy[0] === original &&
+        seen[1].error === legacy[1] && seen[1].error.message === 'string failed' &&
+        seen[2].error === null && legacy[2] === null && seen[2].message === 'Script error.'
+    "#).unwrap().as_boolean(), Some(true));
+    assert!(engine.host.take_console().is_empty());
+}
+
+#[test]
+fn timer_errors_do_not_expose_values_from_opaque_classic_scripts() {
+    let mut doc = donnatella_html::parse(r#"
+        <script>
+          globalThis.checked = [];
+          addEventListener('error', event => {
+            checked.push(event instanceof ErrorEvent && event.isTrusted && event.cancelable &&
+                event.error === null && event.filename === '' && event.message === 'Script error.');
+          });
+          window.onerror = (message, filename, line, column, value) => {
+            checked.push(message === 'Script error.' && filename === '' &&
+                line === 0 && column === 0 && value === null);
+          };
+        </script>
+        <script src="https://other.test/opaque.js"></script>
+    "#);
+    doc.set_url(Some("https://example.test/app/index.html".into()));
+    let mut engine = JsEngine::new(doc).unwrap();
+    engine.set_script_resource_loader(Rc::new(|url| Some(ScriptResource {
+        body: b"setTimeout(() => { throw new Error('opaque'); }, 0);".to_vec(),
+        content_type: Some("text/javascript".into()),
+        final_url: Some(url.into()),
+        crossed_origin: false,
+    })));
+    engine.run_document_scripts().unwrap();
+    engine.pump_timers_until_quiet(5).unwrap();
+    assert_eq!(engine.eval("checked.length === 2 && checked.every(Boolean)")
+        .unwrap().as_boolean(), Some(true));
+    assert!(!engine.host.take_console().is_empty());
+}
+
+#[test]
 fn timer_callbacks_keep_their_arguments_and_receive_the_timer_window() {
     let mut doc = donnatella_html::parse("<iframe id=child></iframe>");
     doc.set_url(Some("https://example.test/app/index.html".into()));

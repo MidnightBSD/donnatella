@@ -8,6 +8,7 @@ mod hyperlink;
 pub(crate) mod command;
 pub(crate) mod popover;
 pub(crate) mod command_event;
+pub(crate) mod error_event;
 pub(crate) mod submit_event;
 mod token_list;
 pub(crate) mod table;
@@ -3699,6 +3700,7 @@ pub fn install(host: &Rc<DomHost>, opaque_origin: bool, ctx: &mut Context) -> Js
     // toggle_event/hashchange/popstate, which chain their prototypes from
     // Event.prototype).
     install_event_interfaces(ctx, &cap)?;
+    error_event::install(ctx, &cap)?;
     text_tracks::install(ctx, &cap)?;
     media_playback::install(ctx)?;
     crate::toggle_event::install(ctx)?;
@@ -4222,7 +4224,21 @@ fn timer_function_callback(
                     return Ok(JsValue::undefined());
                 }
                 let Some(window) = document_window(&host) else { return Ok(JsValue::undefined()) };
-                function.callback.call(&window.into(), &function.arguments, ctx)
+                if let Err(error) = function.callback.call(&window.into(), &function.arguments, ctx) {
+                    let realm = function.callback.downcast_ref::<boa_engine::builtins::function::OrdinaryFunction>()
+                        .map(|function| function.realm().clone());
+                    if let Some(realm) = realm {
+                        if let Some(reporting_host) = crate::WindowProxy::host_for_realm(&realm) {
+                            crate::report_timer_error(&reporting_host, ctx, &error, false);
+                        } else {
+                            host.push_console("error", crate::console_error(ctx, &error));
+                        }
+                    } else {
+                        // Boa does not expose bound or proxy function realms.
+                        crate::report_timer_error(&host, ctx, &error, true);
+                    }
+                }
+                Ok(JsValue::undefined())
             },
             function,
         ), ctx)
@@ -4255,22 +4271,22 @@ fn timer_script_callback(host: &Rc<DomHost>, source: JsString, ctx: &mut Context
                 }
                 let units = script.source.as_str().to_vec();
                 let source = boa_engine::Source::from_utf16(&units);
-                if let Some(base) = &script.base {
-                    ctx.eval(source.with_path(base))
-                } else {
-                    // A timer with no initiating script uses its document's
-                    // API base at execution time.
-                    let base = {
-                        let doc = host.doc.borrow();
-                        let fallback = doc.url.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok());
-                        donnatella_render::resolve_document_base(&doc, fallback.as_ref())
-                            .map(|url| PathBuf::from(url.to_string()))
-                    };
-                    match base.as_deref() {
-                        Some(base) => ctx.eval(source.with_path(base)),
-                        None => ctx.eval(source),
-                    }
+                let fallback_base = script.base.is_none().then(|| {
+                    // Without an initiating script use the current API base.
+                    let doc = host.doc.borrow();
+                    let fallback = doc.url.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok());
+                    donnatella_render::resolve_document_base(&doc, fallback.as_ref())
+                        .map(|url| PathBuf::from(url.to_string()))
+                }).flatten();
+                let base = script.base.as_deref().or(fallback_base.as_deref());
+                let result = match base {
+                    Some(base) => ctx.eval(source.with_path(base)),
+                    None => ctx.eval(source),
+                };
+                if let Err(error) = result {
+                    crate::report_timer_error(&host, ctx, &error, false);
                 }
+                Ok(JsValue::undefined())
             },
             script,
         ), ctx)

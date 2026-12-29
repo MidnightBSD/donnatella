@@ -295,6 +295,14 @@ impl WindowProxy {
         realm.host_defined().get::<Self>().cloned()
     }
 
+    pub(crate) fn host_for_realm(realm: &Realm) -> Option<Rc<DomHost>> {
+        let proxy = Self::in_realm(realm)?;
+        let window = proxy.target.borrow().data().current_window()?;
+        let host = window.host.upgrade()?;
+        // A navigated WindowProxy may now represent another document.
+        (crate::bindings::document_realm(&host).as_ref() == Some(realm)).then_some(host)
+    }
+
     pub(crate) fn belongs_to(&self, host: &Rc<DomHost>) -> bool {
         let target = self.target.borrow();
         let state = target.data();

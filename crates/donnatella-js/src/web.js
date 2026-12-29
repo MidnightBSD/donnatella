@@ -284,7 +284,7 @@
   // ---- event interfaces ----
   if (typeof global.Event === 'function') {
     for (const name of ['KeyboardEvent', 'InputEvent', 'TouchEvent', 'MessageEvent',
-      'ErrorEvent', 'ProgressEvent', 'StorageEvent']) {
+      'ProgressEvent', 'StorageEvent']) {
       if (name in global) continue;
       const holder = {
         [name]: function (type, init) {
