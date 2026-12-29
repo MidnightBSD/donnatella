@@ -20,6 +20,7 @@ const WORKERS: usize = 6;
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Kind {
     Response,
+    Module,
     Image,
 }
 
@@ -50,6 +51,7 @@ type ImageFn = dyn Fn(&str) -> Option<DecodedImageResource> + Send + Sync;
 struct Shared {
     referer: Option<String>,
     fetch: Box<FetchFn>,
+    fetch_module: Box<FetchFn>,
     fetch_image: Box<ImageFn>,
     state: Mutex<State>,
     finished: Condvar,
@@ -62,11 +64,13 @@ impl Prefetch {
     pub fn new(
         referer: Option<String>,
         fetch: impl Fn(&str) -> Option<FetchResponse> + Send + Sync + 'static,
+        fetch_module: impl Fn(&str) -> Option<FetchResponse> + Send + Sync + 'static,
         fetch_image: impl Fn(&str) -> Option<DecodedImageResource> + Send + Sync + 'static,
     ) -> Self {
         Prefetch(Arc::new(Shared {
             referer,
             fetch: Box::new(fetch),
+            fetch_module: Box::new(fetch_module),
             fetch_image: Box::new(fetch_image),
             state: Mutex::default(),
             finished: Condvar::new(),
@@ -76,6 +80,11 @@ impl Prefetch {
     /// Start loading stylesheets, scripts, fonts or background images.
     pub fn request_responses(&self, urls: impl IntoIterator<Item = String>) {
         self.request(Kind::Response, urls);
+    }
+
+    /// Speculate with module CORS policy in a separate response slot.
+    pub fn request_modules(&self, urls: impl IntoIterator<Item = String>) {
+        self.request(Kind::Module, urls);
     }
 
     /// Start loading and decoding images.
@@ -109,6 +118,14 @@ impl Prefetch {
     /// response is handed out once: every loader has its own cache.
     pub fn response(&self, url: &str) -> Option<Option<FetchResponse>> {
         match self.take(Kind::Response, url)? {
+            Loaded::Response(response) => Some(response),
+            Loaded::Image(_) => None,
+        }
+    }
+
+    /// Like [`Prefetch::response`], restricted to the module fetch.
+    pub fn module(&self, url: &str) -> Option<Option<FetchResponse>> {
+        match self.take(Kind::Module, url)? {
             Loaded::Response(response) => Some(response),
             Loaded::Image(_) => None,
         }
@@ -184,6 +201,7 @@ impl Shared {
             let mut unfinished = Unfinished(self, Some(key.clone()));
             let loaded = match key.0 {
                 Kind::Response => Loaded::Response((self.fetch)(&key.1)),
+                Kind::Module => Loaded::Response((self.fetch_module)(&key.1)),
                 Kind::Image => Loaded::Image((self.fetch_image)(&key.1)),
             };
             unfinished.1 = None;
@@ -220,7 +238,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
             ACTIVE.fetch_sub(1, Ordering::SeqCst);
             Some(response(url))
-        }, |_| None);
+        }, |_| None, |_| None);
         let urls: Vec<_> = (0..4).map(|n| format!("http://example.test/{n}")).collect();
         prefetch.request_responses(urls.clone());
         // Give the workers time to claim everything; an unclaimed URL is
@@ -236,7 +254,7 @@ mod tests {
 
     #[test]
     fn failures_are_reported_and_other_schemes_are_left_alone() {
-        let prefetch = Prefetch::new(None, |_| None, |_| None);
+        let prefetch = Prefetch::new(None, |_| None, |_| None, |_| None);
         prefetch.request_responses(["https://example.test/a".into(), "file:///etc/passwd".into()]);
         std::thread::sleep(Duration::from_millis(50));
         assert!(matches!(prefetch.response("https://example.test/a"), Some(None)));
@@ -244,8 +262,31 @@ mod tests {
     }
 
     #[test]
+    fn module_responses_remain_separate_from_ordinary_responses() {
+        let url = "https://example.test/script.js";
+        let prefetch = Prefetch::new(None, |url| Some(response(url)), |url| {
+            let mut module = response(url);
+            module.status = 206;
+            Some(module)
+        }, |_| None);
+        prefetch.request_responses([url.to_owned()]);
+        prefetch.request_modules([url.to_owned()]);
+
+        let state = prefetch.0.state.lock().unwrap();
+        let (state, _) = prefetch.0.finished.wait_timeout_while(state, Duration::from_secs(1), |state| {
+            state.slots.values().any(|slot| !matches!(slot, Slot::Done(_)))
+        }).unwrap();
+        drop(state);
+
+        assert_eq!(prefetch.response(url).flatten().unwrap().status, 200);
+        assert!(prefetch.response(url).is_none());
+        assert_eq!(prefetch.module(url).flatten().unwrap().status, 206);
+        assert!(prefetch.module(url).is_none());
+    }
+
+    #[test]
     fn a_panicking_load_does_not_strand_the_page() {
-        let prefetch = Prefetch::new(None, |_| panic!("decoder bug"), |_| None);
+        let prefetch = Prefetch::new(None, |_| panic!("decoder bug"), |_| None, |_| None);
         prefetch.request_responses(["https://example.test/a".into()]);
         std::thread::sleep(Duration::from_millis(50));
         assert!(prefetch.response("https://example.test/a").is_none());

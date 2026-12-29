@@ -111,7 +111,7 @@ fn redirected_modules_use_response_bases_and_share_records_by_request_url() {
 }
 
 #[test]
-fn classic_dynamic_import_uses_the_response_base_only_for_same_origin_requests() {
+fn classic_dynamic_import_sanitizes_opaque_response_bases() {
     let mut doc = donnatella_html::parse(r#"
         <script src=/requested/same.js></script>
         <script src=/requested/round-trip.js></script>
@@ -132,11 +132,14 @@ fn classic_dynamic_import_uses_the_response_base_only_for_same_origin_requests()
                 "export const url = import.meta.url;", url, false,
             ),
             "https://example.test/requested/round-trip.js" => (
-                "import('./round-trip-child.js').catch(() => {});",
+                "import('./round-trip-child.js').catch(error => { globalThis.roundTripBlocked = error instanceof TypeError; });",
                 "https://example.test/final/round-trip.js", true,
             ),
             "https://other.test/requested/foreign.js" => (
-                "import('./foreign-child.js').catch(() => {});",
+                r#"
+                    import('./foreign-child.js').catch(error => { globalThis.foreignBlocked = error instanceof TypeError; });
+                    import('https://example.test/final/child.js').then(module => { globalThis.absoluteImport = module.url; });
+                "#,
                 "https://other.test/final/foreign.js", false,
             ),
             _ => return None,
@@ -152,16 +155,46 @@ fn classic_dynamic_import_uses_the_response_base_only_for_same_origin_requests()
     engine.pump_jobs().unwrap();
     assert!(engine.eval(r#"
         globalThis.scriptSrc === 'https://example.test/requested/same.js' &&
-        globalThis.importUrl === 'https://example.test/final/child.js'
+        globalThis.importUrl === 'https://example.test/final/child.js' &&
+        globalThis.roundTripBlocked && globalThis.foreignBlocked &&
+        globalThis.absoluteImport === globalThis.importUrl
     "#).unwrap().to_boolean(), "{:?}", engine.host.take_console());
     assert_eq!(requests.borrow().as_slice(), [
         "https://example.test/requested/same.js",
         "https://example.test/final/child.js",
         "https://example.test/requested/round-trip.js",
-        "https://example.test/requested/round-trip-child.js",
         "https://other.test/requested/foreign.js",
-        "https://other.test/requested/foreign-child.js",
     ]);
+}
+
+#[test]
+fn custom_classic_loader_accepts_same_origin_crossorigin_scripts() {
+    let mut doc = donnatella_html::parse(r#"
+        <script>globalThis.events = [];</script>
+        <script crossorigin src=/local.js></script>
+        <script crossorigin src=/redirect.js onerror="events.push('redirect-blocked')"></script>
+        <script crossorigin src=https://other.test/foreign.js onerror="events.push('foreign-blocked')"></script>
+    "#);
+    doc.set_url(Some("https://example.test/index.html".into()));
+    let mut engine = JsEngine::new(doc).unwrap();
+    engine.set_script_resource_loader(Rc::new(|url| {
+        let (body, final_url, crossed_origin) = match url {
+            "https://example.test/local.js" => ("events.push('local');", None, false),
+            "https://example.test/redirect.js" => (
+                "events.push('redirect');", Some("https://example.test/final.js"), true,
+            ),
+            _ => panic!("unexpected script request: {url}"),
+        };
+        Some(ScriptResource {
+            body: body.as_bytes().to_vec(),
+            content_type: None,
+            final_url: final_url.map(str::to_owned),
+            crossed_origin,
+        })
+    }));
+    engine.run_document_scripts().unwrap();
+    assert!(engine.eval("events.join() === 'local,redirect-blocked,foreign-blocked'")
+        .unwrap().to_boolean(), "{:?}", engine.host.take_console());
 }
 
 #[test]

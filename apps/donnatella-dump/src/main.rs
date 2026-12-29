@@ -246,6 +246,11 @@ impl Frames {
                             fetch_for_page(&base, &url).filter(|response| (200..300).contains(&response.status))
                                 .map(Into::into)
                         }));
+                        engine.set_script_cors_client(donnatella_net::Client {
+                            cookies: Some(store()),
+                            timeout: Some(REQUEST_WAIT),
+                            ..Default::default()
+                        });
                         if !opaque {
                             engine.set_requester(donnatella_js::network_requester(donnatella_net::Client {
                                 cookies: Some(store()),
@@ -510,6 +515,11 @@ fn main() -> ExitCode {
             }
         };
         engine.set_script_resource_loader(Rc::new(loader));
+        engine.set_script_cors_client(donnatella_net::Client {
+            cookies: Some(store()),
+            timeout: Some(REQUEST_WAIT),
+            ..Default::default()
+        });
         engine.set_viewport(width, viewport_height.map(f64::from));
         frames.submit_into_frames(&engine);
         // XMLHttpRequest and fetch, restricted to the page's own origin

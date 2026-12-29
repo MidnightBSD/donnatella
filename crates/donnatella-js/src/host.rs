@@ -65,6 +65,8 @@ impl From<donnatella_net::FetchResponse> for ScriptResource {
 }
 
 pub type ScriptResourceLoader = Rc<dyn Fn(&str) -> Option<ScriptResource>>;
+/// A separate, one-use result from the same CORS fetch as an HTTP module load.
+pub type ModulePrefetch = Rc<dyn Fn(&str) -> Option<Option<ScriptResource>>>;
 
 /// The front end captures a form's destination from the DOM and serializes
 /// the entry-list snapshot produced by the JS submission algorithm.
@@ -242,6 +244,10 @@ pub struct DomHost {
     pub loader: Option<Loader>,
     #[unsafe_ignore_trace]
     pub(crate) script_loader: Rc<RefCell<Option<ScriptResourceLoader>>>,
+    #[unsafe_ignore_trace]
+    pub(crate) script_cors_client: RefCell<Option<donnatella_net::Client>>,
+    #[unsafe_ignore_trace]
+    pub(crate) module_prefetch: RefCell<Option<ModulePrefetch>>,
     #[unsafe_ignore_trace]
     pub(crate) ready_state: Cell<crate::script::ReadyState>,
     #[unsafe_ignore_trace]
@@ -536,6 +542,8 @@ impl DomHost {
             geometry: RefCell::default(),
             loader,
             script_loader: Rc::new(RefCell::new(script_loader)),
+            script_cors_client: RefCell::default(),
+            module_prefetch: RefCell::default(),
             ready_state: Cell::default(),
             parser_scripts: RefCell::default(),
             script_parser: RefCell::default(),

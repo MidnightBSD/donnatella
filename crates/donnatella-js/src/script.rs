@@ -8,7 +8,7 @@ use boa_engine::job::PromiseJob;
 use boa_engine::{Context, JsError, JsResult, Module, Source};
 use donnatella_dom::{DOCUMENT_NODE, Document, Namespace, NodeId, QuirksMode};
 use donnatella_html::{ParseProgress, ScriptedParser};
-use donnatella_net::Url;
+use donnatella_net::{CorsMode, Url};
 use encoding_rs::{Encoding, UTF_8};
 
 use crate::events::{self, EventDetail, UiEvent};
@@ -68,7 +68,7 @@ pub(crate) struct PreparedScript {
 
 enum ScriptSource {
     Inline { text: String, url: String },
-    External { url: Option<String>, encoding: &'static Encoding },
+    External { url: Option<String>, encoding: &'static Encoding, cors: Option<CorsMode> },
 }
 
 pub(crate) struct LiveParser {
@@ -211,7 +211,11 @@ fn prepare(host: &Rc<DomHost>, node: NodeId, parser_inserted: bool) -> Option<Pr
                 .and_then(|charset| Encoding::for_label(charset.as_bytes()))
                 .or_else(|| Encoding::for_label(doc.character_encoding.as_bytes()))
                 .unwrap_or(UTF_8);
-            ScriptSource::External { url: resolve_script_url(&doc, node, src), encoding }
+            ScriptSource::External {
+                url: resolve_script_url(&doc, node, src),
+                encoding,
+                cors: classic_cors_mode(&doc, node),
+            }
         } else {
             let fallback = doc.url.as_deref().and_then(|url| Url::parse(url).ok());
             let url = donnatella_render::resolve_document_base(&doc, fallback.as_ref())
@@ -255,8 +259,18 @@ fn prepare(host: &Rc<DomHost>, node: NodeId, parser_inserted: bool) -> Option<Pr
     })
 }
 
-/// External scripts that [`run_document_scripts`] is going to load, in
-/// document order, for front ends that load them ahead of time.
+fn classic_cors_mode(doc: &Document, node: NodeId) -> Option<CorsMode> {
+    doc.get_attribute(node, "crossorigin").map(|value| {
+        if value.eq_ignore_ascii_case("use-credentials") {
+            CorsMode::UseCredentials
+        } else {
+            CorsMode::Anonymous
+        }
+    })
+}
+
+/// External classic scripts eligible for an ordinary no-CORS prefetch, in
+/// document order. CORS requests use their own transport.
 pub fn document_script_urls(doc: &Document) -> Vec<String> {
     if !doc.scripting_enabled {
         return Vec::new();
@@ -264,11 +278,23 @@ pub fn document_script_urls(doc: &Document) -> Vec<String> {
     doc.get_elements_by_tag_name("script").into_iter()
         .filter(|&node| is_script(doc, node) && !doc.script_already_started(node))
         .filter(|&node| match script_kind(doc, node) {
-            Some(Kind::Classic) => doc.element_namespace(node) != Some(&Namespace::Html)
-                || !doc.has_attribute(node, "nomodule") && legacy_event_script(doc, node),
-            Some(Kind::Module) => true,
-            Some(Kind::ImportMap) | None => false,
+            Some(Kind::Classic) => classic_cors_mode(doc, node).is_none()
+                && (doc.element_namespace(node) != Some(&Namespace::Html)
+                    || !doc.has_attribute(node, "nomodule") && legacy_event_script(doc, node)),
+            Some(Kind::Module | Kind::ImportMap) | None => false,
         })
+        .filter_map(|node| resolve_script_url(doc, node, doc.get_attribute(node, "src")?))
+        .collect()
+}
+
+/// External module entry points eligible for this document's CORS prefetch.
+pub fn document_module_urls(doc: &Document) -> Vec<String> {
+    if !doc.scripting_enabled {
+        return Vec::new();
+    }
+    doc.get_elements_by_tag_name("script").into_iter()
+        .filter(|&node| is_script(doc, node) && !doc.script_already_started(node))
+        .filter(|&node| script_kind(doc, node) == Some(Kind::Module))
         .filter_map(|node| resolve_script_url(doc, node, doc.get_attribute(node, "src")?))
         .collect()
 }
@@ -330,21 +356,71 @@ fn notify(host: &Rc<DomHost>, node: NodeId, kind: &'static str, ctx: &mut Contex
     Ok(())
 }
 
-/// Use response bases only when the request stayed within the document's
-/// origin. The classic script loader does not yet classify CORS responses.
-fn classic_response_base<'a>(
-    host: &DomHost, request: &str, resource: &'a ScriptResource,
-) -> Option<&'a str> {
-    if resource.crossed_origin {
-        return None;
-    }
-    let response = resource.final_url.as_deref()?;
+fn http_url(url: &str) -> Option<Url> {
+    Url::parse(url).ok().filter(|url| matches!(url.scheme(), "http" | "https"))
+}
+
+fn document_origin(host: &DomHost) -> Option<crate::Origin> {
     let realm = crate::bindings::document_realm(host)?;
     let data = realm.host_defined();
-    let origin = data.get::<crate::Origin>()?;
-    let request_origin = crate::Origin::for_url(Some(request), false);
-    let response_origin = crate::Origin::for_url(Some(response), false);
-    (origin.same_origin(&request_origin) && origin.same_origin(&response_origin)).then_some(response)
+    data.get::<crate::Origin>().cloned()
+}
+
+fn document_matches_script_origin(host: &DomHost, url: &str) -> bool {
+    let script_origin = crate::Origin::for_url(Some(url), false);
+    document_origin(host).is_some_and(|origin| origin.same_origin(&script_origin))
+}
+
+fn load_raw_script(host: &DomHost, url: &str) -> Option<ScriptResource> {
+    let loader = host.script_loader.borrow().clone()?;
+    loader(url)
+}
+
+fn load_cors_script(host: &DomHost, url: &Url, mode: CorsMode) -> Option<ScriptResource> {
+    let client = host.script_cors_client.borrow().clone()?;
+    let origin = document_origin(host)?;
+    // Use the actual realm origin, even for inherited about:blank and srcdoc.
+    // An opaque HTTPS document still supplies its scheme for mixed content.
+    let initiator = http_url(&origin.serialize()).or_else(|| {
+        host.doc.borrow().url.as_deref().and_then(http_url)
+    });
+    let response = donnatella_net::fetch_cors_with(
+        &client, url, initiator.as_ref(), mode, origin.is_opaque(),
+    ).ok()?;
+    (200..300).contains(&response.status).then(|| response.into())
+}
+
+pub(crate) fn load_module_resource(host: &DomHost, url: &str) -> Option<ScriptResource> {
+    if let Some(http) = http_url(url).filter(|_| host.script_cors_client.borrow().is_some()) {
+        if let Some(prefetched) = host.module_prefetch.borrow().as_ref().and_then(|load| load(url)) {
+            return prefetched;
+        }
+        return load_cors_script(host, &http, CorsMode::Anonymous);
+    }
+    load_raw_script(host, url)
+}
+
+/// An opaque HTTP response must not reveal its response URL through a relative
+/// import. Crossing an origin on a redirect can taint a request that returns
+/// to the initiating origin before serving the script.
+fn classic_response_base<'a>(
+    host: &DomHost, request: &'a str, resource: &'a ScriptResource, cors_readable: bool,
+) -> &'a str {
+    let response = resource.final_url.as_deref().unwrap_or(request);
+    if cors_readable {
+        return response;
+    }
+    if http_url(request).is_none() {
+        return request;
+    }
+    if !resource.crossed_origin
+        && document_matches_script_origin(host, request)
+        && document_matches_script_origin(host, response)
+    {
+        response
+    } else {
+        "about:blank"
+    }
 }
 
 fn execute(host: &Rc<DomHost>, script: PreparedScript, ctx: &mut Context) -> JsResult<()> {
@@ -370,9 +446,25 @@ fn execute(host: &Rc<DomHost>, script: PreparedScript, ctx: &mut Context) -> JsR
         ScriptSource::Inline { text, url } => (Some(text), url),
         ScriptSource::External { url: None, .. } => return notify(host, node, "error", ctx),
         ScriptSource::External { url: Some(url), .. } if script.kind == Kind::Module => (None, url),
-        ScriptSource::External { url: Some(url), encoding } => {
-            let loader = host.script_loader.borrow().clone();
-            let Some(resource) = loader.and_then(|loader| loader(&url)) else {
+        ScriptSource::External { url: Some(url), encoding, cors } => {
+            let cors_request = cors.zip(http_url(&url));
+            let cors_readable = cors_request.is_some() && host.script_cors_client.borrow().is_some();
+            let resource = match cors_request {
+                Some((mode, request)) if cors_readable => load_cors_script(host, &request, mode),
+                Some(_) if document_matches_script_origin(host, &url) => {
+                    // A trusted embedder may supply same-origin bytes without
+                    // HTTP response metadata. Its loader cannot validate CORS.
+                    load_raw_script(host, &url).filter(|response| {
+                        !response.crossed_origin
+                            && response.final_url.as_deref().is_none_or(|target| {
+                                document_matches_script_origin(host, target)
+                            })
+                    })
+                }
+                Some(_) => None,
+                None => load_raw_script(host, &url),
+            };
+            let Some(resource) = resource else {
                 return notify(host, node, "error", ctx);
             };
             crate::module_loader::note_fetched(&url, &host.mute_errors);
@@ -380,7 +472,7 @@ fn execute(host: &Rc<DomHost>, script: PreparedScript, ctx: &mut Context) -> JsR
                 .and_then(|content_type| donnatella_html::content_type_charset_parameter(content_type.as_bytes()))
                 .and_then(|charset| Encoding::for_label(&charset))
                 .unwrap_or(encoding);
-            let base = classic_response_base(host, &url, &resource).map(str::to_owned).unwrap_or(url);
+            let base = classic_response_base(host, &url, &resource, cors_readable).to_owned();
             (Some(encoding.decode(&resource.body).0.into_owned()), base)
         }
     };

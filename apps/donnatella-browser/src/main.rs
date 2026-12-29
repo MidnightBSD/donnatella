@@ -2799,6 +2799,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             inbox().lock().unwrap().push(InboxMsg::EarlyPaint { tab_id, navigation, paint });
         };
         let (early_painter, image_reports) = early_paint::Painter::new(show_early);
+        let module_origin = page_referer.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok());
         let prefetch = Rc::new(prefetch::Prefetch::new(page_referer, {
             let image_reports = image_reports.clone();
             move |url| {
@@ -2807,6 +2808,14 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     image_reports.report_response(url, response);
                 }
                 response
+            }
+        }, {
+            let origin = module_origin.clone();
+            move |url| {
+                let url = donnatella_net::Url::parse(url).ok()?;
+                donnatella_net::fetch_cors_with(
+                    &page_client(), &url, origin.as_ref(), donnatella_net::CorsMode::Anonymous, false,
+                ).ok()
             }
         }, {
             let client = image_client.clone();
@@ -2827,6 +2836,11 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 donnatella_render::AuthorSheet::Inline { .. } => None,
             });
             prefetch.request_responses(sheets.chain(donnatella_js::document_script_urls(&doc)));
+            if let Some(origin) = &module_origin {
+                prefetch.request_modules(donnatella_js::document_module_urls(&doc).into_iter().filter(|url| {
+                    donnatella_net::Url::parse(url).is_ok_and(|url| origin.same_http_origin(&url))
+                }));
+            }
             let mut images: Vec<_> = donnatella_render::select_image_sources(&doc, initial_viewport).into_iter()
                 .filter(|&(node, _)| !doc.get_attribute(node, "loading").is_some_and(|v| v.eq_ignore_ascii_case("lazy")))
                 .collect();
@@ -2912,6 +2926,13 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 js_cache.lock().unwrap().push((u.to_string(), resource.clone()));
             }
             Some(resource)
+        }));
+        engine.set_script_cors_client(page_client());
+        let module_prefetch = prefetch.clone();
+        engine.set_module_prefetch(Rc::new(move |url| {
+            module_prefetch.module(url).map(|response| {
+                response.filter(|response| (200..300).contains(&response.status)).map(Into::into)
+            })
         }));
         engine.publish_focus_to(focus);
         let _ = engine.set_child_history_position(&history_position, false);

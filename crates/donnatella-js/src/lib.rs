@@ -53,7 +53,7 @@ mod matrix;
 mod observers;
 mod xhr;
 mod script;
-pub use script::document_script_urls;
+pub use script::{document_module_urls, document_script_urls};
 mod document_realm;
 mod window_proxy;
 pub use window_proxy::WindowProxy;
@@ -77,7 +77,7 @@ use donnatella_dom::{Document, NodeId, DOCUMENT_NODE};
 pub use events::UiEvent;
 pub use bindings::{MousePosition, PointerClick};
 pub use bindings::media_playback::{MediaCommand, MediaPosition, MediaSeek};
-pub use host::{DomHost, FocusStamp, ImageRequest, Loader, NativeFocus, ScriptResource, ScriptResourceLoader, ValidationStamp};
+pub use host::{DomHost, FocusStamp, ImageRequest, Loader, ModulePrefetch, NativeFocus, ScriptResource, ScriptResourceLoader, ValidationStamp};
 pub use history_state::{HistoryEdit, HistoryPosition, HistoryScrollRestoration, HistoryState};
 pub use xhr::{network_requester, Credentials, Requester, ScriptRequest, ScriptResponse};
 
@@ -250,6 +250,19 @@ impl JsEngine {
     /// Use a script loader that preserves the response Content-Type.
     pub fn set_script_resource_loader(&self, loader: ScriptResourceLoader) {
         set_script_resource_loader(&self.host, loader);
+    }
+
+    /// Use the HTTP CORS transport for script elements with crossorigin and
+    /// for module requests, keeping the resource loader for other schemes.
+    pub fn set_script_cors_client(&self, client: donnatella_net::Client) {
+        self.host.script_cors_client.replace(Some(client));
+    }
+
+    /// Consume this document's speculative module responses. Every response
+    /// must be fetched with the same origin and anonymous CORS policy as a
+    /// normal module request.
+    pub fn set_module_prefetch(&self, prefetch: ModulePrefetch) {
+        self.host.module_prefetch.replace(Some(prefetch));
     }
 
     /// Engine for `doc` with a loader and a cookie/storage store backing

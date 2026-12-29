@@ -532,6 +532,7 @@ impl Child {
                         && embedded::allowed_from(&loader_origin, &response.final_url.to_string()))
                         .then(|| response.into())
                 }));
+                engine.set_script_cors_client(crate::page_client());
                 let stylesheet_page = security_url.clone();
                 engine.set_stylesheet_resource_loader(Rc::new(move |url| {
                     crate::fetch_for_page(&stylesheet_page, url).and_then(|response| donnatella_render::stylesheet_resource(&stylesheet_page, response))
