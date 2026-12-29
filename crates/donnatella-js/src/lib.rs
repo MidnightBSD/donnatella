@@ -46,6 +46,7 @@ mod image_loading;
 mod hashchange;
 mod history_state;
 mod popstate;
+mod import_map;
 pub mod module_loader;
 mod mutation;
 mod matrix;

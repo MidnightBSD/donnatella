@@ -165,6 +165,63 @@ fn classic_dynamic_import_uses_the_response_base_only_for_same_origin_requests()
 }
 
 #[test]
+fn inline_import_maps_resolve_scopes_and_preserve_earlier_resolutions() {
+    let (parser, mut doc) = donnatella_html::ScriptedParser::new(r#"
+        <!doctype html><base href=/mapped/>
+        <script>import('./early.js').then(module => { globalThis.early = module.value; });</script>
+        <script type="importmap">
+          {
+            "imports": {
+              "pkg/": "./general/", "pkg/special/": "./precise/",
+              "feature": "./global.js", "./early.js": "./unexpected.js", "blocked": null
+            },
+            "scopes": {
+              "/mapped/app/": {"feature": "./app.js"},
+              "/mapped/app/main.js": {"feature": "./exact.js"}
+            }
+          }
+        </script>
+        <script type="importmap">{"imports":{"feature":"./unexpected.js"}}</script>
+        <script type="importmap" src="unrequested.json" onerror="globalThis.externalRejected = true"></script>
+        <script type="module" src="app/main.js"></script>
+    "#, donnatella_html::ParserMode::Html5);
+    doc.set_url(Some("https://example.test/index.html".into()));
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    let seen = requests.clone();
+    let loader: Loader = Rc::new(move |url| {
+        seen.borrow_mut().push(url.to_owned());
+        let source = match url.strip_prefix("https://example.test/mapped/")? {
+            "early.js" => "export const value = 'early';",
+            "exact.js" => "export const value = 'exact';",
+            "precise/item.js" => "export const value = 'item';",
+            "app/main.js" => r#"
+                import { value as feature } from 'feature';
+                import { value as item } from 'pkg/special/item.js';
+                import { value as again } from '../early.js';
+                let blocked = false;
+                try { import.meta.resolve('blocked'); } catch (e) { blocked = e instanceof TypeError; }
+                globalThis.result = [feature, item, again, blocked,
+                    import.meta.resolve('pkg/x.js')];
+            "#,
+            _ => return None,
+        };
+        Some(source.as_bytes().to_vec())
+    });
+    let mut engine = JsEngine::with_loader(doc, Some(loader)).unwrap();
+    engine.run_html_parser(parser).unwrap();
+    assert!(engine.eval(r#"
+        HTMLScriptElement.supports('importmap') && externalRejected && early === 'early' &&
+        JSON.stringify(result) == '["exact","item","early",true,"https://example.test/mapped/general/x.js"]'
+    "#).unwrap().to_boolean(), "{:?}", engine.host.take_console());
+    assert_eq!(requests.borrow().as_slice(), [
+        "https://example.test/mapped/early.js",
+        "https://example.test/mapped/app/main.js",
+        "https://example.test/mapped/exact.js",
+        "https://example.test/mapped/precise/item.js",
+    ]);
+}
+
+#[test]
 fn parser_scripts_respect_type_timing_and_current_script() {
     let mut doc = donnatella_html::parse(
         r#"

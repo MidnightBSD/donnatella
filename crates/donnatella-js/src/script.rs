@@ -49,6 +49,7 @@ pub(crate) fn set_ready_state(
 enum Kind {
     Classic,
     Module,
+    ImportMap,
 }
 
 #[derive(Clone, Copy)]
@@ -109,6 +110,9 @@ pub(crate) fn is_script(doc: &Document, node: NodeId) -> bool {
 }
 
 fn script_kind(doc: &Document, node: NodeId) -> Option<Kind> {
+    if doc.get_attribute(node, "type").is_some_and(|value| value.eq_ignore_ascii_case("importmap")) {
+        return doc.is_html_element(node, "script").then_some(Kind::ImportMap);
+    }
     let language;
     let explicit_type = doc.get_attribute(node, "type");
     let kind = match explicit_type {
@@ -209,13 +213,9 @@ fn prepare(host: &Rc<DomHost>, node: NodeId, parser_inserted: bool) -> Option<Pr
                 .unwrap_or(UTF_8);
             ScriptSource::External { url: resolve_script_url(&doc, node, src), encoding }
         } else {
-            let url = if kind == Kind::Module {
-                let fallback = doc.url.as_deref().and_then(|url| Url::parse(url).ok());
-                donnatella_render::resolve_document_base(&doc, fallback.as_ref())
-                    .map(|url| url.to_string())
-            } else {
-                doc.url.clone()
-            };
+            let fallback = doc.url.as_deref().and_then(|url| Url::parse(url).ok());
+            let url = donnatella_render::resolve_document_base(&doc, fallback.as_ref())
+                .map(|url| url.to_string());
             ScriptSource::Inline {
                 text,
                 url: url.unwrap_or_default(),
@@ -267,7 +267,7 @@ pub fn document_script_urls(doc: &Document) -> Vec<String> {
             Some(Kind::Classic) => doc.element_namespace(node) != Some(&Namespace::Html)
                 || !doc.has_attribute(node, "nomodule") && legacy_event_script(doc, node),
             Some(Kind::Module) => true,
-            None => false,
+            Some(Kind::ImportMap) | None => false,
         })
         .filter_map(|node| resolve_script_url(doc, node, doc.get_attribute(node, "src")?))
         .collect()
@@ -351,6 +351,19 @@ fn execute(host: &Rc<DomHost>, script: PreparedScript, ctx: &mut Context) -> JsR
     let node = script.node;
     if !host.doc.borrow().is_live_node(node) {
         return Ok(());
+    }
+    if script.kind == Kind::ImportMap {
+        return match script.source {
+            ScriptSource::External { .. } => notify(host, node, "error", ctx),
+            ScriptSource::Inline { text, url } => {
+                crate::bindings::in_document_realm(host, ctx, |ctx| {
+                    if let Err(error) = module_loader::register_import_map(ctx.realm(), &text, &url) {
+                        report_error(host, ctx, &error);
+                    }
+                });
+                Ok(())
+            }
+        };
     }
     let external = matches!(script.source, ScriptSource::External { .. });
     let (code, url) = match script.source {

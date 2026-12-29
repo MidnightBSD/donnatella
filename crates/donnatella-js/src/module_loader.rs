@@ -4,7 +4,7 @@
 //! specifiers against the referrer module's URL (stored as the module's
 //! source path), fetches through the page's resource loader, and caches by
 //! absolute URL in each realm so repeated imports share one instance there.
-//! `import.meta.url` is filled in through the `init_import_meta` hook.
+//! Import maps participate in both loading and `import.meta.resolve`.
 
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -15,9 +15,10 @@ use std::rc::Rc;
 use boa_engine::gc::{Finalize, GcRefCell, Trace};
 use boa_engine::module::{ModuleLoader, ModuleRequest, Referrer};
 use boa_engine::realm::Realm;
-use boa_engine::{js_string, Context, JsData, JsNativeError, JsObject, JsResult, Module, Source};
+use boa_engine::object::FunctionObjectBuilder;
+use boa_engine::{js_string, Context, JsData, JsNativeError, JsObject, JsResult, JsValue, Module, NativeFunction, Source};
 
-use crate::host::ScriptResourceLoader;
+use crate::{host::ScriptResourceLoader, import_map::ImportMaps};
 
 pub(crate) struct NetModuleLoader;
 
@@ -26,6 +27,8 @@ struct ModuleEnvironment {
     #[unsafe_ignore_trace]
     loader: Option<ScriptResourceLoader>,
     cache: GcRefCell<HashMap<String, Module>>,
+    #[unsafe_ignore_trace]
+    import_maps: RefCell<ImportMaps>,
     #[unsafe_ignore_trace]
     mute_errors: Rc<Cell<bool>>,
 }
@@ -42,6 +45,7 @@ pub(crate) fn install(loader: Option<ScriptResourceLoader>, mute_errors: Rc<Cell
     realm.host_defined_mut().insert(ModuleEnvironment {
         loader,
         cache: GcRefCell::new(HashMap::new()),
+        import_maps: RefCell::default(),
         mute_errors,
     });
 }
@@ -54,21 +58,24 @@ pub(crate) fn insert_cached(url: &str, module: &Module) {
     }
 }
 
-/// Resolve `specifier` against the referrer URL. Bare specifiers (no
-/// import map support yet) and unresolvable URLs are errors.
-fn resolve_specifier(referrer: Option<&Path>, specifier: &str) -> JsResult<String> {
-    let base = referrer
-        .map(|p| p.to_string_lossy().into_owned())
-        .and_then(|u| donnatella_net::Url::parse(&u).ok());
-    match donnatella_net::Url::parse_with_base(specifier, base.as_ref()) {
-        Ok(url) if matches!(url.scheme(), "http" | "https" | "file" | "data") => Ok(url.to_string()),
-        Ok(url) => Err(JsNativeError::typ()
-            .with_message(format!("unsupported module scheme: {}", url.scheme()))
-            .into()),
-        Err(_) => Err(JsNativeError::typ()
-            .with_message(format!("cannot resolve module specifier {specifier:?}"))
-            .into()),
-    }
+pub(crate) fn register_import_map(realm: &Realm, text: &str, base: &str) -> JsResult<()> {
+    let data = realm.host_defined();
+    let environment = data.get::<ModuleEnvironment>().ok_or_else(|| {
+        JsNativeError::typ().with_message("missing module environment for import map")
+    })?;
+    let base = url::Url::parse(base).ok();
+    let result = environment.import_maps.borrow_mut().register(text, base.as_ref());
+    result
+}
+
+fn resolve_specifier(realm: &Realm, referrer: Option<&Path>, specifier: &str) -> JsResult<url::Url> {
+    let data = realm.host_defined();
+    let environment = data.get::<ModuleEnvironment>().ok_or_else(|| {
+        JsNativeError::typ().with_message("missing module environment for referrer")
+    })?;
+    let base = referrer.and_then(|path| url::Url::parse(&path.to_string_lossy()).ok());
+    let result = environment.import_maps.borrow_mut().resolve(specifier, base.as_ref());
+    result
 }
 
 /// Fetch or reuse a module in this realm. Cache by the requested URL, while
@@ -118,13 +125,16 @@ impl ModuleLoader for NetModuleLoader {
         context: &RefCell<&mut Context>,
     ) -> JsResult<Module> {
         let specifier = request.specifier().to_std_string_escaped();
-        let url = resolve_specifier(referrer.path(), &specifier)?;
         let realm = match &referrer {
             Referrer::Module(module) => module.realm(),
             Referrer::Realm(realm) => realm,
             Referrer::Script(script) => script.realm(),
         };
-        load_url(&url, realm, &mut context.borrow_mut())?.ok_or_else(|| {
+        let url = resolve_specifier(realm, referrer.path(), &specifier)?;
+        if !matches!(url.scheme(), "http" | "https" | "file" | "data") {
+            return Err(JsNativeError::typ().with_message(format!("unsupported module scheme: {}", url.scheme())).into());
+        }
+        load_url(url.as_str(), realm, &mut context.borrow_mut())?.ok_or_else(|| {
             JsNativeError::typ().with_message(format!("failed to fetch module {url}")).into()
         })
     }
@@ -134,5 +144,18 @@ impl ModuleLoader for NetModuleLoader {
             let url = path.to_string_lossy().into_owned();
             let _ = import_meta.set(js_string!("url"), js_string!(url.as_str()), true, context);
         }
+        let resolve = FunctionObjectBuilder::new(module.realm(), NativeFunction::from_copy_closure_with_captures(
+            |_, args, module, ctx| {
+                let value = args.first().cloned().unwrap_or_else(JsValue::undefined);
+                let specifier = value.to_string(ctx)?.to_std_string_lossy();
+                let url = resolve_specifier(module.realm(), module.path(), &specifier)?;
+                Ok(js_string!(url.as_str()).into())
+            },
+            module.clone(),
+        ))
+        .name(js_string!("resolve"))
+        .length(1)
+        .build();
+        let _ = import_meta.set(js_string!("resolve"), resolve, true, context);
     }
 }

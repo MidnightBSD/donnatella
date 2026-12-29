@@ -19,7 +19,7 @@ pub(super) fn install(
                 .ok_or_else(|| JsNativeError::typ().with_message("Expected a script type"))?
                 .to_string(ctx)?;
             let value = value.to_std_string_escaped();
-            Ok(matches!(value.as_str(), "classic" | "module").into())
+            Ok(matches!(value.as_str(), "classic" | "module" | "importmap").into())
         }),
     )
     .name(js_string!("supports"))
