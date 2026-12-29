@@ -67,6 +67,7 @@ pub struct Document {
     legacy_xhtml_transitional: bool,
     activated_object_declarations: BTreeSet<NodeId>,
     defined_custom_elements: BTreeSet<NodeId>,
+    custom_states: std::collections::BTreeMap<NodeId, BTreeSet<String>>,
     embedded_resource_revisions: BTreeMap<NodeId, u64>,
     stylesheet_revisions: BTreeMap<NodeId, u64>,
     stylesheet_rule_overrides: BTreeMap<NodeId, String>,
@@ -193,6 +194,20 @@ impl Document {
         !custom || self.defined_custom_elements.contains(&node)
     }
 
+    /// The states a custom element has set through its internals.
+    pub fn set_custom_states(&mut self, node: NodeId, states: BTreeSet<String>) {
+        if states.is_empty() {
+            self.custom_states.remove(&node);
+        } else {
+            self.custom_states.insert(node, states);
+        }
+    }
+
+    /// What `:state(name)` matches.
+    pub fn has_custom_state(&self, node: NodeId, name: &str) -> bool {
+        self.custom_states.get(&node).is_some_and(|states| states.contains(name))
+    }
+
     /// Create a document with a single document node at index 0.
     pub fn new() -> Self {
         Document {
@@ -205,6 +220,7 @@ impl Document {
             legacy_xhtml_transitional: false,
             activated_object_declarations: BTreeSet::new(),
             defined_custom_elements: BTreeSet::new(),
+            custom_states: Default::default(),
             tree_version: 0,
             embedded_resource_revisions: BTreeMap::new(),
             stylesheet_revisions: BTreeMap::new(),

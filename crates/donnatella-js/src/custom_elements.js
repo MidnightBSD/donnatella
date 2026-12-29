@@ -187,7 +187,18 @@
     return false;
   };
 
-  class CustomStateSet extends Set {}
+  // the element each set belongs to, so selectors can be told what is in it
+  const stateOwners = new WeakMap();
+  const publish = (set) => {
+    const element = stateOwners.get(set);
+    if (element) mutations.states(element, Array.from(set));
+  };
+  class CustomStateSet extends Set {
+    add(value) { super.add(String(value)); publish(this); return this; }
+    delete(value) { const had = super.delete(String(value)); if (had) publish(this); return had; }
+    clear() { super.clear(); publish(this); }
+    has(value) { return super.has(String(value)); }
+  }
   Object.defineProperty(CustomStateSet.prototype, Symbol.toStringTag, { value: 'CustomStateSet', configurable: true });
 
   class ElementInternals {
@@ -292,6 +303,7 @@
       Object.defineProperty(validity, 'valid', { get: () => !FLAGS.some((flag) => found.flags[flag]), enumerable: true });
       found.validity = validity;
       internals.set(object, found);
+      stateOwners.set(found.states, this);
       return object;
     },
     writable: true, enumerable: true, configurable: true,

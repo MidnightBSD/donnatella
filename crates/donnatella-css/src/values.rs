@@ -176,7 +176,9 @@ fn serialize_tokens(tokens: &[Token], quote_urls: bool) -> String {
             Token::BadString | Token::BadUrl => ("<?>".to_string(), true),
             Token::Eof => (String::new(), false),
         };
-        if prev_needs_space && needs_space && !out.ends_with(' ') && !out.is_empty() {
+        // nothing is needed to keep a closing bracket apart from what it closes
+        let closing = matches!(t, Token::Delim(')' | ']'));
+        if prev_needs_space && needs_space && !closing && !out.ends_with(' ') && !out.is_empty() {
             out.push(' ');
         }
         out.push_str(&s);

@@ -83,6 +83,8 @@ pub enum PseudoClass {
     Dir(donnatella_dom::Directionality),
     /// `:lang()`: the language ranges, in lower case.
     Lang(Vec<String>),
+    /// A custom element's own state, `:state(name)`.
+    State(String),
     Root,
     Defined,
     Modal,
@@ -695,6 +697,13 @@ fn parse_pseudo_class(p: &mut SelParser) -> Result<PseudoClass, SelectorError> {
                 "rtl" => Ok(PseudoClass::Dir(donnatella_dom::Directionality::Rtl)),
                 _ => Err(SelectorError("invalid :dir() argument".into())),
             },
+            "state" => {
+                let mut names = args.iter().filter(|token| !matches!(token, Token::WhiteSpace));
+                match (names.next(), names.next()) {
+                    (Some(Token::Ident(state)), None) => Ok(PseudoClass::State(state.clone())),
+                    _ => Err(SelectorError("invalid :state() argument".into())),
+                }
+            }
             "lang" => {
                 let ranges: Vec<String> = crate::values::tokens_to_string(&args).split(',')
                     .map(|range| range.trim().trim_matches(['"', '\'']).to_ascii_lowercase())
@@ -1237,6 +1246,7 @@ fn match_pseudo(doc: &Document, el: NodeId, pc: &PseudoClass, state: &PseudoStat
         }),
         PseudoClass::Root => doc.parent(el) == Some(donnatella_dom::DOCUMENT_NODE),
         PseudoClass::Defined => doc.is_defined_element(el),
+        PseudoClass::State(state) => doc.has_custom_state(el, state),
         PseudoClass::Host(argument) => scope.is_some_and(|scope| scope.host == el)
             && argument.as_ref().is_none_or(|argument| match_compound(doc, el, argument, state, None)),
         PseudoClass::Modal => doc.is_modal_dialog(el),

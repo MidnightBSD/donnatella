@@ -40,6 +40,20 @@ fn defined(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsRes
     Ok(JsValue::undefined())
 }
 
+/// `states(element, names)`: the element's custom states, for `:state()`.
+fn states(_: &JsValue, args: &[JsValue], cap: &Cap, ctx: &mut Context) -> JsResult<JsValue> {
+    let node = args.first().and_then(|value| js_to_node_in(value, &cap.host, ctx));
+    if let (Some(node), Some(names)) = (node, args.get(1).and_then(JsValue::as_object)) {
+        let mut states = std::collections::BTreeSet::new();
+        for index in 0..names.get(js_string!("length"), ctx)?.to_length(ctx)? {
+            states.insert(names.get(index, ctx)?.to_string(ctx)?.to_std_string_lossy());
+        }
+        cap.host.doc.borrow_mut().set_custom_states(node, states);
+        cap.host.mark_dirty();
+    }
+    Ok(JsValue::undefined())
+}
+
 pub(crate) fn react(host: &Rc<DomHost>, ctx: &mut Context) {
     let callback = host.reaction_callback.borrow().clone();
     let Some(callback) = callback.as_ref().and_then(JsValue::as_callable) else { return };
@@ -251,7 +265,7 @@ pub(crate) fn range_sources(host: &Rc<DomHost>, ctx: &mut Context) -> [JsValue; 
 pub(crate) fn source(host: &Rc<DomHost>, ctx: &mut Context) -> JsResult<JsObject> {
     let object = JsObject::with_null_proto();
     let cap = Cap { host: host.clone() };
-    for (name, method) in [("watch", watch as fn(&JsValue, &[JsValue], &Cap, &mut Context) -> JsResult<JsValue>), ("take", take), ("sync", sync), ("defined", defined)] {
+    for (name, method) in [("watch", watch as fn(&JsValue, &[JsValue], &Cap, &mut Context) -> JsResult<JsValue>), ("take", take), ("sync", sync), ("defined", defined), ("states", states)] {
         let native = NativeFunction::from_copy_closure_with_captures(method, cap.clone());
         let function = FunctionObjectBuilder::new(ctx.realm(), native).name(js_string!(name)).build();
         object.create_data_property_or_throw(js_string!(name), function, ctx)?;
