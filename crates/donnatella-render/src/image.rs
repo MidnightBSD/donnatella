@@ -33,6 +33,18 @@ impl Image {
         self.svg.as_deref()
     }
 
+    /// Whether this vector resource supplies both natural dimensions.
+    pub fn svg_has_natural_dimensions(&self) -> Option<bool> {
+        let size = self.svg()?.intrinsic_size();
+        Some(size.width.is_some() && size.height.is_some())
+    }
+
+    /// Paint a decoded vector resource in the caller's SVG viewport.
+    pub fn paint_svg(&self, draw: &Context, width: f64, height: f64) -> Option<()> {
+        self.svg()?.paint(draw, 0.0, 0.0, width, height);
+        draw.status().ok()
+    }
+
     pub fn natural_size(&self) -> (u32, u32) {
         (self.width, self.height)
     }

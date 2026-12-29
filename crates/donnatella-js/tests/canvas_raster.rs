@@ -369,3 +369,67 @@ fn svg_image_canvas_sources_use_loaded_resource_pixels_and_state() {
     engine.pump_timers_until_quiet(3).unwrap();
     assert_eq!(engine.eval("actual").unwrap().as_boolean(), Some(true));
 }
+
+#[test]
+fn create_image_bitmap_rasterizes_svg_at_requested_size() {
+    let doc = donnatella_html::parse(
+        "<img id=sized><img id=unsized><img id=foreign><canvas id=dest width=20 height=20></canvas>",
+    );
+    let mut engine = JsEngine::new(doc).unwrap();
+    let svg = |attributes: &str| {
+        donnatella_render::decode_image(format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' {attributes}>             <rect x='2' y='2' width='2' height='2' fill='lime'/></svg>"
+        ).as_bytes()).unwrap()
+    };
+    let sized = svg("width='2' height='2'");
+    let vector_without_dimensions = svg("");
+    let requests = {
+        let doc = engine.host.doc.borrow();
+        [
+            ("sized", sized.clone(), true),
+            ("unsized", vector_without_dimensions, true),
+            ("foreign", sized, false),
+        ].map(|(id, image, origin_clean)| {
+            (
+                doc.get_element_by_id(id).unwrap(),
+                donnatella_js::ImageRequest {
+                    url: format!("https://example.test/{id}.svg"),
+                    natural_size: Some(image.natural_size()),
+                    bitmap: Some(image),
+                    origin_clean,
+                },
+            )
+        })
+    };
+    engine.update_image_requests(requests).unwrap();
+    engine.eval(r#"
+        const get = id => document.getElementById(id);
+        const ctx = get('dest').getContext('2d');
+        const pixel = (x, y) => String(ctx.getImageData(x, y, 1, 1).data);
+        const errorName = promise => promise.then(() => '', error => error.name);
+        let okay = false;
+        (async () => {
+            const sized = await createImageBitmap(get('sized'), {resizeWidth: 20});
+            ctx.drawImage(sized, 0, 0);
+            const sharp = sized.width === 20 && sized.height === 20 &&
+                pixel(2, 2) === '0,255,0,255' && pixel(1, 2) === '0,0,0,0';
+            ctx.clearRect(0, 0, 20, 20);
+
+            const unsized = await createImageBitmap(get('unsized'), -1, -1, 20, 20, {
+                resizeWidth: 20, resizeHeight: 20, imageOrientation: 'flipY',
+            });
+            ctx.drawImage(unsized, 0, 0);
+            const cropFlip = pixel(3, 15) === '0,255,0,255' && pixel(2, 15) === '0,0,0,0';
+            const missingSize = await errorName(createImageBitmap(get('unsized'), {resizeWidth: 20}));
+            const oversized = await errorName(createImageBitmap(get('sized'), {resizeWidth: 100000}));
+            const foreign = await createImageBitmap(get('foreign'), {resizeWidth: 20, resizeHeight: 20});
+            ctx.drawImage(foreign, 0, 0);
+            let tainted = false;
+            try { pixel(2, 2); } catch (error) { tainted = error.name === 'SecurityError'; }
+            okay = sharp && cropFlip && missingSize === 'InvalidStateError' &&
+                   oversized === 'InvalidStateError' && tainted;
+        })();
+    "#).unwrap();
+    engine.pump_timers_until_quiet(8).unwrap();
+    assert_eq!(engine.eval("okay").unwrap().as_boolean(), Some(true));
+}

@@ -277,15 +277,7 @@ impl Options {
             }
             surface = crop;
         }
-        let proportional = |new, old, other| {
-            u32::try_from((u64::from(new) * u64::from(old)).div_ceil(u64::from(other))).ok()
-        };
-        let out = match (self.width, self.height) {
-            (Some(w), Some(h)) => (w, h),
-            (Some(w), None) => (w, proportional(w, size.1, size.0)?),
-            (None, Some(h)) => (proportional(h, size.0, size.1)?, h),
-            (None, None) => size,
-        };
+        let out = self.output_size(size)?;
         if self.flip || out != size {
             let formatted = make_surface(out)?;
             let draw = Drawing::new(&formatted).ok()?;
@@ -309,6 +301,78 @@ impl Options {
             origin_clean: source.origin_clean,
         })
     }
+
+    fn output_size(&self, size: (u32, u32)) -> Option<(u32, u32)> {
+        let proportional = |new, old, other| {
+            u32::try_from((u64::from(new) * u64::from(old)).div_ceil(u64::from(other))).ok()
+        };
+        Some(match (self.width, self.height) {
+            (Some(w), Some(h)) => (w, h),
+            (Some(w), None) => (w, proportional(w, size.1, size.0)?),
+            (None, Some(h)) => (proportional(h, size.0, size.1)?, h),
+            (None, None) => size,
+        })
+    }
+
+    fn format_image(self, image: &Image, origin_clean: bool) -> Option<Snapshot> {
+        let Some(has_natural_dimensions) = image.svg_has_natural_dimensions() else {
+            return self.format(Snapshot::from_image(image, origin_clean)?);
+        };
+        let natural_size = image.natural_size();
+        if !valid_size(natural_size) {
+            return None;
+        }
+        if !has_natural_dimensions {
+            // With no natural viewport, the resize options establish the viewport
+            // before applying the crop and any output formatting.
+            let (width, height) = (self.width?, self.height?);
+            let surface = make_surface((width, height))?;
+            let draw = Drawing::new(&surface).ok()?;
+            image.paint_svg(&draw, f64::from(width), f64::from(height))?;
+            return self.format(Snapshot {
+                surface,
+                origin_clean,
+            });
+        }
+        if self.width.is_none() && self.height.is_none() {
+            return self.format(Snapshot::from_image(image, origin_clean)?);
+        }
+        // Render at the final pixel density while preserving the SVG's natural
+        // viewport and source coordinates, including transparent crop padding.
+        let (left, top, source_size) = self.crop.map_or((0, 0, natural_size), |[x, y, w, h]| {
+            (
+                i64::from(x) + i64::from(w.min(0)),
+                i64::from(y) + i64::from(h.min(0)),
+                (w.unsigned_abs(), h.unsigned_abs()),
+            )
+        });
+        if !valid_size(source_size) {
+            return None;
+        }
+        let (width, height) = self.output_size(source_size)?;
+        let surface = make_surface((width, height))?;
+        if left < i64::from(natural_size.0)
+            && top < i64::from(natural_size.1)
+            && left + i64::from(source_size.0) > 0
+            && top + i64::from(source_size.1) > 0
+        {
+            let draw = Drawing::new(&surface).ok()?;
+            if self.flip {
+                draw.translate(0.0, f64::from(height));
+                draw.scale(1.0, -1.0);
+            }
+            draw.scale(
+                f64::from(width) / f64::from(source_size.0),
+                f64::from(height) / f64::from(source_size.1),
+            );
+            draw.translate(-left as f64, -top as f64);
+            image.paint_svg(&draw, f64::from(natural_size.0), f64::from(natural_size.1))?;
+        }
+        Some(Snapshot {
+            surface,
+            origin_clean,
+        })
+    }
 }
 
 fn make_surface(size: (u32, u32)) -> Option<ImageSurface> {
@@ -320,6 +384,7 @@ fn make_surface(size: (u32, u32)) -> Option<ImageSurface> {
 
 enum Source {
     Captured(Snapshot),
+    Image(Image, bool),
     Blob(Arc<[u8]>),
 }
 
@@ -366,34 +431,36 @@ impl Source {
             }
             let canvases = host.canvases.borrow();
             let source = &canvases[&node];
-            super::raster::copy_image_surface(&source.surface, size).map(|surface| Snapshot {
-                surface,
-                origin_clean: source.origin_clean.get() && same_origin,
+            super::raster::copy_image_surface(&source.surface, size).map(|surface| {
+                Self::Captured(Snapshot {
+                    surface,
+                    origin_clean: source.origin_clean.get() && same_origin,
+                })
             })
         } else if img {
             let requests = host.image_requests.borrow();
             requests.get(&node).and_then(|request| {
-                Snapshot::from_image(
-                    request.bitmap.as_ref()?,
-                    request.origin_clean && same_origin,
-                )
+                let image = request.bitmap.as_ref()?;
+                valid_size(image.natural_size())
+                    .then(|| Self::Image(image.clone(), request.origin_clean && same_origin))
             })
         } else {
             None
         };
-        Ok(Self::Captured(source.ok_or_else(|| invalid(ctx))?))
+        source.ok_or_else(|| invalid(ctx))
     }
 
-    fn decode(self) -> Option<Snapshot> {
+    fn format(self, options: Options) -> Option<Snapshot> {
         match self {
-            Self::Captured(snapshot) => Some(snapshot),
+            Self::Captured(snapshot) => options.format(snapshot),
+            Self::Image(image, clean) => options.format_image(&image, clean),
             Self::Blob(bytes) => {
                 // The response MIME can be absent or wrong. Use the existing raster
                 // decoder's sniffing and apply the canvas limits before allocating.
                 if !valid_size(image_dimensions(&bytes)?) {
                     return None;
                 }
-                Snapshot::from_image(&decode_image(&bytes)?, true)
+                options.format(Snapshot::from_image(&decode_image(&bytes)?, true)?)
             }
         }
     }
@@ -448,8 +515,7 @@ impl BitmapTask {
             .source
             .take()
             .expect("queued source")
-            .decode()
-            .and_then(|source| self.options.take().expect("queued options").format(source))
+            .format(self.options.take().expect("queued options"))
             .ok_or_else(|| invalid(ctx))
             .and_then(|snapshot| {
                 ImageBitmap::from_data(
