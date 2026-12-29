@@ -47,7 +47,7 @@ fieldset {
     margin: 0 2px;
     border: 2px groove ThreeDFace;
     padding: 0.35em 0.75em 0.625em;
-    min-width: min-content;
+    min-inline-size: min-content;
 }
 legend { display: block; padding: 0 2px; }
 dialog:not([open]) { display: none }

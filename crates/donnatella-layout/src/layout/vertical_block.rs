@@ -3,6 +3,7 @@
 use super::{
     BoxKind, BoxNode, BoxSizing, Cb, ClearSide, Display, FloatSide, Layout, Length,
     MarginStrut, Position, ResolvedProps, TableAxes, has_only_inline_children, layout_block_f,
+    legend_block_placement,
     measure_inline_width_on_axis, measure_vertical_inline, place_vertical_inline_lines,
     relative_offset, supports_vertical_inline, translate, vertical_inline_children,
 };
@@ -11,7 +12,10 @@ use super::{
 /// layout paths. Only its in-flow children advance along the block axis.
 pub(super) fn supported(b: &BoxNode, l: &Layout) -> bool {
     let p = &b.props;
-    if !p.writing_mode.is_vertical() || l.inside_table_cell || b.fieldset.is_some()
+    let legacy_legend = b.fieldset.as_ref().is_some_and(|fieldset| {
+        fieldset.legend_at_bottom || fieldset.legend_side.is_some()
+    });
+    if !p.writing_mode.is_vertical() || l.inside_table_cell || legacy_legend
         || !(p.mixed_vertical_text || p.writing_mode.is_sideways())
         || !matches!(b.kind, BoxKind::Block | BoxKind::InlineBlock | BoxKind::AnonymousBlock)
         || !matches!(p.display, Display::Block | Display::InlineBlock)
@@ -22,7 +26,7 @@ pub(super) fn supported(b: &BoxNode, l: &Layout) -> bool {
     }
     if has_only_inline_children(b) {
         return supports_vertical_inline(p)
-            && vertical_inline_children(&b.children, p.writing_mode, l).is_some();
+            && vertical_inline_children(&b.children, p.writing_mode, l, true).is_some();
     }
     b.children.iter().all(|child| {
         child.props.float == FloatSide::None && child.props.clear == ClearSide::None
@@ -36,7 +40,14 @@ struct ContainingBlock {
     width: Option<f64>,
     height: Option<f64>,
     inline_size: Option<f64>,
-    vertical: bool,
+    inline_sizing: InlineSizing,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InlineSizing {
+    Intrinsic,
+    Fill,
+    FitContent,
 }
 
 pub(super) fn layout(
@@ -52,7 +63,7 @@ pub(super) fn layout(
         width: Some(width),
         height: l.containing_height,
         inline_size: Some(width),
-        vertical: false,
+        inline_sizing: InlineSizing::Intrinsic,
     };
     let margin = layout_vertical_block(b, origin, containing, l, cb);
     if let Some(top) = margin_top {
@@ -110,6 +121,21 @@ pub(super) fn definite_border_box(b: &BoxNode, available: f64, l: &Layout) -> Op
     Some([width + horizontal, height + vertical])
 }
 
+fn min_inline_content(b: &BoxNode, l: &Layout) -> f64 {
+    if has_only_inline_children(b) {
+        return measure_inline_width_on_axis(&b.children, l, true, true);
+    }
+    b.children.iter().map(|child| {
+        let (margin, padding, border) = edges(&child.props, l, None);
+        let insets = padding[0] + padding[2] + border[0] + border[2];
+        let border_box = child.props.box_sizing == BoxSizing::BorderBox;
+        let offset = if border_box { 0.0 } else { insets };
+        let size = resolve_size(child.props.height, &child.props, l, None)
+            .map_or_else(|| min_inline_content(child, l) + insets, |height| height + offset);
+        size.max(insets) + margin[0] + margin[2]
+    }).fold(0.0, f64::max)
+}
+
 fn layout_vertical_block(
     b: &mut BoxNode,
     [x, y]: [f64; 2],
@@ -125,6 +151,13 @@ fn layout_vertical_block(
     let border_box = p.box_sizing == BoxSizing::BorderBox;
     let height_inset = if border_box { 0.0 } else { vertical_edges };
     let available_width = containing.width.unwrap_or_else(|| l.viewport_width.get());
+    let mut legend = b.fieldset.as_ref()
+        .and_then(|fieldset| fieldset.legend_alignment)
+        .map(|align| (align, b.children.remove(0)));
+    let minimum = if b.fieldset.as_ref().is_some_and(|fieldset| fieldset.min_content) {
+        let legend_min = legend.as_ref().map_or(0.0, |(_, legend)| min_inline_content(legend, l));
+        min_inline_content(b, l).max(legend_min)
+    } else { 0.0 };
     let content_width = |preferred: f64| {
         let sized = preferred + if border_box { horizontal_edges } else { 0.0 };
         content_width_from_size(sized, horizontal_edges, &p, l, containing.width)
@@ -133,29 +166,64 @@ fn layout_vertical_block(
         .map(|width| content_width_from_size(width, horizontal_edges, &p, l, containing.width));
     let height = resolve_size(p.height, &p, l, containing.height)
         .map(|height| height + height_inset)
-        .or_else(|| containing.height.filter(|_| containing.vertical).map(|height| height - margin[0] - margin[2]));
+        .or_else(|| containing.height.filter(|_| containing.inline_sizing == InlineSizing::Fill).map(|height| height - margin[0] - margin[2]));
     let inline_only = has_only_inline_children(b);
     let mut child_context = l.with_containing_height(None);
     child_context.containing_width = width;
     let inline = height.map_or_else(
         || {
-            if inline_only {
+            let preferred = if inline_only {
                 measure_inline_width_on_axis(&b.children, l, false, true)
             } else {
                 b.children.iter().map(|child| {
                     child_context.measure_trial(child, width.unwrap_or(available_width), cb, None).outer_height
                 }).fold(0.0, f64::max)
-            }
+            };
+            legend.as_ref().map_or(preferred, |(_, legend)| {
+                let legend_size = child_context.measure_trial(legend, width.unwrap_or(available_width), cb, None);
+                preferred.max(legend_size.outer_height)
+            })
         },
         |height| (height - vertical_edges).max(0.0),
     );
-    let inline = l.clamp_content_height(inline, &p, containing.height, vertical_edges);
+    let inline = if height.is_none() && containing.inline_sizing == InlineSizing::FitContent {
+        let available = containing.height.unwrap_or(inline + vertical_edges)
+            - margin[0] - margin[2] - vertical_edges;
+        inline.min(available.max(min_inline_content(b, l)))
+    } else { inline };
+    let inline = l.clamp_content_height(inline, &p, containing.height, vertical_edges).max(minimum);
     child_context.containing_height = Some(inline);
+
+    let block_start = if p.writing_mode.block_reversed() { 1 } else { 3 };
+    let inline_start = usize::from(p.writing_mode.inline_reversed(p.direction_rtl)) * 2;
+    let inline_end = 2 - inline_start;
+    let legend_placement = legend.as_mut().map(|(_, legend)| {
+        let containing = ContainingBlock {
+            width,
+            height: Some(inline),
+            inline_size: Some(inline),
+            inline_sizing: InlineSizing::FitContent,
+        };
+        let margins = if supported(legend, &child_context) {
+            layout_vertical_block(legend, [0.0; 2], containing, &child_context, cb)
+        } else {
+            layout_block_f(legend, 0.0, 0.0, width.unwrap_or(available_width), &child_context, &mut Vec::new(), cb);
+            edges(&legend.props, l, Some(inline)).0
+        };
+        let placement = legend_block_placement(border[block_start], legend.width,
+            margins[block_start], margins[4 - block_start]);
+        (placement, margins)
+    });
+    let reserve = legend_placement.as_ref().map_or(0.0, |(placement, _)| placement.reserve);
+    let content_width = |preferred: f64| (content_width(preferred + reserve) - reserve).max(0.0);
+    let width = width.map(|width| (width - reserve).max(0.0));
+    child_context.containing_width = width;
 
     b.x = x + margin[3];
     b.y = y + margin[0];
     b.height = inline + vertical_edges;
-    let content_origin = [b.x + inset[3], b.y + inset[0]];
+    let start_reserve = if block_start == 3 { reserve } else { 0.0 };
+    let content_origin = [b.x + inset[3] + start_reserve, b.y + inset[0]];
     let axes = TableAxes::new(p.writing_mode, p.direction_rtl);
     let block_extent = if inline_only {
         let extent = measure_vertical_inline(b, &p, inline, &child_context, cb).0;
@@ -172,31 +240,20 @@ fn layout_vertical_block(
             width,
             height: Some(inline),
             inline_size: Some(inline),
-            vertical: true,
+            inline_sizing: InlineSizing::Fill,
         };
-        let border_start = usize::from(!p.writing_mode.block_reversed()) * 2 + 1;
-        let border_end = 4 - border_start;
-        let inline_start = usize::from(p.writing_mode.inline_reversed(p.direction_rtl)) * 2;
-        let inline_end = 2 - inline_start;
+        let border_end = 4 - block_start;
         let mut cursor = 0.0;
         let mut previous_margin = None;
         let mut positions = Vec::with_capacity(b.children.len());
         for child in &mut b.children {
-            // Normal-flow anonymous text wrappers share their parent's axes.
-            if child.kind == BoxKind::AnonymousBlock {
-                child.props.writing_mode = p.writing_mode;
-                child.props.direction_rtl = p.direction_rtl;
-                child.props.mixed_vertical_text = p.mixed_vertical_text;
-                child.props.font = p.font.clone();
-                child.props.line_height = p.line_height;
-            }
             let margins = if supported(child, &child_context) {
                 layout_vertical_block(child, [0.0; 2], child_containing, &child_context, cb)
             } else {
                 layout_block_f(child, 0.0, 0.0, width.unwrap_or(available_width), &child_context, &mut Vec::new(), cb);
                 edges(&child.props, l, Some(inline)).0
             };
-            let before = MarginStrut::from_value(margins[border_start]);
+            let before = MarginStrut::from_value(margins[block_start]);
             cursor += previous_margin.map_or(before.value(), |previous: MarginStrut| previous.merge(before).value());
             let free = (inline - child.height - margins[inline_start] - margins[inline_end]).max(0.0);
             let start_auto = child.props.margin[inline_start] == Length::Auto;
@@ -219,6 +276,49 @@ fn layout_vertical_block(
         }
         extent
     };
-    b.width = width.unwrap_or_else(|| content_width(block_extent)) + horizontal_edges;
+    b.width = width.unwrap_or_else(|| content_width(block_extent)) + horizontal_edges + reserve;
+    if let Some(fieldset) = &mut b.fieldset {
+        fieldset.content_border = border;
+        fieldset.content_end_padding = [padding[1], padding[2]];
+        fieldset.border_offset = 0.0;
+        fieldset.border_bottom_offset = 0.0;
+        fieldset.border_left_offset = 0.0;
+        fieldset.border_right_offset = 0.0;
+        fieldset.legend_reserve = [0.0; 4];
+        fieldset.legend_gap = None;
+        if let (Some((align, mut legend)), Some((placement, margins))) = (legend, legend_placement) {
+            use crate::box_tree::LegendAlignment;
+            let free = (inline - margins[0] - margins[2] - legend.height).max(0.0);
+            let alignment = match (legend.props.margin[0] == Length::Auto, legend.props.margin[2] == Length::Auto) {
+                (true, true) => free / 2.0,
+                (true, false) => free,
+                (false, true) => 0.0,
+                _ => match align {
+                    LegendAlignment::Center => free / 2.0,
+                    LegendAlignment::Right => free,
+                    _ => 0.0,
+                },
+            };
+            let [start, size] = placement.gap;
+            let (left, gap_left) = if block_start == 3 {
+                fieldset.border_left_offset = placement.border_offset;
+                (placement.start, start)
+            } else {
+                fieldset.border_right_offset = placement.border_offset;
+                (b.width - placement.start - legend.width, b.width - start - size)
+            };
+            let top = inset[0] + margins[0] + alignment;
+            fieldset.legend_gap = Some([gap_left, top, size, legend.height]);
+            fieldset.legend_reserve[block_start] = reserve;
+            let (dx, dy) = if legend.props.position == Position::Relative {
+                relative_offset(&legend.props, &child_context, b.width - horizontal_edges - reserve)
+            } else { (0.0, 0.0) };
+            let x = b.x + left + dx;
+            let y = b.y + top + dy;
+            let (x, y) = (x - legend.x, y - legend.y);
+            translate(&mut legend, x, y);
+            b.children.insert(0, legend);
+        }
+    }
     margin
 }

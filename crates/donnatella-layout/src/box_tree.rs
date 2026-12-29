@@ -4799,7 +4799,8 @@ fn build_children_with(
                             let style = styles.get(node).and_then(|style| style.get("justify-self"));
                             legend_alignment(style, doc.get_attribute(*node, "align"), &b.props, &legend.props)
                         }),
-                        min_content: style.get("min-width") == Some("min-content"),
+                        min_content: style.get(if b.props.writing_mode.is_vertical() { "min-height" } else { "min-width" })
+                            == Some("min-content"),
                     });
                     b.children = fixup_children(b.children, b.props.display, &b.props);
                     if let Some(display) = formatted_fieldset {
@@ -5170,7 +5171,7 @@ fn take_rendered_legend(children: &mut Vec<BoxNode>) -> Option<(NodeId, BoxNode)
 
 fn legend_alignment(style: Option<&str>, hint: Option<&str>, fieldset: &ResolvedProps, legend: &ResolvedProps) -> LegendAlignment {
     use LegendAlignment::*;
-    let start = |rtl| if rtl { Right } else { Left };
+    let start = |rtl| if fieldset.writing_mode.inline_reversed(rtl) { Right } else { Left };
     let Some(value) = style else {
         return match hint.map(str::to_ascii_lowercase).as_deref() {
             Some("left") => Left,
@@ -5501,6 +5502,14 @@ fn make_anonymous_cell(children: Vec<BoxNode>, parent: &ResolvedProps) -> BoxNod
             ..Default::default()
         },
     );
+    if parent.writing_mode.is_vertical() {
+        // The vertical inline formatter uses the cell's strut. An
+        // anonymous cell inherits that typography from its table.
+        b.props.font = parent.font.clone();
+        b.props.line_height = parent.line_height;
+        b.props.mixed_vertical_text = parent.mixed_vertical_text;
+        b.props.upright_vertical_text = parent.upright_vertical_text;
+    }
     b.children = group_inline_runs(children, parent);
     if b.props.empty_cells_hide {
         b.table_cell_empty = cell_is_empty(&b);
@@ -5586,6 +5595,14 @@ pub(crate) fn make_anonymous_block(run: Vec<BoxNode>, parent: &ResolvedProps) ->
         visibility: parent.visibility,
         ..Default::default()
     });
+    if parent.writing_mode.is_vertical() {
+        b.props.writing_mode = parent.writing_mode;
+        b.props.direction_rtl = parent.direction_rtl;
+        b.props.mixed_vertical_text = parent.mixed_vertical_text;
+        b.props.upright_vertical_text = parent.upright_vertical_text;
+        b.props.font = parent.font.clone();
+        b.props.line_height = parent.line_height;
+    }
     b.children = run;
     b
 }

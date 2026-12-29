@@ -438,7 +438,7 @@ fn block_geometry(b: &BoxNode, containing_width: f64, l: &Layout) -> BlockGeomet
     // (the default) a specified `width` is the content width and padding and
     // border are added on top; with `border-box` the specified width already
     // includes them.
-    let width_floor = b.fieldset.as_ref().filter(|fieldset| fieldset.min_content)
+    let width_floor = b.fieldset.as_ref().filter(|fieldset| fieldset.min_content && !props.writing_mode.is_vertical())
         .map(|_| min_content_width(b, l));
     let edges = padding[1] + padding[3] + border[1] + border[3];
     let content_box_insets = if props.box_sizing == BoxSizing::ContentBox { edges } else { 0.0 };
@@ -1125,6 +1125,27 @@ fn layout_block_with_child_height_context(
     (b.y - y) + b.height + margin_bottom
 }
 
+struct LegendBlockPlacement {
+    start: f64,
+    reserve: f64,
+    border_offset: f64,
+    gap: [f64; 2],
+}
+
+fn legend_block_placement(border: f64, size: f64, leading: f64, trailing: f64) -> LegendBlockPlacement {
+    // Center the legend on the border when its margins leave room. The
+    // trailing margin limits that shift, while the leading margin sets the
+    // earliest position the legend can occupy.
+    let free_border_space = border - size;
+    let centered = (free_border_space / 2.0).min(free_border_space - trailing);
+    let start = leading.max(centered);
+    let reserve = (leading + size + trailing - border).max(0.0);
+    let border_offset = (leading + (size - border) / 2.0).clamp(0.0, reserve);
+    let gap_start = (start - leading).min(border_offset);
+    let gap_end = (start + size + trailing).max(border_offset + border);
+    LegendBlockPlacement { start, reserve, border_offset, gap: [gap_start, gap_end - gap_start] }
+}
+
 fn layout_fieldset_legend(
     legend: &mut BoxNode,
     alignment: crate::box_tree::LegendAlignment,
@@ -1163,24 +1184,15 @@ fn layout_fieldset_legend(
     } else {
         0.0
     };
-    // Center the legend on the border when its margins leave room. The
-    // trailing margin limits that shift, while the leading margin sets the
-    // earliest position the legend can occupy.
-    let free_border_space = border_top - legend.height;
-    let centered_top = (free_border_space / 2.0).min(free_border_space - margin[2]);
-    let static_y = margin[0].max(centered_top);
-    let extra = (margin[0] + legend.height + margin[2] - border_top).max(0.0);
-    let border_offset = (margin[0] + (legend.height - border_top) / 2.0).clamp(0.0, extra);
-    let top = (static_y - margin[0]).min(border_offset);
-    let bottom = (static_y + legend.height + margin[2]).max(border_offset + border_top);
-    let gap = [legend.x - fieldset_x + dx, top, legend.width, bottom - top];
+    let placement = legend_block_placement(border_top, legend.height, margin[0], margin[2]);
+    let gap = [legend.x - fieldset_x + dx, placement.gap[0], legend.width, placement.gap[1]];
     let (relative_x, relative_y) = if legend.props.position == Position::Relative {
         relative_offset(&legend.props, l, content_width)
     } else {
         (0.0, 0.0)
     };
-    translate(legend, dx + relative_x, static_y - margin[0] + relative_y);
-    (extra, border_offset, gap)
+    translate(legend, dx + relative_x, placement.start - margin[0] + relative_y);
+    (placement.reserve, placement.border_offset, gap)
 }
 
 /// Per-item measurements for flex layout: margins and padding+border on
@@ -5550,7 +5562,9 @@ fn vertical_atomic_size(node: &BoxNode, l: &Layout) -> Option<[f64; 2]> {
     }
 }
 
-fn vertical_inline_children(nodes: &[BoxNode], mode: WritingMode, l: &Layout) -> Option<bool> {
+fn vertical_inline_children(
+    nodes: &[BoxNode], mode: WritingMode, l: &Layout, ascii_punctuation: bool,
+) -> Option<bool> {
     use crate::box_tree::{LineBreak, WhiteSpace, WordBreak};
     nodes.iter().try_fold(false, |has_inline, node| {
         let p = &node.props;
@@ -5558,7 +5572,8 @@ fn vertical_inline_children(nodes: &[BoxNode], mode: WritingMode, l: &Layout) ->
             BoxKind::TextRun if matches!(p.white_space, WhiteSpace::Normal | WhiteSpace::Nowrap)
                 && p.word_break != WordBreak::BreakAll && p.line_break != LineBreak::Anywhere
                 && p.bidi_overrides.is_empty()
-                && node.text.chars().all(|ch| ch.is_ascii_alphanumeric() || is_collapsible_space(ch) || ch == '\u{a0}') =>
+                && node.text.chars().all(|ch| ch.is_ascii_alphanumeric() || is_collapsible_space(ch)
+                    || ch == '\u{a0}' || (ascii_punctuation && ch.is_ascii_punctuation())) =>
             {
                 node.forced_break || !node.text.chars().all(is_collapsible_space)
             }
@@ -5571,9 +5586,9 @@ fn vertical_inline_children(nodes: &[BoxNode], mode: WritingMode, l: &Layout) ->
                 && p.box_shadows.is_none()
                 && matches!(p.vertical_align, VAlign::Baseline | VAlign::Sub | VAlign::Super) =>
             {
-                vertical_inline_children(&node.children, mode, l)?
+                vertical_inline_children(&node.children, mode, l, ascii_punctuation)?
             }
-            BoxKind::AnonymousBlock => vertical_inline_children(&node.children, mode, l)?,
+            BoxKind::AnonymousBlock => vertical_inline_children(&node.children, mode, l, ascii_punctuation)?,
             BoxKind::Replaced | BoxKind::InlineBlock if vertical_atomic_size(node, l).is_some() => true,
             _ => return None,
         };
@@ -5594,7 +5609,7 @@ fn vertical_cell_inline_intrinsic(cell: &BoxNode, l: &Layout) -> Option<Vertical
         return None;
     }
     let [wrapper] = cell.table_part_source_content.as_deref().unwrap_or(&cell.children) else { return None };
-    if wrapper.kind != BoxKind::AnonymousBlock || !vertical_inline_children(&wrapper.children, cell.props.writing_mode, l)? {
+    if wrapper.kind != BoxKind::AnonymousBlock || !vertical_inline_children(&wrapper.children, cell.props.writing_mode, l, false)? {
         return None;
     }
     let preferred = measure_inline_width_on_axis(&wrapper.children, l, false, true);
@@ -5747,7 +5762,7 @@ impl VerticalCaption {
                 [] => 0.0,
                 [wrapper] if wrapper.kind == BoxKind::AnonymousBlock
                     && supports_vertical_inline(p)
-                    && vertical_inline_children(&wrapper.children, p.writing_mode, l).is_some() =>
+                    && vertical_inline_children(&wrapper.children, p.writing_mode, l, false).is_some() =>
                 {
                     measure_inline_width_on_axis(&wrapper.children, l, true, true)
                 }

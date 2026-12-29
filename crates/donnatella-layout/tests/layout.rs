@@ -6585,3 +6585,76 @@ fn ordinary_vertical_block_uses_inline_margins_and_rotated_text_lines() {
         assert_eq!(text.x > end.x, mode == "vertical-rl", "{mode}");
     }
 }
+
+#[test]
+fn vertical_fieldset_places_its_legend_on_the_logical_block_start_border() {
+    for (mode, legend_x, content_x) in [
+        ("vertical-lr", 0.0, 16.0), ("vertical-rl", 48.0, 32.0),
+        ("sideways-lr", 0.0, 16.0), ("sideways-rl", 48.0, 32.0),
+    ] {
+        for (attributes, legend_y) in [
+            ("align=left", 16.0), ("align=center", 76.0), ("align=right", 136.0),
+        ] {
+            let doc = donnatella_html::parse(&format!(
+                "<!doctype html><fieldset id=field dir=rtl><legend id=legend {attributes}></legend>                 <section id=content></section></fieldset>",
+            ));
+            let css = format!(
+                "body {{ margin:0 }} fieldset {{ writing-mode:{mode}; width:32px; height:160px;
+                 margin:0; padding:0; border:16px solid }}
+                 legend, section {{ width:16px; height:40px; padding:0 }}"
+            );
+            let tree = build_and_layout(&doc, &css, 800.0, &MockMetrics);
+            let box_for = |id| find(&tree.root, &|b| b.element == doc.get_element_by_id(id)).unwrap();
+            let field = box_for("field");
+            let legend = box_for("legend");
+            let content = box_for("content");
+            assert_eq!([field.width, field.height], [64.0, 192.0], "{mode}");
+            assert_eq!([legend.x, legend.y], [legend_x, legend_y], "{mode} {attributes}");
+            let content_y = if mode == "sideways-lr" { 16.0 } else { 136.0 };
+            assert_eq!([content.x, content.y], [content_x, content_y], "{mode}");
+            let gap = field.fieldset.as_ref().unwrap().legend_gap.unwrap();
+            assert_eq!(gap, [legend_x, legend_y, 16.0, 40.0], "{mode} {attributes}");
+        }
+    }
+}
+
+#[test]
+fn vertical_fieldset_reserves_space_for_a_thick_legend_and_honors_inline_minimums() {
+    let doc = donnatella_html::parse(
+        "<!doctype html><fieldset id=field><legend id=legend>MMMM</legend><section id=body></section></fieldset>",
+    );
+    for mode in ["vertical-lr", "vertical-rl"] {
+        for (author_minimum, field_height) in [("", 64.0), ("min-height:0;", 42.0)] {
+            let css = format!(
+                "body {{ margin:0 }} fieldset {{ writing-mode:{mode}; width:32px; height:10px;
+                   margin:0; padding:0; border:16px solid; font:16px/16px monospace; {author_minimum} }}
+                 legend {{ width:24px; padding:0 }} section {{ width:12px; height:10px }}"
+            );
+            let tree = build_and_layout(&doc, &css, 800.0, &MockMetrics);
+            let box_for = |id| find(&tree.root, &|b| b.element == doc.get_element_by_id(id)).unwrap();
+            let field = box_for("field");
+            let legend = box_for("legend");
+            let body = box_for("body");
+            assert_eq!([field.width, field.height], [64.0, field_height], "{mode} {author_minimum}");
+            assert_eq!(legend.height, 32.0, "{mode} {author_minimum}");
+            assert_eq!(body.x, if mode == "vertical-lr" { 24.0 } else { 28.0 }, "{mode}");
+        }
+    }
+}
+
+#[test]
+fn vertical_legend_wraps_to_its_available_inline_size() {
+    for (margins, offset, height) in [("0", 16.0, 40.0), ("4px 0 6px", 20.0, 32.0)] {
+        let doc = donnatella_html::parse(
+            "<!doctype html><fieldset><legend id=legend>AAAA BBBB CCCC</legend></fieldset>",
+        );
+        let css = format!(
+            "body {{ margin:0 }} fieldset {{ writing-mode:vertical-rl; width:80px; height:40px;
+                      min-height:0; padding:0; margin:0; border:16px solid; font:16px/16px monospace }}
+             legend {{ margin:{margins}; padding:0 }}"
+        );
+        let tree = build_and_layout(&doc, &css, 800.0, &MockMetrics);
+        let legend = find(&tree.root, &|b| b.element == doc.get_element_by_id("legend")).unwrap();
+        assert_eq!([legend.x, legend.y, legend.width, legend.height], [64.0, offset, 48.0, height]);
+    }
+}
