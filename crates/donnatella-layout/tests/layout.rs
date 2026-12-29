@@ -6806,6 +6806,39 @@ fn cyclic_mixed_column_widths_do_not_force_an_auto_table() {
 }
 
 #[test]
+fn fixed_column_limits_apply_to_hints_and_keep_automatic_shares() {
+    let cases = [
+        ("width:30px", "<col style='min-width:90px'><col><col>", "", 90.0, [30.0, 30.0, 30.0]),
+        ("width:100px", "<col style='min-width:90px'><col style='width:50px'><col>", "", 140.0, [45.0, 50.0, 45.0]),
+        ("width:240px", "<col style='min-width:90px'><col><col>", "width:40px", 240.0, [90.0, 75.0, 75.0]),
+        ("width:240px", "<col style='width:20%;min-width:90px'><col><col>", "", 240.0, [90.0, 75.0, 75.0]),
+        ("width:240px", "<col style='width:75%;max-width:calc(25% + 0px)'><col><col>", "", 240.0, [60.0, 90.0, 90.0]),
+        ("width:240px", "<col style='width:140px;max-width:40px'><col><col>", "", 240.0, [140.0, 50.0, 50.0]),
+        ("width:240px", "<col><col><col><col style='width:90px;max-width:0'>", "", 240.0, [50.0, 50.0, 50.0]),
+        ("width:240px", "<col><col><col><col style='width:50%;max-width:20%'>", "", 240.0, [64.0, 64.0, 64.0]),
+        ("width:30px", "<col style='min-width:calc(0% + 40px)'><col><col>", "", 30.0, [10.0, 10.0, 10.0]),
+        ("width:30px", "<col style='min-width:40%'><col><col>", "", 30.0, [10.0, 10.0, 10.0]),
+        ("width:min-content", "<colgroup span=2 style='min-width:120px'></colgroup><col>", "", 240.0, [80.0, 80.0, 80.0]),
+        ("width:fit-content", "<col style='min-width:90px'><col style='width:50%'><col>", "", 180.0, [45.0, 90.0, 45.0]),
+    ];
+    for (rule, columns, first_cell, table_width, cell_widths) in cases {
+        let doc = donnatella_html::parse(&format!(
+            "<!doctype html><table id=t>{columns}<tr><td id=a style='{first_cell}'></td><td id=b></td><td id=c></td></tr></table>"
+        ));
+        let css = format!("table {{table-layout:fixed; border-spacing:0; {rule}}} td {{padding:0}}");
+        let tree = build_and_layout(&doc, &css, 320.0, &MockMetrics);
+        let width = |id| {
+            let node = doc.get_element_by_id(id).unwrap();
+            find(&tree.root, &|b| b.element == Some(node)).unwrap().width
+        };
+        assert!((width("t") - table_width).abs() < 0.01, "{rule} {columns}: {}", width("t"));
+        for (actual, expected) in ["a", "b", "c"].map(width).into_iter().zip(cell_widths) {
+            assert!((actual - expected).abs() < 0.01, "{rule} {columns}: {actual}");
+        }
+    }
+}
+
+#[test]
 fn fixed_table_definite_trailing_columns_share_the_grid_width() {
     let doc = donnatella_html::parse("<table id=t><col span=4 style='width:100px'><tr><td id=a>1</td><td>2</td></tr></table>");
     let css = "body,table {margin:0} table {width:450px;table-layout:fixed;border-spacing:10px} td {padding:0}";

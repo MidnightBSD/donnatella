@@ -5499,6 +5499,11 @@ fn collect_table_columns(
         let mut props = styles.get(&node)
             .map(|style| resolve_props_inherited(style, table_props))
             .unwrap_or_default();
+        // A cyclic mixed column minimum stays automatic even if the
+        // authored percentage simplifies to zero.
+        if dimension_of(node, "min-width").is_some_and(|(_, mixed)| mixed) {
+            props.min_width = None;
+        }
         props.table_vertical_align = if legacy_track(node) {
             legacy_table_vertical_align(doc, node)
         } else {
