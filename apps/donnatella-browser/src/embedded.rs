@@ -1909,6 +1909,15 @@ pub(crate) struct ObjectResources {
     pub(crate) fetch_pending: bool,
 }
 
+pub(crate) fn object_intrinsic_sizes<'a>(
+    images: &'a HashMap<NodeId, Image>,
+    documents: &'a HashMap<NodeId, ObjectDocument>,
+) -> impl Iterator<Item = (NodeId, donnatella_js::ObjectIntrinsicSize)> + 'a {
+    use donnatella_js::ObjectIntrinsicSize;
+    images.iter().map(|(&node, image)| (node, ObjectIntrinsicSize::Image(image.natural_size())))
+        .chain(documents.iter().map(|(&node, child)| (node, ObjectIntrinsicSize::Document(child.natural_size))))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EmbeddedKind {
     Object,

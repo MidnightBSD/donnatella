@@ -285,7 +285,7 @@ Gaps:
 - Navigation inside live nested objects and embeds can display supported raster images and plain text. Raster history entries retain the decoded response for traversal. The generated raster document places its image as a block at the viewport origin.
 - `URL.createObjectURL` and `revokeObjectURL` register and revoke local Blob or File data. Live `iframe`, `object`, and `embed` sources consume these URLs with the blob’s MIME type and the creator’s origin. Revocation and document unload prevent subsequent loads. At WPT revision `078ddfbdf`, all ten assertions in the frame, object, and embed `getSVGDocument()-content-type` fixtures pass in GTK.
 - `area`, `noembed` and `rp` are hidden by the default stylesheet. Mapped regions receive focus through their rendered images.
-- Script geometry in top-level and live child documents uses the intrinsic size of the current loaded object image, including in load handlers.
+- Script geometry in top-level and live child documents uses the current loaded object image or document dimensions, including in load handlers. Its fallback children regain their geometry when the resource is replaced by fallback.
 - Static iframe previews paint objects and embeds without scripts. The legacy `embed[hidden]` defaults to zero dimensions, including in CSSOM when no resource produces a box. Author CSS can override the dimensions.
 - `object` and `embed` apply legacy `align`, `hspace` and `vspace` as overridable presentation hints. `object` also applies `border`.
 - HTML 4 / XHTML `<object declare>` stays dormant until a fragment reference activates it. Same-document links in static iframe previews can activate declarations, including previews reached through a live nested object or embed.

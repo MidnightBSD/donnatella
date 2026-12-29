@@ -1685,8 +1685,8 @@ impl ChildDocuments {
             .collect();
         child.document.with_engine(agent.as_deref_mut(), |engine| {
             engine.set_embed_intrinsic_sizes(embed_sizes);
-            engine.set_object_image_intrinsic_sizes(
-                &document, objects.images.iter().map(|(&node, image)| (node, image.natural_size())),
+            engine.set_object_intrinsic_sizes(
+                &document, embedded::object_intrinsic_sizes(&objects.images, &objects.documents),
             );
         });
         let object_completions = std::mem::take(&mut objects.completions);

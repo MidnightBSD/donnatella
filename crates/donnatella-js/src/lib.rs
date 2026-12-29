@@ -32,6 +32,7 @@ pub use canvas::CanvasBitmap;
 pub mod host;
 mod style;
 mod geometry;
+pub use geometry::ObjectIntrinsicSize;
 mod form_data;
 pub mod form_entries;
 mod scroll;

@@ -106,6 +106,20 @@ struct StaleRead {
     alone: Option<Option<ElementBox>>,
 }
 
+/// Intrinsic size of an object representation selected by the browser.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ObjectIntrinsicSize {
+    Image((u32, u32)),
+    Document((u32, u32)),
+}
+
+struct MeasurementImages {
+    sizes: HashMap<NodeId, (u32, u32)>,
+    unavailable: HashSet<NodeId>,
+    objects: HashSet<NodeId>,
+    object_images: HashSet<NodeId>,
+}
+
 pub(crate) struct Geometry {
     pub width: f64,
     pub height: f64,
@@ -118,7 +132,7 @@ pub(crate) struct Geometry {
     /// A separate layout for script queries into one path of skipped disclosures.
     details_measurement: Option<(Vec<NodeId>, Boxes)>,
     embed_sizes: HashMap<NodeId, (u64, (u32, u32))>,
-    object_image_sizes: HashMap<NodeId, (u64, (u32, u32))>,
+    object_sizes: HashMap<NodeId, (u64, ObjectIntrinsicSize)>,
     pub(crate) styles: BTreeMap<NodeId, donnatella_css::ComputedStyle>,
     legacy_basefonts: LegacyBaseFonts,
     pub(crate) pseudo_styles: donnatella_layout::box_tree::PseudoStyles,
@@ -163,7 +177,7 @@ impl Default for Geometry {
             cache: None,
             details_measurement: None,
             embed_sizes: HashMap::new(),
-            object_image_sizes: HashMap::new(),
+            object_sizes: HashMap::new(),
             styles: BTreeMap::new(),
             legacy_basefonts: LegacyBaseFonts::default(),
             pseudo_styles: BTreeMap::new(),
@@ -288,21 +302,21 @@ impl crate::JsEngine {
         }
     }
 
-    /// Publish the intrinsic sizes and revisions of rendered object images.
-    pub fn set_object_image_intrinsic_sizes(
-        &self, doc: &Document, sizes: impl Iterator<Item = (NodeId, (u32, u32))>,
+    /// Publish the intrinsic sizes and revisions of the worker's selected object resources.
+    pub fn set_object_intrinsic_sizes(
+        &self, doc: &Document, sizes: impl Iterator<Item = (NodeId, ObjectIntrinsicSize)>,
     ) {
         let sizes = {
             let live = self.host.doc.borrow();
             sizes.filter_map(|(node, size)| {
                 let revision = doc.object_resource_revision(node);
-                (doc.is_html_element(node, "object") && current_object_image(&live, node, revision))
+                (doc.is_html_element(node, "object") && current_object_representation(&live, node, revision))
                     .then_some((node, (revision, size)))
             }).collect()
         };
         let mut geometry = self.host.geometry.borrow_mut();
-        if geometry.object_image_sizes != sizes {
-            geometry.object_image_sizes = sizes;
+        if geometry.object_sizes != sizes {
+            geometry.object_sizes = sizes;
             geometry.cache = None;
         }
     }
@@ -574,7 +588,7 @@ impl DomHost {
         let (width, height) = (geometry.width, geometry.height);
         let viewport = ImageViewport { width, height: Some(height), device_pixel_ratio: 1.0 };
         let css = self.stylesheets(&doc, &geometry, viewport);
-        let (sizes, unavailable, object_images) = self.image_sizes(&doc, &geometry, viewport);
+        let MeasurementImages { sizes, unavailable, objects, object_images } = self.measurement_images(&doc, &geometry, viewport);
         let Geometry { metrics, styler, .. } = &mut *geometry;
         let metrics = metrics.get_or_insert_with(donnatella_render::PangoMetrics::new);
         let mut page = styler.style(&doc, &css, width, Some(height), metrics);
@@ -590,7 +604,7 @@ impl DomHost {
         }
         let (mut tree, _) = donnatella_render::layout_styled_page(
             &doc, &page, width, Some(height), metrics, &sizes, &unavailable,
-            &object_images, &object_images, &|_| None,
+            &objects, &object_images, &|_| None,
         );
         let mut pseudo = PseudoBoxes::new();
         let mut boxes = element_boxes(&doc, &tree, &page.elements, &mut pseudo);
@@ -729,14 +743,14 @@ impl DomHost {
 
     fn geometry_for_measurement(&self) -> std::cell::RefMut<'_, Geometry> {
         let mut geometry = self.geometry.borrow_mut();
-        if self.layout_stale.get() && !geometry.object_image_sizes.is_empty() {
+        if self.layout_stale.get() && !geometry.object_sizes.is_empty() {
             let doc = self.doc.borrow();
-            let count = geometry.object_image_sizes.len();
-            geometry.object_image_sizes.retain(|&node, &mut (revision, _)| {
-                current_object_image(&doc, node, revision)
+            let count = geometry.object_sizes.len();
+            geometry.object_sizes.retain(|&node, &mut (revision, _)| {
+                current_object_representation(&doc, node, revision)
             });
-            // Even a throttled layout must stop using a superseded image.
-            if geometry.object_image_sizes.len() != count {
+            // Even a throttled layout must stop using a superseded object resource.
+            if geometry.object_sizes.len() != count {
                 geometry.cache = None;
             }
         }
@@ -887,10 +901,10 @@ impl DomHost {
         }
     }
 
-    /// The natural sizes of the images, and the images that have none.
-    fn image_sizes(
+    /// Collect current image and object representations for script layout.
+    fn measurement_images(
         &self, doc: &Document, geometry: &Geometry, viewport: ImageViewport,
-    ) -> (HashMap<NodeId, (u32, u32)>, HashSet<NodeId>, HashSet<NodeId>) {
+    ) -> MeasurementImages {
         let selected = donnatella_render::select_image_sources(doc, viewport);
         let requests = self.image_requests.borrow();
         let mut sizes: HashMap<_, _> = requests.iter()
@@ -910,11 +924,20 @@ impl DomHost {
             (doc.is_live_node(node) && doc.is_html_element(node, "embed")
                 && doc.embed_resource_revision(node) == revision).then_some((node, size))
         }));
-        let object_images = geometry.object_image_sizes.iter().map(|(&node, &(_, size))| {
+        let mut objects = HashSet::new();
+        let mut object_images = HashSet::new();
+        for (&node, &(_, representation)) in &geometry.object_sizes {
+            let size = match representation {
+                ObjectIntrinsicSize::Image(size) => {
+                    object_images.insert(node);
+                    size
+                }
+                ObjectIntrinsicSize::Document(size) => size,
+            };
             sizes.insert(node, size);
-            node
-        }).collect();
-        (sizes, unavailable, object_images)
+            objects.insert(node);
+        }
+        MeasurementImages { sizes, unavailable, objects, object_images }
     }
 
     /// Lay out one element as if the page had nothing else in it. Its size is
@@ -930,11 +953,11 @@ impl DomHost {
         let viewport = ImageViewport { width, height: Some(height), device_pixel_ratio: 1.0 };
         let css = self.stylesheets(&doc, geometry, viewport);
         let page = geometry.styler.style_alone(&doc, node, &css, width, Some(height));
-        let (sizes, unavailable, object_images) = self.image_sizes(&doc, geometry, viewport);
+        let MeasurementImages { sizes, unavailable, objects, object_images } = self.measurement_images(&doc, geometry, viewport);
         let metrics = geometry.metrics.get_or_insert_with(donnatella_render::PangoMetrics::new);
         let (tree, _) = donnatella_render::layout_styled_page(
             &doc, &page, width, Some(height), metrics, &sizes, &unavailable,
-            &object_images, &object_images, &|_| None,
+            &objects, &object_images, &|_| None,
         );
         let boxes = element_boxes(&doc, &tree, &page.elements, &mut PseudoBoxes::new());
         let mut found = *boxes.get(&node)?;
@@ -959,7 +982,7 @@ impl DomHost {
             device_pixel_ratio: 1.0,
         };
         let css = self.stylesheets(&doc, geometry, viewport);
-        let (sizes, unavailable, object_images) = self.image_sizes(&doc, geometry, viewport);
+        let MeasurementImages { sizes, unavailable, objects, object_images } = self.measurement_images(&doc, geometry, viewport);
         let width = geometry.width;
         let height = geometry.height;
         let metrics = geometry.metrics.get_or_insert_with(donnatella_render::PangoMetrics::new);
@@ -972,7 +995,7 @@ impl DomHost {
             metrics,
             &sizes,
             &unavailable,
-            &object_images,
+            &objects,
             &object_images,
             &|_| None,
         );
@@ -1191,7 +1214,7 @@ fn include_inline(
     }
 }
 
-fn current_object_image(doc: &Document, node: NodeId, revision: u64) -> bool {
+fn current_object_representation(doc: &Document, node: NodeId, revision: u64) -> bool {
     doc.is_live_node(node) && doc.is_connected(node) && doc.is_html_element(node, "object")
         && doc.object_resource_revision(node) == revision
 }
@@ -1211,7 +1234,7 @@ mod tests {
         }
 
         assert_eq!(width(&mut engine), 0.0);
-        engine.set_object_image_intrinsic_sizes(&doc, [(node, (24, 17))].into_iter());
+        engine.set_object_intrinsic_sizes(&doc, [(node, ObjectIntrinsicSize::Image((24, 17)))].into_iter());
         assert_eq!(width(&mut engine), 24.0);
         assert_eq!(
             engine.eval("object.getBoundingClientRect().height").unwrap().as_number(),
@@ -1224,16 +1247,16 @@ mod tests {
         }
         engine.eval("object.data = 'b.png'").unwrap();
         assert_eq!(width(&mut engine), 0.0);
-        engine.set_object_image_intrinsic_sizes(&doc, [(node, (24, 17))].into_iter());
+        engine.set_object_intrinsic_sizes(&doc, [(node, ObjectIntrinsicSize::Image((24, 17)))].into_iter());
         assert_eq!(width(&mut engine), 0.0, "stale worker snapshot");
 
         let current = engine.host.doc.borrow().clone();
-        engine.set_object_image_intrinsic_sizes(&current, [(node, (42, 19))].into_iter());
+        engine.set_object_intrinsic_sizes(&current, [(node, ObjectIntrinsicSize::Image((42, 19)))].into_iter());
         assert_eq!(width(&mut engine), 42.0);
         engine.eval("object.type = 'text/html'").unwrap();
         assert_eq!(width(&mut engine), 0.0);
         let current = engine.host.doc.borrow().clone();
-        engine.set_object_image_intrinsic_sizes(&current, [(node, (42, 19))].into_iter());
+        engine.set_object_intrinsic_sizes(&current, [(node, ObjectIntrinsicSize::Image((42, 19)))].into_iter());
         assert_eq!(width(&mut engine), 42.0);
         engine.eval(r#"
             const foreign = document.implementation.createHTMLDocument();
@@ -1242,6 +1265,35 @@ mod tests {
         assert_eq!(width(&mut engine), 0.0);
         engine.eval("document.body.appendChild(document.adoptNode(object))").unwrap();
         assert_eq!(width(&mut engine), 0.0);
+    }
+
+    #[test]
+    fn object_document_geometry_replaces_fallback_only_for_the_current_resource() {
+        let doc = donnatella_html::parse(
+            "<!doctype html><object id=o data=child.html style='display:inline-block;font-size:0;line-height:0'>
+             <span id=fallback style='display:inline-block;width:19px;height:15px'></span>
+             </object>",
+        );
+        let node = doc.get_element_by_id("o").unwrap();
+        let mut engine = crate::JsEngine::new(doc.clone()).unwrap();
+        engine.eval("const object = document.getElementById('o')").unwrap();
+        let assert_geometry = |engine: &mut crate::JsEngine, expected: &str| {
+            let actual = engine.eval("[object.offsetWidth, object.offsetHeight, object.firstElementChild.offsetWidth].join(',')")
+                .unwrap().as_string().unwrap().to_std_string().unwrap();
+            assert_eq!(actual, expected);
+        };
+
+        assert_geometry(&mut engine, "19,15,19");
+        engine.set_object_intrinsic_sizes(&doc, [(node, ObjectIntrinsicSize::Document((300, 150)))].into_iter());
+        assert_geometry(&mut engine, "300,150,0");
+        engine.eval("object.data = 'child.svg'").unwrap();
+        engine.set_object_intrinsic_sizes(&doc, [(node, ObjectIntrinsicSize::Document((300, 150)))].into_iter());
+        assert_geometry(&mut engine, "19,15,19");
+        let current = engine.host.doc.borrow().clone();
+        engine.set_object_intrinsic_sizes(&current, [(node, ObjectIntrinsicSize::Document((73, 41)))].into_iter());
+        assert_geometry(&mut engine, "73,41,0");
+        engine.set_object_intrinsic_sizes(&current, std::iter::empty());
+        assert_geometry(&mut engine, "19,15,19");
     }
 
     #[test]
