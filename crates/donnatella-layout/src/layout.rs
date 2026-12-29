@@ -5890,7 +5890,7 @@ fn resolve_replaced_edges(b: &mut BoxNode, width: Option<f64>, layout: &Layout) 
 }
 
 fn replaced_border_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
-    let (width, height) = replaced_size(b, l);
+    let (width, height) = replaced_size_with_width_base(b, l, l.containing_width);
     let insets = if matches!(b.control_appearance.kind, ControlKind::Textarea { .. }) {
         Some(crate::box_tree::replaced_box_insets(&b.props, l.containing_width, l.root_font_size))
     } else {
@@ -5907,7 +5907,8 @@ fn replaced_border_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
 /// attrs > intrinsic size > 300x150, preserving aspect ratio when only one
 /// dimension is specified.
 fn replaced_size(b: &BoxNode, l: &Layout) -> (f64, f64) {
-    // Table cells size to their content on the first pass.
+    // Size estimates inside table cells leave cyclic widths unresolved.
+    // Placement goes through replaced_border_size with the known width.
     let width_base = if l.inside_table_cell { None } else { l.containing_width };
     replaced_size_with_width_base(b, l, width_base)
 }

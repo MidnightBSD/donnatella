@@ -118,6 +118,23 @@ fn percent_width_replaced_content_does_not_inflate_an_explicit_table_width() {
 }
 
 #[test]
+fn replaced_content_resolves_width_after_table_cell_padding_and_borders() {
+    let html = "<!doctype html><table id=table><tr><td id=cell><img id=image></td></tr></table>";
+    for display in ["inline", "block"] {
+        let css = format!("table {{ width:100px; height:100px; border-spacing:0 }}
+            td {{ padding:8px; border:2px solid; line-height:0 }}
+            img {{ display:{display}; vertical-align:top; width:100%; height:100% }}");
+        let doc = donnatella_html::parse(html);
+        let tree = build_and_layout_vh(&doc, &css, 640.0, Some(480.0), &MockMetrics);
+        let cell = element_box(&tree.root, &doc, "cell");
+        let image = element_box(&tree.root, &doc, "image");
+        assert_eq!((cell.width, cell.height), (100.0, 100.0), "{display}");
+        assert_eq!((image.x - cell.x, image.y - cell.y), (10.0, 10.0), "{display}");
+        assert_eq!((image.width, image.height), (80.0, 80.0), "{display}");
+    }
+}
+
+#[test]
 fn table_cell_align_content_overrides_vertical_align() {
     let doc = donnatella_html::parse("<!doctype html><table><tr><td id=cell><div id=child></div></td></tr></table>");
     for (align_content, expected) in [("normal", 0.0), ("center", 40.0), ("end", 80.0)] {
