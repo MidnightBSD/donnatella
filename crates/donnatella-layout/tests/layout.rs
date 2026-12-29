@@ -6382,13 +6382,40 @@ fn table_fit_content_clamps_available_width_to_intrinsic_bounds() {
 }
 
 #[test]
-fn table_fit_content_activates_fixed_layout_with_available_width() {
-    let doc = donnatella_html::parse("<div><table id=t><tr><td><div></div></td><td></td></tr></table></div>");
-    for (available, expected) in [(0, 50.0), (50, 50.0), (80, 80.0), (200, 200.0), (500, 500.0)] {
-        let css = format!("body,div,table {{margin:0}} body > div {{width:{available}px}} table {{table-layout:fixed;width:fit-content;border-spacing:0}} td {{padding:0}} td:first-child {{width:50px}} td div {{width:100px}}");
+fn fixed_table_fit_content_uses_first_row_and_column_measures() {
+    let cases = [
+        ("definite overrides content", "<tr><td style='width:50px'><i></i></td><td></td>", 200, 50.0, [50.0, 0.0]),
+        ("later row is ignored", "<tr><td></td><td></td></tr><tr><td><i></i></td><td></td>", 200, 0.0, [0.0, 0.0]),
+        ("auto cells use preferred content", "<tr><td><i></i></td><td></td>", 200, 180.0, [90.0, 90.0]),
+        ("space caps auto cells", "<tr><td><i></i></td><td></td>", 100, 100.0, [50.0, 50.0]),
+        ("percentages reserve room", "<tr><td style='width:50px'></td><td style='width:50%'></td>", 200, 100.0, [50.0, 50.0]),
+        ("percentage content increases preferred width", "<tr><td style='width:60%'><i></i></td><td style='width:20%'></td>", 500, 300.0, [225.0, 75.0]),
+        ("empty percentage tracks can shrink", "<tr><td style='width:60%'></td><td style='width:20%'></td>", 500, 0.0, [0.0, 0.0]),
+        ("columns override cell length", "<col style='width:40px'><col style='width:20%'><tr><td style='width:50px'><i></i></td><td></td>", 200, 50.0, [40.0, 10.0]),
+        ("caption grows grid", "<caption style='width:120px'></caption><tr><td style='width:50px'></td><td></td>", 200, 120.0, [50.0, 70.0]),
+    ];
+    for (case, rows, available, expected, cells) in cases {
+        let doc = donnatella_html::parse(&format!("<!doctype html><div><table id=t>{rows}</table></div>"));
+        let css = format!("body,table {{margin:0}} body > div {{width:{available}px}} table {{table-layout:fixed;width:fit-content;border-spacing:0}} td {{padding:0}} i {{display:inline-block;width:180px}}");
         let tree = build_and_layout(&doc, &css, 600.0, &MockMetrics);
         let table = find(&tree.root, &|b| b.element == doc.get_element_by_id("t")).unwrap();
-        assert!((table.width - expected).abs() < 0.01, "available {available}: {}", table.width);
+        let row = find(table, &|b| b.kind == BoxKind::TableRow).unwrap();
+        assert!((table.width - expected).abs() < 0.01, "{case}: {}", table.width);
+        for (cell, width) in row.children.iter().zip(cells) {
+            assert!((cell.width - width).abs() < 0.01, "{case} cell: {}", cell.width);
+        }
+    }
+}
+
+#[test]
+fn rowless_fixed_fit_content_table_keeps_column_widths_and_caption_floor() {
+    let doc = donnatella_html::parse("<!doctype html><table id=t><caption></caption><col span=2></table>");
+    let table_id = doc.get_element_by_id("t");
+    let css = "table {table-layout:fixed; width:fit-content; border-spacing:3px; border:2px solid; padding:0 4px}";
+    for (rule, expected) in [("", 18.0), ("col {width:100px}", 221.0), ("caption {width:80px}", 80.0), ("table {min-width:100px}", 100.0)] {
+        let tree = build_and_layout(&doc, &format!("{css} {rule}"), 200.0, &MockMetrics);
+        let table = find(&tree.root, &|b| b.element == table_id).unwrap();
+        assert_eq!(table.width, expected, "{rule}");
     }
 }
 

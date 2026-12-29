@@ -3909,7 +3909,75 @@ fn table_height_value(
 
 enum FixedTrackAxis {
     Horizontal,
+    HorizontalFitContent,
     Vertical,
+}
+
+/// Mixed length-percentage hints depend on the table's own intrinsic width.
+fn fixed_fit_cell_width(cell: &BoxNode) -> Option<Length> {
+    let width = cell.props.width.filter(|width| *width != Length::Auto)?;
+    if !width.has_percent() {
+        return Some(width);
+    }
+    match width {
+        Length::Percent(_) => {}
+        Length::Linear(linear) if [linear.px, linear.em, linear.rem] == [0.0; 3] => {}
+        _ => return None,
+    }
+    Some(Length::Percent(100.0 * table_percentage_hint(Some(width), cell.props.max_width)))
+}
+
+/// Measure the first-row fixed-track hints before choosing the table width.
+/// Only unconstrained or percentage tracks use their cells' max-content
+/// contributions. The final fixed allocator can shrink that content to fit.
+fn fixed_fit_content_preferred(
+    ncols: usize, spacing: f64, props: &ResolvedProps, column_widths: &[Length],
+    first_row: &[BoxNode], placements: &[(usize, usize, usize)], l: &Layout,
+) -> f64 {
+    // Percentage, outer preferred size, and size to fit within the percentage.
+    let mut measures = vec![(0.0, 0.0, 0.0); ncols];
+    for (measure, &hint) in measures.iter_mut().zip(column_widths) {
+        if hint != Length::Auto && !hint.has_percent() {
+            let width = l.resolve_len(&hint, props, None).max(0.0);
+            *measure = (0.0, width, width);
+        }
+    }
+    for (cell, &(col, span, _)) in first_row.iter().zip(placements) {
+        if (col..col + span).all(|index| column_widths.get(index).is_some_and(|width| {
+            *width != Length::Auto && !width.has_percent()
+        })) {
+            continue;
+        }
+        let hint = fixed_fit_cell_width(cell);
+        let edges = horizontal_edges(cell, None, l);
+        let content = if let Some(width) = hint.filter(|width| !width.has_percent()) {
+            let size = l.clamp_width(l.resolve_len(&width, &cell.props, None), &cell.props, 0.0);
+            if cell.props.box_sizing == BoxSizing::BorderBox { size.max(edges) } else { size + edges }
+        } else {
+            let size = max_content_width(cell, l);
+            // For a cyclic mixed hint, use the same max-content contribution
+            // as an automatic cell. Its definite max-width can still limit it.
+            let maximum = cell.props.max_width.filter(|width| *width != Length::Auto && !width.has_percent())
+                .map_or(f64::INFINITY, |width| l.resolve_len(&width, &cell.props, None));
+            size.min(if cell.props.box_sizing == BoxSizing::BorderBox { maximum } else { maximum + edges }).max(edges)
+        };
+        let spanning_gaps = (span - 1) as f64 * spacing;
+        let share = (content - spanning_gaps).max(0.0) / span as f64;
+        let content_share = (content - spanning_gaps - edges).max(0.0) / span as f64;
+        for (index, measure) in measures.iter_mut().enumerate().skip(col).take(span) {
+            let column = column_widths.get(index).copied().unwrap_or(Length::Auto);
+            if column != Length::Auto && !column.has_percent() {
+                continue;
+            }
+            let percent = if column == Length::Auto {
+                table_percentage_hint(hint, None) / span as f64
+            } else {
+                table_percentage_hint(Some(column), None)
+            };
+            *measure = (percent, share, content_share);
+        }
+    }
+    percentage_table_preferred_width(measures)
 }
 
 fn fixed_table_tracks<'a>(
@@ -3943,19 +4011,34 @@ fn fixed_table_tracks<'a>(
     for (cell, &(col, span, _)) in first_row {
         let dimension = match axis {
             FixedTrackAxis::Horizontal => cell.props.width,
+            FixedTrackAxis::HorizontalFitContent => fixed_fit_cell_width(cell),
             FixedTrackAxis::Vertical => cell.props.height,
         };
         let Some(width) = dimension.filter(|width| *width != Length::Auto) else { continue };
         let specified = l.resolve_len(&width, &cell.props, Some(col_space));
+        if matches!(axis, FixedTrackAxis::HorizontalFitContent) && width.has_percent() {
+            // A percentage cell's edges grow with the percentage request.
+            // They can yield to the other tracks when shrink-to-fit is tight.
+            let edges = if cell.props.box_sizing == BoxSizing::BorderBox {
+                0.0
+            } else {
+                horizontal_edges(cell, Some(col_space), l)
+            };
+            let share = (specified + edges).max(0.0) / span as f64;
+            for track in &mut widths[col..col + span] {
+                track.get_or_insert((0.0, share, 0.0));
+            }
+            continue;
+        }
         let resolved = match axis {
-            FixedTrackAxis::Horizontal => l.clamp_width(specified, &cell.props, col_space),
+            FixedTrackAxis::Horizontal | FixedTrackAxis::HorizontalFitContent => l.clamp_width(specified, &cell.props, col_space),
             FixedTrackAxis::Vertical => l.clamp_height(specified, &cell.props, Some(col_space)),
         }.max(0.0);
         let (mut absolute, percentage) = hint(width, &cell.props, resolved);
         let original_absolute = absolute;
         if !width.has_percent() || cell.props.box_sizing != BoxSizing::BorderBox {
             let edges = match axis {
-                FixedTrackAxis::Horizontal => horizontal_edges(cell, Some(col_space), l),
+                FixedTrackAxis::Horizontal | FixedTrackAxis::HorizontalFitContent => horizontal_edges(cell, Some(col_space), l),
                 FixedTrackAxis::Vertical => cell_vertical_edges(cell, l),
             };
             absolute = if cell.props.box_sizing == BoxSizing::BorderBox {
@@ -4577,16 +4660,18 @@ fn table_percentage_hint(width: Option<Length>, maximum: Option<Length>) -> f64 
 
 /// The percentages need enough total width to fit their own preferred
 /// widths, while the ordinary columns fit in the unclaimed fraction.
-fn percentage_table_preferred_width(tracks: &[AutoTableTrack], preferred: &[f64]) -> f64 {
+fn percentage_table_preferred_width(tracks: impl IntoIterator<Item = (f64, f64, f64)>) -> f64 {
     let mut percent = 0.0;
     let mut ordinary = 0.0;
+    let mut total = 0.0;
     let mut percentage_floor = 0.0_f64;
-    for (track, &width) in tracks.iter().zip(preferred) {
-        if track.percentage > 0.0 {
-            percent += track.percentage;
-            percentage_floor = percentage_floor.max(width / track.percentage);
+    for (percentage, outer_width, fitting_width) in tracks {
+        total += outer_width;
+        if percentage > 0.0 {
+            percent += percentage;
+            percentage_floor = percentage_floor.max(fitting_width / percentage);
         } else {
-            ordinary += width;
+            ordinary += outer_width;
         }
     }
     let ordinary_floor = if ordinary > 0.0 {
@@ -4594,7 +4679,7 @@ fn percentage_table_preferred_width(tracks: &[AutoTableTrack], preferred: &[f64]
     } else {
         0.0
     };
-    preferred.iter().sum::<f64>().max(percentage_floor).max(ordinary_floor)
+    total.max(percentage_floor).max(ordinary_floor)
 }
 
 fn percentage_table_used_tracks(
@@ -4834,6 +4919,7 @@ fn layout_table_f(
         .map(|w| l.clamp_width(l.resolve_len(&w, &props, Some(containing_width)), &props, containing_width));
     let fixed = props.table_layout == TableLayout::Fixed
         && (specified.is_some() || matches!(intrinsic_width, Some(MinContent | FitContent)));
+    let fixed_fit_content = fixed && intrinsic_width == Some(FitContent);
 
     let TableRows { mut rows, groups, captions } =
         collect_table_rows(std::mem::take(&mut b.children));
@@ -4892,7 +4978,26 @@ fn layout_table_f(
         b.y = y + margin[0];
         let edge_width = border[1] + border[3] + padding[1] + padding[3];
         let grid_width = match specified {
-            Some(width) if props.box_sizing == crate::box_tree::BoxSizing::BorderBox => width.max(edge_width),
+            Some(width) if props.box_sizing == BoxSizing::BorderBox => width.max(edge_width),
+            None if fixed_fit_content => {
+                // A rowless table can still have explicit column tracks and
+                // their spacing. The usual caption floor applies afterwards.
+                let mut columns = 1;
+                let mut tracks = 0.0;
+                for (index, width) in b.col_widths.iter().enumerate() {
+                    if width.has_percent() || *width == Length::Auto { continue; }
+                    let width = l.resolve_len(width, &props, None).max(0.0);
+                    if width > 0.0 {
+                        columns = index + 1;
+                        tracks += width;
+                    }
+                }
+                let minimum = tracks + (columns + 1) as f64 * hs;
+                let content_box_edges = if props.box_sizing == BoxSizing::ContentBox { edge_width } else { 0.0 };
+                let border_box_minimum = minimum + edge_width;
+                (l.clamp_width(border_box_minimum - content_box_edges, &props, containing_width)
+                    + content_box_edges).max(border_box_minimum)
+            }
             _ => specified.unwrap_or(0.0) + edge_width,
         }.max(caption_min);
         b.width = grid_width + side_left + side_right;
@@ -5116,17 +5221,24 @@ fn layout_table_f(
     let size_edges = if props.box_sizing == BoxSizing::BorderBox { table_edges } else { spacing_total };
     let mut cols: Vec<f64> = 'table_tracks: {
         if fixed {
-            // A min-content table starts with no space assigned to its tracks.
-            // Definite column and first-row cell widths establish its minimum.
             let width = specified.unwrap_or_else(|| {
-                let intrinsic = if intrinsic_width == Some(FitContent) {
-                    avail + size_edges - spacing_total
-                } else { size_edges };
-                l.clamp_width(intrinsic, &props, containing_width)
+                // A min-content table starts with no extra track space. At
+                // fit-content, shrink the preferred width to the space left
+                // after the table edges. Fixed length hints and the caption
+                // floor still establish the minimum when space is tight.
+                let tracks = if fixed_fit_content {
+                    fixed_fit_content_preferred(ncols, hs, &props, &column_widths,
+                        &rows[0].children, &placements[0], l)
+                        .min((avail - spacing_total).max(0.0))
+                } else {
+                    0.0
+                };
+                l.clamp_width(tracks + size_edges, &props, containing_width)
             });
             let col_space = (width - size_edges).max(caption_track_minimum);
+            let axis = if fixed_fit_content { FixedTrackAxis::HorizontalFitContent } else { FixedTrackAxis::Horizontal };
             break 'table_tracks fixed_table_tracks(ncols, col_space, hs, &props, &column_widths,
-                rows[0].children.iter().zip(&placements[0]), FixedTrackAxis::Horizontal, l);
+                rows[0].children.iter().zip(&placements[0]), axis, l);
         }
         // Automatic layout uses column hints and the cells' intrinsic widths.
         let mut minw = vec![0.0f64; ncols];
@@ -5308,7 +5420,8 @@ fn layout_table_f(
             }
         }
         let preferred = if percentage_sizing && intrinsic_width.is_none() {
-            percentage_table_preferred_width(&auto_tracks, &pref)
+            percentage_table_preferred_width(auto_tracks.iter().zip(&pref)
+                .map(|(track, &width)| (track.percentage, width, width)))
         } else {
             pref.iter().sum()
         };
@@ -6879,7 +6992,8 @@ fn layout_vertical_measured_grid(
         let percentage_hints = remaining_percent < 1.0;
         let intrinsic: f64 = col_heights.iter().sum();
         let preferred = if percentage_hints {
-            let demand = percentage_table_preferred_width(&auto_tracks, &col_heights);
+            let demand = percentage_table_preferred_width(auto_tracks.iter().zip(&col_heights)
+                .map(|(track, &width)| (track.percentage, width, width)));
             if demand.is_finite() { demand } else { l.containing_height.unwrap_or(intrinsic) }
         } else {
             intrinsic
