@@ -755,6 +755,8 @@ At the same WPT revision, the table row height and percentage width fixes bring 
 
 Cell widths, flex cross sizes, automatic absolute table widths, and vertical cell baselines with background clipping bring the same CSS Tables sweep from 129/188 to 136/188. The HTML table sweep remains at 35/37. The cell-width and flex fixes improve the Flexbox sweep from 523/959 to 529/959. Each comparison retains all previous passes.
 
+On `b8179e5`, the pinned HTML table rendering set matches all 37 references with the two dynamic fixtures run over loopback HTTP with scripts enabled. Both `table-column-width.html` and `table-attribute-rules-dynamic.html` are pixel-exact in that configuration. The two UTF-16 XHTML column-group fixtures also match exactly with the WPT blue image supplied at their expected relative path.
+
 Layered shadows bring CSS Tables to 137/188 and the focused CSS Backgrounds shadow sweep from 13/39 to 28/39. The focused CSS UI outline sweep remains at 31/48. The scripts-off Flexbox absolute-position sweep improves from 10/19 to 16/19. Its dynamic `align-self` fixture loses an accidental scripts-off match and remains pixel exact with scripts enabled on both builds. Chromium matches the tentative safe alignment cases with an outer containing block. Firefox uses different positioning for those cases.
 
 At WPT revision `078ddfbdf`, the disclosure and vertical table updates kept the same passing references in all three suites. In `display-contents-details.html`, the number of differing pixels fell from 16,519 to 190. The remaining differences are in the text raster, above the 150-pixel match threshold for that fixture.
