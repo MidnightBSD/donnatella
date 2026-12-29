@@ -118,6 +118,7 @@ pub(crate) struct Geometry {
     /// A separate layout for script queries into one path of skipped disclosures.
     details_measurement: Option<(Vec<NodeId>, Boxes)>,
     embed_sizes: HashMap<NodeId, (u64, (u32, u32))>,
+    object_image_sizes: HashMap<NodeId, (u64, (u32, u32))>,
     pub(crate) styles: BTreeMap<NodeId, donnatella_css::ComputedStyle>,
     legacy_basefonts: LegacyBaseFonts,
     pub(crate) pseudo_styles: donnatella_layout::box_tree::PseudoStyles,
@@ -162,6 +163,7 @@ impl Default for Geometry {
             cache: None,
             details_measurement: None,
             embed_sizes: HashMap::new(),
+            object_image_sizes: HashMap::new(),
             styles: BTreeMap::new(),
             legacy_basefonts: LegacyBaseFonts::default(),
             pseudo_styles: BTreeMap::new(),
@@ -282,6 +284,25 @@ impl crate::JsEngine {
         let mut geometry = self.host.geometry.borrow_mut();
         if geometry.embed_sizes != sizes {
             geometry.embed_sizes = sizes;
+            geometry.cache = None;
+        }
+    }
+
+    /// Publish the intrinsic sizes and revisions of rendered object images.
+    pub fn set_object_image_intrinsic_sizes(
+        &self, doc: &Document, sizes: impl Iterator<Item = (NodeId, (u32, u32))>,
+    ) {
+        let sizes = {
+            let live = self.host.doc.borrow();
+            sizes.filter_map(|(node, size)| {
+                let revision = doc.object_resource_revision(node);
+                (doc.is_html_element(node, "object") && current_object_image(&live, node, revision))
+                    .then_some((node, (revision, size)))
+            }).collect()
+        };
+        let mut geometry = self.host.geometry.borrow_mut();
+        if geometry.object_image_sizes != sizes {
+            geometry.object_image_sizes = sizes;
             geometry.cache = None;
         }
     }
@@ -450,7 +471,7 @@ impl DomHost {
     }
 
     pub(crate) fn element_box(&self, node: NodeId) -> Option<ElementBox> {
-        let mut geometry = self.geometry.borrow_mut();
+        let mut geometry = self.geometry_for_measurement();
         if self.layout_stale.get() && geometry.paused() {
             let new = node as usize >= geometry.known_nodes;
             // A cell laid out alone loses the rows and columns that give it
@@ -553,7 +574,7 @@ impl DomHost {
         let (width, height) = (geometry.width, geometry.height);
         let viewport = ImageViewport { width, height: Some(height), device_pixel_ratio: 1.0 };
         let css = self.stylesheets(&doc, &geometry, viewport);
-        let (sizes, unavailable) = self.image_sizes(&doc, &geometry, viewport);
+        let (sizes, unavailable, object_images) = self.image_sizes(&doc, &geometry, viewport);
         let Geometry { metrics, styler, .. } = &mut *geometry;
         let metrics = metrics.get_or_insert_with(donnatella_render::PangoMetrics::new);
         let mut page = styler.style(&doc, &css, width, Some(height), metrics);
@@ -569,7 +590,7 @@ impl DomHost {
         }
         let (mut tree, _) = donnatella_render::layout_styled_page(
             &doc, &page, width, Some(height), metrics, &sizes, &unavailable,
-            &HashSet::new(), &HashSet::new(), &|_| None,
+            &object_images, &object_images, &|_| None,
         );
         let mut pseudo = PseudoBoxes::new();
         let mut boxes = element_boxes(&doc, &tree, &page.elements, &mut pseudo);
@@ -706,8 +727,24 @@ impl DomHost {
         x >= 0.0 && y >= 0.0 && x < geometry.width && y < geometry.height
     }
 
-    pub(crate) fn element_boxes(&self) -> Boxes {
+    fn geometry_for_measurement(&self) -> std::cell::RefMut<'_, Geometry> {
         let mut geometry = self.geometry.borrow_mut();
+        if self.layout_stale.get() && !geometry.object_image_sizes.is_empty() {
+            let doc = self.doc.borrow();
+            let count = geometry.object_image_sizes.len();
+            geometry.object_image_sizes.retain(|&node, &mut (revision, _)| {
+                current_object_image(&doc, node, revision)
+            });
+            // Even a throttled layout must stop using a superseded image.
+            if geometry.object_image_sizes.len() != count {
+                geometry.cache = None;
+            }
+        }
+        geometry
+    }
+
+    pub(crate) fn element_boxes(&self) -> Boxes {
+        let mut geometry = self.geometry_for_measurement();
         let stale = self.layout_stale.replace(false);
         if let Some(cache) = &geometry.cache {
             if !stale || geometry.paused() {
@@ -853,7 +890,7 @@ impl DomHost {
     /// The natural sizes of the images, and the images that have none.
     fn image_sizes(
         &self, doc: &Document, geometry: &Geometry, viewport: ImageViewport,
-    ) -> (HashMap<NodeId, (u32, u32)>, HashSet<NodeId>) {
+    ) -> (HashMap<NodeId, (u32, u32)>, HashSet<NodeId>, HashSet<NodeId>) {
         let selected = donnatella_render::select_image_sources(doc, viewport);
         let requests = self.image_requests.borrow();
         let mut sizes: HashMap<_, _> = requests.iter()
@@ -873,7 +910,11 @@ impl DomHost {
             (doc.is_live_node(node) && doc.is_html_element(node, "embed")
                 && doc.embed_resource_revision(node) == revision).then_some((node, size))
         }));
-        (sizes, unavailable)
+        let object_images = geometry.object_image_sizes.iter().map(|(&node, &(_, size))| {
+            sizes.insert(node, size);
+            node
+        }).collect();
+        (sizes, unavailable, object_images)
     }
 
     /// Lay out one element as if the page had nothing else in it. Its size is
@@ -889,11 +930,11 @@ impl DomHost {
         let viewport = ImageViewport { width, height: Some(height), device_pixel_ratio: 1.0 };
         let css = self.stylesheets(&doc, geometry, viewport);
         let page = geometry.styler.style_alone(&doc, node, &css, width, Some(height));
-        let (sizes, unavailable) = self.image_sizes(&doc, geometry, viewport);
+        let (sizes, unavailable, object_images) = self.image_sizes(&doc, geometry, viewport);
         let metrics = geometry.metrics.get_or_insert_with(donnatella_render::PangoMetrics::new);
         let (tree, _) = donnatella_render::layout_styled_page(
             &doc, &page, width, Some(height), metrics, &sizes, &unavailable,
-            &HashSet::new(), &HashSet::new(), &|_| None,
+            &object_images, &object_images, &|_| None,
         );
         let boxes = element_boxes(&doc, &tree, &page.elements, &mut PseudoBoxes::new());
         let mut found = *boxes.get(&node)?;
@@ -918,7 +959,7 @@ impl DomHost {
             device_pixel_ratio: 1.0,
         };
         let css = self.stylesheets(&doc, geometry, viewport);
-        let (sizes, unavailable) = self.image_sizes(&doc, geometry, viewport);
+        let (sizes, unavailable, object_images) = self.image_sizes(&doc, geometry, viewport);
         let width = geometry.width;
         let height = geometry.height;
         let metrics = geometry.metrics.get_or_insert_with(donnatella_render::PangoMetrics::new);
@@ -931,8 +972,8 @@ impl DomHost {
             metrics,
             &sizes,
             &unavailable,
-            &HashSet::new(),
-            &HashSet::new(),
+            &object_images,
+            &object_images,
             &|_| None,
         );
         let mut pseudo_boxes = PseudoBoxes::new();
@@ -1150,9 +1191,58 @@ fn include_inline(
     }
 }
 
+fn current_object_image(doc: &Document, node: NodeId, revision: u64) -> bool {
+    doc.is_live_node(node) && doc.is_connected(node) && doc.is_html_element(node, "object")
+        && doc.object_resource_revision(node) == revision
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn object_image_geometry_uses_only_the_current_loaded_response() {
+        let doc = donnatella_html::parse("<!doctype html><object id=o data=a.png></object>");
+        let node = doc.get_element_by_id("o").unwrap();
+        let mut engine = crate::JsEngine::new(doc.clone()).unwrap();
+        engine.eval("const object = document.getElementById('o')").unwrap();
+        fn width(engine: &mut crate::JsEngine) -> f64 {
+            engine.eval("object.offsetWidth").unwrap().as_number().unwrap()
+        }
+
+        assert_eq!(width(&mut engine), 0.0);
+        engine.set_object_image_intrinsic_sizes(&doc, [(node, (24, 17))].into_iter());
+        assert_eq!(width(&mut engine), 24.0);
+        assert_eq!(
+            engine.eval("object.getBoundingClientRect().height").unwrap().as_number(),
+            Some(17.0),
+        );
+        {
+            let mut geometry = engine.host.geometry.borrow_mut();
+            geometry.spent = LAYOUT_BUDGET;
+            geometry.next_layout = Some(Instant::now() + Duration::from_secs(30));
+        }
+        engine.eval("object.data = 'b.png'").unwrap();
+        assert_eq!(width(&mut engine), 0.0);
+        engine.set_object_image_intrinsic_sizes(&doc, [(node, (24, 17))].into_iter());
+        assert_eq!(width(&mut engine), 0.0, "stale worker snapshot");
+
+        let current = engine.host.doc.borrow().clone();
+        engine.set_object_image_intrinsic_sizes(&current, [(node, (42, 19))].into_iter());
+        assert_eq!(width(&mut engine), 42.0);
+        engine.eval("object.type = 'text/html'").unwrap();
+        assert_eq!(width(&mut engine), 0.0);
+        let current = engine.host.doc.borrow().clone();
+        engine.set_object_image_intrinsic_sizes(&current, [(node, (42, 19))].into_iter());
+        assert_eq!(width(&mut engine), 42.0);
+        engine.eval(r#"
+            const foreign = document.implementation.createHTMLDocument();
+            foreign.body.appendChild(foreign.adoptNode(object));
+        "#).unwrap();
+        assert_eq!(width(&mut engine), 0.0);
+        engine.eval("document.body.appendChild(document.adoptNode(object))").unwrap();
+        assert_eq!(width(&mut engine), 0.0);
+    }
 
     #[test]
     fn ruby_levels_alternate_around_the_measured_base() {

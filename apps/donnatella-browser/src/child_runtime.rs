@@ -1683,7 +1683,12 @@ impl ChildDocuments {
             .filter_map(|(node, size)| document.is_html_element(node, "embed")
                 .then(|| (node, (document.embed_resource_revision(node), size))))
             .collect();
-        child.document.with_engine(agent.as_deref_mut(), |engine| engine.set_embed_intrinsic_sizes(embed_sizes));
+        child.document.with_engine(agent.as_deref_mut(), |engine| {
+            engine.set_embed_intrinsic_sizes(embed_sizes);
+            engine.set_object_image_intrinsic_sizes(
+                &document, objects.images.iter().map(|(&node, image)| (node, image.natural_size())),
+            );
+        });
         let object_completions = std::mem::take(&mut objects.completions);
         let parent_url = document.url.as_deref().unwrap_or("about:blank").to_owned();
         let scripts = child.scripts;

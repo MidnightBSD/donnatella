@@ -3733,6 +3733,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             &child_history,
             &mut object_cache,
         );
+        engine.set_object_image_intrinsic_sizes(
+            &doc, object_images.iter().map(|(&node, image)| (node, image.natural_size())),
+        );
         let object_image_nodes = object_images.keys().copied().collect();
         let loaded_objects: HashSet<_> = object_images.keys().chain(object_documents.keys()).copied().collect();
         images.extend(object_images);
