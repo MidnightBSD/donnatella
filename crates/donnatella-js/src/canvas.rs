@@ -194,8 +194,9 @@ impl CanvasTarget {
     }
 
     fn mark_dirty(&self) {
-        if let Some(cap) = self.element() {
-            cap.host.mark_dirty();
+        match self {
+            Self::Element(element) => element.resolved().host.mark_dirty(),
+            Self::Offscreen(backing) => offscreen::schedule_publication(backing),
         }
     }
 }
@@ -325,7 +326,7 @@ impl Canvas {
 }
 
 fn ensure_canvas(host: &DomHost, node: NodeId) -> bool {
-    let size = host.doc.borrow().canvas_dimensions(node);
+    let size = host.doc.borrow().canvas_bitmap_dimensions(node);
     let mut canvases = host.canvases.borrow_mut();
     if canvases
         .get(&node)
@@ -380,6 +381,11 @@ fn set_dimension(
     fallback: u32,
 ) -> JsResult<JsValue> {
     let value = args.first().cloned().unwrap_or_default().to_u32(ctx)?;
+    let cap = cap.current();
+    if cap.host.doc.borrow().is_canvas_placeholder(cap.node) {
+        return Err(crate::dom_exception::new_error(
+            "InvalidStateError", "A placeholder canvas is sized by its OffscreenCanvas", ctx));
+    }
     let value = if value > i32::MAX as u32 {
         fallback
     } else {
@@ -395,15 +401,16 @@ fn set_dimension(
 }
 
 pub(crate) fn attribute_changed(cap: &ElCap, name: &str) {
-    if (name.eq_ignore_ascii_case("width") || name.eq_ignore_ascii_case("height"))
-        && cap.host.doc.borrow().is_html_element(cap.node, "canvas")
-    {
-        reset(&cap.host, cap.node);
+    if name.eq_ignore_ascii_case("width") || name.eq_ignore_ascii_case("height") {
+        let doc = cap.host.doc.borrow();
+        if doc.is_html_element(cap.node, "canvas") && !doc.is_canvas_placeholder(cap.node) {
+            reset(&cap.host, cap.node);
+        }
     }
 }
 
 fn require_origin_clean(cap: &ElCap, ctx: &mut Context) -> JsResult<()> {
-    let size = cap.host.doc.borrow().canvas_dimensions(cap.node);
+    let size = cap.host.doc.borrow().canvas_bitmap_dimensions(cap.node);
     if cap.host.canvases.borrow().get(&cap.node)
         .is_some_and(|canvas| canvas.size == size && !canvas.origin_clean.get())
     {
@@ -431,6 +438,11 @@ pub(crate) fn get_context(
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
     let kind = args.first().cloned().unwrap_or_default().to_string(ctx)?;
+    let cap = cap.current();
+    if cap.host.doc.borrow().is_canvas_placeholder(cap.node) {
+        return Err(crate::dom_exception::new_error(
+            "InvalidStateError", "The canvas has transferred rendering to an OffscreenCanvas", ctx));
+    }
     if kind.to_std_string_escaped() != "2d" || !ensure_canvas(&cap.host, cap.node) {
         return Ok(JsValue::null());
     }

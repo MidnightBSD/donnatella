@@ -240,6 +240,7 @@ pub struct DomHost {
     pub(crate) image_decodes: GcRefCell<Vec<crate::image_loading::DecodeTask>>,
     #[unsafe_ignore_trace]
     pub(crate) canvas_budget: crate::canvas::BackingBudget,
+    pub(crate) canvas_placeholders: GcRefCell<HashMap<NodeId, crate::canvas::offscreen::Placeholder>>,
     pub(crate) canvases: GcRefCell<HashMap<NodeId, crate::canvas::Canvas>>,
     pub(crate) image_bitmap_tasks: GcRefCell<Vec<crate::canvas::bitmap::BitmapTask>>,
     pub(crate) canvas_blob_tasks: GcRefCell<Vec<crate::canvas::export::BlobTask>>,
@@ -398,6 +399,7 @@ impl DomHost {
             }
         });
         for (&old, &new) in nodes {
+            crate::canvas::offscreen::adopt_placeholder(self, source, old, new);
             if let Some(mut canvas) = source.canvases.borrow_mut().remove(&old) {
                 if canvas.rehome(&self.canvas_budget) {
                     self.canvases.borrow_mut().insert(new, canvas);
@@ -512,6 +514,7 @@ impl DomHost {
             script_images: RefCell::new(BTreeSet::new()),
             image_decodes: GcRefCell::new(Vec::new()),
             canvas_budget: Default::default(),
+            canvas_placeholders: GcRefCell::new(HashMap::new()),
             canvases: GcRefCell::new(HashMap::new()),
             image_bitmap_tasks: GcRefCell::new(Vec::new()),
             canvas_blob_tasks: GcRefCell::new(Vec::new()),

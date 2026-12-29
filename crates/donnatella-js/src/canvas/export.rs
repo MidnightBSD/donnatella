@@ -115,7 +115,7 @@ impl Format {
 }
 
 fn snapshot(cap: &ElCap) -> Option<CanvasBitmap> {
-    let (width, height) = cap.host.doc.borrow().canvas_dimensions(cap.node);
+    let (width, height) = cap.host.doc.borrow().canvas_bitmap_dimensions(cap.node);
     if width == 0 || height == 0 || !Canvas::supports_size((width, height)) {
         return None;
     }

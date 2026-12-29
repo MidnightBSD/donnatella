@@ -4719,7 +4719,7 @@ fn build_children_with(
                     b.attr_size = style.image_attr_size;
                 }
                 if b.kind == BoxKind::Replaced && canvas {
-                    let (width, height) = doc.canvas_dimensions(child);
+                    let (width, height) = doc.canvas_bitmap_dimensions(child);
                     b.natural_size = Some((f64::from(width), f64::from(height)));
                     b.alt_text = Some(String::new());
                 } else if inline_svg {

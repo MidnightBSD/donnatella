@@ -1,5 +1,6 @@
 //! Native backing for window OffscreenCanvas 2D contexts.
 
+use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
 use boa_engine::class::{Class, ClassBuilder};
@@ -15,13 +16,26 @@ use super::{
     export::{BlobTask, Format},
     install_context_methods, BackingBudget, Canvas, CanvasBitmap, CanvasTarget, ContextBinding,
 };
+use crate::bindings::ElCap;
 use crate::dom_exception::new_error;
 use crate::host::DomHost;
+use donnatella_dom::NodeId;
 
 #[derive(Trace, Finalize, JsData)]
 struct RealmHost(#[unsafe_ignore_trace] Weak<DomHost>);
 
 pub(super) type Backing = Gc<GcRefCell<State>>;
+
+struct PlaceholderLink {
+    target: RefCell<(Weak<DomHost>, NodeId)>,
+}
+
+#[derive(Trace, Finalize)]
+pub(crate) struct Placeholder {
+    #[unsafe_ignore_trace]
+    link: Rc<PlaceholderLink>,
+    pending: Option<Backing>,
+}
 
 #[derive(Trace, Finalize)]
 pub(super) struct State {
@@ -29,6 +43,8 @@ pub(super) struct State {
     owner: Weak<DomHost>,
     #[unsafe_ignore_trace]
     budget: BackingBudget,
+    #[unsafe_ignore_trace]
+    placeholder: Weak<PlaceholderLink>,
     dimensions: (u64, u64),
     alpha: bool,
     canvas: Option<Canvas>,
@@ -61,6 +77,24 @@ impl State {
 
 #[derive(Trace, Finalize, JsData)]
 struct OffscreenCanvas(Backing);
+
+impl OffscreenCanvas {
+    fn new(
+        owner: &Rc<DomHost>,
+        dimensions: (u64, u64),
+        placeholder: Weak<PlaceholderLink>,
+    ) -> Self {
+        Self(Gc::new(GcRefCell::new(State {
+            owner: Rc::downgrade(owner),
+            budget: owner.canvas_budget.clone(),
+            placeholder,
+            dimensions,
+            alpha: true,
+            canvas: None,
+            context: None,
+        })))
+    }
+}
 
 #[derive(Trace, Finalize, JsData)]
 struct Context2d {
@@ -144,14 +178,7 @@ impl Class for OffscreenCanvas {
             .ok_or_else(|| {
                 JsNativeError::typ().with_message("OffscreenCanvas has no owning document")
             })?;
-        Ok(Self(Gc::new(GcRefCell::new(State {
-            owner: Rc::downgrade(&owner),
-            budget: owner.canvas_budget.clone(),
-            dimensions,
-            alpha: true,
-            canvas: None,
-            context: None,
-        }))))
+        Ok(Self::new(&owner, dimensions, Weak::new()))
     }
 }
 
@@ -254,6 +281,8 @@ fn set_dimension(
     // Keep the context object while discarding the pixels and drawing state,
     // including when an assignment sets the dimension to its previous value.
     state.canvas = None;
+    drop(state);
+    schedule_publication(&backing);
     Ok(JsValue::undefined())
 }
 
@@ -303,6 +332,7 @@ fn get_context(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<
         ctx,
     )?;
     backing.borrow_mut().context = Some(context.clone());
+    schedule_publication(&backing);
     Ok(context.into())
 }
 
@@ -401,6 +431,7 @@ fn transfer_to_image_bitmap(this: &JsValue, _: &[JsValue], ctx: &mut Context) ->
             ctx,
         )
     })?;
+    schedule_publication(&backing);
     Ok(bitmap.into())
 }
 
@@ -470,4 +501,132 @@ fn convert_to_blob(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRes
         }
     }
     Ok(promise.into())
+}
+
+pub(crate) fn transfer_control(
+    _: &JsValue,
+    _: &[JsValue],
+    cap: &ElCap,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let size = {
+        let doc = cap.host.doc.borrow();
+        if doc.is_canvas_placeholder(cap.node)
+            || cap
+                .host
+                .canvas_contexts
+                .borrow()
+                .iter()
+                .any(|(node, _)| *node == cap.node)
+        {
+            return Err(new_error(
+                "InvalidStateError",
+                "The canvas mode has already been set",
+                ctx,
+            ));
+        }
+        doc.canvas_dimensions(cap.node)
+    };
+    let link = Rc::new(PlaceholderLink {
+        target: RefCell::new((Rc::downgrade(&cap.host), cap.node)),
+    });
+    let offscreen = OffscreenCanvas::new(
+        &cap.host,
+        (u64::from(size.0), u64::from(size.1)),
+        Rc::downgrade(&link),
+    );
+    let object = OffscreenCanvas::from_data(offscreen, ctx)?;
+    cap.host
+        .doc
+        .borrow_mut()
+        .set_canvas_placeholder_size(cap.node, size);
+    cap.host.canvas_placeholders.borrow_mut().insert(
+        cap.node,
+        Placeholder {
+            link,
+            pending: None,
+        },
+    );
+    Ok(object.into())
+}
+
+pub(super) fn schedule_publication(backing: &Backing) {
+    let Some(link) = backing.borrow().placeholder.upgrade() else {
+        return;
+    };
+    let target = link.target.borrow();
+    let Some(host) = target.0.upgrade() else {
+        return;
+    };
+    let mut placeholders = host.canvas_placeholders.borrow_mut();
+    if let Some(placeholder) = placeholders.get_mut(&target.1) {
+        placeholder.pending = Some(backing.clone());
+    }
+}
+
+pub(crate) fn adopt_placeholder(target: &Rc<DomHost>, source: &DomHost, old: NodeId, new: NodeId) {
+    if let Some(placeholder) = source.canvas_placeholders.borrow_mut().remove(&old) {
+        *placeholder.link.target.borrow_mut() = (Rc::downgrade(target), new);
+        target
+            .canvas_placeholders
+            .borrow_mut()
+            .insert(new, placeholder);
+        if let Some(size) = source.doc.borrow_mut().take_canvas_placeholder_size(old) {
+            target
+                .doc
+                .borrow_mut()
+                .set_canvas_placeholder_size(new, size);
+        }
+    }
+}
+
+pub(crate) fn has_pending(host: &DomHost) -> bool {
+    host.canvas_placeholders
+        .borrow()
+        .values()
+        .any(|placeholder| placeholder.pending.is_some())
+}
+
+pub(crate) fn publish_pending(host: &Rc<DomHost>) {
+    let pending: Vec<_> = host
+        .canvas_placeholders
+        .borrow_mut()
+        .iter_mut()
+        .filter_map(|(&node, placeholder)| Some((node, placeholder.pending.take()?)))
+        .collect();
+    if pending.is_empty() {
+        return;
+    }
+    for (node, backing) in pending {
+        let mut state = backing.borrow_mut();
+        let (width, height) = state.dimensions;
+        let size = (
+            u32::try_from(width).unwrap_or(u32::MAX),
+            u32::try_from(height).unwrap_or(u32::MAX),
+        );
+        host.doc
+            .borrow_mut()
+            .set_canvas_placeholder_size(node, size);
+        if state.context.is_none() || size.0 == 0 || size.1 == 0 || !state.ensure() {
+            host.canvases.borrow_mut().remove(&node);
+            continue;
+        }
+        let source = state.canvas().expect("backing ensured");
+        if super::ensure_canvas(host, node) {
+            let canvases = host.canvases.borrow();
+            let destination = &canvases[&node];
+            let draw = &destination.draw;
+            draw.set_operator(cairo::Operator::Source);
+            if draw.set_source_surface(&source.surface, 0.0, 0.0).is_ok() {
+                let _ = draw.paint();
+            }
+            draw.set_source_rgba(0.0, 0.0, 0.0, 0.0);
+            let clean = source.origin_clean.get()
+                && state
+                    .owner()
+                    .is_some_and(|owner| super::same_source_origin(&owner, host));
+            destination.origin_clean.set(clean);
+        }
+    }
+    host.mark_dirty();
 }

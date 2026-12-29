@@ -439,7 +439,7 @@ impl Source {
         let doc = host.doc.borrow();
         let canvas = doc.is_html_element(node, "canvas");
         let img = super::is_image_source(&doc, node);
-        let size = canvas.then(|| doc.canvas_dimensions(node));
+        let size = canvas.then(|| doc.canvas_bitmap_dimensions(node));
         drop(doc);
 
         let same_origin = super::same_source_origin(&host, target);

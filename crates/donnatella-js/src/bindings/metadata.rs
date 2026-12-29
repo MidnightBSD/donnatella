@@ -1172,6 +1172,7 @@ fn install_canvas(prototype: &JsObject, ctx: &mut Context) -> JsResult2<()> {
     ], ctx)?;
     for (name, length, method) in [
         ("getContext", 1, canvas::get_context as super::ElementGetter),
+        ("transferControlToOffscreen", 0, canvas::offscreen::transfer_control),
         ("toDataURL", 0, export::data_url as super::ElementGetter),
         ("toBlob", 1, export::to_blob as super::ElementGetter),
     ] {

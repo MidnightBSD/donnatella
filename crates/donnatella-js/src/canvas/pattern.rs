@@ -163,7 +163,7 @@ pub(super) fn create(
     let mut origin_clean;
     let repetition;
     let (image, logical_size) = if doc.is_html_element(node, "canvas") {
-        let size = doc.canvas_dimensions(node);
+        let size = doc.canvas_bitmap_dimensions(node);
         if size.0 == 0 || size.1 == 0 {
             return Err(new_error(
                 "InvalidStateError",

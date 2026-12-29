@@ -250,6 +250,16 @@ fn unclean_image_pixels_block_all_readback_and_taint_canvas_copies() {
     "#).unwrap();
     engine.pump_timers_until_quiet(5).unwrap();
     assert_eq!(engine.eval("transferGuarded").unwrap().as_boolean(), Some(true));
+    engine.eval(r#"
+        const placeholder = document.createElement('canvas');
+        const linked = placeholder.transferControlToOffscreen();
+        linked.getContext('2d').drawImage(image, 0, 0);
+    "#).unwrap();
+    engine.pump_animation_frame().unwrap();
+    assert_eq!(
+        engine.eval("expectedSecurityError(placeholder)").unwrap().as_boolean(),
+        Some(true)
+    );
 }
 
 #[test]
@@ -658,4 +668,74 @@ fn canvas_blob_urls_load_in_img_and_picture_scoped_to_the_effective_origin() {
         failedNewLoad && canceled === '' && status === 'loaded' &&
           String(dst.getImageData(0, 0, 1, 1).data) === '0,255,0,255';
     "#).unwrap().as_boolean(), Some(true));
+}
+
+#[test]
+fn offscreen_placeholder_publishes_frames_without_following_canvas_content_attributes() {
+    let mut engine = engine();
+    let setup = engine.eval(r#"
+        const element = document.getElementById('source');
+        const destination = document.getElementById('dest');
+        const after = destination.getContext('2d');
+        const offscreen = element.transferControlToOffscreen();
+        const ctx = offscreen.getContext('2d');
+        const invalid = use => { try { use(); return false; } catch (e) { return e.name === 'InvalidStateError'; } };
+        const blocked = invalid(() => element.getContext('2d')) &&
+            invalid(() => element.transferControlToOffscreen()) &&
+            invalid(() => destination.transferControlToOffscreen()) &&
+            invalid(() => element.width = 8);
+        element.setAttribute('width', '200');
+        element.setAttribute('height', '100');
+        element.style.width = '12px';
+        const size = element.width === 200 && element.height === 100 &&
+            element.clientWidth === 12 && element.clientHeight === 8 &&
+            offscreen.width === 6 && offscreen.height === 4;
+        requestAnimationFrame(() => {
+            ctx.fillStyle = '#0f0';
+            ctx.fillRect(0, 0, 6, 4);
+        });
+        ctx.fillStyle = '#f00';
+        ctx.fillRect(0, 0, 6, 4);
+        const pixel = () => String(after.getImageData(0, 0, 1, 1).data);
+        after.drawImage(element, 0, 0);
+        blocked && size && pixel() === '0,0,0,0';
+    "#).unwrap();
+    assert_eq!(setup.as_boolean(), Some(true));
+    assert!(engine.has_animation_frames());
+    engine.pump_animation_frame().unwrap();
+    let published = engine.eval(r#"
+        after.drawImage(element, 0, 0);
+        const copied = pixel() === '0,255,0,255';
+        const frozen = after.createPattern(element, 'no-repeat');
+        let exported = false;
+        element.toBlob(async blob => {
+            const bitmap = await createImageBitmap(blob);
+            exported = bitmap.width === 6 && bitmap.height === 4;
+        });
+        const pending = createImageBitmap(element);
+        offscreen.width = 3;
+        offscreen.height = 3;
+        ctx.fillStyle = '#00f';
+        ctx.fillRect(0, 0, 3, 3);
+        copied && element.clientHeight === 8;
+    "#).unwrap();
+    assert_eq!(published.as_boolean(), Some(true));
+    engine.pump_animation_frame().unwrap();
+    engine.pump_timers_until_quiet(8).unwrap();
+    let resized = engine.eval(r#"
+        let captured = false;
+        pending.then(bitmap => {
+            captured = bitmap.width === 6 && bitmap.height === 4;
+        });
+        after.clearRect(0, 0, 8, 6);
+        after.fillStyle = frozen;
+        after.fillRect(0, 0, 8, 6);
+        const patterned = pixel() === '0,255,0,255';
+        after.drawImage(element, 0, 0);
+        patterned && exported && element.clientHeight === 12 && element.width === 200 &&
+            pixel() === '0,0,255,255';
+    "#).unwrap();
+    assert_eq!(resized.as_boolean(), Some(true));
+    engine.pump_jobs().unwrap();
+    assert_eq!(engine.eval("captured").unwrap().as_boolean(), Some(true));
 }

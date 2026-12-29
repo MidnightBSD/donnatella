@@ -508,7 +508,7 @@ pub(super) fn draw_image(
     let (source_host, source_node) = (location.host, location.node);
     let doc = source_host.doc.borrow();
     let (size, raster, mut clean) = if doc.is_html_element(source_node, "canvas") {
-        let size = doc.canvas_dimensions(source_node);
+        let size = doc.canvas_bitmap_dimensions(source_node);
         if size.0 == 0 || size.1 == 0 {
             return Err(named_error(
                 "InvalidStateError",

@@ -879,6 +879,9 @@ impl JsEngine {
                 self.ctx.run_jobs()?;
             }
         }
+        for host in self.host.task_documents() {
+            canvas::offscreen::publish_pending(&host);
+        }
         Ok(())
     }
 
@@ -1250,6 +1253,7 @@ impl JsEngine {
     /// Whether a script has requested an animation callback for the next paint.
     pub fn has_animation_frames(&self) -> bool {
         !self.host.animation_frames.borrow().is_empty()
+            || self.host.task_documents().iter().any(|host| canvas::offscreen::has_pending(host))
     }
 
     /// Run queued promise reactions, even if no timer is due.
