@@ -99,7 +99,7 @@ impl ScriptActions {
         let allow_local_files = engine.allows_local_files();
         let state = self.clone();
         engine.set_form_submitter(allowed, Rc::new(move |doc, form, submitter, entries| {
-            let action = submission_navigation_from_entries(doc, form, submitter, true, entries, allow_local_files);
+            let action = submission_navigation_from_entries(doc, form, submitter, entries, allow_local_files);
             if !matches!(action, ControlAction::None) {
                 *state.pending.borrow_mut() = Some(action);
             }
@@ -173,6 +173,7 @@ pub(crate) struct ActivationOutcome {
     /// click algorithm; the UI default must only focus/sync this control.
     pub(crate) checkable_default: Option<NodeId>,
     pub(crate) picker_focus: Option<NodeId>,
+    pub(crate) submission: Option<(NodeId, Option<NodeId>)>,
 }
 
 fn outcome(canceled: bool) -> ActivationOutcome {
@@ -308,12 +309,12 @@ pub(crate) fn activate_at_with_outcome(
     }
     let canceled = before.is_some_and(|(form, button)| {
         engine.dispatch_submit_event(form, button).unwrap_or(true)
-            || submission(&engine.host.doc.borrow()) != before
     });
     ActivationOutcome {
         canceled,
         label_control: click.label_control,
         checkable_default: click.checkable_default,
+        submission: before.filter(|_| !canceled),
         ..ActivationOutcome::default()
     }
 }
@@ -332,27 +333,6 @@ pub(crate) fn picker_is_default_target(doc: &Document, activation: &Activation, 
         Activation::MapClick(_) | Activation::ImplicitSubmit { .. } | Activation::KeyDown { .. } | Activation::KeyUp { .. } => None,
     };
     target == Some(node)
-}
-
-/// Resolve an accepted native activation against the live document.
-pub(crate) fn native_submission(doc: &Document, activation: &Activation, label_control: Option<NodeId>) -> Option<(NodeId, Option<NodeId>)> {
-    match activation {
-        // Key events submit nothing themselves; their default action does.
-        Activation::MapClick(_) | Activation::KeyDown { .. } | Activation::KeyUp { .. } => None,
-        Activation::ImplicitSubmit { path } => implicit_submission(doc, path_to_node(doc, path)?),
-        Activation::Click { hit, .. } => {
-            let node = click_control(doc, *hit, label_control)?;
-            (visible_target(doc, node) && !is_disabled(doc, node) && is_submit_button(doc, node))
-                .then(|| form_owner(doc, node).map(|form| (form, Some(node))))
-                .flatten()
-        }
-        Activation::Keyboard { path } => {
-            let node = path_to_node(doc, path)?;
-            (visible_target(doc, node) && !is_disabled(doc, node) && is_submit_button(doc, node))
-                .then(|| form_owner(doc, node).map(|form| (form, Some(node))))
-                .flatten()
-        }
-    }
 }
 
 fn visible_target(doc: &Document, node: NodeId) -> bool {
@@ -943,6 +923,47 @@ mod tests {
         let user = click(&page, "u");
         assert!(!activate(&mut page, &user));
         assert_eq!(text(&mut page, "seen.join()"), "go,f:go,go,f:go,a,u");
+    }
+
+    #[test]
+    fn reassociated_submitter_keeps_the_original_submission() {
+        for native in [false, true] {
+            for event in ["submit", "formdata"] {
+                let mut page = engine(
+                    "<form id=original action=/original target=original-frame>
+                        <input name=q value=original>
+                        <button id=go name=clicked value=yes formaction=/override formmethod=post
+                                formenctype=text/plain formtarget=override-frame>Send</button>
+                     </form>
+                     <form id=other action=/wrong><input name=q value=wrong></form>",
+                    "var original = document.getElementById('original'), go = document.getElementById('go');",
+                );
+                page.eval(&format!("original.addEventListener('{event}', () => go.setAttribute('form', 'other'))"))
+                    .unwrap();
+                let action = if native {
+                    let click = click(&page, "go");
+                    let activated = activate_at_with_outcome(&mut page, &click, Instant::now());
+                    let (form, button) = activated.submission.expect("accepted native submission");
+                    assert!(!activated.canceled);
+                    let submitter = button.map(|node| crate::forms::Submitter { node, image_coordinates: (0, 0) });
+                    crate::native_submission_action(&mut page, form, submitter)
+                } else {
+                    let actions = Rc::new(ScriptActions::default());
+                    actions.attach(&page, true, LinkPolicy::Unrestricted);
+                    page.eval("original.requestSubmit(go)").unwrap();
+                    actions.take()
+                };
+                assert_eq!(text(&mut page, "go.form.id"), "other");
+                let expected_entries = if event == "submit" { "q=original\r\n" } else { "q=original\r\nclicked=yes\r\n" };
+                let Some(ControlAction::Navigate {
+                    request: crate::forms::Submission::Post { url, content_type, body }, target,
+                }) = action else { panic!("expected POST from native={native}, event={event}") };
+                assert_eq!(url, "https://example.test/override");
+                assert_eq!(target.as_deref(), Some("override-frame"));
+                assert_eq!(content_type, "text/plain");
+                assert_eq!(body, expected_entries.as_bytes());
+            }
+        }
     }
 
     #[test]

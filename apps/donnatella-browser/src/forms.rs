@@ -299,7 +299,15 @@ pub(crate) fn build_submission_with_files<'a>(
     allow_disabled_submitter: bool,
     files: impl Fn(NodeId) -> Option<&'a [UploadedFile]>,
 ) -> Option<Submission> {
-    build_submission_from_entries(doc, form, submitter, allow_disabled_submitter, || {
+    if submitter.is_some_and(|submitter| {
+        !is_submit_button(doc, submitter.node)
+            || form_owner(doc, submitter.node) != Some(form)
+            || (!allow_disabled_submitter && is_disabled(doc, submitter.node))
+            || ancestor(doc, submitter.node, "datalist").is_some()
+    }) {
+        return None;
+    }
+    build_submission_from_entries(doc, form, submitter, || {
         let encoding = submission_encoding(doc, form);
         SubmissionData { entries: collect_entries(doc, form, submitter, encoding, files), encoding }
     })
@@ -309,21 +317,11 @@ pub(crate) fn build_submission_from_entries(
     doc: &Document,
     form: NodeId,
     submitter: Option<Submitter>,
-    allow_disabled_submitter: bool,
     entries: impl FnOnce() -> SubmissionData,
 ) -> Option<Submission> {
     if html_name(doc, form) != Some("form") && !doc.is_legacy_xhtml_isindex(form) {
         return None;
     }
-    if submitter.is_some_and(|submitter| {
-        !is_submit_button(doc, submitter.node)
-            || form_owner(doc, submitter.node) != Some(form)
-            || (!allow_disabled_submitter && is_disabled(doc, submitter.node))
-            || ancestor(doc, submitter.node, "datalist").is_some()
-    }) {
-        return None;
-    }
-
     let attribute = |key, override_key| {
         submitter
             .and_then(|submitter| doc.get_attribute(submitter.node, override_key))
@@ -453,7 +451,7 @@ mod tests {
 
         doc.detach(input);
         assert!(!exposes_password(&doc, form, None));
-        assert!(build_submission_from_entries(&doc, form, None, false, || SubmissionData { entries, encoding }).is_none());
+        assert!(build_submission_from_entries(&doc, form, None, || SubmissionData { entries, encoding }).is_none());
     }
 
     fn submitter(doc: &Document, id: &str) -> Submitter {

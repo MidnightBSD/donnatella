@@ -2360,12 +2360,13 @@ fn submit_form_default(cap: &ElCap, submitter: Option<NodeId>, ctx: &mut Context
         return Ok(());
     }
     let doc = cap.host.doc.borrow();
-    let method = submitter.and_then(|node| doc.get_attribute(node, "formmethod"))
+    let button = submitter.filter(|&node| doc.is_submit_button(node));
+    let method = button.and_then(|node| doc.get_attribute(node, "formmethod"))
         .or_else(|| doc.get_attribute(cap.node, "method"));
     if method.is_some_and(|method| method.eq_ignore_ascii_case("dialog")) {
         let dialog = std::iter::successors(doc.parent(cap.node), |&node| doc.parent(node))
             .find(|&node| doc.is_html_element(node, "dialog"));
-        let value = submitter.and_then(|node| {
+        let value = button.and_then(|node| {
             if doc.is_input_type(node, "image") {
                 Some("0,0".to_owned())
             } else {

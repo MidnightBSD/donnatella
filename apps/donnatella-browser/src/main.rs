@@ -1146,7 +1146,7 @@ fn build_ui(app: &Application) {
                         if let Some((focus, action)) = submission {
                             if let Some(node) = focus {
                                 with_document(&tab.page, |doc| {
-                                    if doc.is_connected(node) && is_submit_button(doc, node) && !is_disabled(doc, node) {
+                                    if doc.focus_allowed(node) && is_submit_button(doc, node) {
                                         tab.page.borrow_mut().forms.focus_control(doc, node);
                                     }
                                 });
@@ -3186,8 +3186,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                         let submission = if canceled {
                             None
                         } else {
-                            let accepted = page_runtime::native_submission(&engine.host.doc.borrow(), &activation, activated.label_control);
-                            accepted.and_then(|(form, button)| {
+                            activated.submission.and_then(|(form, button)| {
                                 let submitter = button.map(|node| {
                                     let image_coordinates = if let (Activation::Click { x, y, .. }, None) = (&activation, activated.label_control) {
                                         tree_slot.lock().unwrap().as_ref()
@@ -4251,14 +4250,16 @@ fn submission_navigation_from_entries(
     doc: &Document,
     form: NodeId,
     submitter: Option<Submitter>,
-    allow_disabled_submitter: bool,
     entries: donnatella_js::form_entries::SubmissionData,
     allow_local_files: bool,
 ) -> ControlAction {
+    // The original button can still override attributes after it leaves this
+    // form. Its entries are independently collected from the form's controls.
+    let submitter = submitter.filter(|button| is_submit_button(doc, button.node));
     if forms::exposes_password(doc, form, submitter) {
         return ControlAction::Blocked(PASSWORD_BLOCKED);
     }
-    forms::build_submission_from_entries(doc, form, submitter, allow_disabled_submitter, || entries)
+    forms::build_submission_from_entries(doc, form, submitter, || entries)
         .map_or(ControlAction::None, |request| {
             navigation_action(request, forms::submission_target(doc, form, submitter), allow_local_files)
         })
@@ -4270,18 +4271,30 @@ fn native_submission_action(
     form: NodeId,
     submitter: Option<Submitter>,
 ) -> Option<ControlAction> {
-    {
+    let dialog = {
         let doc = engine.host.doc.borrow();
-        let method = submitter.and_then(|button| doc.get_attribute(button.node, "formmethod"))
-            .or_else(|| doc.get_attribute(form, "method"));
-        if !doc.scripting_enabled || method.is_some_and(|method| method.eq_ignore_ascii_case("dialog")) {
+        if !doc.scripting_enabled {
             return None;
         }
+        if !doc.is_in_subtree(form, donnatella_dom::DOCUMENT_NODE) {
+            return Some(ControlAction::None);
+        }
+        let button = submitter.filter(|button| is_submit_button(&doc, button.node));
+        let method = button.and_then(|button| doc.get_attribute(button.node, "formmethod"))
+            .or_else(|| doc.get_attribute(form, "method"));
+        method.is_some_and(|method| method.eq_ignore_ascii_case("dialog"))
+            .then(|| dialog_submission(&doc, form, button))
+    };
+    if let Some(dialog) = dialog {
+        if let Some((node, value)) = dialog {
+            engine.close_submitted_dialog(node, value);
+        }
+        return Some(ControlAction::Refresh);
     }
     let entries = engine.collect_submission_entries(form, submitter).ok().flatten();
     Some(entries.map_or(ControlAction::None, |entries| {
         submission_navigation_from_entries(
-            &engine.host.doc.borrow(), form, submitter, false, entries, engine.allows_local_files(),
+            &engine.host.doc.borrow(), form, submitter, entries, engine.allows_local_files(),
         )
     }))
 }

@@ -547,7 +547,7 @@ impl State {
             return Some(Effect::Control(ControlAction::Refresh));
         }
         let coordinates = if click.label_control.is_some() { (0, 0) } else { coordinates };
-        if self.cancel_form_default(engine, node) {
+        if self.cancel_reset_default(engine, node) {
             return Some(Effect::None);
         }
         let _ = engine.activate_button_command(node);
@@ -558,11 +558,14 @@ impl State {
                 .then(|| form_owner(&doc, node)).flatten()
         };
         if let Some(form) = form {
+            if engine.dispatch_submit_event(form, Some(node)).unwrap_or(true) {
+                return Some(Effect::None);
+            }
             let submitter = crate::forms::Submitter { node, image_coordinates: coordinates };
             if let Some(action) = crate::native_submission_action(engine, form, Some(submitter)) {
                 self.sync_script_values(engine);
                 let doc = engine.host.doc.borrow();
-                if interactive(&doc, node) && is_submit_button(&doc, node) && !is_disabled(&doc, node) {
+                if doc.focus_allowed(node) && is_submit_button(&doc, node) {
                     self.forms.focus_control(&doc, node);
                 }
                 let action = if matches!(action, ControlAction::None) { ControlAction::Refresh } else { action };
@@ -605,41 +608,20 @@ impl State {
         if changed { Effect::Control(ControlAction::Refresh) } else { Effect::None }
     }
 
-    fn cancel_form_default(&self, engine: &mut JsEngine, node: NodeId) -> bool {
-        let event = {
+    fn cancel_reset_default(&self, engine: &mut JsEngine, node: NodeId) -> bool {
+        let form = {
             let doc = engine.host.doc.borrow();
             if !interactive(&doc, node) || is_disabled(&doc, node) {
                 return true;
             }
-            form_owner(&doc, node).and_then(|form| {
-                if is_submit_button(&doc, node) {
-                    Some((form, "submit"))
-                } else if input_type(&doc, node) == "reset" {
-                    Some((form, "reset"))
-                } else {
-                    None
-                }
-            })
+            (input_type(&doc, node) == "reset").then(|| form_owner(&doc, node)).flatten()
         };
-        let Some((form, kind)) = event else {
-            return false;
-        };
-        let canceled = if kind == "submit" {
-            engine.dispatch_submit_event(form, Some(node)).unwrap_or(true)
-        } else {
-            send(engine, form, kind)
-        };
-        if canceled {
+        let Some(form) = form else { return false };
+        if send(engine, form, "reset") {
             return true;
         }
         let doc = engine.host.doc.borrow();
-        !interactive(&doc, node)
-            || form_owner(&doc, node) != Some(form)
-            || if kind == "submit" {
-                !is_submit_button(&doc, node)
-            } else {
-                input_type(&doc, node) != "reset"
-            }
+        !interactive(&doc, node) || form_owner(&doc, node) != Some(form) || input_type(&doc, node) != "reset"
     }
 
     fn key_default(&mut self, engine: &mut JsEngine, node: NodeId, key: Key, range_start: PhysicalSide) -> (Effect, bool) {
@@ -665,7 +647,6 @@ impl State {
             };
             if !same_submission(&doc)
                 || engine.dispatch_submit_event(form, button).unwrap_or(true)
-                || !same_submission(&engine.host.doc.borrow())
             {
                 return (Effect::None, false);
             }
