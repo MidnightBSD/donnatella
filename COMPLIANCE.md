@@ -163,7 +163,7 @@ Supported:
 - Datalist: prefix-matched popup (keyboard and pointer) in top-level and live child documents, including nested objects and embeds. `input.list` and `datalist.options` are exposed.
 - File inputs: native chooser, `FileList`, `File` reads, `C:\fakepath\` value; script-built `DataTransfer` lists. File inputs with a split selector button remain in the Tab order of embedded documents.
 - `input[type=hidden]` stays non-rendered under author display rules; the generic `[hidden]` presentation can be overridden by author CSS.
-- Image submit buttons with image sizing and `alt` fallback. Native and dispatched mouse clicks on a rendered image select coordinates relative to its content box, including clicks on its padding or border. Form submission and `FormData(form, submitter)` expose the selected coordinates. Legacy `align`, `hspace`, `vspace` and `border` apply only while the input is an image button.
+- Image submit buttons with image sizing and `alt` fallback. Native and dispatched mouse clicks on a rendered image select coordinates relative to its content box, including clicks on its padding or border. Form submission and `FormData(form, submitter)` expose the selected coordinates. Implicit keyboard submission in top-level and live child documents dispatches a trusted `PointerEvent` to the default button and uses the image’s selected coordinates. Legacy `align`, `hspace`, `vspace` and `border` apply only while the input is an image button.
 - `showPicker()` for temporal, color, file, datalist and select (needs user activation; origin checks apply).
 
 Gaps:

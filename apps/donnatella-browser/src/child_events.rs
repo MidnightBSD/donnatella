@@ -702,7 +702,9 @@ impl State {
                 return (Effect::None, false);
             };
             let button = submitter.map(|submitter| submitter.node);
-            if button.is_some_and(|button| send(engine, button, "click")) {
+            if button.is_some_and(|button| {
+                !engine.dispatch_native_click(button, PointerClick::default()).is_ok_and(|click| click.allowed)
+            }) {
                 return (Effect::None, false);
             }
             let doc = engine.host.doc.borrow().clone();
@@ -716,6 +718,7 @@ impl State {
             {
                 return (Effect::None, false);
             }
+            let submitter = button.map(|node| crate::forms::Submitter::from_document(&engine.host.doc.borrow(), node));
             if let Some(action) = crate::native_submission_action(engine, form, submitter) {
                 self.sync_script_values(engine);
                 return (Effect::Control(action), false);
@@ -915,6 +918,38 @@ mod tests {
         state.interact(&mut engine, Action::Focus(None));
         assert!(engine.host.doc.borrow().selected_files(file).is_empty());
         assert!(state.script_actions.take().is_none());
+    }
+
+    #[test]
+    fn implicit_child_image_submit_keeps_the_point_and_fires_a_trusted_click() {
+        let mut doc = donnatella_html::parse(
+            "<form action=/target><input id=image type=image name=point><input id=field name=q value=search></form>",
+        );
+        doc.set_url(Some("https://example.test/frame".to_owned()));
+        let image = doc.get_element_by_id("image").unwrap();
+        let field = doc.get_element_by_id("field").unwrap();
+        doc.set_image_submit_point(image, (17, 16));
+        let mut engine = JsEngine::new(doc).unwrap();
+        let mut state = State::default();
+        engine.eval(r#"
+            var image = document.getElementById('image'), seen = [];
+            var cancel = event => event.preventDefault();
+            image.addEventListener('click', event => {
+                seen.push(event instanceof PointerEvent && event.isTrusted && event.pointerType === '');
+            });
+            image.addEventListener('click', cancel);
+            image.form.addEventListener('submit', event => seen.push(event.submitter === image));
+        "#).unwrap();
+        let (blocked, _) = state.key_default(&mut engine, field, Key::Return, PhysicalSide::Left);
+        assert!(matches!(blocked, Effect::None));
+        assert!(engine.eval("seen.length === 1 && seen[0]").unwrap().to_boolean());
+
+        engine.eval("image.removeEventListener('click', cancel)").unwrap();
+        let (accepted, _) = state.key_default(&mut engine, field, Key::Return, PhysicalSide::Left);
+        assert!(matches!(accepted,
+            Effect::Control(ControlAction::Navigate { request: crate::Submission::Get { url }, .. })
+                if url == "https://example.test/target?point.x=17&point.y=16&q=search"));
+        assert!(engine.eval("seen.length === 3 && seen.every(Boolean)").unwrap().to_boolean());
     }
 
     #[test]
