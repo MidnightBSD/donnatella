@@ -45,14 +45,31 @@ pub(crate) fn parse_float(input: &str) -> Option<f64> {
         .filter(|value| value.is_finite())
 }
 
+fn coordinate_tokens(value: &str) -> impl Iterator<Item = &str> {
+    value.split(['\t', '\n', '\x0C', '\r', ' ', ',', ';']).filter(|token| !token.is_empty())
+}
+
+fn coordinate_number(token: &str) -> f64 {
+    let number = token.trim_start_matches(|c: char| !c.is_ascii_digit() && c != '.' && c != '-');
+    parse_float(number).unwrap_or(0.0)
+}
+
 /// Parse an HTML list of floating-point numbers, as used by image-map areas.
 pub fn parse_html_float_list(value: &str) -> impl Iterator<Item = f64> + '_ {
-    value
-        .split(['\t', '\n', '\x0C', '\r', ' ', ',', ';'])
-        .filter(|token| !token.is_empty())
-        .map(|token| {
-            let number =
-                token.trim_start_matches(|c: char| !c.is_ascii_digit() && c != '.' && c != '-');
-            parse_float(number).unwrap_or(0.0)
-        })
+    coordinate_tokens(value).map(coordinate_number)
+}
+
+pub enum ImageMapLength {
+    Pixels(f64),
+    Percent(f64),
+}
+
+/// Retain percentage units in legacy image-map coordinates. Keep the usual
+/// pixel recovery for all other tokens.
+pub fn parse_legacy_image_map_lengths(value: &str) -> impl Iterator<Item = ImageMapLength> + '_ {
+    coordinate_tokens(value).map(|token| {
+        let percent = token.strip_suffix('%').and_then(|number| number.parse::<f64>().ok())
+            .filter(|number| number.is_finite());
+        percent.map_or_else(|| ImageMapLength::Pixels(coordinate_number(token)), ImageMapLength::Percent)
+    })
 }

@@ -1,6 +1,6 @@
 //! Image-map association and geometry shared by CSSOM and native interaction.
 use crate::{BoxKind, BoxNode, Visibility};
-use donnatella_dom::{Document, NodeId, parse_html_float_list};
+use donnatella_dom::{Document, ImageMapLength, NodeId, parse_html_float_list, parse_legacy_image_map_lengths};
 
 type Rect = (f64, f64, f64, f64);
 
@@ -25,7 +25,7 @@ pub fn area_at(
         return None;
     }
     map_regions(doc, map)
-        .find(|&area| area_shape(doc, area).is_some_and(|shape| shape.contains(x, y)))
+        .find(|&area| area_shape(doc, area, (rect.2, rect.3)).is_some_and(|shape| shape.contains(x, y)))
 }
 
 fn legacy_map(doc: &Document) -> bool {
@@ -143,16 +143,35 @@ pub enum AreaShape {
     Polygon(Vec<(f64, f64)>),
 }
 
-pub fn area_shape(doc: &Document, area: NodeId) -> Option<AreaShape> {
-    AreaShape::parse(
-        doc.content_attribute(area, "shape").unwrap_or("rect"),
-        doc.content_attribute(area, "coords").unwrap_or(""),
-    )
+/// Resolve a region against the displayed image content size.
+pub fn area_shape(doc: &Document, area: NodeId, image_size: (f64, f64)) -> Option<AreaShape> {
+    let shape = doc.content_attribute(area, "shape").unwrap_or("rect");
+    let coords = doc.content_attribute(area, "coords").unwrap_or("");
+    if legacy_map(doc) {
+        let (width, height) = image_size;
+        let circle = shape.eq_ignore_ascii_case("circle") || shape.eq_ignore_ascii_case("circ");
+        let coords = parse_legacy_image_map_lengths(coords).enumerate().map(|(index, length)| {
+            match length {
+                ImageMapLength::Pixels(value) => value,
+                ImageMapLength::Percent(percent) => {
+                    let basis = match index {
+                        2 if circle => width.min(height),
+                        x if x % 2 == 0 => width,
+                        _ => height,
+                    };
+                    let value = percent / 100.0 * basis;
+                    if value.is_finite() { value } else { 0.0 }
+                }
+            }
+        });
+        AreaShape::parse(shape, coords)
+    } else {
+        AreaShape::parse(shape, parse_html_float_list(coords))
+    }
 }
 
 impl AreaShape {
-    fn parse(shape: &str, coords: &str) -> Option<Self> {
-        let mut coords = parse_html_float_list(coords);
+    fn parse(shape: &str, mut coords: impl Iterator<Item = f64>) -> Option<Self> {
         match shape.to_ascii_lowercase().as_str() {
             "default" => Some(Self::Default),
             "circle" | "circ" => {
@@ -262,7 +281,7 @@ mod tests {
     use super::*;
 
     fn contains(shape: &str, coords: &str, x: f64, y: f64) -> bool {
-        AreaShape::parse(shape, coords).is_some_and(|shape| shape.contains(x, y))
+        AreaShape::parse(shape, parse_html_float_list(coords)).is_some_and(|shape| shape.contains(x, y))
     }
     #[test]
     fn shapes_and_invalid_coordinates() {

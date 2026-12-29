@@ -133,7 +133,7 @@ impl AreaOutline {
 }
 
 pub(crate) fn focus_outline(doc: &Document, area: NodeId, rect: Rect) -> Option<AreaOutline> {
-    let shape = area_shape(doc, area)?;
+    let shape = area_shape(doc, area, (rect.2, rect.3))?;
     shape.clipped_bounds(rect)?;
     Some(AreaOutline { shape, image: rect, clip: rect, scale: [1.0; 2] })
 }
@@ -170,7 +170,7 @@ pub(crate) fn outline_in_nested(
 }
 
 pub(crate) fn focus_bounds(doc: &Document, area: NodeId, rect: Rect) -> Option<Rect> {
-    area_shape(doc, area)?.clipped_bounds(rect)
+    area_shape(doc, area, (rect.2, rect.3))?.clipped_bounds(rect)
 }
 
 pub(crate) fn server_suffix(
@@ -340,6 +340,55 @@ mod tests {
                 area: doc.get_elements_by_tag_name("area")[0],
                 href: "next"
             })
+        );
+    }
+
+    #[test]
+    fn legacy_percentage_regions_share_hit_and_focus_geometry() {
+        let markup = "<img id='nav' src='nav.png' usemap='#m'/>
+            <map name='m'>
+              <area id='blocked' coords='-5%,10,10%,50%' nohref='nohref'/>
+              <area id='rect' coords='30%,50%,-5%,10' href='rect'/>
+              <area id='circle' shape='circle' coords='75%,40%,20%' href='circle'/>
+              <area id='poly' shape='poly' coords='35%,100%,60%,100%,50%,50%' href='poly'/>
+              <area id='rest' shape='default' href='fallback'/>
+            </map>";
+        let html4 = donnatella_html::parse_with_mode(markup, donnatella_html::ParserMode::Html4);
+        let xhtml = donnatella_xml::parse(&format!(
+            "<html xmlns='http://www.w3.org/1999/xhtml'><body>{markup}</body></html>",
+        )).unwrap();
+        for doc in [&html4, &xhtml] {
+            let image = doc.get_element_by_id("nav").unwrap();
+            let id = |name| doc.get_element_by_id(name).unwrap();
+            let rect = (10.0, 20.0, 200.0, 100.0);
+            for (point, area) in [
+                ((23.0, 43.0), "blocked"),
+                ((46.0, 46.0), "rect"),
+                ((178.0, 60.0), "circle"),
+                ((188.0, 60.0), "rest"),
+                ((110.0, 105.0), "poly"),
+            ] {
+                assert_eq!(area_at(doc, image, point, rect), Some(id(area)), "{point:?}");
+            }
+            assert_eq!(hit(doc, image, (23.0, 43.0), rect), Some(MapHit::NoLink));
+            assert_eq!(area_at(doc, image, (9.0, 40.0), rect), None);
+            for (area, bounds) in [
+                ("rect", (10.0, 30.0, 60.0, 40.0)),
+                ("circle", (140.0, 40.0, 40.0, 40.0)),
+                ("poly", (80.0, 70.0, 50.0, 50.0)),
+            ] {
+                assert_eq!(focus_bounds(doc, id(area), rect), Some(bounds), "{area}");
+                assert_eq!(focus_outline(doc, id(area), rect).unwrap().visible_bounds(), Some(bounds));
+            }
+            let tall = (0.0, 0.0, 100.0, 200.0);
+            assert_eq!(focus_bounds(doc, id("circle"), tall), Some((55.0, 60.0, 40.0, 40.0)));
+            assert_eq!(area_at(doc, image, (95.0, 80.0), tall), Some(id("circle")));
+            assert_eq!(area_at(doc, image, (98.0, 80.0), tall), Some(id("rest")));
+        }
+        let modern = donnatella_html::parse_document(markup);
+        assert_eq!(
+            focus_bounds(&modern, modern.get_element_by_id("circle").unwrap(), (10.0, 20.0, 200.0, 100.0)),
+            Some((65.0, 40.0, 40.0, 40.0)),
         );
     }
 
