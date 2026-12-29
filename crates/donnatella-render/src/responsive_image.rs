@@ -260,7 +260,7 @@ pub fn select_video_posters(doc: &Document) -> HashMap<NodeId, SelectedImage> {
             if raw.is_empty() {
                 return None;
             }
-            let url = Url::parse_with_base(raw, base.as_ref()).ok()?;
+            let url = Url::parse_with_base_and_encoding(raw, base.as_ref(), doc.character_encoding).ok()?;
             let allowed = matches!(url.scheme(), "http" | "https" | "data")
                 || url.scheme() == "file"
                     && document_url

@@ -2436,7 +2436,9 @@ pub(crate) fn reflect_url(host: &Rc<DomHost>, doc: &Document, node: NodeId, attr
         "href" => is_base || doc.is_html_element(node, "link"),
         "data" => doc.is_html_element(node, "object"),
         "src" => doc.is_frame_element(node)
-            || ["embed", "img", "input", "script", "track"].into_iter().any(|tag| doc.is_html_element(node, tag)),
+            || ["audio", "embed", "img", "input", "script", "source", "track", "video"]
+                .into_iter().any(|tag| doc.is_html_element(node, tag)),
+        "poster" => doc.is_html_element(node, "video"),
         "action" => doc.is_html_element(node, "form"),
         "formaction" => doc.is_html_element(node, "input") || doc.is_html_element(node, "button"),
         _ => false,

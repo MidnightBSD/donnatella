@@ -136,7 +136,7 @@ fn resolve_request(doc: &Document, node: NodeId) -> Option<Request> {
         let url = if embedded {
             crate::embedded::resolve_object_resource_url(doc, node, &base, value)?
         } else {
-            base.join(value).ok()?
+            Url::parse_with_base_and_encoding(value, Some(&base), doc.character_encoding).ok()?
         };
         match url.scheme() {
             "http" | "https" | "data" => Some(url),
@@ -690,6 +690,36 @@ mod tests {
         );
         assert_eq!(direct.urls.len(), 1);
         assert!(!is_media_file(b"#EXTM3U"));
+    }
+
+    #[test]
+    fn media_sources_use_the_document_query_encoding() {
+        for (encoding, query) in [
+            ("windows-1252", "%E5"),
+            ("windows-1251", "%26%23229%3B"),
+            ("UTF-8", "%C3%A5"),
+        ] {
+            let mut doc = donnatella_html::parse(
+                "<!doctype html><base href='/assets/'>
+                 <audio id=audio src='songå.ogg?q=å#å'></audio>
+                 <video id=video src='movieå.webm?q=å#å'></video>
+                 <video id=source><source src='alternateå.mp4?q=å#å'></video>",
+            );
+            doc.set_url(Some("https://example.test/media/page.html".into()));
+            doc.character_encoding = encoding;
+            for (id, path) in [
+                ("audio", "song%C3%A5.ogg"),
+                ("video", "movie%C3%A5.webm"),
+                ("source", "alternate%C3%A5.mp4"),
+            ] {
+                let node = doc.get_element_by_id(id).unwrap();
+                let request = scripted_request(&doc, node).unwrap();
+                assert_eq!(
+                    request.urls.iter().map(Url::to_string).collect::<Vec<_>>(),
+                    [format!("https://example.test/assets/{path}?q={query}#%C3%A5")],
+                );
+            }
+        }
     }
 
     #[test]
