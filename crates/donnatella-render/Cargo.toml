@@ -1,6 +1,6 @@
 [package]
 name = "donnatella-render"
-version = "0.1.0"
+version = "0.1.1"
 description = "cairo + pango painting of the donnatella box tree (phase 3)"
 edition.workspace = true
 license.workspace = true

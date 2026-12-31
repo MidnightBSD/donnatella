@@ -1,6 +1,6 @@
 [package]
 name = "donnatella-dump"
-version = "0.1.0"
+version = "0.1.1"
 description = "CLI front end: parse an HTML/XHTML file and print its DOM tree or serialized HTML"
 edition.workspace = true
 license.workspace = true

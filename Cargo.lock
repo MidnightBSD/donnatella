@@ -537,7 +537,7 @@ dependencies = [
 
 [[package]]
 name = "donnatella-browser"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cairo-rs",
  "donnatella-css",
@@ -559,7 +559,7 @@ dependencies = [
 
 [[package]]
 name = "donnatella-css"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "donnatella-dom",
  "donnatella-html",
@@ -567,7 +567,7 @@ dependencies = [
 
 [[package]]
 name = "donnatella-dom"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "icu_properties",
  "idna",
@@ -579,7 +579,7 @@ dependencies = [
 
 [[package]]
 name = "donnatella-dump"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "donnatella-css",
  "donnatella-dom",
@@ -594,7 +594,7 @@ dependencies = [
 
 [[package]]
 name = "donnatella-html"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "donnatella-dom",
  "encoding_rs",
@@ -602,7 +602,7 @@ dependencies = [
 
 [[package]]
 name = "donnatella-js"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "boa_engine",
  "boa_gc",
@@ -627,7 +627,7 @@ dependencies = [
 
 [[package]]
 name = "donnatella-layout"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "donnatella-css",
  "donnatella-dom",
@@ -640,7 +640,7 @@ dependencies = [
 
 [[package]]
 name = "donnatella-net"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "donnatella-storage",
@@ -662,7 +662,7 @@ dependencies = [
 
 [[package]]
 name = "donnatella-render"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cairo-rs",
  "donnatella-css",
@@ -683,7 +683,7 @@ dependencies = [
 
 [[package]]
 name = "donnatella-storage"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "psl",
  "rusqlite",
@@ -691,7 +691,7 @@ dependencies = [
 
 [[package]]
 name = "donnatella-xml"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "donnatella-dom",
  "donnatella-html",

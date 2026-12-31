@@ -1,6 +1,6 @@
 [package]
 name = "donnatella-css"
-version = "0.1.0"
+version = "0.1.1"
 description = "CSS tokenizer/parser, selector matching, cascade and computed style (phase 2)"
 edition.workspace = true
 license.workspace = true

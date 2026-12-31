@@ -1,6 +1,6 @@
 [package]
 name = "donnatella-net"
-version = "0.1.0"
+version = "0.1.1"
 description = "URL parsing and HTTP/0.9/1.0/1.1/2 + QUIC networking stack (phase 4)"
 edition.workspace = true
 license.workspace = true

@@ -1,6 +1,6 @@
 [package]
 name = "donnatella-dom"
-version = "0.1.0"
+version = "0.1.1"
 description = "Arena-based DOM for the donnatella web engine (nodes, elements, attributes, documents)"
 edition.workspace = true
 license.workspace = true
