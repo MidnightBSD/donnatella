@@ -225,6 +225,13 @@ instead of reading the environment. The paths below are the defaults.
 - Connections: `crates/donnatella-net/src/client/pool.rs` shares one HTTP/2
   connection per origin and keeps idle HTTP/1.1 connections. Only GET/HEAD use
   it; requests with a `cancellation` or a forced version get their own.
+- Proxies: `crates/donnatella-net/src/proxy.rs`. `connect_http` in `client.rs`
+  is the one place connections are opened: it returns a socket to the server,
+  through a tunnel if a proxy applies, or to an HTTP proxy that forwards
+  `http:` requests (`http1_req` then writes the absolute address). `Client`
+  takes its `proxy` from `proxy::default_settings()`, which the browser sets
+  from Preferences (`preferences::apply_proxy`). Tests reach a proxy under a
+  made-up host name, since loopback hosts are never proxied.
 - HTTP cache: `crates/donnatella-net/src/client/cache.rs`, opt-in through
   `Client::cache`. In the browser, start from `page_client()`.
 - Style matching: `RuleIndex` in `crates/donnatella-css/src/cascade.rs` buckets

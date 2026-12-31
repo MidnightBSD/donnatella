@@ -102,8 +102,13 @@ struct Idle {
 /// Oldest first.
 static IDLE: Mutex<Vec<Idle>> = Mutex::new(Vec::new());
 
-fn origin_key(url: &Url) -> String {
-    format!("{}://{}:{}", url.scheme(), url.host_str(), url.port_or_default().unwrap_or(0))
+/// Connections through a proxy are kept apart from direct ones.
+fn origin_key(client: &Client, url: &Url) -> String {
+    let origin = format!("{}://{}:{}", url.scheme(), url.host_str(), url.port_or_default().unwrap_or(0));
+    match client.proxy.for_url(url) {
+        Some(proxy) => format!("{origin} via {}", proxy.key()),
+        None => origin,
+    }
 }
 
 fn take_idle(origin: &str, timeout: Option<Duration>) -> Option<Stream> {
@@ -141,7 +146,7 @@ pub(super) fn send_http1(
     connect: impl FnOnce() -> Result<Stream>,
 ) -> Result<http1::Response> {
     debug_assert!(matches!(request.method.as_str(), "GET" | "HEAD" | "OPTIONS"));
-    let origin = origin_key(url);
+    let origin = origin_key(client, url);
     let authority = url.authority();
     let send = |stream| http1::exchange(stream, request, &authority, &[], client.max_response_bytes, true);
     let mut outcome = None;
@@ -165,7 +170,7 @@ pub(super) fn send_http1(
 pub(super) fn send_http1_on(client: &Client, url: &Url, request: &http1::Request, stream: Stream) -> Result<http1::Response> {
     stream.set_timeout(client.timeout)?;
     let outcome = http1::exchange(stream, request, &url.authority(), &[], client.max_response_bytes, true);
-    finish(origin_key(url), outcome)
+    finish(origin_key(client, url), outcome)
 }
 
 fn finish(
@@ -334,7 +339,7 @@ pub(super) enum Sent {
 /// necessary.
 pub(super) fn send_http2(client: &Client, url: &Url, request: &http::Request<()>) -> Result<Sent> {
     static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let origin = origin_key(url);
+    let origin = origin_key(client, url);
     let mut retried = false;
     loop {
         let (existing, announce) = shared_connection(&origin);
@@ -385,7 +390,7 @@ mod tests {
 
     /// Trust a made-up certificate for `localhost` in this test process.
     fn server_config() -> rustls::ServerConfig {
-        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string(), "proxied.test".to_string()]).unwrap();
         let certificate = certified.cert.der().clone();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(certificate.clone()).unwrap();
@@ -433,6 +438,46 @@ mod tests {
             }
             assert_eq!(versions, [if protocol == "h2" { "HTTP/2" } else { "HTTP/1.1" }; 3]);
             assert_eq!(accepted.load(Ordering::SeqCst), 1, "{protocol}");
+
+            // The same server through a proxy's tunnel, under a name that
+            // only the proxy can resolve.
+            let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+            let proxy_port = proxy.local_addr().unwrap().port();
+            let tunnels = Arc::new(AtomicUsize::new(0));
+            let counter = tunnels.clone();
+            std::thread::spawn(move || {
+                for socket in proxy.incoming() {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let mut socket = socket.unwrap();
+                    let mut head = Vec::new();
+                    while !head.ends_with(b"\r\n\r\n") {
+                        let mut byte = [0];
+                        if socket.read(&mut byte).unwrap_or(0) == 0 { return; }
+                        head.push(byte[0]);
+                    }
+                    assert!(head.starts_with(format!("CONNECT proxied.test:{port} HTTP/1.1\r\n").as_bytes()));
+                    let server = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                    socket.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").unwrap();
+                    for (mut from, mut to) in [
+                        (socket.try_clone().unwrap(), server.try_clone().unwrap()),
+                        (server, socket),
+                    ] {
+                        std::thread::spawn(move || {
+                            let _ = io::copy(&mut from, &mut to);
+                            let _ = to.shutdown(std::net::Shutdown::Write);
+                        });
+                    }
+                }
+            });
+            let server = crate::proxy::ProxyServer::parse(&format!("127.0.0.1:{proxy_port}")).unwrap();
+            let client = Client { proxy: Arc::new(crate::proxy::ProxySettings::all(server, "")), ..Default::default() };
+            for n in 0..2 {
+                let response = super::super::fetch_with(&client, &format!("https://proxied.test:{port}/{n}")).unwrap();
+                assert_eq!(response.text(), "x".repeat(100_000));
+                assert_eq!(response.version, if protocol == "h2" { "HTTP/2" } else { "HTTP/1.1" });
+            }
+            assert_eq!(tunnels.load(Ordering::SeqCst), 1, "{protocol}: the tunnel is reused");
+            assert_eq!(accepted.load(Ordering::SeqCst), 2, "{protocol}");
         }
     }
 
