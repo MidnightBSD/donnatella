@@ -113,10 +113,20 @@ impl ProxyServer {
     /// `host:port`. Afterwards the stream is a connection to that host.
     pub(crate) fn tunnel<S: Read + Write>(&self, stream: &mut S, host: &str, port: u16, user_agent: &str) -> Result<()> {
         let host = host.trim_start_matches('[').trim_end_matches(']');
-        match self.kind {
+        let opened = match self.kind {
             ProxyKind::Http => self.connect_tunnel(stream, host, port, user_agent),
             ProxyKind::Socks5 => self.socks5_tunnel(stream, host, port),
-        }
+        };
+        opened.map_err(|error| match error {
+            // Say who was slow: nothing has been sent to the host yet.
+            Error::Io(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                Error::Proxy("the proxy did not answer in time".into())
+            }
+            Error::Io(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                Error::Proxy("the proxy closed the connection".into())
+            }
+            other => other,
+        })
     }
 
     fn connect_tunnel<S: Read + Write>(&self, stream: &mut S, host: &str, port: u16, user_agent: &str) -> Result<()> {
@@ -688,6 +698,32 @@ mod tests {
             other => panic!("{other:?}"),
         }
         proxy.join().unwrap();
+    }
+
+    #[test]
+    fn a_silent_or_vanishing_proxy_is_blamed() {
+        for kind in ["http", "socks5"] {
+            let server = ProxyServer::parse(&format!("{kind}://proxy.example")).unwrap();
+            // accepts and then says nothing
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let _held = listener.accept().unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_millis(100))).unwrap();
+            match server.tunnel(&mut stream, "example.com", 443, "") {
+                Err(Error::Proxy(message)) => assert!(message.contains("did not answer in time"), "{kind}: {message}"),
+                other => panic!("{kind}: {other:?}"),
+            }
+            // accepts, reads the request and hangs up
+            let (port, proxy) = one_connection(|mut stream| {
+                let _ = stream.read(&mut [0; 64]);
+            });
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            match server.tunnel(&mut stream, "example.com", 443, "") {
+                Err(Error::Proxy(message)) => assert!(message.contains("closed the connection"), "{kind}: {message}"),
+                other => panic!("{kind}: {other:?}"),
+            }
+            proxy.join().unwrap();
+        }
     }
 
     #[test]
