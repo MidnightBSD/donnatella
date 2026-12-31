@@ -2271,11 +2271,11 @@ fn load_request_with_visit(
         donnatella_net::set_thread_referer(Some(navigation_referer).filter(|u| {
             donnatella_net::Url::parse(u).is_ok_and(|p| matches!(p.scheme(), "http" | "https"))
         }));
-        let failed = |url: &str| {
+        let failed = |url: &str, error: &dyn std::fmt::Display| {
             inbox().lock().unwrap().push(InboxMsg::LoadError {
                 tab_id,
                 seq,
-                message: format!("error loading {url}"),
+                message: format!("error loading {url}: {error}"),
             });
         };
         let response = match request {
@@ -2294,12 +2294,12 @@ fn load_request_with_visit(
             }
             Submission::Get { url } => match donnatella_net::fetch_with(&client, &url) {
                 Ok(response) => response,
-                Err(_) => { failed(&url); return; }
+                Err(error) => { failed(&url, &error); return; }
             },
             Submission::Post { url, content_type, body } => {
                 match post_navigation(&url, &content_type, &body) {
                     Ok(response) => response,
-                    Err(_) => { failed(&url); return; }
+                    Err(error) => { failed(&url, &error); return; }
                 }
             }
         };
