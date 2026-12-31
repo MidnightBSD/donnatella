@@ -26,6 +26,7 @@ mod clipboard;
 mod child_history;
 mod embedded;
 mod favicon;
+mod find;
 mod form_state;
 #[cfg(feature = "media")]
 mod media;
@@ -445,6 +446,8 @@ fn build_ui(app: &Application) {
     window.set_titlebar(Some(&header));
 
     let tabs: Rc<RefCell<Vec<Tab>>> = Rc::new(RefCell::new(Vec::new()));
+    let find_bar = find::FindBar::new(&tabs, &notebook);
+    vbox.insert_child_after(find_bar.widget(), Some(&notebook));
     // The scrolled window handles wheel input in capture. Give the child
     // under the pointer the first chance from the enclosing notebook.
     let scroll = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::BOTH_AXES);
@@ -715,6 +718,7 @@ fn build_ui(app: &Application) {
     let menu_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
     let mi_new_tab = Button::with_label("New tab");
     let mi_close_tab = Button::with_label("Close tab");
+    let mi_find = Button::with_label("Find in page… (Ctrl+F)");
     let mi_print = Button::with_label("Print… (Ctrl+P)");
     let mi_source = Button::with_label("View source (Ctrl+U)");
     let mi_preferences = Button::with_label("Preferences");
@@ -730,6 +734,7 @@ fn build_ui(app: &Application) {
     let mi_about = Button::with_label("About");
     menu_box.append(&mi_new_tab);
     menu_box.append(&mi_close_tab);
+    menu_box.append(&mi_find);
     menu_box.append(&mi_print);
     menu_box.append(&mi_source);
     menu_box.append(&mi_descriptions);
@@ -837,6 +842,14 @@ fn build_ui(app: &Application) {
             }
         }
     };
+    mi_find.connect_clicked({
+        let popover = popover.clone();
+        let find_bar = find_bar.clone();
+        move |_| {
+            popover.popdown();
+            find_bar.open();
+        }
+    });
     mi_print.connect_clicked({
         let popover = popover.clone();
         let print_current = print_current.clone();
@@ -859,9 +872,11 @@ fn build_ui(app: &Application) {
             });
         }
     });
-    // Ctrl+U opens the raw source view for the current tab; Ctrl+P prints it
+    // Ctrl+U opens the raw source view for the current tab; Ctrl+P prints it;
+    // Ctrl+F finds text in it, and F3 or Ctrl+G goes to the next match
     {
         let win2 = window.clone();
+        let find_bar = find_bar.clone();
         let tabs = tabs.clone();
         let notebook = notebook.clone();
         let keys = gtk4::EventControllerKey::new();
@@ -878,6 +893,16 @@ fn build_ui(app: &Application) {
                 && mods.contains(gtk4::gdk::ModifierType::CONTROL_MASK)
             {
                 print_current();
+                return gtk4::glib::Propagation::Stop;
+            }
+            let control = mods.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
+            let shift = mods.contains(gtk4::gdk::ModifierType::SHIFT_MASK);
+            if control && matches!(key, gtk4::gdk::Key::f | gtk4::gdk::Key::F) {
+                find_bar.open();
+                return gtk4::glib::Propagation::Stop;
+            }
+            if key == gtk4::gdk::Key::F3 || control && matches!(key, gtk4::gdk::Key::g | gtk4::gdk::Key::G) {
+                find_bar.step(!shift);
                 return gtk4::glib::Propagation::Stop;
             }
             gtk4::glib::Propagation::Proceed
@@ -955,18 +980,23 @@ fn build_ui(app: &Application) {
 
     notebook.connect_switch_page({
         let tabs = tabs.clone();
+        let find_bar = find_bar.clone();
         let notebook = notebook.clone();
         let url_entry = url_entry.clone();
         move |_, _, _| {
             if let Some(tab) = current_tab(&tabs, &notebook) {
                 url_entry.set_text(&tab.page.borrow().url);
             }
+            // once the notebook shows the new tab
+            let find_bar = find_bar.clone();
+            glib::idle_add_local_once(move || find_bar.tab_switched());
         }
     });
 
     // drain worker results on the main context
     {
         let tabs = tabs.clone();
+        let find_bar = find_bar.clone();
         let status = status.clone();
         let url_entry = url_entry.clone();
         let devtools = devtools.clone();
@@ -1688,6 +1718,7 @@ fn build_ui(app: &Application) {
                         }) {
                             *tab.page.borrow().tree.lock().unwrap() = tree;
                             tab.webview.show_pixels(pixels, size[0], size[1], blink_pixels);
+                            find_bar.repainted(tab_id);
                         }
                     }
                     InboxMsg::Rendered {
@@ -1736,6 +1767,7 @@ fn build_ui(app: &Application) {
                             tab.webview.set_accessible_tables(tables);
                             tab.webview.set_accessible_gauges(gauges);
                             tab.webview.show_pixels(pixels, width, height, blink_pixels);
+                            find_bar.repainted(tab_id);
                             {
                                 let page = tab.page.borrow();
                                 page.frames.lock().unwrap().present(seq);

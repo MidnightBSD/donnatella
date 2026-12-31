@@ -120,6 +120,9 @@ pub struct WebViewImp {
     table_widgets: RefCell<Vec<TableWidget>>,
     gauge_widgets: RefCell<Vec<GaugeWidget>>,
     embedded_gauge_widgets: RefCell<Vec<GaugeDocumentWidget>>,
+    /// Find in page: the areas of every match but the current one, then of
+    /// the current one, in page coordinates.
+    find_marks: RefCell<[Vec<[f64; 4]>; 2]>,
     pub content_height: Cell<i32>,
     /// natural content width (may exceed the visible viewport → horizontal
     /// scrollbar)
@@ -145,6 +148,7 @@ impl Default for WebViewImp {
             table_widgets: RefCell::default(),
             gauge_widgets: RefCell::default(),
             embedded_gauge_widgets: RefCell::default(),
+            find_marks: RefCell::default(),
             content_height: Cell::new(0),
             content_width: Cell::new(0),
             page: RefCell::new(None),
@@ -246,6 +250,21 @@ mod imp {
             }
             #[cfg(feature = "media")]
             self.media.borrow().snapshot(snapshot, &*obj);
+            let marks = self.find_marks.borrow();
+            for (areas, fill, edge) in [
+                (&marks[0], gtk4::gdk::RGBA::new(1.0, 0.9, 0.0, 0.4), None),
+                (&marks[1], gtk4::gdk::RGBA::new(1.0, 0.55, 0.0, 0.45), Some(gtk4::gdk::RGBA::new(0.85, 0.35, 0.0, 1.0))),
+            ] {
+                for &[x, y, width, height] in areas {
+                    let area = gtk4::graphene::Rect::new(x as f32, y as f32, width as f32, height as f32);
+                    snapshot.append_color(&fill, &area);
+                    if let Some(edge) = edge {
+                        let outline = gtk4::gsk::RoundedRect::from_rect(area, 0.0);
+                        snapshot.append_border(&outline, &[1.0; 4], &[edge; 4]);
+                    }
+                }
+            }
+            drop(marks);
             if obj.has_focus() {
                 let focus = obj.page().and_then(|page| crate::focused_frame_outline(&page));
                 if let Some((bounds, outline)) = focus {
@@ -469,6 +488,15 @@ impl WebView {
             self.queue_resize();
         }
         self.queue_draw();
+    }
+
+    /// Mark the places found by find in page: `others` and the `current` match.
+    pub(crate) fn set_find_marks(&self, others: Vec<[f64; 4]>, current: Vec<[f64; 4]>) {
+        let marks = [others, current];
+        if *self.imp().find_marks.borrow() != marks {
+            self.imp().find_marks.replace(marks);
+            self.queue_draw();
+        }
     }
 
     /// The picture of the page on show, for printing.

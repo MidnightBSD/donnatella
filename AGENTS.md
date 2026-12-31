@@ -272,6 +272,11 @@ instead of reading the environment. The paths below are the defaults.
   search engines, and `classify`, which decides whether URL-bar input is an
   address or a search); values are `Store::setting` keys. Printing:
   `print.rs` paginates the webview's texture for a `GtkPrintOperation`.
+- Find in page: `donnatella_layout::find_text` (`crates/donnatella-layout/src/find.rs`)
+  returns the painted areas of each match from a box tree.
+  `apps/donnatella-browser/src/find.rs` is the bar; the web view draws the
+  marks over the page picture (`set_find_marks`), so a search renders nothing.
+  The drain loop calls `FindBar::repainted` after each render of a tab.
 - View source (B2): menu → "View source" or Ctrl+U opens a read-only monospace
   window with the raw response body (`PageState::html`, the pre-parse source);
   `show_source` in `apps/donnatella-browser/src/main.rs`. The Ctrl+U / Ctrl+L
