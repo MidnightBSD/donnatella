@@ -171,6 +171,8 @@ struct PostedMessage {
     origin: Origin,
     wanted: Option<Origin>,
     payload: Payload,
+    /// The channel ends of the transferred message ports.
+    ports: Vec<JsValue>,
 }
 
 fn post_message(
@@ -305,6 +307,29 @@ fn prepare(
             .call(&JsValue::undefined(), &[transfer], ctx)?;
         JsArray::from_object(array.as_object().expect("Array.from result"))?
     };
+    // Message ports are handed over as their channel ends, which the
+    // receiving document wraps in ports of its own. Everything else is
+    // transferred by the clone.
+    let hooks = crate::web::PortHooks::of(ctx.realm());
+    let mut ports: Vec<JsValue> = Vec::new();
+    let transfer = match &hooks {
+        Some(hooks) => {
+            let rest = JsArray::new(ctx)?;
+            for index in 0..transfer.length(ctx)? {
+                let entry = transfer.get(index as u32, ctx)?;
+                let is_port = hooks.is_port.call(&JsValue::undefined(), &[entry.clone()], ctx)?.to_boolean();
+                if !is_port {
+                    rest.push(entry, ctx)?;
+                } else if ports.iter().any(|port| port.strict_equals(&entry)) {
+                    return Err(message_error(error_realm, "DataCloneError", "The transfer list contains the same port twice", ctx));
+                } else {
+                    ports.push(entry);
+                }
+            }
+            rest
+        }
+        None => transfer,
+    };
     let payload = if local {
         let options = JsObject::with_null_proto();
         options.create_data_property_or_throw(js_string!("transfer"), transfer, ctx)?;
@@ -325,6 +350,13 @@ fn prepare(
             ctx,
         )?)
     };
+    // nothing can fail after the first port has left its sender
+    let mut ends = Vec::with_capacity(ports.len());
+    if let Some(hooks) = &hooks {
+        for port in ports {
+            ends.push(hooks.detach.call(&JsValue::undefined(), &[port], ctx)?);
+        }
+    }
     Ok(PostedMessage {
         target: target.clone(),
         global: window.global.clone(),
@@ -332,6 +364,7 @@ fn prepare(
         origin,
         wanted,
         payload,
+        ports: ends,
     })
 }
 
@@ -384,7 +417,14 @@ fn deliver(
         .clone();
     let event = bindings::simple_event(ctx, &host, kind, false, true)?;
     event.set_prototype(Some(event_prototype));
-    let ports: JsObject = JsArray::new(ctx)?.into();
+    let ports = JsArray::new(ctx)?;
+    if let Some(hooks) = crate::web::PortHooks::of(ctx.realm()) {
+        for end in &message.ports {
+            let port = hooks.adopt.call(&JsValue::undefined(), &[end.clone()], ctx)?;
+            ports.push(port, ctx)?;
+        }
+    }
+    let ports: JsObject = ports.into();
     ports.set_integrity_level(IntegrityLevel::Frozen, ctx)?;
     for (name, value) in [
         ("data", data),

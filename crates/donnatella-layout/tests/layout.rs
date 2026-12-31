@@ -7524,3 +7524,24 @@ fn grid_fieldset_preserves_safe_rtl_alignment_in_its_anonymous_grid() {
     let item = find(grid, &|b| b.element == doc.get_element_by_id("item")).unwrap();
     assert_eq!(item.x - grid.x, -23.0);
 }
+
+/// `overflow` on the body belongs to the viewport: a popup positioned past
+/// the end of a short body is still part of the page.
+#[test]
+fn body_overflow_is_the_viewports_and_does_not_clip_the_body() {
+    use donnatella_layout::Overflow;
+    fn body_overflow(css: &str) -> [Overflow; 2] {
+        let doc = donnatella_html::parse("<body><div id=menu style='position: absolute; top: 40px; height: 500px'>menu</div><p>short</p>");
+        let tree = donnatella_layout::build_and_layout(&doc, css, 600.0, &donnatella_layout::MockMetrics);
+        let body = doc.get_elements_by_tag_name("body")[0];
+        fn find(b: &donnatella_layout::BoxNode, node: donnatella_dom::NodeId) -> Option<&donnatella_layout::BoxNode> {
+            if b.element == Some(node) { return Some(b); }
+            b.children.iter().find_map(|child| find(child, node))
+        }
+        find(&tree.root, body).unwrap().props.overflow
+    }
+    assert_eq!(body_overflow("body { overflow-y: scroll }"), [Overflow::Visible; 2]);
+    assert_eq!(body_overflow("body { overflow: hidden }"), [Overflow::Visible; 2]);
+    // the root element's own overflow is the one that goes to the viewport
+    assert_eq!(body_overflow("html { overflow: hidden } body { overflow: hidden }"), [Overflow::Hidden; 2]);
+}
