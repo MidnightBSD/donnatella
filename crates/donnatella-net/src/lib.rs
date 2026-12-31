@@ -10,6 +10,7 @@
 //! - [`http1`] — HTTP/0.9, 1.0, 1.1 wire protocol over any `Read + Write`
 //! - [`h2client`] — HTTP/2 via the `h2` crate (protocol crate, not a browser)
 //! - [`h3`] — HTTP/3 over QUIC via `quinn` + `h3` + `h3-quinn`
+//! - [`proxy`] — HTTP and SOCKS5 proxy servers
 //! - [`client`] — blocking high-level client: TCP, rustls TLS, redirects,
 //!   `file://`
 
@@ -19,6 +20,7 @@ pub mod error;
 pub mod h2client;
 pub mod h3;
 pub mod http1;
+pub mod proxy;
 pub mod sync_io;
 pub mod url;
 
@@ -27,6 +29,7 @@ pub use client::{
     set_thread_referer, Client, FetchResponse, HttpCache, ReferrerPolicy, RequestCancellation,
 };
 pub use error::{Error, Result};
+pub use proxy::{ProxyKind, ProxyServer, ProxySettings};
 pub use url::Url;
 
 /// Crate phase marker.

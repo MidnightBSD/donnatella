@@ -638,7 +638,8 @@ Supported: HTTP/0.9, 1.0, 1.1 and HTTP/2; TLS (rustls); redirects; `data:` and `
 - No brotli. woff2 fonts need the system `woff2_decompress` tool or a FreeType with woff2 support.
 - Cache: no heuristic freshness, `stale-while-revalidate` or range requests; only one `Vary` variant per URL.
 - `Referer` follows `strict-origin-when-cross-origin`; `Referrer-Policy` is not read. `Accept-Language` is `en-US,en;q=0.9`. No `Sec-Fetch-*` or `Upgrade-Insecure-Requests`.
-- No proxy support or HTTP authentication.
+- Proxies: HTTP (absolute-form requests for `http:`, `CONNECT` tunnels for `https:`, Basic proxy authentication) and SOCKS5 (the proxy resolves names; user name and password authentication). Chosen in Preferences: the environment's `http_proxy`, `https_proxy`, `all_proxy` and `no_proxy` (the default; `donnatella-dump` reads them too), none, or one proxy for both schemes with a list of hosts to reach directly. Loopback hosts are never proxied. Not supported: proxies reached over TLS, SOCKS4, proxy auto-configuration (PAC/WPAD), Digest/NTLM/Negotiate proxy authentication, and a prompt when a proxy answers 407. `no_proxy` networks are IPv4 only. The proxy password is stored unencrypted in the profile.
+- No HTTP authentication.
 
 ### Storage
 
@@ -670,8 +671,9 @@ Missing:
   renamed and removed (their contents move up a level). Folders cannot be
   moved or reordered. Persisted in the SQLite profile.
 - Preferences (menu): the home page is the built-in one or an address the user
-  gives; it opens in new tabs and from the home button. Kept in the SQLite
-  profile.
+  gives; it opens in new tabs and from the home button. The network proxy is
+  chosen there too (see Networking); a change applies to requests made after
+  it is saved. Kept in the SQLite profile.
 - URL bar search: input that is not an address goes to the chosen search
   engine, DuckDuckGo unless changed (Google, Bing, Yahoo, Yandex, Brave,
   Startpage, Ecosia, Mojeek, Qwant, Baidu, Naver, Yahoo! Japan, Seznam). A

@@ -1,4 +1,5 @@
-//! The user's preferences: home page and the URL bar's search engine.
+//! The user's preferences: home page, the URL bar's search engine and the
+//! network proxy.
 //! Kept in the profile's SQLite store, read each time they are needed.
 
 use gtk4::prelude::*;
@@ -8,6 +9,23 @@ pub(crate) const DEFAULT_HOME: &str = "about:home";
 
 const HOME_PAGE: &str = "home_page";
 const SEARCH_ENGINE: &str = "search_engine";
+const PROXY_MODE: &str = "proxy_mode";
+const PROXY_KIND: &str = "proxy_kind";
+const PROXY_HOST: &str = "proxy_host";
+const PROXY_PORT: &str = "proxy_port";
+const PROXY_USERNAME: &str = "proxy_username";
+const PROXY_PASSWORD: &str = "proxy_password";
+const PROXY_BYPASS: &str = "proxy_bypass";
+
+/// What `proxy_mode` stores, in the order the window lists them. The first
+/// applies until the user chooses.
+const PROXY_MODES: &[(&str, &str)] = &[
+    ("system", "Use the environment's proxy settings"),
+    ("none", "No proxy"),
+    ("manual", "Use this proxy:"),
+];
+/// What `proxy_kind` stores, in the order the window lists them.
+const PROXY_KINDS: &[(&str, &str)] = &[("http", "HTTP"), ("socks5", "SOCKS5")];
 
 pub(crate) struct SearchEngine {
     /// What the profile stores.
@@ -159,6 +177,107 @@ fn home_address(text: &str) -> Result<String, &'static str> {
     }
 }
 
+/// The proxy the user typed in, as the profile stores it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ManualProxy {
+    kind: String,
+    host: String,
+    port: String,
+    username: String,
+    password: String,
+    /// Hosts reached without the proxy, separated by commas.
+    bypass: String,
+}
+
+impl ManualProxy {
+    fn load() -> ManualProxy {
+        let text = |key| setting(key).unwrap_or_default();
+        ManualProxy {
+            kind: text(PROXY_KIND),
+            host: text(PROXY_HOST),
+            port: text(PROXY_PORT),
+            username: text(PROXY_USERNAME),
+            password: text(PROXY_PASSWORD),
+            bypass: text(PROXY_BYPASS),
+        }
+    }
+
+    /// The first field that could not be stored, if any.
+    fn save(&self, store: &donnatella_storage::Store) -> Result<(), String> {
+        let fields = [
+            (PROXY_KIND, &self.kind),
+            (PROXY_HOST, &self.host),
+            (PROXY_PORT, &self.port),
+            (PROXY_USERNAME, &self.username),
+            (PROXY_PASSWORD, &self.password),
+            (PROXY_BYPASS, &self.bypass),
+        ];
+        for (key, value) in fields {
+            store.set_setting(key, value).map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Check what was typed and turn it into settings for the network.
+    fn settings(&self) -> Result<donnatella_net::ProxySettings, &'static str> {
+        let host = self.host.trim().trim_start_matches('[').trim_end_matches(']');
+        if host.is_empty() {
+            return Err("Enter the proxy's host name.");
+        }
+        if host.contains(|c: char| c.is_whitespace() || c == '/' || c == '@') {
+            return Err("The proxy's host is a name or an address, without http:// or a path.");
+        }
+        let port = self.port.trim().parse::<u16>().ok().filter(|port| *port != 0)
+            .ok_or("Enter the proxy's port, from 1 to 65535.")?;
+        let kind = match self.kind.as_str() {
+            "socks5" => donnatella_net::ProxyKind::Socks5,
+            _ => donnatella_net::ProxyKind::Http,
+        };
+        let username = Some(self.username.trim().to_owned()).filter(|username| !username.is_empty());
+        let server = donnatella_net::ProxyServer {
+            kind,
+            host: host.to_owned(),
+            port,
+            password: username.as_ref().map(|_| self.password.clone()),
+            username,
+        };
+        Ok(donnatella_net::ProxySettings::all(server, &self.bypass))
+    }
+}
+
+fn proxy_settings(mode: Option<&str>, manual: &ManualProxy) -> donnatella_net::ProxySettings {
+    match mode {
+        Some("none") => donnatella_net::ProxySettings::direct(),
+        Some("manual") => manual.settings().unwrap_or_else(|error| {
+            // Never fall back to a direct connection the user did not ask for.
+            eprintln!("[donnatella] proxy settings unusable ({error}); refusing to connect");
+            let nowhere = donnatella_net::ProxyServer {
+                kind: donnatella_net::ProxyKind::Http,
+                host: "proxy-settings.invalid".into(),
+                port: 9,
+                username: None,
+                password: None,
+            };
+            donnatella_net::ProxySettings::all(nowhere, "")
+        }),
+        _ => donnatella_net::ProxySettings::from_env(),
+    }
+}
+
+/// Make requests from now on use the proxy the preferences name.
+pub(crate) fn apply_proxy() {
+    donnatella_net::proxy::set_default(proxy_settings(setting(PROXY_MODE).as_deref(), &ManualProxy::load()));
+}
+
+fn field(label: &str, widget: &impl IsA<gtk4::Widget>) -> gtk4::Box {
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let label = gtk4::Label::builder().label(label).xalign(0.0).width_chars(12).build();
+    widget.set_hexpand(true);
+    row.append(&label);
+    row.append(widget);
+    row
+}
+
 fn heading(text: &str) -> gtk4::Label {
     let label = gtk4::Label::builder().label(text).xalign(0.0).build();
     label.add_css_class("heading");
@@ -234,6 +353,53 @@ pub(crate) fn show(window: &gtk4::ApplicationWindow, current_url: impl Fn() -> O
         .build();
     search_hint.add_css_class("dim-label");
 
+    let saved_proxy = ManualProxy::load();
+    let mode_names: Vec<&str> = PROXY_MODES.iter().map(|(_, name)| *name).collect();
+    let proxy_mode = gtk4::DropDown::from_strings(&mode_names);
+    proxy_mode.update_property(&[gtk4::accessible::Property::Label("Network proxy")]);
+    let saved_mode = setting(PROXY_MODE);
+    proxy_mode.set_selected(
+        PROXY_MODES.iter().position(|(id, _)| Some(*id) == saved_mode.as_deref()).unwrap_or(0) as u32,
+    );
+    let kind_names: Vec<&str> = PROXY_KINDS.iter().map(|(_, name)| *name).collect();
+    let proxy_kind = gtk4::DropDown::from_strings(&kind_names);
+    proxy_kind.update_property(&[gtk4::accessible::Property::Label("Proxy type")]);
+    proxy_kind.set_selected(PROXY_KINDS.iter().position(|(id, _)| *id == saved_proxy.kind).unwrap_or(0) as u32);
+    let labelled_entry = |label: &str, text: &str, placeholder: &str| {
+        let entry = gtk4::Entry::builder().text(text).placeholder_text(placeholder).build();
+        entry.update_property(&[gtk4::accessible::Property::Label(label)]);
+        entry
+    };
+    let proxy_host = labelled_entry("Proxy host", &saved_proxy.host, "proxy.example.com");
+    let proxy_port = labelled_entry("Proxy port", &saved_proxy.port, "8080");
+    proxy_port.set_input_purpose(gtk4::InputPurpose::Digits);
+    let proxy_username = labelled_entry("Proxy user name", &saved_proxy.username, "if the proxy asks for one");
+    let proxy_password = gtk4::PasswordEntry::builder().show_peek_icon(true).build();
+    proxy_password.set_text(&saved_proxy.password);
+    proxy_password.update_property(&[gtk4::accessible::Property::Label("Proxy password")]);
+    let proxy_bypass = labelled_entry("No proxy for", &saved_proxy.bypass, "example.com, 10.0.0.0/8");
+    let proxy_fields = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    proxy_fields.set_margin_start(24);
+    proxy_fields.append(&field("Type", &proxy_kind));
+    proxy_fields.append(&field("Host", &proxy_host));
+    proxy_fields.append(&field("Port", &proxy_port));
+    proxy_fields.append(&field("User name", &proxy_username));
+    proxy_fields.append(&field("Password", &proxy_password));
+    proxy_fields.append(&field("No proxy for", &proxy_bypass));
+    let manual_index = PROXY_MODES.iter().position(|(id, _)| *id == "manual").unwrap_or(0) as u32;
+    proxy_fields.set_sensitive(proxy_mode.selected() == manual_index);
+    proxy_mode.connect_selected_notify({
+        let proxy_fields = proxy_fields.clone();
+        move |mode| proxy_fields.set_sensitive(mode.selected() == manual_index)
+    });
+    let proxy_hint = gtk4::Label::builder()
+        .label("The environment's settings are http_proxy, https_proxy, all_proxy and no_proxy. This computer is always reached directly. The password is kept unencrypted in your profile.")
+        .xalign(0.0)
+        .wrap(true)
+        .max_width_chars(52)
+        .build();
+    proxy_hint.add_css_class("dim-label");
+
     let status = gtk4::Label::builder().xalign(0.0).wrap(true).visible(false).build();
     let cancel = gtk4::Button::with_label("Cancel");
     let save = gtk4::Button::with_label("Save");
@@ -250,6 +416,10 @@ pub(crate) fn show(window: &gtk4::ApplicationWindow, current_url: impl Fn() -> O
     body.append(&heading("Search"));
     body.append(&engines);
     body.append(&search_hint);
+    body.append(&heading("Network proxy"));
+    body.append(&proxy_mode);
+    body.append(&proxy_fields);
+    body.append(&proxy_hint);
     body.append(&status);
     body.append(&actions);
     dialog.set_child(Some(&body));
@@ -282,13 +452,34 @@ pub(crate) fn show(window: &gtk4::ApplicationWindow, current_url: impl Fn() -> O
                 None
             };
             let engine = SEARCH_ENGINES.get(engines.selected() as usize).unwrap_or(&SEARCH_ENGINES[0]);
+            let mode = PROXY_MODES.get(proxy_mode.selected() as usize).unwrap_or(&PROXY_MODES[0]).0;
+            let proxy = ManualProxy {
+                kind: PROXY_KINDS.get(proxy_kind.selected() as usize).unwrap_or(&PROXY_KINDS[0]).0.to_owned(),
+                host: proxy_host.text().trim().to_owned(),
+                port: proxy_port.text().trim().to_owned(),
+                username: proxy_username.text().trim().to_owned(),
+                password: proxy_password.text().to_string(),
+                bypass: proxy_bypass.text().trim().to_owned(),
+            };
+            if mode == "manual" {
+                if let Err(message) = proxy.settings() {
+                    status.set_text(message);
+                    status.set_visible(true);
+                    proxy_host.grab_focus();
+                    return;
+                }
+            }
             let saved = match &home {
                 Some(url) => store.set_setting(HOME_PAGE, url),
                 None => store.remove_setting(HOME_PAGE),
             }
-            .and_then(|()| store.set_setting(SEARCH_ENGINE, engine.id));
+            .and_then(|()| store.set_setting(SEARCH_ENGINE, engine.id))
+            .and_then(|()| store.set_setting(PROXY_MODE, mode))
+            .map_err(|error| error.to_string())
+            .and_then(|()| proxy.save(&store));
             match saved {
                 Ok(()) => {
+                    apply_proxy();
                     if let Some(dialog) = dialog.upgrade() {
                         dialog.close();
                     }
@@ -378,6 +569,49 @@ mod tests {
             assert!(engine.results.ends_with('='), "{}", engine.id);
             assert!(SEARCH_ENGINES[..index].iter().all(|other| other.id != engine.id && other.name != engine.name));
         }
+    }
+
+    fn manual(kind: &str, host: &str, port: &str) -> ManualProxy {
+        ManualProxy { kind: kind.into(), host: host.into(), port: port.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn a_manual_proxy_is_used_for_both_schemes() {
+        let mut proxy = manual("socks5", " [2001:db8::1] ", "1080");
+        proxy.username = "user".into();
+        proxy.password = "se cret".into();
+        proxy.bypass = "example.com, 10.0.0.0/8".into();
+        let settings = proxy.settings().unwrap();
+        let server = settings.http.clone().unwrap();
+        assert_eq!(settings.https.as_ref(), Some(&server));
+        assert_eq!((server.kind, server.host.as_str(), server.port), (donnatella_net::ProxyKind::Socks5, "2001:db8::1", 1080));
+        assert_eq!((server.username.as_deref(), server.password.as_deref()), (Some("user"), Some("se cret")));
+        assert_eq!(settings.no_proxy, ["example.com", "10.0.0.0/8"]);
+
+        // a password without a user name is not sent
+        let mut proxy = manual("http", "proxy.example", "3128");
+        proxy.password = "orphan".into();
+        let server = proxy.settings().unwrap().http.unwrap();
+        assert_eq!((server.kind, server.username, server.password), (donnatella_net::ProxyKind::Http, None, None));
+    }
+
+    #[test]
+    fn a_manual_proxy_needs_a_host_and_a_port() {
+        for (host, port) in [("", "8080"), ("proxy.example", ""), ("proxy.example", "0"), ("proxy.example", "70000"),
+            ("proxy.example", "http"), ("http://proxy.example", "8080"), ("user@proxy.example", "8080"), ("a b", "8080")] {
+            assert!(manual("http", host, port).settings().is_err(), "{host:?} {port:?}");
+        }
+    }
+
+    #[test]
+    fn the_proxy_mode_decides() {
+        let good = manual("http", "proxy.example", "3128");
+        assert_eq!(proxy_settings(Some("none"), &good), donnatella_net::ProxySettings::direct());
+        assert_eq!(proxy_settings(Some("manual"), &good).http.unwrap().host, "proxy.example");
+        // settings that cannot be used must not mean a direct connection
+        let broken = proxy_settings(Some("manual"), &manual("http", "", ""));
+        assert_eq!(broken.https.unwrap().host, "proxy-settings.invalid");
+        assert_eq!(PROXY_MODES[0].0, "system");
     }
 
     #[test]

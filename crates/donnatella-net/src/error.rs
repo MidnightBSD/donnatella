@@ -14,6 +14,8 @@ pub enum Error {
     InvalidResponse(String),
     H2(String),
     H3(String),
+    /// The proxy could not be reached or would not make the connection.
+    Proxy(String),
 }
 
 impl fmt::Display for Error {
@@ -29,6 +31,7 @@ impl fmt::Display for Error {
             Error::InvalidResponse(e) => write!(f, "invalid response: {}", e),
             Error::H2(e) => write!(f, "http/2 error: {}", e),
             Error::H3(e) => write!(f, "http/3 error: {}", e),
+            Error::Proxy(e) => write!(f, "proxy error: {}", e),
         }
     }
 }

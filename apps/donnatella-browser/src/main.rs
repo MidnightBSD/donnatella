@@ -344,6 +344,8 @@ fn main() {
         }
         std::ops::ControlFlow::Continue(())
     });
+    // before the first request
+    preferences::apply_proxy();
     app.connect_activate(build_ui);
     app.run();
 }

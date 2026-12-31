@@ -108,6 +108,9 @@ pub struct Client {
     /// Check with the server before using anything from the cache, as for a
     /// page the user reloads.
     pub revalidate: bool,
+    /// The proxies requests go through. New clients start with
+    /// [`proxy::default_settings`](crate::proxy::default_settings).
+    pub proxy: Arc<crate::proxy::ProxySettings>,
 }
 
 impl Default for Client {
@@ -129,6 +132,7 @@ impl Default for Client {
             accept_language: "en-US,en;q=0.9".to_string(),
             cache: None,
             revalidate: false,
+            proxy: crate::proxy::default_settings(),
         }
     }
 }
@@ -492,22 +496,48 @@ fn percent_decode(s: &str, limit: Option<usize>) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// The HTTP proxy that requests for `url` are handed to as they are. Any
+/// other proxy opens a tunnel, and the request is then sent as if directly.
+fn forwarding_proxy<'a>(client: &'a Client, url: &Url) -> Option<&'a crate::proxy::ProxyServer> {
+    client.proxy.for_url(url)
+        .filter(|proxy| proxy.kind == crate::proxy::ProxyKind::Http && url.scheme() == "http")
+}
+
+/// Whether to speak HTTP/2 without TLS to the server of `url`. A proxy that
+/// forwards requests is spoken to in HTTP/1.1.
+fn h2c(client: &Client, url: &Url) -> bool {
+    client.h2c_prior_knowledge && forwarding_proxy(client, url).is_none()
+}
+
+/// A connection on which a request for `url` can be sent: to its server,
+/// directly or through a proxy's tunnel, or to the proxy that forwards it.
 fn connect_http(url: &Url, client: &Client) -> Result<TcpStream> {
     if let Some(cancellation) = &client.cancellation {
         cancellation.check()?;
     }
-    let stream = connect_tcp(url, client.timeout)?;
+    let port = url.port_or_default().ok_or_else(|| {
+        Error::UnsupportedScheme(format!("no default port for {}", url.scheme()))
+    })?;
+    let Some(proxy) = client.proxy.for_url(url) else {
+        let stream = connect_tcp(url.host_str(), port, client.timeout)?;
+        if let Some(cancellation) = &client.cancellation {
+            cancellation.attach(&stream)?;
+        }
+        return Ok(stream);
+    };
+    let mut stream = connect_tcp(&proxy.host, proxy.port, client.timeout).map_err(|error| {
+        Error::Proxy(format!("cannot reach the proxy at {}:{} ({error})", proxy.host, proxy.port))
+    })?;
     if let Some(cancellation) = &client.cancellation {
         cancellation.attach(&stream)?;
+    }
+    if forwarding_proxy(client, url).is_none() {
+        proxy.tunnel(&mut stream, url.host_str(), port, &client.user_agent)?;
     }
     Ok(stream)
 }
 
-fn connect_tcp(url: &Url, timeout: Option<Duration>) -> Result<TcpStream> {
-    let host = url.host_str();
-    let port = url.port_or_default().ok_or_else(|| {
-        Error::UnsupportedScheme(format!("no default port for {}", url.scheme()))
-    })?;
+fn connect_tcp(host: &str, port: u16, timeout: Option<Duration>) -> Result<TcpStream> {
     // Strip brackets from IPv6 literal for to_socket_addrs.
     let host_clean = host.trim_start_matches('[').trim_end_matches(']');
     let addrs: Vec<_> = (host_clean, port)
@@ -648,7 +678,7 @@ fn fetch_pooled(client: &Client, url: &Url, cookie: Option<&str>, extra: &[(&'st
     let target = url.request_target();
     let limit = client.max_response_bytes;
     let mut opened = None;
-    if url.scheme() == "https" || client.h2c_prior_knowledge {
+    if url.scheme() == "https" || h2c(client, url) {
         let request = crate::h2client::request(&url.authority(), "GET", &target, client, cookie, url, extra)?;
         match pool::send_http2(client, url, &request) {
             Ok(pool::Sent::Http2(response)) => return response.into_fetch(url.clone(), limit),
@@ -722,7 +752,7 @@ fn fetch_network(client: &Client, url: &Url, cookie: Option<&str>, extra: &[(&'s
     let stream = connect_http(url, client)?;
 
     // plain http
-    if client.h2c_prior_knowledge && client.forced_version.is_none() {
+    if h2c(client, url) && client.forced_version.is_none() {
         return crate::h2client::fetch(
             stream,
             &authority,
@@ -742,7 +772,7 @@ fn post_http(client: &Client, url: &Url, post: PostBody<'_>) -> Result<FetchResp
     if version == Version::Http09 {
         return Err(Error::Http("POST requires HTTP/1.0 or later".into()));
     }
-    if url.scheme() == "http" && client.h2c_prior_knowledge && client.forced_version.is_none() {
+    if url.scheme() == "http" && h2c(client, url) && client.forced_version.is_none() {
         return Err(Error::Http("POST over HTTP/2 cleartext is unsupported".into()));
     }
     if let Some(cache) = &client.cache {
@@ -777,14 +807,22 @@ fn post_http(client: &Client, url: &Url, post: PostBody<'_>) -> Result<FetchResp
 }
 
 fn http1_req(method: &str, url: &Url, target: &str, version: Version, client: &Client, cookie: Option<&str>) -> http1::Request {
+    // A proxy that forwards the request needs to be told where to.
+    let proxy = forwarding_proxy(client, url).filter(|_| version != Version::Http09 && target.starts_with('/'));
     let mut req = http1::Request {
         method: method.into(),
-        target: target.into(),
+        target: match proxy {
+            Some(_) => format!("http://{}{target}", url.authority()),
+            None => target.into(),
+        },
         version,
         headers: Vec::new(),
         body: Vec::new(),
     };
     if version != Version::Http09 {
+        if let Some(authorization) = proxy.and_then(|proxy| proxy.authorization()) {
+            req.header("Proxy-Authorization", &authorization);
+        }
         req.header("User-Agent", &client.user_agent);
         req.header(
             "Accept",
