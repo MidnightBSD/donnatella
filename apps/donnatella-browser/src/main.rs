@@ -34,6 +34,8 @@ mod page_runtime;
 mod refresh_referrer;
 mod page_styles;
 mod prefetch;
+mod preferences;
+mod print;
 mod dialog_input;
 mod forms;
 mod fragment;
@@ -381,7 +383,7 @@ fn build_ui(app: &Application) {
     header.pack_start(&home);
 
     let url_entry = Entry::builder()
-        .placeholder_text("Enter URL…")
+        .placeholder_text("Search or enter address")
         .hexpand(true)
         .build();
     // browser-style: focusing the URL bar selects all text
@@ -711,7 +713,9 @@ fn build_ui(app: &Application) {
     let menu_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
     let mi_new_tab = Button::with_label("New tab");
     let mi_close_tab = Button::with_label("Close tab");
+    let mi_print = Button::with_label("Print… (Ctrl+P)");
     let mi_source = Button::with_label("View source (Ctrl+U)");
+    let mi_preferences = Button::with_label("Preferences");
     let mi_descriptions = Button::with_label("Page descriptions");
     let popover = gtk4::Popover::new();
     let mi_styles = page_styles::menu_item(&popover, {
@@ -724,11 +728,13 @@ fn build_ui(app: &Application) {
     let mi_about = Button::with_label("About");
     menu_box.append(&mi_new_tab);
     menu_box.append(&mi_close_tab);
+    menu_box.append(&mi_print);
     menu_box.append(&mi_source);
     menu_box.append(&mi_descriptions);
     menu_box.append(&mi_styles);
     menu_box.append(&mi_private);
     menu_box.append(&mi_devtools);
+    menu_box.append(&mi_preferences);
     menu_box.append(&mi_about);
     popover.set_child(Some(&menu_box));
     menu_btn.set_popover(Some(&popover));
@@ -742,7 +748,7 @@ fn build_ui(app: &Application) {
         move || {
             let id = next_id.get();
             next_id.set(id + 1);
-            let request = Submission::Get { url: "about:home".to_owned() };
+            let request = Submission::Get { url: preferences::home_url() };
             make_tab(&notebook, &url_entry, &status, &tabs, id, request, None, id);
         }
     };
@@ -805,7 +811,53 @@ fn build_ui(app: &Application) {
             show_source(&window, &tabs, &notebook);
         }
     });
-    // Ctrl+U opens the raw source view for the current tab
+    let print_current = {
+        let window = window.clone();
+        let tabs = tabs.clone();
+        let notebook = notebook.clone();
+        let status = status.clone();
+        move || {
+            let printed = match current_tab(&tabs, &notebook) {
+                Some(tab) => match tab.webview.texture() {
+                    Some(texture) => {
+                        let title = {
+                            let page = tab.page.borrow();
+                            if page.title.trim().is_empty() { page.url.clone() } else { page.title.clone() }
+                        };
+                        print::print_page(&window, &texture, &title)
+                    }
+                    None => Err("Nothing to print yet.".to_owned()),
+                },
+                None => Err("Nothing to print.".to_owned()),
+            };
+            if let Err(message) = printed {
+                status.set_label(&message);
+            }
+        }
+    };
+    mi_print.connect_clicked({
+        let popover = popover.clone();
+        let print_current = print_current.clone();
+        move |_| {
+            popover.popdown();
+            print_current();
+        }
+    });
+    mi_preferences.connect_clicked({
+        let window = window.clone();
+        let tabs = tabs.clone();
+        let notebook = notebook.clone();
+        let popover = popover.clone();
+        move |_| {
+            popover.popdown();
+            let tabs = tabs.clone();
+            let notebook = notebook.clone();
+            preferences::show(&window, move || {
+                current_tab(&tabs, &notebook).map(|tab| tab.page.borrow().url.clone())
+            });
+        }
+    });
+    // Ctrl+U opens the raw source view for the current tab; Ctrl+P prints it
     {
         let win2 = window.clone();
         let tabs = tabs.clone();
@@ -818,6 +870,12 @@ fn build_ui(app: &Application) {
                 && mods.contains(gtk4::gdk::ModifierType::CONTROL_MASK)
             {
                 show_source(&win2, &tabs, &notebook);
+                return gtk4::glib::Propagation::Stop;
+            }
+            if key == gtk4::gdk::Key::p
+                && mods.contains(gtk4::gdk::ModifierType::CONTROL_MASK)
+            {
+                print_current();
                 return gtk4::glib::Propagation::Stop;
             }
             gtk4::glib::Propagation::Proceed
@@ -843,7 +901,8 @@ fn build_ui(app: &Application) {
         let url_entry = url_entry.clone();
         let status = status.clone();
         move |entry| {
-            let url = entry.text().to_string();
+            // words go to the chosen search engine
+            let url = preferences::address_for_input(&entry.text());
             eprintln!("[donnatella] url entry activated: {:?}", url);
             match current_tab(&tabs, &notebook) {
                 Some(tab) => load_url(tab.id, &tab.page, url, &url_entry, &status),

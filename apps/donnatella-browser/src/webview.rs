@@ -471,6 +471,11 @@ impl WebView {
         self.queue_draw();
     }
 
+    /// The picture of the page on show, for printing.
+    pub(crate) fn texture(&self) -> Option<gtk4::gdk::Texture> {
+        self.imp().texture.borrow().clone()
+    }
+
     pub(crate) fn clear_blink(&self) {
         if self.imp().blink.take().is_some_and(|frame| frame.hidden) {
             self.queue_draw();
