@@ -682,6 +682,15 @@ Missing:
   paper width and cut into pages at blank rows where there are any. Text is
   printed as an image; there are no print style sheets (`@media print`,
   `@page`), no headers or footers, and `window.print()` does nothing.
+- Find in page (menu or Ctrl+F; Enter, F3 or Ctrl+G for the next match, with
+  Shift for the previous one; Escape closes): marks every place the phrase is
+  painted in the tab and scrolls to the current one. Case is ignored unless
+  "Match case" is set, and any white space matches any other. A phrase is
+  found across inline elements and line wraps, but not across blocks. Not
+  searched: text in form controls, list markers, text inside images,
+  and frames and iframes. Text in a box scrolled by the page itself is
+  marked where layout put it, and the box is not scrolled to show it. No
+  whole-word or regular expression search.
 - Tab favicons from `link rel=icon` (type, media and size considered; ICO and SVG), falling back to `/favicon.ico`. Chosen once per navigation.
 
 ## Real-site differences

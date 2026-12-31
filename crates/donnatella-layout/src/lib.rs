@@ -13,6 +13,7 @@
 //! ```
 
 pub mod box_tree;
+mod find;
 pub mod frameset;
 mod first_letter;
 mod first_line;
@@ -33,6 +34,7 @@ pub use box_tree::{
     GridLine, GridTemplate, GridTrack, JustifyContent, JustifyItems, LineHeight, ListStylePosition, ListStyleType, Position,
     Overflow, ResolvedProps, TableLayout, TableRules, TextAlign, TextDecoration, TextTransform, VAlign, Visibility, WritingMode,
 };
+pub use find::{find_text, TextMatch};
 pub use layout::{layout_inline_run, resolve_grid_line, FloatRect, FontMetrics, Layout};
 pub use scroll::{Scrollport, apply_scroll_offsets, shift_fieldset_scrollport};
 
