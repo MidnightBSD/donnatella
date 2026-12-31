@@ -529,3 +529,63 @@ fn assigning_class_list_sets_the_class() {
     "#).unwrap();
     assert_eq!(result.as_boolean(), Some(true));
 }
+
+#[test]
+fn message_ports_queue_until_started_and_can_be_transferred() {
+    let mut doc = donnatella_html::parse("<!DOCTYPE html><p>x</p>");
+    doc.url = Some("https://example.test/".into());
+    let mut engine = JsEngine::new(doc).unwrap();
+    let text = |engine: &mut JsEngine, script: &str| {
+        engine.eval(script).unwrap().to_string(&mut engine.ctx).unwrap().to_std_string_lossy()
+    };
+    engine.eval(r#"
+        var log = [];
+        const a = new MessageChannel(), b = new MessageChannel();
+        // nothing is delivered to a port that only has a listener
+        a.port2.addEventListener('message', (event) => log.push('early ' + event.data));
+        a.port1.postMessage(1);
+        a.port1.postMessage(2);
+        var late = () => a.port2.start();
+
+        // a port goes through another port, and through structuredClone
+        b.port2.onmessage = (event) => {
+            const moved = event.ports[0];
+            log.push('ports ' + event.ports.length + ' ' + (moved instanceof MessagePort) + ' ' + (moved !== c.port2));
+            moved.onmessage = (inner) => log.push('inner ' + inner.data.text + ' ' + (inner.target === moved));
+        };
+        const c = new MessageChannel();
+        c.port1.postMessage({ text: 'queued' });
+        b.port1.postMessage('carry', [c.port2]);
+        const errors = [];
+        for (const attempt of [
+            () => b.port1.postMessage(0, [c.port2]),          // already transferred
+            () => b.port1.postMessage(0, [b.port1]),          // itself
+            () => b.port1.postMessage(0, [b.port2]),          // its own other end
+            () => structuredClone(c.port1),                   // not in the transfer list
+        ]) {
+            try { attempt(); errors.push('none'); } catch (error) { errors.push(error.name); }
+        }
+        log.push(errors.join(','));
+        const d = new MessageChannel();
+        const copy = structuredClone({ port: d.port2 }, { transfer: [d.port2] });
+        copy.port.onmessage = (event) => log.push('cloned ' + event.data);
+        d.port1.postMessage('x');
+        d.port2.onmessage = () => log.push('old port still receives');
+        // a closed channel carries nothing
+        const e = new MessageChannel();
+        e.port2.onmessage = () => log.push('closed channel delivered');
+        e.port1.close();
+        e.port1.postMessage('lost');
+        e.port2.postMessage('lost');
+    "#).unwrap();
+    for _ in 0..3 {
+        engine.pump_timers().unwrap();
+    }
+    assert_eq!(text(&mut engine, "log.join('|')"),
+        "DataCloneError,DataCloneError,DataCloneError,DataCloneError|ports 1 true true|inner queued true|cloned x");
+    engine.eval("late()").unwrap();
+    for _ in 0..2 {
+        engine.pump_timers().unwrap();
+    }
+    assert_eq!(text(&mut engine, "log.slice(4).join('|')"), "early 1|early 2");
+}

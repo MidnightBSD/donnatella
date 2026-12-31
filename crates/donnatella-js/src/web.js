@@ -2,7 +2,7 @@
 // bindings already installed. `random(n)` returns n random bytes; `supports` is
 // `CSS.supports`; `mutations` is the log of DOM changes (see mutation.rs);
 // `decoder` makes the decoder behind a `TextDecoder` (see text_decoder.rs).
-(function (random, supports, mutations, decoder, parsePiAttributes, copyPlatform, stageTransfer, commitTransfers) {
+(function (random, supports, mutations, decoder, parsePiAttributes, copyPlatform, stageTransfer, commitTransfers, portHooks) {
   'use strict';
   const global = globalThis;
   const define = (target, name, value) => {
@@ -121,9 +121,18 @@
   define(global, 'structuredClone', (value, options) => {
     const seen = new CloneMap();
     const transfer = arrayFrom((options && options.transfer) || []);
+    // a transferred port is replaced by a new one that takes over its end
+    const ports = [];
     for (const entry of transfer) {
       if (seenHas(seen, entry)) throw cloneError('The transfer list contains a duplicate');
-      seenSet(seen, entry, stageTransfer(entry));
+      const end = portEnd(entry);
+      if (end === undefined) {
+        seenSet(seen, entry, stageTransfer(entry));
+        continue;
+      }
+      if (end === null) throw cloneError('The port has already been transferred');
+      ports.push(entry);
+      seenSet(seen, entry, new MessagePort());
     }
     const clone = (v) => {
       if (typeof v === 'function' || typeof v === 'symbol') throw cloneError();
@@ -201,7 +210,9 @@
       return properties(keep({}));
     };
     const out = clone(value);
-    if (transfer.length) commitTransfers(transfer, arrayMap(transfer, entry => seenGet(seen, entry)));
+    const others = transfer.filter((entry) => !ports.includes(entry));
+    if (others.length) commitTransfers(others, arrayMap(others, entry => seenGet(seen, entry)));
+    for (const port of ports) MessagePort.move(MessagePort.release(port), seenGet(seen, port));
     return out;
   });
 
@@ -250,36 +261,111 @@
   }
   define(global, 'EventTarget', EventTarget);
 
-  // two entangled ports in this page; schedulers use them to yield
+  // ---- message channels ----
+  // An end of a channel outlives the port object that holds it: transferring
+  // a port leaves its end to a new port, which may belong to another document.
+  // Messages wait in the end's queue until its port has been started.
   class MessagePort extends EventTarget {
-    #other = null;
+    #end = null;
     #onmessage = null;
     static pair() {
-      const a = new MessagePort();
-      const b = new MessagePort();
-      a.#other = b;
-      b.#other = a;
+      const a = MessagePort.adopt({ peer: null, queue: [] });
+      const b = MessagePort.adopt({ peer: null, queue: [] });
+      a.#end.peer = b.#end;
+      b.#end.peer = a.#end;
       return [a, b];
     }
-    postMessage(message) {
-      const to = this.#other;
+    // the end of a port (null once transferred); throws for anything else
+    static endOf(port) { return port.#end; }
+    static adopt(end) { return MessagePort.move(end, new MessagePort()); }
+    // take the end away from its port, which is then of no use
+    static release(port) {
+      const end = port.#end;
+      port.#end = null;
+      end.drain = null;
+      end.started = false;
+      return end;
+    }
+    static move(end, port) {
+      port.#end = end;
+      end.home = global;
+      end.started = false;
+      end.drain = () => {
+        while (port.#end === end && end.started && end.queue.length) {
+          const [message, ends, from] = end.queue.shift();
+          // a value made in another document is copied into this one
+          const data = from === global ? message : global.structuredClone(message);
+          const ports = Object.freeze(ends.map((transferred) => MessagePort.adopt(transferred)));
+          const event = {
+            type: 'message', data, target: port, currentTarget: port, origin: '', lastEventId: '',
+            source: null, ports,
+          };
+          if (port.#onmessage) {
+            try { port.#onmessage.call(port, event); } catch (error) { global.reportError(error); }
+          }
+          port.dispatchEvent(event);
+        }
+      };
+      return port;
+    }
+    postMessage(message, options) {
+      const end = this.#end;
+      const list = options && typeof options[Symbol.iterator] === 'function' ? options : options && options.transfer;
+      const transfer = Array.from(list || []);
+      const ports = transfer.filter((entry) => portEnd(entry) !== undefined);
+      for (const port of ports) {
+        const moving = portEnd(port);
+        if (port === this || moving === null || (end && moving === end.peer) || ports.indexOf(port) !== ports.lastIndexOf(port)) {
+          throw cloneError('The port cannot be transferred');
+        }
+      }
+      const data = global.structuredClone(message, { transfer: transfer.filter((entry) => !ports.includes(entry)) });
+      const ends = ports.map((port) => MessagePort.release(port));
+      const to = end && end.peer;
       if (!to) return;
-      const data = global.structuredClone(message);
-      setTimeout(() => {
-        const event = { type: 'message', data, target: to, currentTarget: to, origin: '', ports: [] };
-        if (to.#onmessage) to.#onmessage.call(to, event);
-        to.dispatchEvent(event);
-      }, 0);
+      to.queue.push([data, ends, global]);
+      setTimeout(() => { if (to.drain) to.drain(); }, 0);
     }
     get onmessage() { return this.#onmessage; }
-    set onmessage(handler) { this.#onmessage = typeof handler === 'function' ? handler : null; }
-    start() {}
-    close() { this.#other = null; }
+    set onmessage(handler) {
+      this.#onmessage = typeof handler === 'function' ? handler : null;
+      this.start();
+    }
+    start() {
+      const end = this.#end;
+      if (!end || end.started) return;
+      end.started = true;
+      setTimeout(() => { if (end.drain) end.drain(); }, 0);
+    }
+    close() {
+      const end = this.#end;
+      if (!end) return;
+      if (end.peer) end.peer.peer = null;
+      end.peer = null;
+      end.queue.length = 0;
+    }
+    get [Symbol.toStringTag]() { return 'MessagePort'; }
   }
+  // the end held by a port, null for a port that was transferred, and
+  // undefined for anything that is not a port
+  const portEnd = (value) => {
+    if (value === null || typeof value !== 'object') return undefined;
+    try { return MessagePort.endOf(value); } catch { return undefined; }
+  };
   define(global, 'MessagePort', MessagePort);
   define(global, 'MessageChannel', class MessageChannel {
     constructor() { [this.port1, this.port2] = MessagePort.pair(); }
   });
+  // for window.postMessage, which hands ports from one document to another
+  portHooks(
+    (value) => {
+      const end = portEnd(value);
+      if (end === null) throw cloneError('The port has already been transferred');
+      return end !== undefined;
+    },
+    (port) => MessagePort.release(port),
+    (end) => MessagePort.adopt(end),
+  );
 
   // ---- style declarations ----
   // Declarations are made natively, with CSSStyleProperties.prototype.

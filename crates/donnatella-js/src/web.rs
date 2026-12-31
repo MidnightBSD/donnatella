@@ -6,6 +6,7 @@ use boa_engine::{Context, JsNativeError, JsResult, JsString, JsValue, NativeFunc
 use std::io::Read;
 
 mod clone;
+pub(crate) use clone::PortHooks;
 
 fn random(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let length = args.first().unwrap_or(&JsValue::undefined()).to_length(ctx)?.min(65_536);
@@ -50,11 +51,12 @@ pub(crate) fn install(host: &std::rc::Rc<crate::host::DomHost>, ctx: &mut Contex
         let copy_platform = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(clone::copy_platform)).build();
         let stage_transfer = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(clone::stage)).build();
         let commit_transfers = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(clone::commit)).build();
+        let port_hooks = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(clone::port_hooks)).build();
         define.call(
             &JsValue::undefined(),
             &[
                 random.into(), supports.into(), mutations.clone(), decoder.into(), pi_attributes.into(),
-                copy_platform.into(), stage_transfer.into(), commit_transfers.into(),
+                copy_platform.into(), stage_transfer.into(), commit_transfers.into(), port_hooks.into(),
             ],
             ctx,
         )?;

@@ -709,6 +709,62 @@ mod tests {
         assert_eq!(engine.eval("answer").unwrap().as_boolean(), Some(true));
     }
 
+    /// The way a widget frame opens a private channel to its host page: it
+    /// sends one port of a channel up with `postMessage` and talks over the other.
+    #[test]
+    fn window_messages_hand_message_ports_to_the_other_document() {
+        let mut engine = JsEngine::new(page(
+            "<iframe id='widget'></iframe>",
+            "https://example.test/",
+        )).unwrap();
+        let node = engine.host.doc.borrow().get_element_by_id("widget").unwrap();
+        let initial = engine.take_initial_frame(node, 0).unwrap().unwrap();
+        let mut widget = engine.create_window_document_realm(
+            page("<p>child</p>", "https://other.test/"), None, false, None,
+            initial.document.window_proxy().cloned(),
+        ).unwrap();
+        engine.set_frame_document(node, Some(&widget));
+        drop(initial);
+
+        engine.eval(r#"
+            var log = [];
+            onmessage = (event) => {
+                const port = event.ports[0];
+                log.push('hello ' + event.data + ' ' + event.ports.length + ' ' + Object.isFrozen(event.ports)
+                    + ' ' + (port instanceof MessagePort) + ' ' + String(port));
+                // messages sent before the port was listened to have waited
+                port.onmessage = (message) => {
+                    log.push('got ' + message.data.event + ' ' + (Object.getPrototypeOf(message.data) === Object.prototype)
+                        + ' ' + message.ports.length);
+                    message.ports[0].postMessage({ answer: message.data.event });
+                };
+            };
+        "#).unwrap();
+        engine.with_document(&mut widget, |child| {
+            child.eval(r#"
+                var log = [];
+                const channel = new MessageChannel();
+                parent.postMessage('widget', 'https://example.test', [channel.port2]);
+                let again = '';
+                try { parent.postMessage('widget', '*', [channel.port2]); } catch (error) { again = error.name; }
+                const reply = new MessageChannel();
+                reply.port1.onmessage = (message) => log.push('answer ' + message.data.answer);
+                channel.port1.postMessage({ event: 'open' }, [reply.port2]);
+                log.push(again);
+            "#).unwrap();
+        });
+        for _ in 0..4 {
+            engine.with_document(&mut widget, |child| { child.pump_timers().unwrap(); });
+            engine.pump_timers().unwrap();
+        }
+        let host_log = engine.eval("log.join('|')").unwrap();
+        assert_eq!(host_log.to_string(&mut engine.ctx).unwrap().to_std_string_lossy(), "hello widget 1 true true [object MessagePort]|got open true 1");
+        engine.with_document(&mut widget, |child| {
+            let log = child.eval("log.join('|')").unwrap();
+            assert_eq!(log.to_string(&mut child.ctx).unwrap().to_std_string_lossy(), "DataCloneError|answer open");
+        });
+    }
+
     #[test]
     fn window_messages_transfer_array_buffers_after_serializing_the_payload() {
         let mut engine = JsEngine::new(page(

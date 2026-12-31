@@ -3566,6 +3566,16 @@ pub(crate) fn build_box_tree_full_with_counter_styles(
             // The document's body/root box is laid out directly against the
             // synthetic viewport. Keep its canvas margins separate.
             b.props.separate_margin_context = true;
+            // CSS Overflow 3 §3.3: `overflow` on the root element, or else on
+            // the HTML body, is the viewport's. The box itself neither clips
+            // nor scrolls, so content past its end is still part of the page.
+            let root_overflow = document_element.filter(|&html| html != body)
+                .and_then(|html| styles.get(&html))
+                .map(|style| resolve_props(style, &FontSpec::default(), Color::BLACK).overflow);
+            let propagates = document_element == Some(body) || doc.is_html_element(body, "body");
+            if propagates && root_overflow.is_none_or(|overflow| overflow == [Overflow::Visible; 2]) {
+                b.props.overflow = [Overflow::Visible; 2];
+            }
             if document_element == Some(body) {
                 b.props.filter_invert = None;
             }

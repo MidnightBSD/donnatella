@@ -87,3 +87,29 @@ pub(super) fn commit(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResu
     }
     Ok(JsValue::undefined())
 }
+
+/// What `web.js` gives a realm for handing message ports to another document.
+/// A port's end of its channel is a plain object that no page script sees.
+#[derive(Clone, boa_engine::gc::Trace, boa_engine::gc::Finalize, boa_engine::JsData)]
+pub(crate) struct PortHooks {
+    /// Whether a value is a port; throws for one that was already transferred.
+    pub(crate) is_port: boa_engine::JsObject,
+    /// Take the end away from a port.
+    pub(crate) detach: boa_engine::JsObject,
+    /// Make a port of this realm for an end.
+    pub(crate) adopt: boa_engine::JsObject,
+}
+
+impl PortHooks {
+    pub(crate) fn of(realm: &boa_engine::realm::Realm) -> Option<Self> {
+        realm.host_defined().get::<Self>().cloned()
+    }
+}
+
+pub(super) fn port_hooks(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let hook = |index: usize| args.get(index).and_then(JsValue::as_object).filter(boa_engine::JsObject::is_callable);
+    if let (Some(is_port), Some(detach), Some(adopt)) = (hook(0), hook(1), hook(2)) {
+        ctx.realm().host_defined_mut().insert(PortHooks { is_port, detach, adopt });
+    }
+    Ok(JsValue::undefined())
+}
