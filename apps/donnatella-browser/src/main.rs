@@ -413,7 +413,12 @@ fn build_ui(app: &Application) {
         });
         window.add_controller(keys);
     }
-    header.set_title_widget(Some(&url_entry));
+    // the bookmark star is appended once the tabs exist
+    let url_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    url_bar.add_css_class("linked");
+    url_bar.set_hexpand(true);
+    url_bar.append(&url_entry);
+    header.set_title_widget(Some(&url_bar));
 
     let menu_btn = gtk4::MenuButton::new();
     menu_btn.set_label("☰");
@@ -467,7 +472,9 @@ fn build_ui(app: &Application) {
 
     let private_mode = Rc::new(Cell::new(false));
     let next_id = Rc::new(Cell::new(0usize));
-    header.pack_end(&bookmarks::menu(
+    let bookmark_controls = bookmarks::controls(
+        &window,
+        &url_entry,
         {
             let tabs = tabs.clone();
             let notebook = notebook.clone();
@@ -494,7 +501,9 @@ fn build_ui(app: &Application) {
                 }
             }
         },
-    ));
+    );
+    url_bar.append(&bookmark_controls.star);
+    header.pack_end(&bookmark_controls.menu);
 
     // focusing the URL bar blurs any focused page control
     {
