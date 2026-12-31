@@ -201,6 +201,146 @@ fn shared_native(method: ElementGetter, ctx: &mut Context) -> JsValue {
     function
 }
 
+/// Like [`shared_native`], for a prototype: a receiver that is not a node
+/// (the document, which has members of its own) gets `undefined` where the
+/// standard asks for a `TypeError`.
+fn prototype_native(method: ElementGetter, ctx: &mut Context) -> JsValue {
+    nf(
+        NativeFunction::from_copy_closure(move |this, args, ctx| {
+            let Some(cap) = element_cap(this, ctx) else {
+                return Ok(JsValue::undefined());
+            };
+            let result = method(this, args, &cap, ctx);
+            finish_dom_operation(&cap.current().host, ctx);
+            result
+        }),
+        ctx,
+    )
+}
+
+/// Put the members every node has on `Node.prototype`, and those every
+/// element has on `Element.prototype` and `HTMLElement.prototype`.
+///
+/// Each wrapper also carries them as own properties, which are the ones
+/// found by a plain `node.firstChild`. The prototypes are for scripts that
+/// take a member from there: `Object.getOwnPropertyDescriptor(
+/// Node.prototype, "firstChild").get`, `Element.prototype.matches.call(…)`.
+///
+/// This runs after the scripts that set up the document: they give the
+/// document a member only when it has none by that name, and the document
+/// inherits from `Node.prototype`.
+pub(crate) fn install_prototype_members(ctx: &mut Context) -> JsResult2<()> {
+    let Some((node, element, html_element)) = ctx.realm().host_defined().get::<metadata::DomPrototypes>()
+        .map(|protos| (protos.node.clone(), protos.element.clone(), protos.html_element.clone()))
+    else {
+        return Ok(());
+    };
+    let (node, element, html_element) = (&node, &element, &html_element);
+    type Accessor = (&'static str, ElementGetter, Option<ElementGetter>);
+    type Method = (&'static str, ElementGetter);
+    let node_accessors: &[Accessor] = &[
+        ("parentNode", el_get_parent, None),
+        ("parentElement", el_get_parent_element, None),
+        ("childNodes", el_get_child_nodes, None),
+        ("firstChild", el_get_first_child, None),
+        ("lastChild", el_get_last_child, None),
+        ("nextSibling", el_get_next_sibling, None),
+        ("previousSibling", el_get_prev_sibling, None),
+        ("nodeType", el_get_node_type, None),
+        ("nodeName", el_get_node_name, None),
+        ("nodeValue", el_get_node_value, Some(el_set_node_value)),
+        ("textContent", el_get_text_content, Some(el_set_text_content)),
+        ("ownerDocument", el_get_owner_document, None),
+        ("baseURI", el_get_base_uri, None),
+    ];
+    let node_methods: &[Method] = &[
+        ("appendChild", el_append_child),
+        ("removeChild", el_remove_child),
+        ("insertBefore", el_insert_before),
+        ("cloneNode", el_clone_node),
+        ("contains", el_contains),
+        ("addEventListener", el_add_event_listener),
+        ("removeEventListener", el_remove_event_listener),
+        ("dispatchEvent", el_dispatch_event),
+    ];
+    let element_accessors: &[Accessor] = &[
+        ("id", el_get_id, Some(el_set_id)),
+        ("className", el_get_class_name, Some(el_set_class_name)),
+        ("classList", el_get_class_list, Some(el_set_class_list)),
+        ("tagName", el_get_tag_name, None),
+        ("localName", el_get_local_name, None),
+        ("namespaceURI", el_get_namespace_uri, None),
+        ("prefix", el_get_prefix, None),
+        ("innerHTML", el_get_inner_html, Some(el_set_inner_html)),
+        ("outerHTML", el_get_outer_html, None),
+        ("children", el_get_children, None),
+        ("childElementCount", el_get_child_element_count, None),
+        ("firstElementChild", el_get_first_element_child, None),
+        ("lastElementChild", el_get_last_element_child, None),
+        ("nextElementSibling", el_get_next_element_sibling, None),
+        ("previousElementSibling", el_get_prev_element_sibling, None),
+        ("scrollLeft", geometry::scroll_left, Some(geometry::set_scroll_left)),
+        ("scrollTop", geometry::scroll_top, Some(geometry::set_scroll_top)),
+    ];
+    let element_methods: &[Method] = &[
+        ("getAttribute", el_get_attribute),
+        ("setAttribute", el_set_attribute),
+        ("setAttributeNS", el_set_attribute_ns),
+        ("getAttributeNS", el_get_attribute_ns),
+        ("hasAttribute", el_has_attribute),
+        ("removeAttribute", el_remove_attribute),
+        ("querySelectorAll", el_query_selector_all),
+        ("querySelector", el_query_selector),
+        ("matches", el_matches),
+        ("closest", el_closest),
+        ("getElementsByTagName", el_get_elements_by_tag_name),
+        ("getElementsByClassName", el_get_elements_by_class_name),
+        ("getElementsByTagNameNS", el_get_elements_by_tag_name_ns),
+        ("getBoundingClientRect", geometry::bounding_client_rect),
+        ("getClientRects", geometry::client_rects),
+        ("scroll", geometry::element_scroll_to),
+        ("scrollTo", geometry::element_scroll_to),
+        ("scrollBy", geometry::element_scroll_by),
+        ("scrollIntoView", geometry::scroll_into_view),
+    ];
+    let html_accessors: &[Accessor] = &[
+        ("style", el_get_style, Some(el_set_style)),
+        ("title", el_get_title, Some(el_set_title)),
+    ];
+    let html_methods: &[Method] = &[("focus", el_focus), ("blur", el_blur), ("click", el_click)];
+    for (prototype, accessors, methods) in [
+        (node, node_accessors, node_methods),
+        (element, element_accessors, element_methods),
+        (html_element, html_accessors, html_methods),
+    ] {
+        for &(name, get, set) in accessors {
+            if prototype.has_own_property(js_string!(name), ctx)? {
+                continue;
+            }
+            let mut descriptor = PropertyDescriptor::builder()
+                .get(prototype_native(get, ctx))
+                .enumerable(true)
+                .configurable(true);
+            if let Some(set) = set {
+                descriptor = descriptor.set(prototype_native(set, ctx));
+            }
+            prototype.define_property_or_throw(js_string!(name), descriptor.build(), ctx)?;
+        }
+        for &(name, method) in methods {
+            if prototype.has_own_property(js_string!(name), ctx)? {
+                continue;
+            }
+            let descriptor = PropertyDescriptor::builder()
+                .value(prototype_native(method, ctx))
+                .writable(true)
+                .enumerable(true)
+                .configurable(true);
+            prototype.define_property_or_throw(js_string!(name), descriptor.build(), ctx)?;
+        }
+    }
+    Ok(())
+}
+
 /// The end of a method a script called: queue the follow-up work and run
 /// custom element reactions. Reactions are page script, so they must never run
 /// while an operation still holds nodes it has checked but not yet used.

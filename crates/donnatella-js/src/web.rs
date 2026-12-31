@@ -88,5 +88,8 @@ pub(crate) fn install(host: &std::rc::Rc<crate::host::DomHost>, ctx: &mut Contex
     if let Some(registry) = registry.as_callable() {
         registry.call(&JsValue::undefined(), &[mutations], ctx)?;
     }
+    // last: the scripts above give the document a member only when it has
+    // none by that name, and the document inherits from `Node.prototype`
+    crate::bindings::install_prototype_members(ctx)?;
     Ok(())
 }

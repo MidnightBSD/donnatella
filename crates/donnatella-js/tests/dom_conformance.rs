@@ -599,3 +599,39 @@ fn selectors_skip_text_between_siblings_and_match_language_and_namespace() {
         if (name !== 'SyntaxError') throw Error('undeclared prefix');
     "#).unwrap();
 }
+
+/// Libraries take members from the interface prototypes: to wrap a getter
+/// (react-aria does this to `firstChild`) or to call a method on a node that
+/// may have shadowed it.
+#[test]
+fn node_and_element_members_can_be_taken_from_their_prototypes() {
+    holds("<p id=a class=x>one<b>two</b></p><template id=t><i>in</i></template>", r#"
+        const a = document.getElementById('a');
+        const first = Object.getOwnPropertyDescriptor(Node.prototype, 'firstChild');
+        check('getter', typeof first.get === 'function' && first.get.call(a) === a.firstChild);
+        check('text node', first.get.call(a.firstChild) === null);
+        const id = Object.getOwnPropertyDescriptor(Element.prototype, 'id');
+        id.set.call(a, 'renamed');
+        check('setter', a.id === 'renamed' && id.get.call(a) === 'renamed');
+        check('method', Element.prototype.matches.call(a, 'p.x')
+            && Element.prototype.getAttribute.call(a, 'class') === 'x'
+            && Node.prototype.contains.call(a, a.firstChild));
+        check('html element', typeof Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'style').get === 'function'
+            && typeof HTMLElement.prototype.click === 'function');
+        check('in', 'firstChild' in Node.prototype && 'querySelector' in Element.prototype);
+
+        // the override that DuckDuckGo's result page installs
+        Object.defineProperty(HTMLTemplateElement.prototype, 'firstChild', {
+            configurable: true, enumerable: true,
+            get() { return this.dataset.hidden ? this.content.firstChild : first.get.call(this); },
+        });
+        check('unaffected', a.firstChild.nodeValue === 'one');
+
+        // a stray receiver must not break a page that only probes
+        check('not a node', Object.getOwnPropertyDescriptor(Node.prototype, 'nodeType').get.call({}) === undefined);
+        check('document keeps its own', document.firstChild === document.documentElement
+            && document.nodeType === 9 && typeof document.querySelector === 'function');
+        const text = a.firstChild;
+        check('text keeps its own', text.nodeType === 3 && text.nodeName === '#text' && text.textContent === 'one');
+    "#);
+}
