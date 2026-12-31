@@ -257,6 +257,10 @@ instead of reading the environment. The paths below are the defaults.
   first (`page_runtime::activate`); the UI performs the default action when
   `InboxMsg::Activated` says it was not canceled. Typed values are written into
   the live document as changes only (`page_runtime::LiveForms`).
+- Bookmarks: `apps/donnatella-browser/src/bookmarks.rs` builds the URL-bar star
+  (with its editor popover) and the Bookmarks menu; the tables and folder
+  rules are the `*bookmark*` methods of `donnatella_storage::Store`. The star
+  follows the URL entry's text, so anything that sets the entry updates it.
 - View source (B2): menu → "View source" or Ctrl+U opens a read-only monospace
   window with the raw response body (`PageState::html`, the pre-parse source);
   `show_source` in `apps/donnatella-browser/src/main.rs`. The Ctrl+U / Ctrl+L

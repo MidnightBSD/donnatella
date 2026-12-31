@@ -663,7 +663,12 @@ Missing:
 
 ## Browser features
 
-- Bookmarks menu: save, open and remove; persisted in the SQLite profile.
+- Bookmarks: a star at the end of the URL bar (or Ctrl+D) saves the current
+  page, with its title as the default name, into a chosen folder; the star is
+  filled when the address shown is saved. The Bookmarks menu lists saved pages
+  by folder, with open, edit and remove; folders nest and can be added,
+  renamed and removed (their contents move up a level). Folders cannot be
+  moved or reordered. Persisted in the SQLite profile.
 - Tab favicons from `link rel=icon` (type, media and size considered; ICO and SVG), falling back to `/favicon.ico`. Chosen once per navigation.
 
 ## Real-site differences

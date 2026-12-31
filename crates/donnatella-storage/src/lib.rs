@@ -7,7 +7,7 @@
 //!   Expires/Max-Age, Secure, HttpOnly, SameSite), domain/path/secure
 //!   matching, expiry, `Cookie:` request headers, and `document.cookie`.
 //! - **localStorage** — per-origin key/value, persisted in sqlite.
-//! - **bookmarks** — saved pages in the same browser profile.
+//! - **bookmarks** — saved pages and their folders in the same browser profile.
 //! - **sessionStorage** — per-origin key/value, in-memory only (per spec it
 //!   dies with the browsing session; here: with the process).
 //!
@@ -310,13 +310,40 @@ const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS bookmarks (
       url TEXT PRIMARY KEY NOT NULL,
       title TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS bookmark_folders (
+      id INTEGER PRIMARY KEY,
+      name TEXT NOT NULL,
+      parent INTEGER
     );";
+
+const BOOKMARK_COLUMNS: &str = "SELECT url, title,
+    (SELECT id FROM bookmark_folders WHERE id = bookmarks.folder) FROM bookmarks";
+
+fn bookmark_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Bookmark> {
+    Ok(Bookmark {
+        url: row.get(0)?,
+        title: row.get(1)?,
+        folder: row.get(2)?,
+    })
+}
 
 /// A saved page in the browser profile.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bookmark {
     pub url: String,
     pub title: String,
+    /// The folder it is filed in; `None` at the top level.
+    pub folder: Option<i64>,
+}
+
+/// A folder of bookmarks in the browser profile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BookmarkFolder {
+    pub id: i64,
+    pub name: String,
+    /// The folder it is in; `None` at the top level.
+    pub parent: Option<i64>,
 }
 
 /// One SQLite database holding cookies, localStorage, and bookmarks.
@@ -345,6 +372,13 @@ impl Store {
 
     fn initialize(conn: Connection) -> rusqlite::Result<Self> {
         conn.execute_batch(SCHEMA)?;
+        // Profiles written before folders existed lack the column.
+        let has_folder = conn
+            .prepare("SELECT 1 FROM pragma_table_info('bookmarks') WHERE name = 'folder'")?
+            .exists([])?;
+        if !has_folder {
+            conn.execute_batch("ALTER TABLE bookmarks ADD COLUMN folder INTEGER;")?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
             session: Mutex::new(HashMap::new()),
@@ -369,29 +403,34 @@ impl Store {
         })
     }
 
-    /// Save a URL or refresh the title of an existing bookmark.
-    pub fn add_bookmark(&self, url: &str, title: &str) -> rusqlite::Result<()> {
+    /// Save a page, or change the title and folder of one already saved.
+    /// `folder` is `None` for the top level; so is a folder that no longer
+    /// exists.
+    pub fn save_bookmark(&self, url: &str, title: &str, folder: Option<i64>) -> rusqlite::Result<()> {
         self.conn.lock().unwrap().execute(
-            "INSERT INTO bookmarks (url, title) VALUES (?1, ?2)
-             ON CONFLICT(url) DO UPDATE SET title = excluded.title",
-            rusqlite::params![url, title],
+            "INSERT INTO bookmarks (url, title, folder)
+             VALUES (?1, ?2, (SELECT id FROM bookmark_folders WHERE id = ?3))
+             ON CONFLICT(url) DO UPDATE SET title = excluded.title, folder = excluded.folder",
+            rusqlite::params![url, title, folder],
         )?;
         Ok(())
     }
 
-    /// List saved pages alphabetically by display title.
+    /// The bookmark for an exact URL.
+    pub fn bookmark(&self, url: &str) -> rusqlite::Result<Option<Bookmark>> {
+        let conn = self.conn.lock().unwrap();
+        let mut statement = conn.prepare(&format!("{BOOKMARK_COLUMNS} WHERE url = ?1"))?;
+        let mut rows = statement.query_map([url], bookmark_row)?;
+        rows.next().transpose()
+    }
+
+    /// List saved pages in every folder, alphabetically by display title.
     pub fn bookmarks(&self) -> rusqlite::Result<Vec<Bookmark>> {
         let conn = self.conn.lock().unwrap();
-        let mut statement = conn.prepare(
-            "SELECT url, title FROM bookmarks
-             ORDER BY COALESCE(NULLIF(title, ''), url) COLLATE NOCASE, url",
-        )?;
-        let rows = statement.query_map([], |row| {
-            Ok(Bookmark {
-                url: row.get(0)?,
-                title: row.get(1)?,
-            })
-        })?;
+        let mut statement = conn.prepare(&format!(
+            "{BOOKMARK_COLUMNS} ORDER BY COALESCE(NULLIF(title, ''), url) COLLATE NOCASE, url"
+        ))?;
+        let rows = statement.query_map([], bookmark_row)?;
         rows.collect()
     }
 
@@ -401,6 +440,79 @@ impl Store {
             "DELETE FROM bookmarks WHERE url = ?1",
             [url],
         )?;
+        Ok(changed != 0)
+    }
+
+    /// List every bookmark folder alphabetically.
+    pub fn bookmark_folders(&self) -> rusqlite::Result<Vec<BookmarkFolder>> {
+        let conn = self.conn.lock().unwrap();
+        let mut statement = conn.prepare(
+            "SELECT f.id, f.name, (SELECT id FROM bookmark_folders WHERE id = f.parent)
+             FROM bookmark_folders f ORDER BY f.name COLLATE NOCASE, f.id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(BookmarkFolder {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                parent: row.get(2)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Create a folder inside `parent` (`None` for the top level) and return
+    /// its id. A folder of that name already there is returned instead.
+    pub fn add_bookmark_folder(&self, name: &str, parent: Option<i64>) -> rusqlite::Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        let parent: Option<i64> = conn.query_row(
+            "SELECT (SELECT id FROM bookmark_folders WHERE id = ?1)",
+            [parent],
+            |row| row.get(0),
+        )?;
+        let existing = conn.query_row(
+            "SELECT id FROM bookmark_folders WHERE name = ?1 AND parent IS ?2",
+            rusqlite::params![name, parent],
+            |row| row.get(0),
+        );
+        match existing {
+            Ok(id) => Ok(id),
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                conn.execute(
+                    "INSERT INTO bookmark_folders (name, parent) VALUES (?1, ?2)",
+                    rusqlite::params![name, parent],
+                )?;
+                Ok(conn.last_insert_rowid())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Rename a folder, returning whether it exists.
+    pub fn rename_bookmark_folder(&self, id: i64, name: &str) -> rusqlite::Result<bool> {
+        let changed = self.conn.lock().unwrap().execute(
+            "UPDATE bookmark_folders SET name = ?2 WHERE id = ?1",
+            rusqlite::params![id, name],
+        )?;
+        Ok(changed != 0)
+    }
+
+    /// Remove a folder, returning whether it was present. Its bookmarks and
+    /// folders move to the folder it was in.
+    pub fn remove_bookmark_folder(&self, id: i64) -> rusqlite::Result<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let transaction = conn.transaction()?;
+        transaction.execute(
+            "UPDATE bookmarks SET folder = (SELECT parent FROM bookmark_folders WHERE id = ?1)
+             WHERE folder = ?1",
+            [id],
+        )?;
+        transaction.execute(
+            "UPDATE bookmark_folders SET parent = (SELECT parent FROM bookmark_folders WHERE id = ?1)
+             WHERE parent = ?1",
+            [id],
+        )?;
+        let changed = transaction.execute("DELETE FROM bookmark_folders WHERE id = ?1", [id])?;
+        transaction.commit()?;
         Ok(changed != 0)
     }
 
@@ -881,9 +993,9 @@ mod tests {
         }
         {
             let store = Store::open(&path).unwrap();
-            store.add_bookmark("https://example.test/a", "Old title").unwrap();
-            store.add_bookmark("https://example.test/b", "Second").unwrap();
-            store.add_bookmark("https://example.test/a", "First").unwrap();
+            store.save_bookmark("https://example.test/a", "Old title", None).unwrap();
+            store.save_bookmark("https://example.test/b", "Second", None).unwrap();
+            store.save_bookmark("https://example.test/a", "First", None).unwrap();
         }
         {
             let store = Store::open(&path).unwrap();
@@ -896,6 +1008,67 @@ mod tests {
         }
         assert_eq!(Store::open(&path).unwrap().bookmarks().unwrap()[0].url, "https://example.test/b");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn bookmarks_gain_folders_in_an_older_profile() {
+        let path = std::env::temp_dir().join(format!(
+            "donnatella-bookmark-folders-{}-{}.sqlite",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        {
+            let previous = Connection::open(&path).unwrap();
+            previous.execute_batch(
+                "CREATE TABLE bookmarks (url TEXT PRIMARY KEY NOT NULL, title TEXT NOT NULL);
+                 INSERT INTO bookmarks VALUES ('https://example.test/old', 'Old');"
+            ).unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let old = store.bookmark("https://example.test/old").unwrap().unwrap();
+        assert_eq!((old.title.as_str(), old.folder), ("Old", None));
+        let work = store.add_bookmark_folder("Work", None).unwrap();
+        store.save_bookmark("https://example.test/old", "Renamed", Some(work)).unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        let old = store.bookmark("https://example.test/old").unwrap().unwrap();
+        assert_eq!((old.title.as_str(), old.folder), ("Renamed", Some(work)));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn bookmark_folders_nest_and_keep_their_contents_when_removed() {
+        let store = Store::in_memory().unwrap();
+        assert_eq!(store.bookmark("https://example.test/").unwrap(), None);
+        let work = store.add_bookmark_folder("Work", None).unwrap();
+        let rust = store.add_bookmark_folder("Rust", Some(work)).unwrap();
+        assert_eq!(store.add_bookmark_folder("Rust", Some(work)).unwrap(), rust);
+        assert_ne!(store.add_bookmark_folder("Rust", None).unwrap(), rust);
+        store.save_bookmark("https://example.test/a", "A", Some(work)).unwrap();
+        store.save_bookmark("https://example.test/b", "B", Some(rust)).unwrap();
+        // a folder that does not exist files the page at the top level
+        store.save_bookmark("https://example.test/c", "C", Some(9999)).unwrap();
+        assert_eq!(store.bookmark("https://example.test/c").unwrap().unwrap().folder, None);
+        // saving again moves the page and keeps one entry
+        store.save_bookmark("https://example.test/a", "A2", Some(rust)).unwrap();
+        let a = store.bookmark("https://example.test/a").unwrap().unwrap();
+        assert_eq!((a.title.as_str(), a.folder), ("A2", Some(rust)));
+        assert_eq!(store.bookmarks().unwrap().len(), 3);
+
+        assert!(store.rename_bookmark_folder(rust, "Crates").unwrap());
+        assert!(!store.rename_bookmark_folder(9999, "Nothing").unwrap());
+        let folders = store.bookmark_folders().unwrap();
+        let renamed = folders.iter().find(|folder| folder.id == rust).unwrap();
+        assert_eq!((renamed.name.as_str(), renamed.parent), ("Crates", Some(work)));
+
+        assert!(store.remove_bookmark_folder(work).unwrap());
+        assert!(!store.remove_bookmark_folder(work).unwrap());
+        let folders = store.bookmark_folders().unwrap();
+        assert_eq!(folders.iter().find(|folder| folder.id == rust).unwrap().parent, None);
+        assert_eq!(store.bookmark("https://example.test/a").unwrap().unwrap().folder, Some(rust));
+        assert!(store.remove_bookmark_folder(rust).unwrap());
+        assert_eq!(store.bookmark("https://example.test/b").unwrap().unwrap().folder, None);
+        assert_eq!(store.bookmarks().unwrap().len(), 3);
     }
 
     #[test]
