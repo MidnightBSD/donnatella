@@ -8,6 +8,7 @@
 //!   matching, expiry, `Cookie:` request headers, and `document.cookie`.
 //! - **localStorage** — per-origin key/value, persisted in sqlite.
 //! - **bookmarks** — saved pages and their folders in the same browser profile.
+//! - **settings** — the user's browser preferences, by key.
 //! - **sessionStorage** — per-origin key/value, in-memory only (per spec it
 //!   dies with the browsing session; here: with the process).
 //!
@@ -315,6 +316,10 @@ const SCHEMA: &str = "
       id INTEGER PRIMARY KEY,
       name TEXT NOT NULL,
       parent INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS settings (
+      key TEXT PRIMARY KEY NOT NULL,
+      value TEXT NOT NULL
     );";
 
 const BOOKMARK_COLUMNS: &str = "SELECT url, title,
@@ -346,7 +351,7 @@ pub struct BookmarkFolder {
     pub parent: Option<i64>,
 }
 
-/// One SQLite database holding cookies, localStorage, and bookmarks.
+/// One SQLite database holding cookies, localStorage, bookmarks and settings.
 /// SessionStorage stays in memory.
 #[derive(Debug)]
 pub struct Store {
@@ -514,6 +519,32 @@ impl Store {
         let changed = transaction.execute("DELETE FROM bookmark_folders WHERE id = ?1", [id])?;
         transaction.commit()?;
         Ok(changed != 0)
+    }
+
+    // ---- settings --------------------------------------------------------
+
+    /// A browser preference, if the user has chosen one.
+    pub fn setting(&self, key: &str) -> rusqlite::Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut statement = conn.prepare("SELECT value FROM settings WHERE key = ?1")?;
+        let mut rows = statement.query_map([key], |row| row.get(0))?;
+        rows.next().transpose()
+    }
+
+    /// Record a browser preference.
+    pub fn set_setting(&self, key: &str, value: &str) -> rusqlite::Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Forget a browser preference, so that its default applies again.
+    pub fn remove_setting(&self, key: &str) -> rusqlite::Result<()> {
+        self.conn.lock().unwrap().execute("DELETE FROM settings WHERE key = ?1", [key])?;
+        Ok(())
     }
 
     // ---- cookies ---------------------------------------------------------
@@ -1008,6 +1039,17 @@ mod tests {
         }
         assert_eq!(Store::open(&path).unwrap().bookmarks().unwrap()[0].url, "https://example.test/b");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn settings_are_kept_until_removed() {
+        let store = Store::in_memory().unwrap();
+        assert_eq!(store.setting("home_page").unwrap(), None);
+        store.set_setting("home_page", "https://example.test/").unwrap();
+        store.set_setting("home_page", "https://example.test/start").unwrap();
+        assert_eq!(store.setting("home_page").unwrap().as_deref(), Some("https://example.test/start"));
+        store.remove_setting("home_page").unwrap();
+        assert_eq!(store.setting("home_page").unwrap(), None);
     }
 
     #[test]

@@ -669,6 +669,17 @@ Missing:
   by folder, with open, edit and remove; folders nest and can be added,
   renamed and removed (their contents move up a level). Folders cannot be
   moved or reordered. Persisted in the SQLite profile.
+- Preferences (menu): the home page is the built-in one or an address the user
+  gives; it opens in new tabs and from the home button. Kept in the SQLite
+  profile.
+- URL bar search: input that is not an address goes to the chosen search
+  engine, DuckDuckGo unless changed (Google, Bing, Yahoo, Yandex, Brave,
+  Startpage, Ecosia, Mojeek, Qwant, Baidu, Naver, Yahoo! Japan, Seznam). A
+  leading `?` always searches. No search suggestions and no custom engines.
+- Printing (menu or Ctrl+P): prints the picture the tab shows, scaled to the
+  paper width and cut into pages at blank rows where there are any. Text is
+  printed as an image; there are no print style sheets (`@media print`,
+  `@page`), no headers or footers, and `window.print()` does nothing.
 - Tab favicons from `link rel=icon` (type, media and size considered; ICO and SVG), falling back to `/favicon.ico`. Chosen once per navigation.
 
 ## Real-site differences

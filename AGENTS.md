@@ -261,6 +261,10 @@ instead of reading the environment. The paths below are the defaults.
   (with its editor popover) and the Bookmarks menu; the tables and folder
   rules are the `*bookmark*` methods of `donnatella_storage::Store`. The star
   follows the URL entry's text, so anything that sets the entry updates it.
+- Preferences: `apps/donnatella-browser/src/preferences.rs` (window, home page,
+  search engines, and `classify`, which decides whether URL-bar input is an
+  address or a search); values are `Store::setting` keys. Printing:
+  `print.rs` paginates the webview's texture for a `GtkPrintOperation`.
 - View source (B2): menu → "View source" or Ctrl+U opens a read-only monospace
   window with the raw response body (`PageState::html`, the pre-parse source);
   `show_source` in `apps/donnatella-browser/src/main.rs`. The Ctrl+U / Ctrl+L
