@@ -10,7 +10,7 @@ use crate::embedded::{EmbeddedResponse, is_http_url};
 #[derive(Clone)]
 pub(crate) struct RefreshReferrer {
     referrer: Option<Arc<ReferrerContext>>,
-    form_policy: Option<donnatella_dom::Policy>,
+    form_policy: Option<std::sync::Arc<donnatella_dom::Policy>>,
 }
 
 struct ReferrerContext {
@@ -50,7 +50,7 @@ impl RefreshReferrer {
         }
     }
 
-    pub(crate) fn for_form(policy: donnatella_dom::Policy) -> Self {
+    pub(crate) fn for_form(policy: std::sync::Arc<donnatella_dom::Policy>) -> Self {
         Self { referrer: None, form_policy: Some(policy) }
     }
 

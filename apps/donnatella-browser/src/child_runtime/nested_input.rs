@@ -477,7 +477,7 @@ fn request_for_target(
     })
 }
 
-pub(super) fn form_navigation_policy(effect: &Effect) -> Option<&donnatella_dom::Policy> {
+pub(super) fn form_navigation_policy(effect: &Effect) -> Option<&std::sync::Arc<donnatella_dom::Policy>> {
     match effect {
         Effect::Control(ControlAction::Navigate { request, .. }) => request.form_policy(),
         _ => None,

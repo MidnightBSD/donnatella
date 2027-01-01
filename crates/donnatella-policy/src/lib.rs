@@ -9,9 +9,9 @@ type Directives = HashMap<String, Vec<String>>;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Policy {
-    owner: Option<Url>,
+    owner: Option<Arc<Url>>,
     rules: Arc<Vec<Directives>>,
-    ancestors: Arc<Vec<Option<Url>>>,
+    ancestors: Arc<Vec<Option<Arc<Url>>>>,
     framing: Framing,
     sandbox_scripts: bool,
     sandbox_forms: bool,
@@ -29,7 +29,7 @@ enum Framing {
 impl Policy {
     pub fn response(url: &str, headers: &[(String, String)]) -> Self {
         let mut result = Self {
-            owner: Url::parse(url).ok(),
+            owner: Url::parse(url).ok().map(Arc::new),
             ..Self::default()
         };
         let mut options = Vec::new();
@@ -87,7 +87,7 @@ impl Policy {
     }
 
     // Opaque ancestors cannot satisfy origin-based embedding checks.
-    fn ancestor_url(&self) -> Option<Url> {
+    fn ancestor_url(&self) -> Option<Arc<Url>> {
         self.owner.clone().filter(|_| !self.sandbox_origin)
     }
 
@@ -133,7 +133,7 @@ impl Policy {
                     let url = ancestor.as_ref()?;
                     if !list
                         .iter()
-                        .any(|src| matches_source(src, self.owner.as_ref(), url))
+                        .any(|src| matches_source(src, self.owner.as_deref(), url))
                     {
                         return None;
                     }
@@ -206,7 +206,7 @@ impl Policy {
         self.lists(kind).all(|list| {
             url.as_ref().is_some_and(|url| {
                 list.iter()
-                    .any(|src| matches_source(src, self.owner.as_ref(), url))
+                    .any(|src| matches_source(src, self.owner.as_deref(), url))
             })
         })
     }

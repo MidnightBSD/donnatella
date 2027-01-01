@@ -7,7 +7,7 @@ use donnatella_storage::{same_cookie_site, CookieContext};
 pub struct ResourcePolicy {
     site: Option<String>,
     csp: crate::Policy,
-    form_action: Option<crate::Policy>,
+    form_action: Option<std::sync::Arc<crate::Policy>>,
     destination: Option<&'static str>,
     subresource: bool,
     secure: bool,
@@ -41,7 +41,7 @@ impl ResourcePolicy {
 
     /// The submitting document can differ from the target frame's parent.
     pub fn with_form_action(mut self, policy: &crate::Policy) -> Self {
-        self.form_action = Some(policy.clone());
+        self.form_action = Some(std::sync::Arc::new(policy.clone()));
         self
     }
 

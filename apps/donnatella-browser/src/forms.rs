@@ -8,11 +8,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Submission {
     Get {
-        form_policy: Option<donnatella_dom::Policy>,
+        form_policy: Option<std::sync::Arc<donnatella_dom::Policy>>,
         url: String,
     },
     Post {
-        form_policy: Option<donnatella_dom::Policy>,
+        form_policy: Option<std::sync::Arc<donnatella_dom::Policy>>,
         url: String,
         content_type: String,
         body: Vec<u8>,
@@ -20,7 +20,7 @@ pub(crate) enum Submission {
 }
 
 impl Submission {
-    pub(crate) fn form_policy(&self) -> Option<&donnatella_dom::Policy> {
+    pub(crate) fn form_policy(&self) -> Option<&std::sync::Arc<donnatella_dom::Policy>> {
         match self {
             Self::Get { form_policy, .. } | Self::Post { form_policy, .. } => form_policy.as_ref(),
         }
@@ -328,7 +328,7 @@ pub(crate) fn build_submission_from_entries(
     };
     let mut url = action_url(doc, attribute("action", "formaction"))?;
     if !doc.policy.allows("form-action", &url.to_string()) { return None; }
-    let form_policy = doc.policy.active().then(|| doc.policy.clone());
+    let form_policy = doc.policy.active().then(|| std::sync::Arc::new(doc.policy.clone()));
     let method = attribute("method", "formmethod");
     if method.eq_ignore_ascii_case("dialog") {
         return None;
