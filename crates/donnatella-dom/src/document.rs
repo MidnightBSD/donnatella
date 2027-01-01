@@ -61,6 +61,8 @@ enum FrameInitializationState {
 /// `NodeId` handles.
 #[derive(Debug, Clone)]
 pub struct Document {
+    /// Effective response and head metadata policy, retained across clones.
+    pub policy: crate::Policy,
     tree_version: u64,
     arena: Vec<Node>,
     legacy_isindex_inputs: std::collections::BTreeSet<NodeId>,
@@ -169,6 +171,21 @@ impl Default for Document {
 }
 
 impl Document {
+    pub fn apply_meta_policy(&mut self) {
+        for node in self.get_elements_by_tag_name("meta") {
+            if !self.is_html_element(node, "meta")
+                || !self.parent(node).is_some_and(|p| self.is_html_element(p, "head"))
+                || !self.content_attribute(node, "http-equiv")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("content-security-policy"))
+            {
+                continue;
+            }
+            if let Some(content) = self.content_attribute(node, "content").map(str::to_owned) {
+                self.policy.add_meta(&content);
+            }
+        }
+    }
+
     /// Store the response policy and, for srcdoc, its containing document URL.
     pub fn set_referrer_metadata(&mut self, policy: Option<String>, inherited_url: Option<String>) {
         self.referrer = (policy.is_some() || inherited_url.is_some())
@@ -289,6 +306,7 @@ impl Document {
             inherited_base_url: None,
             frozen_base: None,
             referrer: None,
+            policy: Default::default(),
             scripting_enabled: true,
         }
     }

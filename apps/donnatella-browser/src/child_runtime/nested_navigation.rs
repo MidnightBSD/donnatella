@@ -268,6 +268,8 @@ impl NestedNavigation {
         outputs: impl IntoIterator<Item = super::Navigation>,
         mut agent: Option<&mut JsEngine>,
     ) -> bool {
+        let _policy = crate::DocumentPolicy::enter(security_url);
+        let _csp = crate::DocumentPolicy::with_csp(&document.policy);
         let mut changed = false;
         for mut navigation in outputs {
             let node = navigation.node;
@@ -432,6 +434,10 @@ impl NestedNavigation {
                         && embedded::allowed_from(&child.security_url, &url)
                         && destination_allowed
                     {
+                        let directive = embedded::navigation_directive(document, destination);
+                        if !document.policy.allows(directive, &url) {
+                            continue;
+                        }
                         let reject_http_error = matches!(owner, LiveSource::Resource(EmbeddedKind::Object, _));
                         let source = if sibling.is_some() {
                             Some(PostSource::Sibling(super::ParentPostSource {
@@ -457,7 +463,7 @@ impl NestedNavigation {
                         let completed = self.completed_posts.clone();
                         let security_url = security_url.to_owned();
                         let mut client = crate::page_client();
-                        client.policy = client.policy.for_document(&security_url).for_document(&child.security_url);
+                        client.policy = client.policy.for_document(&security_url).for_document(&child.security_url).with_csp(&document.policy).destination(directive);
                         crate::spawn_worker(move || {
                             let response = donnatella_net::post_with(&client, &url, &content_type, &body)
                                 .ok()
@@ -514,16 +520,20 @@ impl NestedNavigation {
                         continue;
                     }
                     let child = &children.slots[&node];
+                    let directive = embedded::navigation_directive(document, node);
                     let reload_client = children.image_client.as_ref().map(|client| {
-                        navigation.output.refresh_referrer.as_ref().map_or_else(
+                        let mut client = navigation.output.refresh_referrer.as_ref().map_or_else(
                             || donnatella_net::Client { referer: Some(current.url.clone()), ..client.clone() },
                             |referrer| referrer.client(client),
-                        )
+                        );
+                        client.policy = client.policy.with_csp(&document.policy).destination(directive);
+                        client
                     });
                     if let Some(entry) = reload_entry(
                         document,
                         security_url,
                         &child.security_url,
+                        directive,
                         current,
                         reload_client.as_ref(),
                         fetch,
@@ -569,13 +579,21 @@ impl NestedNavigation {
                     } else if let Some(entry) = embedded::load_nested_navigation(
                         document,
                         security_url,
+                        embedded::navigation_directive(document, node),
                         url,
                         initiator,
                         child.scripts.enabled,
                         &|url| {
                             let response = if embedded::is_http_url(url) {
                                 match navigation.output.refresh_referrer.as_ref().zip(children.image_client.as_ref()) {
-                                    Some((referrer, _)) => referrer.fetch(url, &crate::page_client()),
+                                    Some((referrer, _)) => {
+                                        let mut client = crate::page_client();
+                                        client.policy = client.policy.with_csp(&document.policy).destination(embedded::navigation_directive(document, node));
+                                        referrer.fetch(url, &client)
+                                    }
+                                    None if children.image_client.is_some() && embedded::navigation_directive(document, node) == "object-src" => {
+                                        crate::fetch_kind(url, "object-src").map(|response| EmbeddedResponse::from_fetch(response, "text/html"))
+                                    }
                                     None => fetch(url),
                                 }
                             } else {
@@ -677,9 +695,9 @@ impl NestedNavigation {
             }
             let entry = match owner {
                 LiveSource::Resource(kind, _) => embedded::load_nested_post_response(document, security_url, kind, &response),
-                LiveSource::Frame(_) => Some(embedded::frame_history_response(
+                LiveSource::Frame(_) => embedded::frame_history_response(
                     document, result.node, response, scripts, false,
-                )),
+                ),
             };
             if let Some(entry) = entry {
                 self.history.save_viewport_offset(result.node, viewport_offset);
@@ -742,14 +760,17 @@ pub(crate) fn reload_entry(
     parent: &Document,
     parent_security: &str,
     child_security: &str,
+    destination: &'static str,
     current: Entry,
     client: Option<&donnatella_net::Client>,
     fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
 ) -> Option<Entry> {
+    if !parent.policy.allows(destination, &current.url) { return None; }
     let response = reload_response(parent_security, child_security, &current, client, fetch)?;
     embedded::load_nested_navigation(
         parent,
         parent_security,
+        destination,
         response.url.clone(),
         None,
         current.response.document.scripting_enabled,
@@ -810,6 +831,7 @@ mod tests {
     fn reload_skips_post_resubmission_and_rejects_non_http_redirects() {
         let url = "https://example.test/document";
         let make_response = |url: &str| EmbeddedResponse {
+            policy: Default::default(),
             status: 200,
             url: url.to_owned(),
             content_type: "text/html".into(),
@@ -825,17 +847,17 @@ mod tests {
             &make_response(url),
         )
         .unwrap();
-        assert!(reload_entry(&parent, url, url, posted, None, &|_| {
+        assert!(reload_entry(&parent, url, url, "frame-src", posted, None, &|_| {
             panic!("a POST response cannot issue a reload GET")
         })
         .is_none());
 
-        let loaded = embedded::load_nested_navigation(&parent, url, url.to_owned(), None, true, &|url| {
+        let loaded = embedded::load_nested_navigation(&parent, url, "frame-src", url.to_owned(), None, true, &|url| {
             Some(make_response(url))
         })
         .unwrap();
         assert!(
-            reload_entry(&parent, url, "about:blank", loaded, None, &|_| {
+            reload_entry(&parent, url, "about:blank", "frame-src", loaded, None, &|_| {
                 Some(make_response("file:///sandboxed"))
             })
             .is_none()

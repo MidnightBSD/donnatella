@@ -6,6 +6,8 @@ use donnatella_storage::{same_cookie_site, CookieContext};
 #[derive(Clone, Debug, Default)]
 pub struct ResourcePolicy {
     site: Option<String>,
+    csp: crate::Policy,
+    destination: Option<&'static str>,
     subresource: bool,
     secure: bool,
     cross_site: bool,
@@ -31,7 +33,32 @@ impl ResourcePolicy {
         policy
     }
 
+    pub fn with_csp(mut self, policy: &crate::Policy) -> Self {
+        self.csp = policy.clone();
+        self
+    }
+
+    pub fn csp(&self) -> &crate::Policy {
+        &self.csp
+    }
+
+    pub fn destination(mut self, directive: &'static str) -> Self {
+        self.destination = Some(directive);
+        self
+    }
+
+    pub(super) fn upgrades(&self) -> bool {
+        self.subresource && self.csp.upgrades()
+    }
+
     pub fn check(&self, target: &Url) -> Result<()> {
+        if let Some(kind) = self.destination {
+            if self.csp.active() && !self.csp.allows(kind, &target.to_string()) {
+                return Err(Error::Http(format!(
+                    "Content Security Policy blocked {kind}"
+                )));
+            }
+        }
         if self.secure && target.scheme() == "http" {
             return Err(Error::Http("insecure subresource URL refused".into()));
         }

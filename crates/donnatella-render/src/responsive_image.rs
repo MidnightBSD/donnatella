@@ -253,6 +253,7 @@ pub fn resolve_document_base_before(doc: &Document, fallback: Option<&Url>, befo
     base
         .and_then(|(_, href)| Url::parse_with_base_and_encoding(href, fallback, doc.character_encoding).ok())
         .filter(|url| !matches!(url.scheme(), "data" | "javascript"))
+        .filter(|url| !doc.policy.active() || doc.policy.allows("base-uri", &url.to_string()))
         .or_else(|| fallback.cloned())
 }
 

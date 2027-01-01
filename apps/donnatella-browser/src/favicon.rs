@@ -134,7 +134,7 @@ pub(crate) fn load(
     cookies: Arc<donnatella_storage::Store>,
 ) -> Option<donnatella_render::Image> {
     let client = Client {
-        policy: crate::PAGE_POLICY.with_borrow(Clone::clone),
+        policy: crate::PAGE_POLICY.with_borrow(Clone::clone).destination("img-src"),
         cookies: Some(cookies),
         ..Default::default()
     };

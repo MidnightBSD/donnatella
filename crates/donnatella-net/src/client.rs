@@ -12,6 +12,7 @@ mod cancellation;
 mod cors;
 mod pool;
 mod policy;
+mod hsts;
 pub use policy::ResourcePolicy;
 pub use cache::HttpCache;
 pub use cancellation::RequestCancellation;
@@ -77,6 +78,8 @@ impl ReferrerPolicy {
 #[derive(Debug, Clone)]
 pub struct Client {
     pub policy: ResourcePolicy,
+    /// Transport state remains available when the credentials mode omits cookies.
+    pub transport_store: Option<Arc<donnatella_storage::Store>>,
     pub max_redirects: usize,
     /// For script requests: return a redirect response rather than follow it.
     pub manual_redirect: bool,
@@ -120,6 +123,7 @@ impl Default for Client {
     fn default() -> Self {
         Client {
             policy: ResourcePolicy::default(),
+            transport_store: None,
             max_redirects: 10,
             manual_redirect: false,
             max_response_bytes: None,
@@ -214,6 +218,10 @@ impl FetchResponse {
             .find(|(k, _)| k.to_ascii_lowercase() == name)
             .map(|(_, v)| v.as_str())
     }
+    pub fn document_policy(&self) -> crate::Policy {
+        crate::Policy::response(&self.final_url.to_string(), &self.headers)
+    }
+
     /// Return the last recognized token across all Referrer-Policy fields.
     pub fn referrer_policy(&self) -> Option<ReferrerPolicy> {
         let mut policy = None;
@@ -307,6 +315,7 @@ fn send_script_hop(
         http1::send_with_body(stream, &req, &authority, body, client.max_response_bytes)?
     };
     let response = into_fetch(response, url.clone(), client.max_response_bytes)?;
+    client.learn_hsts(&response);
     if let Some(store) = &client.cookies {
         for (name, value) in &response.headers {
             if name.eq_ignore_ascii_case("set-cookie") {
@@ -332,6 +341,7 @@ fn request_with(
     let mut current = Url::parse(url)?;
     let mut crossed_origin = false;
     let mut hop = client.clone();
+    hop.upgrade(&mut current);
     hop.policy.start(&current);
     for _ in 0..=client.max_redirects {
         if http_only && !matches!(current.scheme(), "http" | "https") {
@@ -354,7 +364,8 @@ fn request_with(
         }
         if resp.is_redirect() {
             if let Some(loc) = resp.header("location") {
-                let next = current.join(loc)?;
+                let mut next = current.join(loc)?;
+                hop.upgrade(&mut next);
                 // a server must not be able to point a request at local data
                 if matches!(current.scheme(), "http" | "https") && next.scheme() == "file" {
                     return Err(Error::UnsupportedScheme(next.scheme().into()));
@@ -711,6 +722,12 @@ fn fetch_pooled(client: &Client, url: &Url, cookie: Option<&str>, extra: &[(&'st
 }
 
 fn fetch_network(client: &Client, url: &Url, cookie: Option<&str>, extra: &[(&'static str, String)]) -> Result<FetchResponse> {
+    let response = fetch_network_inner(client, url, cookie, extra)?;
+    client.learn_hsts(&response);
+    Ok(response)
+}
+
+fn fetch_network_inner(client: &Client, url: &Url, cookie: Option<&str>, extra: &[(&'static str, String)]) -> Result<FetchResponse> {
     if may_pool(client) {
         return fetch_pooled(client, url, cookie, extra);
     }
@@ -811,7 +828,9 @@ fn post_http(client: &Client, url: &Url, post: PostBody<'_>) -> Result<FetchResp
         let stream = connect_http(url, client)?;
         http1::send_with_body(stream, &req, &authority, post.body, client.max_response_bytes)?
     };
-    into_fetch(resp, url.clone(), client.max_response_bytes)
+    let response = into_fetch(resp, url.clone(), client.max_response_bytes)?;
+    client.learn_hsts(&response);
+    Ok(response)
 }
 
 fn http1_req(method: &str, url: &Url, target: &str, version: Version, client: &Client, cookie: Option<&str>) -> http1::Request {

@@ -885,7 +885,9 @@ impl StyleEngine {
             }
             // inline style attribute beats any selector (unless !important
             // elsewhere, handled by the rank tuple)
-            if let Some(style) = doc.get_attribute(el, "style") {
+            if let Some(style) = doc.get_attribute(el, "style")
+                .filter(|text| doc.policy.inline("style-src-attr", text, None))
+            {
                 for (i, d) in parser::parse_declarations(style)
                     .into_iter()
                     .flat_map(cascade_declarations)

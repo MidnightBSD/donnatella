@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/donnatella-policy",
     "crates/donnatella-dom",
     "crates/donnatella-html",
     "crates/donnatella-xml",

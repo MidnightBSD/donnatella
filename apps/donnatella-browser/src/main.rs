@@ -155,6 +155,7 @@ enum InboxMsg {
         content_type: String,
         refresh_header: Option<String>,
         default_style: Option<String>,
+        policy: donnatella_dom::Policy,
         referrer_policy: Option<String>,
         image_preloads: donnatella_render::ResponseImagePreloads,
     },
@@ -307,12 +308,18 @@ fn fetch_for_page(page_url: &str, url: &str) -> Option<donnatella_net::FetchResp
         return None;
     }
     let mut client = page_client();
-    client.policy = client.policy.for_document(page_url);
+    client.policy = client.policy.for_document(page_url).destination("style-src-elem");
     donnatella_net::fetch_with(&client, url).ok()
 }
 
 fn fetch_url(url: &str) -> Option<donnatella_net::FetchResponse> {
-    donnatella_net::fetch_with(&page_client(), url).ok()
+    fetch_kind(url, "frame-src")
+}
+
+fn fetch_kind(url: &str, kind: &'static str) -> Option<donnatella_net::FetchResponse> {
+    let mut client = page_client();
+    client.policy = client.policy.destination(kind);
+    donnatella_net::fetch_with(&client, url).ok()
 }
 
 // Page workers own one document tree. Copy its security context into
@@ -326,6 +333,11 @@ thread_local! {
 struct DocumentPolicy(donnatella_net::ResourcePolicy);
 
 impl DocumentPolicy {
+    fn with_csp(csp: &donnatella_dom::Policy) -> Self {
+        let next = PAGE_POLICY.with_borrow(Clone::clone).with_csp(csp);
+        Self(PAGE_POLICY.replace(next))
+    }
+
     fn enter(url: &str) -> Self {
         let next = PAGE_POLICY.with_borrow(|policy| policy.for_document(url));
         Self(PAGE_POLICY.replace(next))
@@ -1109,6 +1121,7 @@ fn build_ui(app: &Application) {
                         content_type,
                         refresh_header,
                         default_style,
+                        policy,
                         referrer_policy,
                         image_preloads,
                     } => {
@@ -1133,6 +1146,7 @@ fn build_ui(app: &Application) {
                                 p.content_type = content_type;
                                 p.refresh_header = refresh_header;
                                 p.default_style = default_style;
+                                p.policy = policy;
                                 p.referrer_policy = referrer_policy;
                                 p.image_preloads = image_preloads;
                                 p.style_sets = Default::default();
@@ -2021,6 +2035,7 @@ fn make_tab(
         content_type: String::new(),
         refresh_header: None,
         default_style: None,
+        policy: Default::default(),
         referrer_policy: None,
         image_preloads: Default::default(),
         style_sets: Default::default(),
@@ -2388,6 +2403,7 @@ fn load_request_with_visit(
                     character_encoding: "UTF-8",
                     refresh_header: None,
                     default_style: None,
+                    policy: Default::default(),
                     referrer_policy: None,
                     image_preloads: Default::default(),
                 });
@@ -2425,6 +2441,7 @@ fn load_request_with_visit(
             content_type: content_type.into(),
             refresh_header: response.header("refresh").map(str::to_owned),
             default_style: donnatella_render::default_stylesheet_set(&response).map(str::to_owned),
+            policy: response.document_policy(),
             referrer_policy: response.referrer_policy().map(|policy| policy.as_str().to_owned()),
             image_preloads: donnatella_render::ResponseImagePreloads::from_response(&response),
         });
@@ -2833,6 +2850,7 @@ fn close_page(page: &Rc<RefCell<PageState>>) {
     p.html.clear();
     p.refresh_header = None;
     p.default_style = None;
+    p.policy = Default::default();
     p.referrer_policy = None;
     p.image_preloads = Default::default();
 }
@@ -2907,6 +2925,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             p.restore_element_scroll.take())
     };
     // clone the shared caches out so the worker only moves Send types (Arc)
+    let policy = page.borrow().policy.clone();
     let css_cache = page.borrow().css_cache.clone();
     let js_cache = page.borrow().js_cache.clone();
     let img_cache = page.borrow().img_cache.clone();
@@ -2943,7 +2962,14 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         doc.character_encoding = character_encoding;
         doc.initialize_preferred_stylesheet_set(default_style);
         doc.set_referrer_metadata(referrer_policy, None);
+        doc.policy = policy;
+        doc.apply_meta_policy();
+        let _document_policy = DocumentPolicy::with_csp(&doc.policy);
+        // The speculative response cache is keyed only by URL. A script,
+        // font and stylesheet at the same URL need independent CSP checks.
+        let speculative = !doc.policy.active();
         let image_client = donnatella_net::Client {
+            policy: PAGE_POLICY.with_borrow(Clone::clone).destination("img-src"),
             // Browsers send an image-specific Accept; some CDNs negotiate on it.
             accept: Some("image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8".to_string()),
             ..page_client()
@@ -3013,8 +3039,10 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 donnatella_render::AuthorSheet::Linked { url, .. } => Some(url),
                 donnatella_render::AuthorSheet::Inline { .. } => None,
             });
-            prefetch.request_responses(sheets.chain(donnatella_js::document_script_urls(&doc)));
-            if let Some(origin) = &module_origin {
+            if speculative {
+                prefetch.request_responses(sheets.chain(donnatella_js::document_script_urls(&doc)));
+            }
+            if let Some(origin) = module_origin.as_ref().filter(|_| speculative) {
                 prefetch.request_modules(donnatella_js::document_module_urls(&doc).into_iter().filter(|url| {
                     donnatella_net::Url::parse(url).is_ok_and(|url| origin.same_http_origin(&url))
                 }));
@@ -3059,7 +3087,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 prefetch.request_images(visible_lazy_images.values().cloned());
                 show_early(paint);
             }
-            prefetch.request_responses(snapshot.background_urls());
+            if speculative { prefetch.request_responses(snapshot.background_urls()); }
             early_painter.start(snapshot);
         }
 
@@ -3095,7 +3123,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 return Some(resource.clone());
             }
             let asked = Instant::now();
-            let response = script_prefetch.response(u).unwrap_or_else(|| fetch_url(u));
+            let response = script_prefetch.response(u).unwrap_or_else(|| fetch_kind(u, "script-src-elem"));
             script_waited.set(script_waited.get() + asked.elapsed());
             let response = response.filter(|response| (200..300).contains(&response.status))?;
             let reusable = !response.disallows_unvalidated_reuse();
@@ -3105,7 +3133,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             }
             Some(resource)
         }));
-        engine.set_script_cors_client(page_client());
+        let mut script_client = page_client();
+        script_client.policy = script_client.policy.destination("script-src-elem");
+        engine.set_script_cors_client(script_client);
         let module_prefetch = prefetch.clone();
         engine.set_module_prefetch(Rc::new(move |url| {
             module_prefetch.module(url).map(|response| {
@@ -3337,7 +3367,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let resources = RefCell::new(HashMap::<String, Option<Vec<u8>>>::new());
         let resource = |u: &str| {
             resources.borrow_mut().entry(u.to_owned())
-                .or_insert_with(|| prefetch.response(u).unwrap_or_else(|| fetch_for_page(&url, u)).map(|r| r.body))
+                .or_insert_with(|| prefetch.response(u).unwrap_or_else(|| {
+                    embedded::allowed_from(&url, u).then(|| fetch_kind(u, "img-src")).flatten()
+                }).map(|r| r.body))
                 .clone()
         };
         let mut installed_fonts = Vec::new();
@@ -3962,7 +3994,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             }
             None
         });
-        prefetch.request_responses(backgrounds.into_inner());
+        if speculative { prefetch.request_responses(backgrounds.into_inner()); }
         for (el, img) in donnatella_render::collect_styled_background_images(&doc, &page_styles.elements, &resource) {
             images.entry(el).or_insert(img);
         }
@@ -3972,9 +4004,15 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let fonts = donnatella_css::collect_font_faces(&css);
         early_painter.stop();
         if fonts != installed_fonts {
-            prefetch.request_responses(donnatella_render::webfont::missing_webfont_urls(&css, doc.url.as_deref()));
-            let nfonts = donnatella_render::webfont::install_webfonts(&css, doc.url.as_deref(), &|u| {
-                resource(u)
+            if speculative {
+                prefetch.request_responses(donnatella_render::webfont::missing_webfont_urls(&css, doc.url.as_deref()));
+            }
+            let nfonts = donnatella_render::webfont::install_webfonts_with_policy(&css, doc.url.as_deref(), &doc.policy, &|u| {
+                if speculative {
+                    resource(u)
+                } else if embedded::allowed_from(&url, u) {
+                    fetch_kind(u, "font-src").map(|response| response.body)
+                } else { None }
             });
             eprintln!("[donnatella] render tab={} webfonts={}", tab_id, nfonts);
             installed_fonts = fonts;
@@ -4639,7 +4677,7 @@ fn render_frameset(
         fetch_url(url).map(|response| embedded::EmbeddedResponse::from_fetch(response, "text/html"))
     };
     let load = |url: &str| {
-        let response = fetch_url(url)?;
+        let response = fetch_kind(url, "img-src")?;
         (response.final_url.scheme() != "file" || donnatella_net::Url::parse(url).ok()?.scheme() == "file")
             .then_some(response.body)
     };
@@ -6738,14 +6776,15 @@ fn reload_child(
     };
     spawn_worker(move || {
         let mut client = referrer.map_or_else(page_client, |referrer| referrer.client(&page_client()));
-        client.policy = client.policy.for_document(&parent_security).for_document(&child_security);
+        client.policy = client.policy.for_document(&parent_security).for_document(&child_security)
+            .with_csp(&parent.policy).destination(embedded::navigation_directive(&parent, node));
         reload.response = if reload.resource_revision.is_some() {
             child_runtime::reload_entry(
-                &parent, &parent_security, &child_security, reload.previous.clone(), Some(&client), &|_| None,
+                &parent, &parent_security, &child_security, "object-src", reload.previous.clone(), Some(&client), &|_| None,
             )
         } else {
             child_runtime::reload_response(&parent_security, &child_security, &reload.previous, Some(&client), &|_| None)
-                .map(|response| {
+                .and_then(|response| {
                     let scripts = child_runtime::ScriptSettings::for_frame(parent.scripting_enabled, parent.get_attribute(node, "sandbox"));
                     embedded::frame_history_response(&parent, node, response, scripts, true)
                 })
@@ -6850,7 +6889,9 @@ fn navigate_child_request(
                 (page.tab_id, page.navigation_seq, ticket, is_object, nested_source)
             };
             let mut client = page_client();
-            client.policy = client.policy.for_document(&page.borrow().url);
+            let policy = with_document(page, |doc| doc.policy.clone()).unwrap_or_default();
+            client.policy = client.policy.for_document(&page.borrow().url).with_csp(&policy)
+                .destination(if is_object { "object-src" } else { "frame-src" });
             if let Some((_, source, _, _)) = &nested_source {
                 client.policy = client.policy.for_document(&source.security_url);
             }

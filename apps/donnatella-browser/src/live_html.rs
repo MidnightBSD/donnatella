@@ -26,6 +26,7 @@ pub(crate) fn start(
     document.character_encoding = snapshot.character_encoding;
     document.content_type = snapshot.content_type;
     document.url.clone_from(&snapshot.url);
+    document.policy.clone_from(&snapshot.policy);
     document
         .inherited_base_url
         .clone_from(&snapshot.inherited_base_url);

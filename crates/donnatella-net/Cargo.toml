@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+donnatella-policy = { path = "../donnatella-policy" }
 url = "2.5"
 encoding_rs = "0.8"
 donnatella-storage = { path = "../donnatella-storage" }

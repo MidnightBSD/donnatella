@@ -38,3 +38,5 @@ pub fn phase() -> u8 {
 }
 
 pub use user_agent::{platform, user_agent};
+
+pub use donnatella_policy::Policy;

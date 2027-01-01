@@ -269,11 +269,12 @@ fn interact_in_child(
                 }
             }
             let doc = host.doc.borrow().clone();
+            let _csp = crate::DocumentPolicy::with_csp(&doc.policy);
             let fetch = |url: &str| {
                 if !embedded::allowed_from(&containing.security_url, url) {
                     return None;
                 }
-                let response = crate::fetch_for_page(&containing.security_url, url)?;
+                let response = crate::fetch_kind(url, embedded::navigation_directive(&doc, hop.node))?;
                 let response = embedded::EmbeddedResponse::from_fetch(response, "text/html");
                 embedded::allowed_from(&containing.security_url, &response.url).then_some(response)
             };
@@ -720,6 +721,7 @@ mod tests {
                     _ => panic!("unexpected document request {url}"),
                 };
                 Some(embedded::EmbeddedResponse {
+                    policy: Default::default(),
                     status: 200,
                     url: url.to_owned(),
                     content_type: mime.into(),
@@ -918,6 +920,7 @@ mod tests {
                 _ => panic!("unexpected fixture request: {url}"),
             };
             Some(embedded::EmbeddedResponse {
+                policy: Default::default(),
                 status: 200,
                 url: url.into(),
                 content_type: "text/html".into(),

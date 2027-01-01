@@ -26,7 +26,8 @@ impl Document {
         let base = self
             .first_base_href()
             .and_then(|(_, href)| fallback.join(href).ok())
-            .filter(|url| !matches!(url.scheme(), "data" | "javascript"));
+            .filter(|url| !matches!(url.scheme(), "data" | "javascript"))
+            .filter(|url| self.policy.allows("base-uri", url.as_str()));
         let mut target = base.as_ref().unwrap_or(fallback).join(reference).ok()?;
         let fragment = target.fragment().filter(|fragment| !fragment.is_empty())?;
         let fragment = percent_decode(fragment);

@@ -206,13 +206,18 @@ fn prepare(host: &Rc<DomHost>, node: NodeId, parser_inserted: bool) -> Option<Pr
         if !external && text.is_empty() {
             return None;
         }
+        if !external && !doc.policy.inline("script-src-elem", &text, doc.get_attribute(node, "nonce")) {
+            doc.mark_script_started(node);
+            return None;
+        }
         let source = if let Some(src) = src {
             let encoding = doc.get_attribute(node, "charset")
                 .and_then(|charset| Encoding::for_label(charset.as_bytes()))
                 .or_else(|| Encoding::for_label(doc.character_encoding.as_bytes()))
                 .unwrap_or(UTF_8);
             ScriptSource::External {
-                url: resolve_script_url(&doc, node, src),
+                url: resolve_script_url(&doc, node, src)
+                    .filter(|url| doc.policy.allows("script-src-elem", url)),
                 encoding,
                 cors: classic_cors_mode(&doc, node),
             }
@@ -284,6 +289,7 @@ pub fn document_script_urls(doc: &Document) -> Vec<String> {
             Some(Kind::Module | Kind::ImportMap) | None => false,
         })
         .filter_map(|node| resolve_script_url(doc, node, doc.get_attribute(node, "src")?))
+        .filter(|url| doc.policy.allows("script-src-elem", url))
         .collect()
 }
 
@@ -296,6 +302,7 @@ pub fn document_module_urls(doc: &Document) -> Vec<String> {
         .filter(|&node| is_script(doc, node) && !doc.script_already_started(node))
         .filter(|&node| script_kind(doc, node) == Some(Kind::Module))
         .filter_map(|node| resolve_script_url(doc, node, doc.get_attribute(node, "src")?))
+        .filter(|url| doc.policy.allows("script-src-elem", url))
         .collect()
 }
 
@@ -373,11 +380,16 @@ fn document_matches_script_origin(host: &DomHost, url: &str) -> bool {
 
 fn load_raw_script(host: &DomHost, url: &str) -> Option<ScriptResource> {
     let loader = host.script_loader.borrow().clone()?;
-    loader(url)
+    let resource = loader(url)?;
+    if let Some(target) = resource.final_url.as_deref() {
+        if !host.doc.borrow().policy.allows("script-src-elem", target) { return None; }
+    }
+    Some(resource)
 }
 
 fn load_cors_script(host: &DomHost, url: &Url, mode: CorsMode) -> Option<ScriptResource> {
-    let client = host.script_cors_client.borrow().clone()?;
+    let mut client = host.script_cors_client.borrow().clone()?;
+    client.policy = client.policy.with_csp(&host.doc.borrow().policy).destination("script-src-elem");
     let origin = document_origin(host)?;
     // Use the actual realm origin, even for inherited about:blank and srcdoc.
     // An opaque HTTPS document still supplies its scheme for mixed content.
@@ -391,6 +403,7 @@ fn load_cors_script(host: &DomHost, url: &Url, mode: CorsMode) -> Option<ScriptR
 }
 
 pub(crate) fn load_module_resource(host: &DomHost, url: &str) -> Option<ScriptResource> {
+    if !host.doc.borrow().policy.allows("script-src-elem", url) { return None; }
     if let Some(http) = http_url(url).filter(|_| host.script_cors_client.borrow().is_some()) {
         if let Some(prefetched) = host.module_prefetch.borrow().as_ref().and_then(|load| load(url)) {
             return prefetched;
