@@ -88,7 +88,7 @@ pub(super) fn sibling_target(
     let url = match action {
         ControlAction::FollowLink(link) => &link.url,
         ControlAction::Navigate {
-            request: Submission::Get { url } | Submission::Post { url, .. },
+            request: Submission::Get { url, .. } | Submission::Post { url, .. },
             ..
         } => url,
         _ => return None,

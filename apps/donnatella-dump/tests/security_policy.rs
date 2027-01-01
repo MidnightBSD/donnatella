@@ -172,3 +172,127 @@ fn style_and_base_use_document_policy() {
     assert!(output.contains("[console.log] 42px"), "{output}");
     assert!(output.contains("[console.log] false"), "{output}");
 }
+
+#[test]
+fn response_sandbox_controls_parser_scripts_and_request_submit() {
+    let html = r#"<form id=f></form><script>
+      console.log('script-active');
+      const form = document.getElementById('f');
+      form.addEventListener('submit', e => { e.preventDefault(); console.log('submit-active') });
+      form.requestSubmit();
+    </script>"#;
+    for (name, tokens, scripts, forms) in [
+        ("denied", "", false, false),
+        ("scripts", "allow-scripts", true, false),
+        ("both", "allow-scripts allow-forms", true, true),
+    ] {
+        let output = run(
+            name,
+            &format!("Content-Security-Policy: sandbox {tokens}\r\n"),
+            html,
+        );
+        assert_eq!(
+            output.contains("[console.log] script-active"),
+            scripts,
+            "{output}"
+        );
+        assert_eq!(
+            output.contains("[console.log] submit-active"),
+            forms,
+            "{output}"
+        );
+    }
+}
+
+#[test]
+fn response_sandbox_isolates_origin_and_site_storage() {
+    let html = r#"<script>
+      document.cookie = 'test=1';
+      localStorage.setItem('test', 'yes');
+      console.log('opaque=' + (window.origin === 'null'));
+      console.log('cookie=' + document.cookie.includes('test=1'));
+      console.log('storage=' + (localStorage.getItem('test') === 'yes'));
+    </script>"#;
+    for (name, tokens, opaque) in [
+        ("opaque", "allow-scripts", true),
+        ("tuple", "allow-scripts allow-same-origin", false),
+    ] {
+        let output = run(
+            name,
+            &format!("Content-Security-Policy: sandbox {tokens}\r\n"),
+            html,
+        );
+        for (key, expected) in [
+            ("opaque", opaque),
+            ("cookie", !opaque),
+            ("storage", !opaque),
+        ] {
+            assert!(
+                output.contains(&format!("[console.log] {key}={expected}")),
+                "{output}"
+            );
+        }
+    }
+}
+
+#[test]
+fn frame_get_form_does_not_follow_a_blocked_redirect() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", server.local_addr().unwrap());
+    let allowed = format!("{url}submit");
+    let (done, stop) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        server.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut paths = Vec::new();
+        while std::time::Instant::now() < deadline {
+            let Ok((mut stream, _)) = server.accept() else {
+                if stop.try_recv().is_ok() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            let request = String::from_utf8(request).unwrap();
+            let path = request.split_whitespace().nth(1).unwrap();
+            paths.push(path.to_owned());
+            if path.starts_with("/submit?") {
+                stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: /denied\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            } else {
+                let body = if path == "/" {
+                    "<iframe name=result></iframe><form id=f target=result action=/submit><input name=q value=ok></form><script>document.getElementById('f').submit()</script>"
+                } else {
+                    "<script>console.log('redirect script executed')</script>"
+                };
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Security-Policy: form-action {allowed}; frame-src 'self'\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        }
+        paths
+    });
+    let dir = std::env::temp_dir().join(format!("donna-form-policy-{}", std::process::id()));
+    let output = Command::new(env!("CARGO_BIN_EXE_donnatella-dump"))
+        .env("XDG_DATA_HOME", &dir)
+        .env("XDG_CACHE_HOME", &dir)
+        .args(["--run-scripts", "--fetch", &url])
+        .output()
+        .unwrap();
+    let _ = done.send(());
+    let paths = worker.join().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(paths, ["/", "/submit?q=ok"]);
+}

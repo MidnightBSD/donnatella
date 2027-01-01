@@ -187,7 +187,7 @@ impl<S: Read + Write> BufferedStream<S> {
 
 /// Send one request and read one response on `stream`.
 pub fn send<S: Read + Write>(stream: S, req: &Request, host: &str) -> io::Result<Response> {
-    send_with_body(stream, req, host, &req.body, None)
+    send_with_body(stream, req, host, &req.body, None, Default::default())
 }
 
 /// Send a request with a borrowed body to avoid copying large payloads.
@@ -197,8 +197,9 @@ pub(crate) fn send_with_body<S: Read + Write>(
     host: &str,
     body: &[u8],
     limit: Option<usize>,
+    dispatch: crate::client::hsts::Dispatch,
 ) -> io::Result<Response> {
-    exchange(stream, req, host, body, limit, false).map(|(response, _)| response).map_err(|failure| failure.error)
+    exchange(stream, req, host, body, limit, false, dispatch).map(|(response, _)| response).map_err(|failure| failure.error)
 }
 
 /// A request that got no usable response.
@@ -219,9 +220,10 @@ pub(crate) fn exchange<S: Read + Write>(
     body: &[u8],
     limit: Option<usize>,
     persistent: bool,
+    dispatch: crate::client::hsts::Dispatch,
 ) -> Result<(Response, Option<S>), Failure> {
     let mut bs = BufferedStream::new(stream);
-    match exchange_buffered(&mut bs, req, host, body, limit, persistent) {
+    match exchange_buffered(&mut bs, req, host, body, limit, persistent, dispatch) {
         Ok(response) => {
             let reusable = persistent && bs.pos == bs.buf.len() && keeps_connection(req, &response);
             Ok((response, reusable.then(|| bs.into_inner())))
@@ -265,6 +267,7 @@ fn exchange_buffered<S: Read + Write>(
     body: &[u8],
     limit: Option<usize>,
     persistent: bool,
+    dispatch: crate::client::hsts::Dispatch,
 ) -> io::Result<Response> {
     let breaks_line = |s: &str| s.contains(['\r', '\n', '\0']);
     if breaks_line(&req.method)
@@ -318,7 +321,11 @@ fn exchange_buffered<S: Read + Write>(
             head.push_str("\r\n");
         }
     }
-    bs.write_all(head.as_bytes())?;
+    {
+        // Never hold the dispatch permit while waiting for a response.
+        let _permit = dispatch.check()?;
+        bs.write_all(head.as_bytes())?;
+    }
     if !body.is_empty() {
         bs.write_all(body)?;
     }

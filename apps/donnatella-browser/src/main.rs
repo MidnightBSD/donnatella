@@ -571,7 +571,7 @@ fn build_ui(app: &Application) {
             let status = status.clone();
             move |url| {
                 if let Some(tab) = current_tab(&tabs, &notebook) {
-                    load_request_with_visit(tab.id, &tab.page, Submission::Get { url: url.to_owned() },
+                    load_request_with_visit(tab.id, &tab.page, Submission::Get { form_policy: None, url: url.to_owned() },
                         HistoryAction::Push, &url_entry, &status, None, None, None);
                 }
             }
@@ -823,7 +823,7 @@ fn build_ui(app: &Application) {
         move || {
             let id = next_id.get();
             next_id.set(id + 1);
-            let request = Submission::Get { url: preferences::home_url() };
+            let request = Submission::Get { form_policy: None, url: preferences::home_url() };
             make_tab(&notebook, &url_entry, &status, &tabs, id, request, None, id, None);
         }
     };
@@ -1039,7 +1039,7 @@ fn build_ui(app: &Application) {
             if let Some(tab) = current_tab(&tabs, &notebook) {
                 let url = tab.page.borrow().url.clone();
                 load_request_with_history(
-                    tab.id, &tab.page, Submission::Get { url }, HistoryAction::Reload, &url_entry, &status, None,
+                    tab.id, &tab.page, Submission::Get { url, form_policy: None }, HistoryAction::Reload, &url_entry, &status, None,
                 );
             }
         }
@@ -1217,7 +1217,7 @@ fn build_ui(app: &Application) {
                         if let Some(tab) = current {
                             let (url, action) = if replace { (url, HistoryAction::Replace) }
                                 else { (url_with_default_scheme(url), HistoryAction::Push) };
-                            load_request_with_history(tab.id, &tab.page, Submission::Get { url },
+                            load_request_with_history(tab.id, &tab.page, Submission::Get { url, form_policy: None },
                                 action, &url_entry, &status, Some(regions));
                         }
                     }
@@ -1254,7 +1254,7 @@ fn build_ui(app: &Application) {
                                 page.history.can_reload().then(|| page.url.clone())
                             };
                             if let Some(url) = url {
-                                load_request_with_history(tab.id, &tab.page, Submission::Get { url },
+                                load_request_with_history(tab.id, &tab.page, Submission::Get { url, form_policy: None },
                                     HistoryAction::Reload, &url_entry, &status, Some(regions));
                             }
                         } else {
@@ -1266,7 +1266,7 @@ fn build_ui(app: &Application) {
                             .find(|tab| tab.id == tab_id && tab.page.borrow().navigation_seq == navigation)
                             .cloned();
                         if let Some(tab) = tab {
-                            load_request_with_history(tab.id, &tab.page, Submission::Get { url },
+                            load_request_with_history(tab.id, &tab.page, Submission::Get { url, form_policy: None },
                                 HistoryAction::Replace, &url_entry, &status, Some(regions));
                         }
                     }
@@ -2274,7 +2274,7 @@ fn load_url(
     url_entry: &Entry,
     status: &Label,
 ) {
-    load_request_with_visit(tab_id, page, Submission::Get { url: url_with_default_scheme(url) }, HistoryAction::Push, url_entry, status, None, None, None);
+    load_request_with_visit(tab_id, page, Submission::Get { form_policy: None, url: url_with_default_scheme(url) }, HistoryAction::Push, url_entry, status, None, None, None);
 }
 
 fn url_with_default_scheme(url: String) -> String {
@@ -2363,10 +2363,10 @@ fn load_request_with_visit(
     let requested_url = url.to_owned();
     let request = match history {
         HistoryAction::Traverse(index) => page.borrow().history.resource_url(index)
-            .map(|url| Submission::Get { url: url.to_owned() }).unwrap_or(request),
+            .map(|url| Submission::Get { form_policy: None, url: url.to_owned() }).unwrap_or(request),
         _ => request,
     };
-    let network_get = matches!(&request, Submission::Get { url } if embedded::is_http_url(url));
+    let network_get = matches!(&request, Submission::Get { url, .. } if embedded::is_http_url(url));
     // Browsers send the previous page's URL as Referer on navigation.
     let navigation_referer = page.borrow().url.clone();
     let seq = {
@@ -2378,8 +2378,12 @@ fn load_request_with_visit(
         page.loading_document = true;
         page.navigation_seq
     };
+    let mut policy = donnatella_net::ResourcePolicy::navigation(initiator.as_deref());
+    if let Some(form_policy) = request.form_policy() {
+        policy = policy.with_form_action(form_policy);
+    }
     let client = donnatella_net::Client {
-        policy: donnatella_net::ResourcePolicy::navigation(initiator.as_deref()),
+        policy,
         revalidate: matches!(history, HistoryAction::Reload),
         ..page_client()
     };
@@ -2395,7 +2399,7 @@ fn load_request_with_visit(
             });
         };
         let response = match request {
-            Submission::Get { url } if url == "about:home" || url == "about:blank" => {
+            Submission::Get { url, .. } if url == "about:home" || url == "about:blank" => {
                 let html = if url == "about:home" { HOME_HTML } else { "<html><body></body></html>" };
                 inbox().lock().unwrap().push(InboxMsg::Loaded {
                     tab_id, seq, requested_url, history, network_get, private, visit: None, url,
@@ -2409,11 +2413,11 @@ fn load_request_with_visit(
                 });
                 return;
             }
-            Submission::Get { url } => match donnatella_net::fetch_with(&client, &url) {
+            Submission::Get { url, .. } => match donnatella_net::fetch_with(&client, &url) {
                 Ok(response) => response,
                 Err(error) => { failed(&url, &error); return; }
             },
-            Submission::Post { url, content_type, body } => {
+            Submission::Post { url, content_type, body, .. } => {
                 match donnatella_net::post_with(&client, &url, &content_type, &body) {
                     Ok(response) => response,
                     Err(error) => { failed(&url, &error); return; }
@@ -2422,9 +2426,10 @@ fn load_request_with_visit(
         };
         let url = response.final_url.to_string();
         let content_type = response.header("content-type").unwrap_or("text/html");
+        let policy = response.document_policy();
         let decoded = donnatella_html::decode_markup_with_scripting(
             &response.body, content_type, content_type.to_ascii_lowercase().contains("xml") || url.ends_with(".xhtml"),
-            None, SCRIPTING_ENABLED.load(Ordering::Relaxed),
+            None, SCRIPTING_ENABLED.load(Ordering::Relaxed) && policy.scripts_allowed(),
         );
         inbox().lock().unwrap().push(InboxMsg::Loaded {
             tab_id,
@@ -2441,7 +2446,7 @@ fn load_request_with_visit(
             content_type: content_type.into(),
             refresh_header: response.header("refresh").map(str::to_owned),
             default_style: donnatella_render::default_stylesheet_set(&response).map(str::to_owned),
-            policy: response.document_policy(),
+            policy,
             referrer_policy: response.referrer_policy().map(|policy| policy.as_str().to_owned()),
             image_preloads: donnatella_render::ResponseImagePreloads::from_response(&response),
         });
@@ -2453,7 +2458,7 @@ fn traverse_history(tab: &Tab, delta: isize, entry: &Entry, status: &Label,
     let destination = tab.page.borrow().history.destination(delta);
     if let Some((position, url)) = destination {
         load_request_with_history(
-            tab.id, &tab.page, Submission::Get { url }, HistoryAction::Traverse(position), entry, status, regions,
+            tab.id, &tab.page, Submission::Get { url, form_policy: None }, HistoryAction::Traverse(position), entry, status, regions,
         );
     }
 }
@@ -2946,7 +2951,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let try_xml = ctype.to_ascii_lowercase().contains("xml")
             || resource_is_xhtml
             || html.trim_start().starts_with("<?xml");
-        let scripting = SCRIPTING_ENABLED.load(Ordering::Relaxed);
+        let scripting = SCRIPTING_ENABLED.load(Ordering::Relaxed) && policy.scripts_allowed();
         let mut doc = xml_document::parse(&html, &url, &ctype, try_xml)
             .unwrap_or_else(|| donnatella_html::parse_document_with_scripting(&html, scripting));
         doc.scripting_enabled &= scripting;
@@ -5863,7 +5868,7 @@ fn perform_control_action(
         },
         ControlAction::Navigate { request, target, .. } => follow_target(page, request, target, entry, status, false),
         ControlAction::FollowLink(link) => {
-            follow_target(page, Submission::Get { url: link.url }, link.target, entry, status, link.user_activation);
+            follow_target(page, Submission::Get { form_policy: None, url: link.url }, link.target, entry, status, link.user_activation);
         }
         ControlAction::Download(download) => begin_download(page, download, status),
         ControlAction::Refresh => rerender_page(page),
@@ -6593,7 +6598,7 @@ fn open_target(page: &Rc<RefCell<PageState>>, request: Submission, name: Option<
 }
 
 fn open_link(page: &Rc<RefCell<PageState>>, url: String, name: Option<String>) {
-    open_target(page, Submission::Get { url }, name);
+    open_target(page, Submission::Get { url, form_policy: None }, name);
 }
 
 fn form_destination(page: &Rc<RefCell<PageState>>, target: Option<&str>) -> frames::Target {
@@ -6870,8 +6875,11 @@ fn navigate_child_request(
 ) {
     let node = target.node();
     match request {
-        Submission::Get { url } => { navigate_child_get(page, target, url, None, child_history::Update::Push, initiator, None); }
-        Submission::Post { url, content_type, body } => {
+        Submission::Get { url, form_policy } => {
+            let referrer = form_policy.map(refresh_referrer::RefreshReferrer::for_form);
+            navigate_child_get(page, target, url, None, child_history::Update::Push, initiator, referrer);
+        }
+        Submission::Post { url, content_type, body, form_policy } => {
             let (tab_id, navigation, ticket, is_object, nested_source) = {
                 let page = page.borrow();
                 let mut state = page.child_frames(target).lock().unwrap();
@@ -6894,6 +6902,9 @@ fn navigate_child_request(
                 .destination(if is_object { "object-src" } else { "frame-src" });
             if let Some((_, source, _, _)) = &nested_source {
                 client.policy = client.policy.for_document(&source.security_url);
+            }
+            if let Some(form_policy) = &form_policy {
+                client.policy = client.policy.with_form_action(form_policy);
             }
             status.set_label("Submitting form to embedded frame…");
             spawn_worker(move || {
@@ -7723,7 +7734,7 @@ fn navigate_child_link(
     status: &Label,
 ) -> bool {
     let url = if target == frames::Target::Top { url_with_default_scheme(url) } else { url };
-    navigate_child_target(page, source, target, Submission::Get { url }, entry, status)
+    navigate_child_target(page, source, target, Submission::Get { url, form_policy: None }, entry, status)
 }
 
 fn navigate_child_target(

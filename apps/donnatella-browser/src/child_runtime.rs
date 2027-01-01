@@ -302,12 +302,14 @@ impl Child {
                     Some(&fetched)
                 }
                 Source::Refresh(url, referrer) => {
+                    if !referrer.allows_form_action(url) { return Err(ChildLoadError::Failed); }
                     if !embedded::allowed_from(parent, url) || !parent_csp.allows("frame-src", url) { return Err(ChildLoadError::Failed); }
                     fetched = if images.is_some() && embedded::is_http_url(url) {
                         referrer.fetch(url, &donnatella_net::Client { policy: crate::PAGE_POLICY.with_borrow(|policy| policy.clone().destination("frame-src")), ..crate::page_client() })
                     } else {
                         fetch_document(url)
                     }.ok_or(ChildLoadError::Failed)?;
+                    if !referrer.allows_form_action(&fetched.url) { return Err(ChildLoadError::Failed); }
                     Some(&fetched)
                 }
                 Source::Posted(response) => Some(response),
@@ -358,20 +360,21 @@ impl Child {
                     return Err(ChildLoadError::Failed);
                 };
 
+            let policy = if let Some(response) = response {
+                response.policy.embedded(&parent_csp).ok_or(ChildLoadError::Failed)?
+            } else {
+                parent_csp.inherited()
+            };
             let (mut document, alternate) = embedded::parse_embedded_document_with_fallback(
                 &markup,
                 url,
                 base,
                 content_type,
-                key.scripts.enabled,
+                key.scripts.enabled && policy.scripts_allowed(),
                 margins,
             );
             let markup = alternate.map_or(markup, Arc::from);
-            document.policy = if let Some(response) = response {
-                response.policy.embedded(&parent_csp).ok_or(ChildLoadError::Failed)?
-            } else {
-                parent_csp.inherited()
-            };
+            document.policy = policy;
             document.apply_meta_policy();
             document.character_encoding = encoding;
             document.initialize_preferred_stylesheet_set(response.and_then(|response| response.default_style.clone()));
@@ -409,7 +412,7 @@ impl Child {
                 _ => false,
             }
         });
-        let scripts = if let Some(initial) = initial.as_ref().filter(|_| adopt_initial) {
+        let mut scripts = if let Some(initial) = initial.as_ref().filter(|_| adopt_initial) {
             let live_doc = initial.document.host().doc.borrow();
             document.inherited_base_url.clone_from(&live_doc.inherited_base_url);
             document.scripting_enabled = live_doc.scripting_enabled;
@@ -421,6 +424,11 @@ impl Child {
         } else {
             key.scripts
         };
+        scripts.enabled &= document.policy.scripts_allowed();
+        scripts.forms_allowed &= document.policy.forms_allowed();
+        scripts.opaque_origin |= document.policy.sandboxed_origin();
+        scripts.meta_refresh_allowed &= document.policy.scripts_allowed();
+        document.scripting_enabled &= scripts.enabled;
         let history_response = match source {
             Source::History(entry) => entry.response.clone(),
             _ => Arc::new(child_history::Response {
@@ -710,7 +718,7 @@ impl Child {
             let parent_request = match self.nested_navigation.take_parent_request(
                 &engine.host.doc.borrow(), &self.embedded_objects,
             ) {
-                Some(nested_navigation::ParentPayload::Get(request)) => Some(request),
+                Some(nested_navigation::ParentPayload::Get(request, referrer)) => Some((request, referrer)),
                 Some(nested_navigation::ParentPayload::Post(post)) => { parent_post = Some(post); None },
                 None => None,
             };
@@ -735,7 +743,10 @@ impl Child {
                             initiator: embedded::is_about_blank(&url).then(|| engine.navigation_initiator()),
                             url, replace: true,
                         }
-                    })).or(parent_request),
+                    })).or_else(|| parent_request.map(|(request, referrer)| {
+                        refresh_referrer = referrer;
+                        request
+                    })),
                 validation.or_else(|| engine.take_picker_request().and_then(|node| {
                     crate::script_picker_action(&engine.host.doc.borrow(), node)
                 })),
@@ -3512,7 +3523,7 @@ mod tests {
         assert_eq!(ready.len(), 2);
         assert!(ready.iter().all(|entry| Arc::ptr_eq(&entry.token, token)));
         assert!(matches!(ready[0].output.action.as_ref(),
-            Some(crate::ControlAction::Navigate { request: crate::Submission::Get { url }, target: None, .. })
+            Some(crate::ControlAction::Navigate { request: crate::Submission::Get { url, .. }, target: None, .. })
                 if url == "https://example.test/inside?"));
         assert!(matches!(ready[1].output.action.as_ref(),
             Some(crate::ControlAction::Navigate { request: crate::Submission::Post { url, .. }, target: Some(target), .. })

@@ -2697,6 +2697,7 @@ fn el_form_request_submit(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut 
 
 fn can_submit_form(cap: &ElCap) -> bool {
     cap.host.has_browsing_context.get() && cap.host.forms_allowed.get()
+        && cap.host.doc.borrow().policy.forms_allowed()
         && cap.host.doc.borrow().is_connected(cap.node)
 }
 

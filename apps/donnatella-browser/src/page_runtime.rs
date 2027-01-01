@@ -923,7 +923,7 @@ mod tests {
         assert_eq!(body, b"q=body");
         assert_eq!(target.as_deref(), Some("two"));
         let Some(ControlAction::Navigate {
-            request: crate::Submission::Get { url }, target, ..
+            request: crate::Submission::Get { url, .. }, target, ..
         }) = pending.next() else { panic!("the first form's new GET replaces its old task"); };
         assert_eq!(url, "https://example.test/new?");
         assert_eq!(target.as_deref(), Some("three"));
@@ -1217,7 +1217,7 @@ mod tests {
                 assert_eq!(text(&mut page, "go.form.id"), "other");
                 let expected_entries = if event == "submit" { "q=original\r\n" } else { "q=original\r\nclicked=yes\r\n" };
                 let Some(ControlAction::Navigate {
-                    request: crate::forms::Submission::Post { url, content_type, body }, target, ..
+                    request: crate::forms::Submission::Post { url, content_type, body, .. }, target, ..
                 }) = action else { panic!("expected POST from native={native}, event={event}") };
                 assert_eq!(url, "https://example.test/override");
                 assert_eq!(target.as_deref(), Some("override-frame"));
@@ -1662,7 +1662,7 @@ mod tests {
 
         page.eval("t.value = 'from handler';").unwrap();
         let mut doc = page.host.doc.borrow().clone();
-        let crate::ControlAction::Navigate { request: crate::forms::Submission::Get { url }, .. } =
+        let crate::ControlAction::Navigate { request: crate::forms::Submission::Get { url, .. }, .. } =
             crate::submit_form(&mut doc, &mut forms, form, None) else { panic!("submit expected") };
         assert_eq!(url, "https://example.test/result?note=from+handler");
         assert_eq!(doc.text_content(textarea), "script default");

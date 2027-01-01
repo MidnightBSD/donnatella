@@ -36,7 +36,7 @@ struct ParentRequest {
 }
 
 pub(super) enum ParentPayload {
-    Get(NavigationRequest),
+    Get(NavigationRequest, Option<crate::refresh_referrer::RefreshReferrer>),
     Post(super::ParentPost),
 }
 
@@ -115,8 +115,8 @@ impl NestedNavigation {
             .then_some(validation)
     }
 
-    pub(super) fn queue_parent_request(&mut self, node: NodeId, token: Arc<()>, request: NavigationRequest) {
-        self.parent_request = Some(ParentRequest { node, token, payload: ParentPayload::Get(request) });
+    pub(super) fn queue_parent_request(&mut self, node: NodeId, token: Arc<()>, request: NavigationRequest, referrer: Option<crate::refresh_referrer::RefreshReferrer>) {
+        self.parent_request = Some(ParentRequest { node, token, payload: ParentPayload::Get(request, referrer) });
     }
 
     pub(super) fn take_parent_request(&mut self, document: &Document, children: &ChildDocuments) -> Option<ParentPayload> {
@@ -362,6 +362,8 @@ impl NestedNavigation {
                         continue;
                     };
                     let effect = crate::child_events::Effect::Control(action);
+                    let form_referrer = super::nested_input::form_navigation_policy(&effect).cloned()
+                        .map(crate::refresh_referrer::RefreshReferrer::for_form);
                     let (request, parent) = child.document.with_engine(agent.as_deref_mut(), |engine| {
                         (super::nested_input::default_request(
                             &effect, &engine.host, engine.navigation_initiator(), &child.security_url,
@@ -373,11 +375,14 @@ impl NestedNavigation {
                         ))
                     }).unwrap_or((None, None));
                     navigation.output.request = request;
+                    if navigation.output.request.is_some() {
+                        navigation.output.refresh_referrer = form_referrer.clone();
+                    }
                     if let Some(parent) = parent {
                         let allowed = matches!(&parent, NavigationRequest::Load { url, .. }
                             if embedded::allowed_from(security_url, url));
                         if allowed {
-                            self.queue_parent_request(node, navigation.token.clone(), parent);
+                            self.queue_parent_request(node, navigation.token.clone(), parent, form_referrer);
                             changed = true;
                         }
                     }
@@ -391,6 +396,7 @@ impl NestedNavigation {
                 if let Some(ControlAction::Navigate {
                     request:
                         Submission::Post {
+                            form_policy,
                             url,
                             content_type,
                             body,
@@ -421,7 +427,7 @@ impl NestedNavigation {
                         && embedded::allowed_from(&child.security_url, &url)
                     {
                         let post = super::ParentPost {
-                            request: Submission::Post { url, content_type, body },
+                            request: Submission::Post { url, content_type, body, form_policy },
                             source: super::ParentPostSource {
                                 node, token: navigation.token.clone(), owner: initiator.clone(), security_url: child.security_url.clone(),
                             },
@@ -464,6 +470,9 @@ impl NestedNavigation {
                         let security_url = security_url.to_owned();
                         let mut client = crate::page_client();
                         client.policy = client.policy.for_document(&security_url).for_document(&child.security_url).with_csp(&document.policy).destination(directive);
+                        if let Some(form_policy) = &form_policy {
+                            client.policy = client.policy.with_form_action(form_policy);
+                        }
                         crate::spawn_worker(move || {
                             let response = donnatella_net::post_with(&client, &url, &content_type, &body)
                                 .ok()
@@ -599,7 +608,8 @@ impl NestedNavigation {
                             } else {
                                 fetch(url)
                             }?;
-                            sibling.as_ref().is_none_or(|target| target.allows(&response.url)).then_some(response)
+                            (sibling.as_ref().is_none_or(|target| target.allows(&response.url))
+                                && navigation.output.refresh_referrer.as_ref().is_none_or(|referrer| referrer.allows_form_action(&response.url))).then_some(response)
                         },
                     ) {
                         self.begin_document(node, update, entry);
@@ -889,7 +899,7 @@ mod tests {
         navigation.sources.insert(node, LiveSource::of(&doc, node).unwrap());
         navigation.queue_parent_request(node, Arc::new(()), NavigationRequest::Load {
             url: "https://example.test/next".into(), replace: false, initiator: None,
-        });
+        }, None);
         assert!(navigation.take_parent_request(&doc, &ChildDocuments::default()).is_none());
         assert!(!navigation.has_pending_output());
     }
@@ -913,7 +923,7 @@ mod tests {
         let queued = |document: &Document, token: Arc<()>| RoutedExternalNavigation {
             path: vec![embedded::LiveHop::from_runtime(document, node, token).unwrap()],
             navigation: crate::child_events::ExternalNavigation {
-                request: Submission::Get { url: url.into() },
+                request: Submission::Get { form_policy: None, url: url.into() },
                 destination: crate::frames::Target::Top,
             },
         };

@@ -12,7 +12,7 @@ mod cancellation;
 mod cors;
 mod pool;
 mod policy;
-mod hsts;
+pub(crate) mod hsts;
 pub use policy::ResourcePolicy;
 pub use cache::HttpCache;
 pub use cancellation::RequestCancellation;
@@ -309,13 +309,13 @@ fn send_script_hop(
         pool::send_http1(client, url, &req, || connect_http1(url, client))?
     } else if url.scheme() == "https" {
         let stream = tls_connect(url, client, &[b"http/1.1"])?;
-        http1::send_with_body(stream, &req, &authority, body, client.max_response_bytes)?
+        http1::send_with_body(stream, &req, &authority, body, client.max_response_bytes, client.dispatch(url))?
     } else {
         let stream = connect_http(url, client)?;
-        http1::send_with_body(stream, &req, &authority, body, client.max_response_bytes)?
+        http1::send_with_body(stream, &req, &authority, body, client.max_response_bytes, client.dispatch(url))?
     };
     let response = into_fetch(response, url.clone(), client.max_response_bytes)?;
-    client.learn_hsts(&response);
+    client.learn_hsts(&response)?;
     if let Some(store) = &client.cookies {
         for (name, value) in &response.headers {
             if name.eq_ignore_ascii_case("set-cookie") {
@@ -341,7 +341,7 @@ fn request_with(
     let mut current = Url::parse(url)?;
     let mut crossed_origin = false;
     let mut hop = client.clone();
-    hop.upgrade(&mut current);
+    hop.upgrade(&mut current)?;
     hop.policy.start(&current);
     for _ in 0..=client.max_redirects {
         if http_only && !matches!(current.scheme(), "http" | "https") {
@@ -365,7 +365,7 @@ fn request_with(
         if resp.is_redirect() {
             if let Some(loc) = resp.header("location") {
                 let mut next = current.join(loc)?;
-                hop.upgrade(&mut next);
+                hop.upgrade(&mut next)?;
                 // a server must not be able to point a request at local data
                 if matches!(current.scheme(), "http" | "https") && next.scheme() == "file" {
                     return Err(Error::UnsupportedScheme(next.scheme().into()));
@@ -723,7 +723,7 @@ fn fetch_pooled(client: &Client, url: &Url, cookie: Option<&str>, extra: &[(&'st
 
 fn fetch_network(client: &Client, url: &Url, cookie: Option<&str>, extra: &[(&'static str, String)]) -> Result<FetchResponse> {
     let response = fetch_network_inner(client, url, cookie, extra)?;
-    client.learn_hsts(&response);
+    client.learn_hsts(&response)?;
     Ok(response)
 }
 
@@ -765,12 +765,12 @@ fn fetch_network_inner(client: &Client, url: &Url, cookie: Option<&str>, extra: 
                     // retry the request once over HTTP/1.1 on a fresh connection.
                     eprintln!("[donnatella-net] h2 fetch failed ({}), retrying over HTTP/1.1", e);
                     let fallback = tls_connect(url, client, &[b"http/1.1"])?;
-                    let resp = http1::send_with_body(fallback, &http1_request(), &authority, &[], client.max_response_bytes)?;
+                    let resp = http1::send_with_body(fallback, &http1_request(), &authority, &[], client.max_response_bytes, client.dispatch(url))?;
                     return into_fetch(resp, url.clone(), client.max_response_bytes);
                 }
             }
         }
-        let resp = http1::send_with_body(tls_stream, &http1_request(), &authority, &[], client.max_response_bytes)?;
+        let resp = http1::send_with_body(tls_stream, &http1_request(), &authority, &[], client.max_response_bytes, client.dispatch(url))?;
         return into_fetch(resp, url.clone(), client.max_response_bytes);
     }
 
@@ -788,7 +788,7 @@ fn fetch_network_inner(client: &Client, url: &Url, cookie: Option<&str>, extra: 
             url.clone(),
         );
     }
-    let resp = http1::send_with_body(stream, &http1_request(), &authority, &[], client.max_response_bytes)?;
+    let resp = http1::send_with_body(stream, &http1_request(), &authority, &[], client.max_response_bytes, client.dispatch(url))?;
     into_fetch(resp, url.clone(), client.max_response_bytes)
 }
 
@@ -823,13 +823,13 @@ fn post_http(client: &Client, url: &Url, post: PostBody<'_>) -> Result<FetchResp
         // Select HTTP/1.1 before sending anything so we can transmit the
         // body once through the existing HTTP/1.x path.
         let stream = tls_connect(url, client, &[b"http/1.1"])?;
-        http1::send_with_body(stream, &req, &authority, post.body, client.max_response_bytes)?
+        http1::send_with_body(stream, &req, &authority, post.body, client.max_response_bytes, client.dispatch(url))?
     } else {
         let stream = connect_http(url, client)?;
-        http1::send_with_body(stream, &req, &authority, post.body, client.max_response_bytes)?
+        http1::send_with_body(stream, &req, &authority, post.body, client.max_response_bytes, client.dispatch(url))?
     };
     let response = into_fetch(resp, url.clone(), client.max_response_bytes)?;
-    client.learn_hsts(&response);
+    client.learn_hsts(&response)?;
     Ok(response)
 }
 

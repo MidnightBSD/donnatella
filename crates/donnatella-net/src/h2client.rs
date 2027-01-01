@@ -44,7 +44,7 @@ async fn fetch_async<S: NonBlock + Send + 'static>(
         .await
         .map_err(h2_error)?;
     let request = request(authority, method, target, client, cookie, &url, &[])?;
-    let work = exchange(send_request, request, client.max_response_bytes, None);
+    let work = exchange(send_request, request, client.max_response_bytes, None, client.dispatch(&url));
 
     // Race work against the connection driver: `work` finishes when the
     // response body is done; we then drop the driver (the peer may keep the
@@ -149,9 +149,13 @@ pub(crate) async fn exchange(
     request: http::Request<()>,
     limit: Option<usize>,
     timeout: Option<Duration>,
+    dispatch: crate::client::hsts::Dispatch,
 ) -> std::result::Result<RawResponse, Failure> {
     let mut send_request = patient(timeout, send_request.ready()).await??;
-    let (response, _) = send_request.send_request(request, true)?;
+    let (response, _) = {
+        let _permit = dispatch.check().map_err(|error| Failure { connection: false, error: error.into() })?;
+        send_request.send_request(request, true)?
+    };
     let response = patient(timeout, response).await??;
     let status = response.status().as_u16();
     let headers: Vec<(String, String)> = response

@@ -29,7 +29,7 @@ pub mod dirs;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock, RwLockReadGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
@@ -395,6 +395,7 @@ pub struct BookmarkFolder {
 #[derive(Debug)]
 pub struct Store {
     conn: Mutex<Connection>,
+    hsts_dispatch: RwLock<()>,
     session: Mutex<HashMap<(String, String), String>>,
 }
 
@@ -416,6 +417,7 @@ impl Store {
 
     fn initialize(conn: Connection) -> rusqlite::Result<Self> {
         conn.execute_batch(SCHEMA)?;
+        conn.execute("DELETE FROM hsts WHERE expires<=?1", [now_secs()])?;
         if !conn.prepare("SELECT 1 FROM pragma_table_info('cookies') WHERE name = 'same_site'")?.exists([])? {
             conn.execute_batch("ALTER TABLE cookies ADD COLUMN same_site TEXT NOT NULL DEFAULT 'Lax';")?;
         }
@@ -428,6 +430,7 @@ impl Store {
         }
         Ok(Self {
             conn: Mutex::new(conn),
+            hsts_dispatch: RwLock::new(()),
             session: Mutex::new(HashMap::new()),
         })
     }
@@ -593,35 +596,44 @@ impl Store {
 
     /// Record a verified HTTPS host policy. Never accept a policy for an
     /// IP address or allow one site to cover a shared public suffix.
-    pub fn set_hsts(&self, host: &str, seconds: i64, subdomains: bool) {
+    pub fn set_hsts(&self, host: &str, seconds: i64, subdomains: bool) -> rusqlite::Result<()> {
         let host = host.trim_end_matches('.').to_ascii_lowercase();
         if host.is_empty() || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok()
             || (is_public_suffix(&host) && psl::suffix(host.as_bytes()).is_some_and(|s| s.is_known()))
         {
-            return;
+            return Ok(());
         }
+        let _update = self.hsts_dispatch.write().unwrap();
         let db = self.conn.lock().unwrap();
         if seconds <= 0 {
-            let _ = db.execute("DELETE FROM hsts WHERE host=?1", [&host]);
+            db.execute("DELETE FROM hsts WHERE host=?1", [&host])?;
         } else {
-            let _ = db.execute("INSERT OR REPLACE INTO hsts VALUES (?1, ?2, ?3)",
-                rusqlite::params![host, now_secs().saturating_add(seconds), subdomains]);
+            db.execute("INSERT OR REPLACE INTO hsts VALUES (?1, ?2, ?3)",
+                rusqlite::params![host, now_secs().saturating_add(seconds), subdomains])?;
         }
+        Ok(())
     }
 
-    pub fn requires_https(&self, host: &str) -> bool {
+    /// Serialize the final plaintext dispatch decision with HSTS updates.
+    /// Drop the guard as soon as the request is committed to the transport.
+    pub fn http_dispatch(&self, host: &str) -> rusqlite::Result<Option<RwLockReadGuard<'_, ()>>> {
+        let guard = self.hsts_dispatch.read().unwrap();
+        Ok((!self.requires_https(host)?).then_some(guard))
+    }
+
+    pub fn requires_https(&self, host: &str) -> rusqlite::Result<bool> {
         let host = host.trim_end_matches('.').to_ascii_lowercase();
         let db = self.conn.lock().unwrap();
-        let Ok(mut query) = db.prepare_cached(
+        let mut query = db.prepare_cached(
             "SELECT 1 FROM hsts WHERE host=?1 AND expires>?2 AND (subdomains OR host=?3)"
-        ) else { return false };
+        )?;
         let mut candidate = host.as_str();
         let now = now_secs();
         loop {
-            if query.exists(rusqlite::params![candidate, now, &host]).unwrap_or(false) {
-                return true;
+            if query.exists(rusqlite::params![candidate, now, &host])? {
+                return Ok(true);
             }
-            let Some((_, parent)) = candidate.split_once('.') else { return false };
+            let Some((_, parent)) = candidate.split_once('.') else { return Ok(false) };
             candidate = parent;
         }
     }
@@ -1087,25 +1099,43 @@ mod tests {
         let path = dir.join("profile.sqlite");
         {
             let s = Store::open(&path).unwrap();
-            s.set_hsts("Example.org.", 60, false);
-            assert!(s.requires_https("example.org"));
-            assert!(!s.requires_https("a.example.org"));
-            s.set_hsts("example.org", 60, true);
+            s.set_hsts("Example.org.", 60, false).unwrap();
+            assert!(s.requires_https("example.org").unwrap());
+            assert!(!s.requires_https("a.example.org").unwrap());
+            s.set_hsts("example.org", 60, true).unwrap();
             for host in ["127.0.0.1", "[::1]", "com", "co.uk", "github.io"] {
-                s.set_hsts(host, 60, true);
-                assert!(!s.requires_https(host), "{host}");
+                s.set_hsts(host, 60, true).unwrap();
+                assert!(!s.requires_https(host).unwrap(), "{host}");
             }
         }
         {
             let s = Store::open(&path).unwrap();
-            assert!(s.requires_https("a.b.example.org"));
-            assert!(!Store::in_memory().unwrap().requires_https("example.org"));
-            s.set_hsts("a.example.org", 0, false);
-            assert!(s.requires_https("a.example.org"));
+            assert!(s.requires_https("a.b.example.org").unwrap());
+            assert!(!Store::in_memory().unwrap().requires_https("example.org").unwrap());
+            s.set_hsts("a.example.org", 0, false).unwrap();
+            assert!(s.requires_https("a.example.org").unwrap());
             s.conn.lock().unwrap().execute("UPDATE hsts SET expires=0", []).unwrap();
-            assert!(!s.requires_https("example.org"));
+            assert!(!s.requires_https("example.org").unwrap());
+        }
+        {
+            let s = Store::open(&path).unwrap();
+            assert!(!s.conn.lock().unwrap().prepare("SELECT 1 FROM hsts").unwrap().exists([]).unwrap());
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hsts_dispatch_excludes_updates_and_surfaces_database_failures() {
+        let s = Store::in_memory().unwrap();
+        let permit = s.http_dispatch("a.example.org").unwrap().unwrap();
+        assert!(s.hsts_dispatch.try_write().is_err());
+        drop(permit);
+        s.set_hsts("example.org", 60, true).unwrap();
+        assert!(s.http_dispatch("a.example.org").unwrap().is_none());
+        s.conn.lock().unwrap().execute_batch("DROP TABLE hsts").unwrap();
+        assert!(s.set_hsts("example.org", 60, true).is_err());
+        assert!(s.requires_https("example.org").is_err());
+        assert!(s.http_dispatch("example.org").is_err());
     }
 
     #[test]

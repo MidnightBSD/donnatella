@@ -2843,7 +2843,7 @@ mod tests {
         let mut parent = donnatella_html::parse("<object id=target data='/preview'></object>");
         parent.set_url(Some(origin.into()));
         parent.policy = donnatella_dom::Policy::response(
-            origin, &[("content-security-policy".into(), "frame-src 'none'; object-src 'none'".into())],
+            origin, &[("content-security-policy".into(), "frame-src https:; object-src 'none'".into())],
         );
         let target = parent.get_element_by_id("target").unwrap();
         let objects = load_object_fixture(&parent, &|_| panic!("blocked object was fetched"),
@@ -2851,11 +2851,14 @@ mod tests {
         assert!(!objects.documents.contains_key(&target));
 
         parent.policy = donnatella_dom::Policy::response(
-            origin, &[("content-security-policy".into(), "frame-src 'none'; object-src 'self'".into())],
+            origin, &[("content-security-policy".into(), "frame-src https:; object-src 'self'".into())],
         );
-        let objects = load_object_fixture(&parent, &|url| Some(restricted_response(
-            url, "x-frame-options", "DENY", "<p>Protected</p>"
-        )), &HashMap::new(), &HashMap::new());
+        let fetched = std::cell::Cell::new(false);
+        let objects = load_object_fixture(&parent, &|url| {
+            fetched.set(true);
+            Some(restricted_response(url, "x-frame-options", "DENY", "<p>Protected</p>"))
+        }, &HashMap::new(), &HashMap::new());
+        assert!(fetched.get());
         assert!(!objects.documents.contains_key(&target));
     }
 

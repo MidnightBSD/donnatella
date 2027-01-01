@@ -13,6 +13,9 @@ pub struct Policy {
     rules: Arc<Vec<Directives>>,
     ancestors: Arc<Vec<Option<Url>>>,
     framing: Framing,
+    sandbox_scripts: bool,
+    sandbox_forms: bool,
+    sandbox_origin: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -71,21 +74,44 @@ impl Policy {
                     .entry(name)
                     .or_insert_with(|| words.map(str::to_owned).collect());
             }
+            if let Some(tokens) = directives.get("sandbox") {
+                let permits = |flag: &str| tokens.iter().any(|s| s.eq_ignore_ascii_case(flag));
+                self.sandbox_scripts |= !permits("allow-scripts");
+                self.sandbox_forms |= !permits("allow-forms");
+                self.sandbox_origin |= !permits("allow-same-origin");
+            }
             if !directives.is_empty() {
                 Arc::make_mut(&mut self.rules).push(directives);
             }
         }
     }
 
+    // Opaque ancestors cannot satisfy origin-based embedding checks.
+    fn ancestor_url(&self) -> Option<Url> {
+        self.owner.clone().filter(|_| !self.sandbox_origin)
+    }
+
     /// Blank and srcdoc documents inherit the policy and origin of their creator.
     pub fn inherited(&self) -> Self {
         let mut child = self.clone();
-        Arc::make_mut(&mut child.ancestors).push(self.owner.clone());
+        Arc::make_mut(&mut child.ancestors).push(self.ancestor_url());
         child
     }
 
     pub fn active(&self) -> bool {
-        !self.rules.is_empty()
+        !self.rules.is_empty() || self.sandbox_scripts || self.sandbox_forms || self.sandbox_origin
+    }
+
+    pub fn sandboxed_origin(&self) -> bool {
+        self.sandbox_origin
+    }
+
+    pub fn scripts_allowed(&self) -> bool {
+        !self.sandbox_scripts
+    }
+
+    pub fn forms_allowed(&self) -> bool {
+        !self.sandbox_forms
     }
     pub fn upgrades(&self) -> bool {
         self.rules
@@ -98,7 +124,7 @@ impl Policy {
     pub fn embedded(&self, parent: &Self) -> Option<Self> {
         let mut child = self.clone();
         let mut chain = parent.ancestors.clone();
-        Arc::make_mut(&mut chain).push(parent.owner.clone());
+        Arc::make_mut(&mut chain).push(parent.ancestor_url());
         let mut has_ancestors = false;
         for rule in self.rules.iter() {
             if let Some(list) = rule.get("frame-ancestors") {
@@ -130,6 +156,11 @@ impl Policy {
                 Framing::Unspecified => {}
             }
         }
+        // A navigation replaces source lists, but cannot relax the active
+        // sandbox restrictions of any ancestor browsing context.
+        child.sandbox_scripts |= parent.sandbox_scripts;
+        child.sandbox_forms |= parent.sandbox_forms;
+        child.sandbox_origin |= parent.sandbox_origin;
         child.ancestors = chain;
         Some(child)
     }
@@ -151,10 +182,27 @@ impl Policy {
     }
 
     pub fn allows(&self, kind: &str, target: &str) -> bool {
+        if (self.sandbox_scripts
+            && matches!(kind, "script-src" | "script-src-elem" | "script-src-attr"))
+            || (self.sandbox_forms && kind == "form-action")
+        {
+            return false;
+        }
         if !self.active() {
             return true;
         }
-        let url = Url::parse(target).ok();
+        let url = Url::parse(target).ok().map(|mut url| {
+            if self.upgrades()
+                && !matches!(
+                    kind,
+                    "base-uri" | "form-action" | "frame-ancestors" | "navigate-to"
+                )
+                && url.scheme() == "http"
+            {
+                let _ = url.set_scheme("https");
+            }
+            url
+        });
         self.lists(kind).all(|list| {
             url.as_ref().is_some_and(|url| {
                 list.iter()
@@ -164,11 +212,16 @@ impl Policy {
     }
 
     pub fn allows_eval(&self) -> bool {
-        self.lists("script-src")
-            .all(|list| list.iter().any(|s| s.eq_ignore_ascii_case("'unsafe-eval'")))
+        self.scripts_allowed()
+            && self
+                .lists("script-src")
+                .all(|list| list.iter().any(|s| s.eq_ignore_ascii_case("'unsafe-eval'")))
     }
 
     pub fn inline(&self, kind: &str, text: &str, nonce: Option<&str>) -> bool {
+        if self.sandbox_scripts && kind.starts_with("script-src") {
+            return false;
+        }
         let attribute = kind.ends_with("-attr");
         self.lists(kind).all(|list| {
             let mut unrestricted = false;
@@ -252,6 +305,9 @@ fn matches_source(source: &str, owner: Option<&Url>, url: &Url) -> bool {
         return false;
     };
     let host_match = host == "*"
+        || matches!(url.host(), Some(url::Host::Ipv6(address)) if host.strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .and_then(|s| s.parse::<std::net::Ipv6Addr>().ok()) == Some(address))
         || if let Some(suffix) = host.strip_prefix("*.") {
             !suffix.is_empty()
                 && actual
@@ -292,6 +348,43 @@ mod tests {
     }
 
     #[test]
+    fn response_sandbox_intersects_and_propagates_across_navigations() {
+        let url = "https://example.org/";
+        let field = "Content-Security-Policy";
+        let mut parent = policy(url, &[(field, "sandbox ALLOW-SCRIPTS; default-src 'none'")]);
+        parent.add_meta("sandbox");
+        assert!(parent.scripts_allowed());
+        assert!(!parent.forms_allowed());
+        let same = policy(url, &[("X-Frame-Options", "SAMEORIGIN")]);
+        assert!(same.embedded(&parent).is_none());
+        let tuple = policy(url, &[(field, "sandbox allow-same-origin")]);
+        assert!(same.embedded(&tuple).is_some());
+        assert!(!parent.inherited().allows("form-action", url));
+        let child = policy(url, &[(field, "sandbox allow-forms")])
+            .embedded(&parent)
+            .unwrap();
+        assert!(!child.scripts_allowed());
+        assert!(!child.forms_allowed());
+        assert!(!child.allows_eval());
+        assert!(!child.inline("script-src-attr", "go()", None));
+        assert!(!child.allows("script-src-elem", url));
+        let grandchild = policy(url, &[]).embedded(&child).unwrap();
+        assert!(grandchild.active());
+        assert!(grandchild.sandboxed_origin());
+        assert!(!grandchild.allows("form-action", url));
+        assert!(!grandchild.allows("script-src-elem", url));
+        assert!(grandchild.allows("img-src", url));
+        let combined = policy(
+            url,
+            &[
+                (field, "sandbox allow-forms"),
+                (field, "sandbox allow-scripts"),
+            ],
+        );
+        assert!(!combined.scripts_allowed() && !combined.forms_allowed());
+    }
+
+    #[test]
     fn sources_fallback_and_intersect() {
         let p = policy("https://example.test/page", &[
             ("Content-Security-Policy", "default-src 'self'; script-src https://cdn.test; child-src https://frames.test"),
@@ -309,6 +402,45 @@ mod tests {
             &[("Content-Security-Policy", "default-src 'none', img-src *")],
         );
         assert!(!p.allows("img-src", "https://example.test/a"));
+        let fields = [
+            (
+                "Content-Security-Policy",
+                "img-src https://allowed.test https://later-denied.test",
+            ),
+            ("Content-Security-Policy", "img-src https://allowed.test"),
+        ];
+        let headers = policy("https://example.test/", &fields);
+        let comma = policy("https://example.test/", &[("Content-Security-Policy", "img-src https://allowed.test https://later-denied.test, img-src https://allowed.test")]);
+        for p in [headers, comma] {
+            assert!(p.allows("img-src", "https://allowed.test/a"));
+            assert!(!p.allows("img-src", "https://later-denied.test/a"));
+        }
+    }
+
+    #[test]
+    fn upgrade_before_subresource_source_matching() {
+        let p = policy("https://example.test/", &[("Content-Security-Policy", "upgrade-insecure-requests; img-src 'self' https://example.test:8080; form-action 'self'; base-uri 'self'")]);
+        assert!(p.allows("img-src", "http://example.test/a"));
+        assert!(p.allows("img-src", "http://example.test:80/a"));
+        assert!(p.allows("img-src", "http://example.test:8080/a"));
+        assert!(!p.allows("img-src", "http://example.test:8081/a"));
+        assert!(!p.allows("form-action", "http://example.test/a"));
+        assert!(!p.allows("base-uri", "http://example.test/a"));
+    }
+
+    #[test]
+    fn ipv6_source_hosts_are_normalized() {
+        let p = policy(
+            "https://example.test/",
+            &[(
+                "Content-Security-Policy",
+                "img-src https://[2001:0db8::1]:8443/images/ https://[::1]",
+            )],
+        );
+        assert!(p.allows("img-src", "https://[2001:db8::1]:8443/images/a"));
+        assert!(!p.allows("img-src", "https://[2001:db8::2]:8443/images/a"));
+        assert!(!p.allows("img-src", "https://[2001:db8::1]/images/a"));
+        assert!(p.allows("img-src", "https://[::1]/a"));
     }
 
     #[test]
