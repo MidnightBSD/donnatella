@@ -332,6 +332,9 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 // ---------------------------------------------------------------- store
 
 const SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS hsts (
+      host TEXT PRIMARY KEY, expires INTEGER NOT NULL, subdomains INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS cookies (
       name TEXT NOT NULL, value TEXT NOT NULL,
       domain TEXT NOT NULL, path TEXT NOT NULL,
@@ -584,6 +587,43 @@ impl Store {
     pub fn remove_setting(&self, key: &str) -> rusqlite::Result<()> {
         self.conn.lock().unwrap().execute("DELETE FROM settings WHERE key = ?1", [key])?;
         Ok(())
+    }
+
+    // ---- transport security ----------------------------------------------
+
+    /// Record a verified HTTPS host policy. Never accept a policy for an
+    /// IP address or allow one site to cover a shared public suffix.
+    pub fn set_hsts(&self, host: &str, seconds: i64, subdomains: bool) {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty() || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok()
+            || (is_public_suffix(&host) && psl::suffix(host.as_bytes()).is_some_and(|s| s.is_known()))
+        {
+            return;
+        }
+        let db = self.conn.lock().unwrap();
+        if seconds <= 0 {
+            let _ = db.execute("DELETE FROM hsts WHERE host=?1", [&host]);
+        } else {
+            let _ = db.execute("INSERT OR REPLACE INTO hsts VALUES (?1, ?2, ?3)",
+                rusqlite::params![host, now_secs().saturating_add(seconds), subdomains]);
+        }
+    }
+
+    pub fn requires_https(&self, host: &str) -> bool {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        let db = self.conn.lock().unwrap();
+        let Ok(mut query) = db.prepare_cached(
+            "SELECT 1 FROM hsts WHERE host=?1 AND expires>?2 AND (subdomains OR host=?3)"
+        ) else { return false };
+        let mut candidate = host.as_str();
+        let now = now_secs();
+        loop {
+            if query.exists(rusqlite::params![candidate, now, &host]).unwrap_or(false) {
+                return true;
+            }
+            let Some((_, parent)) = candidate.split_once('.') else { return false };
+            candidate = parent;
+        }
     }
 
     // ---- cookies ---------------------------------------------------------
@@ -1039,6 +1079,33 @@ mod tests {
         assert_eq!(s.cookie_header("https://example.com/"), None, "expired cookie must not be sent");
         s.store_set_cookie("https://example.com/", "fut=1; Path=/; Expires=Wed, 21 Oct 2099 07:28:00 GMT");
         assert_eq!(s.cookie_header("https://example.com/"), Some("fut=1".to_string()));
+    }
+
+    #[test]
+    fn hsts_profiles_expiry_and_host_boundaries() {
+        let dir = std::env::temp_dir().join(format!("donnatella-hsts-{}", std::process::id()));
+        let path = dir.join("profile.sqlite");
+        {
+            let s = Store::open(&path).unwrap();
+            s.set_hsts("Example.org.", 60, false);
+            assert!(s.requires_https("example.org"));
+            assert!(!s.requires_https("a.example.org"));
+            s.set_hsts("example.org", 60, true);
+            for host in ["127.0.0.1", "[::1]", "com", "co.uk", "github.io"] {
+                s.set_hsts(host, 60, true);
+                assert!(!s.requires_https(host), "{host}");
+            }
+        }
+        {
+            let s = Store::open(&path).unwrap();
+            assert!(s.requires_https("a.b.example.org"));
+            assert!(!Store::in_memory().unwrap().requires_https("example.org"));
+            s.set_hsts("a.example.org", 0, false);
+            assert!(s.requires_https("a.example.org"));
+            s.conn.lock().unwrap().execute("UPDATE hsts SET expires=0", []).unwrap();
+            assert!(!s.requires_https("example.org"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

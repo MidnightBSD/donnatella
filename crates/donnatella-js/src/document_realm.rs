@@ -518,6 +518,7 @@ pub(crate) fn ensure_initial_frame(
             donnatella_net::Url::parse_with_base_and_encoding(href, fallback_url.as_ref(), initialization.base_encoding).ok()
         })
         .filter(|url| !matches!(url.scheme(), "data" | "javascript"))
+        .filter(|url| owner.doc.borrow().policy.allows("base-uri", &url.to_string()))
         .or(fallback_url);
     let initial_url = initialization
         .src
@@ -527,6 +528,7 @@ pub(crate) fn ensure_initial_frame(
         .filter(crate::is_about_blank)
         .map_or_else(|| "about:blank".into(), |url| url.to_string());
     doc.set_url(Some(initial_url));
+    doc.policy = owner.doc.borrow().policy.inherited();
     doc.inherited_base_url = Some(base.map_or_else(|| fallback.to_owned(), |url| url.to_string()));
 
     let opaque_origin = owner.opaque_origin.get() || !permits("allow-same-origin");

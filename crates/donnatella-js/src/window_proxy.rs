@@ -36,6 +36,16 @@ pub(crate) struct WindowHooks {
 }
 
 impl HostHooks for WindowHooks {
+    fn ensure_can_compile_strings(
+        &self, realm: Realm, _: &[JsString], _: &JsString, _: bool, _: &mut Context,
+    ) -> JsResult<()> {
+        let host = realm.host_defined().get::<crate::NavigationHost>().and_then(|host| host.0.upgrade());
+        if host.is_some_and(|host| !host.doc.try_borrow().is_ok_and(|doc| doc.policy.allows_eval())) {
+            return Err(JsNativeError::eval().with_message("Content Security Policy blocks string compilation").into());
+        }
+        Ok(())
+    }
+
     fn create_global_this(&self, _: &Intrinsics) -> Option<JsObject> {
         self.next_global.borrow_mut().take()
     }

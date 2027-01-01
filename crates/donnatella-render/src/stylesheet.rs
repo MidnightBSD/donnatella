@@ -191,9 +191,13 @@ pub fn stylesheet_candidate(doc: &Document, node: NodeId) -> Option<AuthorSheet>
 fn stylesheet_candidate_with_base(doc: &Document, node: NodeId, base: &str) -> Option<AuthorSheet> {
     let document_encoding = Encoding::for_label(doc.character_encoding.as_bytes()).unwrap_or(UTF_8);
     if doc.is_css_style_element(node) {
+        let text = doc.child_text_content(node);
+        if !doc.policy.inline("style-src-elem", &text, doc.get_attribute(node, "nonce")) {
+            return None;
+        }
         return Some(AuthorSheet::Inline {
             base: base.to_owned(),
-            text: doc.child_text_content(node),
+            text,
             encoding: document_encoding,
         });
     }
@@ -221,6 +225,7 @@ fn stylesheet_candidate_with_base(doc: &Document, node: NodeId, base: &str) -> O
             media: attr("media").unwrap_or_default().to_owned(),
             alternate,
         };
+        if !doc.policy.allows("style-src-elem", &url.to_string()) { return None; }
         return Some(AuthorSheet::Linked { url: url.to_string(), encoding, instruction: Some(instruction) });
     }
     if !doc.is_html_element(node, "link")
@@ -233,7 +238,8 @@ fn stylesheet_candidate_with_base(doc: &Document, node: NodeId, base: &str) -> O
     let encoding = doc.content_attribute(node, "charset")
         .and_then(|charset| Encoding::for_label(charset.as_bytes()))
         .unwrap_or(document_encoding);
-    Some(AuthorSheet::Linked { url: link_address(doc, base, href), encoding, instruction: None })
+    let url = link_address(doc, base, href);
+    doc.policy.allows("style-src-elem", &url).then_some(AuthorSheet::Linked { url, encoding, instruction: None })
 }
 
 fn link_has_relation(doc: &Document, node: NodeId, relation: &str) -> bool {

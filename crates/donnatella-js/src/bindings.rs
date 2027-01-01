@@ -2569,6 +2569,7 @@ fn base_uri(doc: &Document) -> String {
     // one such as `mailto:x` or `sc://host/path`, which scripts resolve against
     let other = doc.first_base_href()
         .and_then(|(_, href)| url::Url::parse(href).ok())
+        .filter(|url| doc.policy.allows("base-uri", url.as_str()))
         .filter(|url| !matches!(url.scheme(), "data" | "javascript" | "http" | "https" | "file" | "ftp" | "ws" | "wss"));
     if let Some(url) = other {
         return url.to_string();

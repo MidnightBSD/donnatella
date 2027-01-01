@@ -1374,3 +1374,52 @@ fn fresh_cache_entries_respect_same_site_cookie_context() {
     }
     assert_eq!(log.lock().unwrap().len(), 2);
 }
+
+#[test]
+fn csp_rechecks_redirects_and_distinguishes_request_destinations() {
+    let (url, log) = keep_alive_server(|_, _, request| {
+        if request.starts_with("get /allowed ") {
+            Some("HTTP/1.1 302 Found\r\nLocation: /blocked\r\nContent-Length: 0\r\n\r\n".into())
+        } else {
+            ok("", "ok")
+        }
+    });
+    let policy = donnatella_net::Policy::response(&url, &[
+        ("Content-Security-Policy".into(), format!("default-src 'none'; img-src {url}/allowed")),
+    ]);
+    let base = donnatella_net::ResourcePolicy::default().for_document(&url).with_csp(&policy);
+    let client = Client { policy: base.clone().destination("script-src-elem"), ..post_test_client() };
+    assert!(matches!(fetch_with(&client, &format!("{url}/allowed")), Err(Error::Http(_))));
+    assert!(log.lock().unwrap().is_empty());
+    let client = Client { policy: base.destination("img-src"), ..client };
+    assert!(matches!(fetch_with(&client, &format!("{url}/allowed")), Err(Error::Http(_))));
+    assert_eq!(log.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn csp_blocks_connections_before_cors_preflight() {
+    use donnatella_net::{request_for_script, Credentials, PageRequest, Policy, ResourcePolicy, Url};
+
+    let (target, log) = keep_alive_server(|_, _, _| ok("", ""));
+    let page = "http://other.example/";
+    let policy = Policy::response(page, &[
+        ("Content-Security-Policy".into(), "connect-src 'none'".into()),
+    ]);
+    let client = Client {
+        policy: ResourcePolicy::default().with_csp(&policy),
+        ..post_test_client()
+    };
+    let request = PageRequest {
+        method: "PUT",
+        url: &Url::parse(&target).unwrap(),
+        headers: &[],
+        body: b"test",
+        page: &Url::parse(page).unwrap(),
+        opaque_origin: false,
+        credentials: Credentials::Omit,
+        same_origin_only: false,
+    };
+    assert!(matches!(request_for_script(&client, &request),
+        Err(Error::Http(message)) if message.contains("connect-src")));
+    assert!(log.lock().unwrap().is_empty());
+}

@@ -390,9 +390,15 @@ impl State {
             }
             Action::MouseMotion(motion, sequence) => {
                 self.mouse.dispatch(engine, motion.as_ref());
-                let page = engine.host.doc.borrow().url.clone().unwrap_or_default();
+                let (page, csp) = {
+                    let doc = engine.host.doc.borrow();
+                    (doc.url.clone().unwrap_or_default(), doc.policy.clone())
+                };
+                let _document = crate::DocumentPolicy::enter(&page);
+                let _csp = crate::DocumentPolicy::with_csp(&csp);
                 let resolved = self.mouse.cursor(engine, motion.as_ref(), |url| {
-                    crate::fetch_for_page(&page, url).map(|response| response.body)
+                    if !crate::embedded::allowed_from(&page, url) { return None; }
+                    crate::fetch_kind(url, "img-src").map(|response| response.body)
                 });
                 cursor = sequence.map(|sequence| (sequence, resolved));
                 Effect::None

@@ -265,6 +265,7 @@ impl Child {
         window: Option<WindowProxy>,
         context_name: Option<String>,
     ) -> Result<Self, ChildLoadError> {
+        let parent_csp = crate::PAGE_POLICY.with_borrow(|policy| policy.csp().clone());
         let _parent_policy = crate::DocumentPolicy::enter(&key.parent_url);
         let inherited_origin = match source {
             Source::Blank { .. } | Source::InitialBlank { .. } | Source::Inline { .. } => true,
@@ -294,16 +295,16 @@ impl Child {
             let fetched;
             let response = match source {
                 Source::Url(url) => {
-                    if !embedded::allowed_from(parent, url) {
+                    if !embedded::allowed_from(parent, url) || !parent_csp.allows("frame-src", url) {
                         return Err(ChildLoadError::Failed);
                     }
                     fetched = fetch_document(url).ok_or(ChildLoadError::Failed)?;
                     Some(&fetched)
                 }
                 Source::Refresh(url, referrer) => {
-                    if !embedded::allowed_from(parent, url) { return Err(ChildLoadError::Failed); }
+                    if !embedded::allowed_from(parent, url) || !parent_csp.allows("frame-src", url) { return Err(ChildLoadError::Failed); }
                     fetched = if images.is_some() && embedded::is_http_url(url) {
-                        referrer.fetch(url, &crate::page_client())
+                        referrer.fetch(url, &donnatella_net::Client { policy: crate::PAGE_POLICY.with_borrow(|policy| policy.clone().destination("frame-src")), ..crate::page_client() })
                     } else {
                         fetch_document(url)
                     }.ok_or(ChildLoadError::Failed)?;
@@ -314,7 +315,7 @@ impl Child {
             };
             let (markup, url, base, content_type, encoding): (Arc<str>, _, _, _, _) =
                 if let Some(response) = response {
-                    if !embedded::allowed_from(parent, &response.url) {
+                    if !embedded::allowed_from(parent, &response.url) || !parent_csp.allows("frame-src", &response.url) {
                         return Err(ChildLoadError::Failed);
                     }
                     if response.cancels_navigation() {
@@ -366,6 +367,12 @@ impl Child {
                 margins,
             );
             let markup = alternate.map_or(markup, Arc::from);
+            document.policy = if let Some(response) = response {
+                response.policy.embedded(&parent_csp).ok_or(ChildLoadError::Failed)?
+            } else {
+                parent_csp.inherited()
+            };
+            document.apply_meta_policy();
             document.character_encoding = encoding;
             document.initialize_preferred_stylesheet_set(response.and_then(|response| response.default_style.clone()));
             document.set_referrer_metadata(response.and_then(|response| response.referrer_policy).map(|policy| policy.as_str().to_owned()), None);
@@ -436,6 +443,7 @@ impl Child {
             }),
         };
         let committed_url = document.url.clone().unwrap_or_default();
+        let _csp = crate::DocumentPolicy::with_csp(&document.policy);
         let _document_policy = crate::DocumentPolicy::enter(if inherited_origin {
             &key.parent_url
         } else {
@@ -532,7 +540,8 @@ impl Child {
                 // These callbacks can run long after initial layout, when
                 // the worker has returned to the embedding document.
                 let client = crate::page_client();
-                let script_client = client.clone();
+                let script_client = donnatella_net::Client { policy: client.policy.clone().destination("script-src-elem"), ..client.clone() };
+                engine.set_script_cors_client(script_client.clone());
                 let loader_origin = security_url.clone();
                 engine.set_script_resource_loader(Rc::new(move |url| {
                     if !embedded::allowed_from(&loader_origin, url) {
@@ -544,9 +553,9 @@ impl Child {
                         .then(|| response.into())
                 }));
                 if images.is_some() {
-                    engine.set_requester(donnatella_js::network_requester(client.clone()));
+                    engine.set_requester(donnatella_js::network_requester(donnatella_net::Client { policy: client.policy.clone().destination("connect-src"), ..client.clone() }));
                 }
-                engine.set_script_cors_client(client.clone());
+                let client = donnatella_net::Client { policy: client.policy.clone().destination("style-src-elem"), ..client };
                 let stylesheet_page = security_url.clone();
                 engine.set_stylesheet_resource_loader(Rc::new(move |url| {
                     if !embedded::allowed_from(&stylesheet_page, url) {
@@ -860,17 +869,18 @@ pub(crate) fn image_client_for_document<'a>(
     opaque: bool,
 ) -> Option<std::borrow::Cow<'a, donnatella_net::Client>> {
     let client = client?;
+    let client = donnatella_net::Client { policy: client.policy.clone().with_csp(&document.policy).destination("img-src"), ..client.clone() };
     let url = document.url.as_deref().filter(|url| !opaque && embedded::is_http_url(url));
     let Some(url) = url else {
         // srcdoc and about:blank frames inherit, sandboxed ones send nothing;
         // neither borrows the worker's referrer
-        return Some(std::borrow::Cow::Owned(RefreshReferrer::capture(document, opaque).client(client)));
+        return Some(std::borrow::Cow::Owned(RefreshReferrer::capture(document, opaque).client(&client)));
     };
     Some(std::borrow::Cow::Owned(donnatella_net::Client {
         policy: client.policy.for_document(url),
         referer: Some(url.to_owned()),
         referrer_policy: document.referrer_policy().and_then(donnatella_net::ReferrerPolicy::parse).unwrap_or_default(),
-        ..client.clone()
+        ..client
     }))
 }
 
@@ -1497,6 +1507,7 @@ impl ChildDocuments {
         load: &dyn Fn(&str) -> Option<Vec<u8>>,
         agent: Option<&mut JsEngine>,
     ) -> Option<EmbeddedDocument> {
+        let _csp = crate::DocumentPolicy::with_csp(&parent.policy);
         self.render_frame_fallback_with_budget(
             node, epoch, connection, parent.url.as_deref().unwrap_or("about:blank"), base,
             parent.character_encoding, ScriptSettings::for_frame(parent.scripting_enabled, parent.get_attribute(node, "sandbox")),
@@ -1584,6 +1595,7 @@ impl ChildDocuments {
         }
         let visible = visible.filter(|requests| Arc::ptr_eq(&requests.token, &child.token));
         let document = child.snapshot(viewport, margins, images, image_viewport, visible, agent.as_deref_mut());
+        let _csp = crate::DocumentPolicy::with_csp(&document.policy);
         let body = child.source.clone();
         let security_url = &child.security_url;
         let load_images = images.is_some() || child.history_response.navigation_image.is_some();
@@ -1666,18 +1678,19 @@ impl ChildDocuments {
             child.object_cache.set_nested_request_limit(budget.documents);
             let styles = donnatella_layout::style_page(&document, &css, Some(image_viewport.width), image_viewport.height);
             let blob_urls = child.document.with_engine(agent.as_deref_mut(), |engine| engine.blob_url_loader());
+            let object_client = images.map(|client| donnatella_net::Client { policy: client.policy.clone().with_csp(&document.policy).destination("object-src"), ..client.clone() });
             let load_object = |kind, url: &str| {
                 if !embedded::allowed_from(security_url, url) { return None; }
                 let response = if embedded::is_blob_url(url) {
                     EmbeddedResponse::from_blob_url(blob_urls.as_ref()?, url)?
-                } else if let Some(client) = images {
+                } else if let Some(client) = object_client.as_ref() {
                     embedded::fetch_object_response(client, kind, url)?
                 } else {
                     fetch(url)?
                 };
                 embedded::allowed_from(security_url, &response.url).then_some(response)
             };
-            let background = child.embedded_objects.object_wake.as_ref().zip(images)
+            let background = child.embedded_objects.object_wake.as_ref().zip(object_client.as_ref())
                 .filter(|_| initiator.is_some());
             embedded::load_object_resources_with_fetch(
                 &document, Some(&styles), &|node, kind, url| {
@@ -1992,6 +2005,7 @@ mod tests {
                         _ => panic!("unexpected document request {url}"),
                     };
                     Some(EmbeddedResponse {
+                        policy: Default::default(),
                         status: 200,
                         url: url.into(), content_type: "text/html".into(), body: source.as_bytes().to_vec(),
                         refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(),
@@ -2077,6 +2091,7 @@ mod tests {
                     "<!doctype html><script>window.ready = true;</script><p id=loaded>Pane</p>"
                 };
                 Some(EmbeddedResponse {
+                    policy: Default::default(),
                     status: 200, url: url.into(), content_type: "text/html".into(), body: body.as_bytes().to_vec(),
                     refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(),
                 })
@@ -2111,6 +2126,7 @@ mod tests {
             [400, 180], (None, None), &|url| {
                 assert_eq!(url, PAGE);
                 Some(EmbeddedResponse {
+                    policy: Default::default(),
                     status: 200, url: url.into(), content_type: "text/html".into(), body: markup.as_bytes().to_vec(),
                     refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(),
                 })
@@ -2148,6 +2164,7 @@ mod tests {
                     _ => panic!("unexpected child fetch: {url}"),
                 };
                 Some(EmbeddedResponse {
+                    policy: Default::default(),
                     status: 200,
                     url: url.into(), content_type: "text/html".into(),
                     body: document.as_bytes().to_vec(), refresh_header: None,
@@ -2211,6 +2228,7 @@ mod tests {
                     ("text/html", "<p>Instantiated</p>")
                 };
                 Some(EmbeddedResponse {
+                    policy: Default::default(),
                     status: 200,
                     url: url.into(),
                     content_type: content_type.into(),
@@ -2253,7 +2271,7 @@ mod tests {
                     "https://example.test/instance" => { fetches.set(fetches.get() + 1); ("text/html", "<p>instance</p>") },
                     _ => panic!("unexpected resource {url}"),
                 };
-                Some(EmbeddedResponse { status: 200, url: url.into(), content_type: content_type.into(), body: body.as_bytes().into(), refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default() })
+                Some(EmbeddedResponse { policy: Default::default(), status: 200, url: url.into(), content_type: content_type.into(), body: body.as_bytes().into(), refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default() })
             };
             let mut children = ChildDocuments::default();
             let render = |children: &mut ChildDocuments| children.render(
@@ -2295,7 +2313,7 @@ mod tests {
                 br#"<!doctype html public "-//W3C//DTD HTML 4.01 Transitional//EN">
                     <object declare id=target data=/instance></object>"#
             } else { fetches.set(fetches.get() + 1); b"<p>instance</p>" };
-            Some(EmbeddedResponse { status: 200, url: url.into(), content_type: "text/html".into(), body: body.into(), refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default() })
+            Some(EmbeddedResponse { policy: Default::default(), status: 200, url: url.into(), content_type: "text/html".into(), body: body.into(), refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default() })
         };
         let mut children = ChildDocuments::default();
         let render = |children: &mut ChildDocuments| children.render(
@@ -2343,6 +2361,7 @@ mod tests {
                     _ => panic!("unexpected request {url}"),
                 };
                 Some(EmbeddedResponse {
+                    policy: Default::default(),
                     status: 200,
                     url: url.to_owned(), content_type: content_type.into(),
                     body: text.as_bytes().to_vec(), refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(),
@@ -2414,6 +2433,7 @@ mod tests {
                 _ => panic!("unexpected embedded resource request: {url}"),
             };
             Some(EmbeddedResponse {
+                policy: Default::default(),
                 status: 200,
                 url: url.into(), content_type: content_type.into(), body: body.into(),
                 refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(),
@@ -2458,6 +2478,7 @@ mod tests {
                 _ => panic!("unexpected fetch: {url}"),
             };
             Some(EmbeddedResponse {
+                policy: Default::default(),
                 status: 200,
                 url: url.into(), content_type: content_type.into(), body,
                 refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(),
@@ -2541,6 +2562,7 @@ mod tests {
                 _ => panic!("unexpected embedded navigation request: {url}"),
             };
             Some(EmbeddedResponse {
+                policy: Default::default(),
                 status: 200,
                 url: url.into(),
                 content_type: "text/html".into(),
@@ -2575,6 +2597,7 @@ mod tests {
                 _ => panic!("unexpected request: {url}"),
             };
             Some(EmbeddedResponse {
+                policy: Default::default(),
                 status: 200,
                 url: url.into(),
                 content_type: "text/html".into(),
@@ -2658,6 +2681,7 @@ mod tests {
                     format!("<!doctype html><p id=fresh>Fresh {}</p><script>onload = () => {{ {script} }}</script>", fetches.get())
                 };
                 Some(EmbeddedResponse {
+                    policy: Default::default(),
                     status: 200,
                     url: url.to_owned(), content_type: "text/html".into(),
                     body: markup.into_bytes(), refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(),
@@ -2701,6 +2725,7 @@ mod tests {
                 _ => panic!("unexpected fetch {url}"),
             };
             Some(EmbeddedResponse {
+                policy: Default::default(),
                 status: 200,
                 url: url.to_owned(), content_type: "text/html".into(),
                 body: markup.as_bytes().to_vec(), refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(),
@@ -2741,6 +2766,7 @@ mod tests {
                 }
             };
             Some(EmbeddedResponse {
+                policy: Default::default(),
                 status: 200,
                 url: url.into(),
                 content_type: "text/html".into(),
@@ -2791,6 +2817,7 @@ mod tests {
                     "<!doctype html><p>Destination</p>".to_owned()
                 };
                 Some(EmbeddedResponse {
+                    policy: Default::default(),
                     status: 200,
                     url: url.into(),
                     content_type: "text/html".into(),
@@ -2828,6 +2855,7 @@ mod tests {
                     _ => panic!("unexpected resource {url}"),
                 };
                 Some(EmbeddedResponse {
+                    policy: Default::default(),
                     status: 200,
                     url: url.to_owned(), content_type: "text/html".into(), body: markup.as_bytes().to_vec(),
                     refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(),
@@ -2891,6 +2919,7 @@ mod tests {
                     _ => panic!("unexpected request {url}"),
                 };
                 Some(EmbeddedResponse {
+                    policy: Default::default(),
                     status: 200,
                     url: url.to_owned(), content_type: "text/html".into(), body: markup.into_bytes(),
                     refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(),
@@ -2965,6 +2994,7 @@ mod tests {
                     }
                 };
                 Some(EmbeddedResponse {
+                    policy: Default::default(),
                     status: 200,
                     url: url.to_owned(), content_type: "text/html".into(), body: body.into_bytes(),
                     refresh_header: None, default_style: None, referrer_policy: None, image_preloads: Default::default(),
@@ -3022,6 +3052,7 @@ mod tests {
                 "<script>window.leafRan = true;</script><p>Loaded</p>"
             };
             Some(EmbeddedResponse {
+                policy: Default::default(),
                 status: 200,
                 url: url.into(), content_type: "text/html".into(),
                 body: source.as_bytes().to_vec(),
@@ -3204,6 +3235,7 @@ mod tests {
         };
         let fetch = |url: &str| {
             Some(EmbeddedResponse {
+                policy: Default::default(),
                 status: 200,
                 refresh_header: None,
                 default_style: None, referrer_policy: None, image_preloads: Default::default(),
@@ -3303,6 +3335,7 @@ mod tests {
         let fetch = |url: &str| {
             fetches.set(fetches.get() + 1);
             Some(EmbeddedResponse {
+                policy: Default::default(),
                 status: 200,
                 refresh_header: None,
                 default_style: None, referrer_policy: None, image_preloads: Default::default(),
@@ -3505,6 +3538,7 @@ mod tests {
             [120, 80],
             (None, None),
             &|url| Some(EmbeddedResponse {
+                policy: Default::default(),
                 status: 200,
                 url: url.to_owned(),
                 content_type: "text/html".into(),
@@ -3533,6 +3567,7 @@ mod tests {
         let fetch = |url: &str| {
             *requests.borrow_mut().entry(url.to_owned()).or_default() += 1;
             Some(EmbeddedResponse {
+                policy: Default::default(),
                 status: 200,
                 refresh_header: None,
                 default_style: None, referrer_policy: None, image_preloads: Default::default(),

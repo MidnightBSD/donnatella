@@ -1,0 +1,11 @@
+[package]
+name = "donnatella-policy"
+version = "0.1.1"
+description = "Document security policies shared by the DOM and network client"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64 = "0.22"
+ring = "0.17"
+url = "2.5"

@@ -1,0 +1,432 @@
+//! Parsed document policy. Each CSP field (and each comma-separated policy)
+//! is enforced independently. A missing directive uses its CSP fallback list.
+use base64::{engine::general_purpose::STANDARD, Engine};
+use ring::digest;
+use std::{collections::HashMap, sync::Arc};
+use url::Url;
+
+type Directives = HashMap<String, Vec<String>>;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Policy {
+    owner: Option<Url>,
+    rules: Arc<Vec<Directives>>,
+    ancestors: Arc<Vec<Option<Url>>>,
+    framing: Framing,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Framing {
+    #[default]
+    Unspecified,
+    Deny,
+    SameOrigin,
+}
+
+impl Policy {
+    pub fn response(url: &str, headers: &[(String, String)]) -> Self {
+        let mut result = Self {
+            owner: Url::parse(url).ok(),
+            ..Self::default()
+        };
+        let mut options = Vec::new();
+        for (name, value) in headers {
+            if name.eq_ignore_ascii_case("content-security-policy") {
+                result.add(value, false);
+            } else if name.eq_ignore_ascii_case("x-frame-options") {
+                options.extend(
+                    value
+                        .split(',')
+                        .map(|part| part.trim().to_ascii_lowercase()),
+                );
+            }
+        }
+        if let Some(first) = options.first() {
+            result.framing = if first == "deny" || options.iter().any(|other| other != first) {
+                Framing::Deny
+            } else if first == "sameorigin" {
+                Framing::SameOrigin
+            } else {
+                Framing::Unspecified
+            };
+        }
+        result
+    }
+
+    pub fn add_meta(&mut self, content: &str) {
+        self.add(content, true);
+    }
+
+    fn add(&mut self, content: &str, meta: bool) {
+        for policy in content.split(',') {
+            let mut directives = Directives::new();
+            for directive in policy.split(';') {
+                let mut words = directive.split_ascii_whitespace();
+                let Some(name) = words.next() else { continue };
+                let name = name.to_ascii_lowercase();
+                if meta && matches!(name.as_str(), "frame-ancestors" | "sandbox" | "report-uri") {
+                    continue;
+                }
+                directives
+                    .entry(name)
+                    .or_insert_with(|| words.map(str::to_owned).collect());
+            }
+            if !directives.is_empty() {
+                Arc::make_mut(&mut self.rules).push(directives);
+            }
+        }
+    }
+
+    /// Blank and srcdoc documents inherit the policy and origin of their creator.
+    pub fn inherited(&self) -> Self {
+        let mut child = self.clone();
+        Arc::make_mut(&mut child.ancestors).push(self.owner.clone());
+        child
+    }
+
+    pub fn active(&self) -> bool {
+        !self.rules.is_empty()
+    }
+    pub fn upgrades(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| rule.contains_key("upgrade-insecure-requests"))
+    }
+
+    /// Frame-ancestors overrides XFO, including when its source list is empty.
+    /// Each ancestor must match every enforced frame-ancestors directive.
+    pub fn embedded(&self, parent: &Self) -> Option<Self> {
+        let mut child = self.clone();
+        let mut chain = parent.ancestors.clone();
+        Arc::make_mut(&mut chain).push(parent.owner.clone());
+        let mut has_ancestors = false;
+        for rule in self.rules.iter() {
+            if let Some(list) = rule.get("frame-ancestors") {
+                has_ancestors = true;
+                for ancestor in chain.iter() {
+                    let url = ancestor.as_ref()?;
+                    if !list
+                        .iter()
+                        .any(|src| matches_source(src, self.owner.as_ref(), url))
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
+        if !has_ancestors {
+            match self.framing {
+                Framing::Deny => return None,
+                Framing::SameOrigin => {
+                    let origin = self.owner.as_ref()?.origin();
+                    if !origin.is_tuple()
+                        || chain
+                            .iter()
+                            .any(|a| a.as_ref().is_none_or(|a| a.origin() != origin))
+                    {
+                        return None;
+                    }
+                }
+                Framing::Unspecified => {}
+            }
+        }
+        child.ancestors = chain;
+        Some(child)
+    }
+
+    fn lists<'a>(&'a self, kind: &'a str) -> impl Iterator<Item = &'a Vec<String>> {
+        self.rules.iter().filter_map(move |rule| {
+            rule.get(kind)
+                .or_else(|| match kind {
+                    "script-src-elem" | "script-src-attr" => rule.get("script-src"),
+                    "style-src-elem" | "style-src-attr" => rule.get("style-src"),
+                    "frame-src" => rule.get("child-src"),
+                    _ => None,
+                })
+                .or_else(|| match kind {
+                    "base-uri" | "form-action" | "frame-ancestors" => None,
+                    _ => rule.get("default-src"),
+                })
+        })
+    }
+
+    pub fn allows(&self, kind: &str, target: &str) -> bool {
+        if !self.active() {
+            return true;
+        }
+        let url = Url::parse(target).ok();
+        self.lists(kind).all(|list| {
+            url.as_ref().is_some_and(|url| {
+                list.iter()
+                    .any(|src| matches_source(src, self.owner.as_ref(), url))
+            })
+        })
+    }
+
+    pub fn allows_eval(&self) -> bool {
+        self.lists("script-src")
+            .all(|list| list.iter().any(|s| s.eq_ignore_ascii_case("'unsafe-eval'")))
+    }
+
+    pub fn inline(&self, kind: &str, text: &str, nonce: Option<&str>) -> bool {
+        let attribute = kind.ends_with("-attr");
+        self.lists(kind).all(|list| {
+            let mut unrestricted = false;
+            let mut pinned = false;
+            let hashes = !attribute
+                || list
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case("'unsafe-hashes'"));
+            for token in list {
+                if token.eq_ignore_ascii_case("'unsafe-inline'") {
+                    unrestricted = true;
+                }
+                let Some(value) = token.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
+                else {
+                    continue;
+                };
+                let Some((name, data)) = value.split_once('-') else {
+                    continue;
+                };
+                if data.is_empty() {
+                    continue;
+                }
+                let algorithm = match name.to_ascii_lowercase().as_str() {
+                    "nonce" => {
+                        pinned = true;
+                        if !attribute && Some(data) == nonce {
+                            return true;
+                        }
+                        continue;
+                    }
+                    "sha256" => &digest::SHA256,
+                    "sha384" => &digest::SHA384,
+                    "sha512" => &digest::SHA512,
+                    _ => continue,
+                };
+                pinned = true;
+                if hashes
+                    && STANDARD
+                        .encode(digest::digest(algorithm, text.as_bytes()))
+                        .trim_end_matches('=')
+                        == data
+                            .replace('-', "+")
+                            .replace('_', "/")
+                            .trim_end_matches('=')
+                {
+                    return true;
+                }
+            }
+            unrestricted && !pinned
+        })
+    }
+}
+
+fn scheme_matches(source: &str, scheme: &str) -> bool {
+    source.eq_ignore_ascii_case(scheme) || source.eq_ignore_ascii_case("http") && scheme == "https"
+}
+
+fn matches_source(source: &str, owner: Option<&Url>, url: &Url) -> bool {
+    if source.eq_ignore_ascii_case("'self'") {
+        return owner
+            .is_some_and(|owner| owner.origin().is_tuple() && owner.origin() == url.origin());
+    }
+    if source == "*" {
+        return matches!(url.scheme(), "http" | "https");
+    }
+    if let Some(scheme) = source.strip_suffix(':') {
+        return scheme.eq_ignore_ascii_case(url.scheme()) || scheme_matches(scheme, url.scheme());
+    }
+    let (scheme, rest) = source
+        .split_once("://")
+        .unwrap_or((owner.map_or("", Url::scheme), source));
+    if !scheme_matches(scheme, url.scheme()) {
+        return false;
+    }
+    let (authority, path) = rest.find('/').map_or((rest, ""), |i| rest.split_at(i));
+    let (host, port) = authority
+        .rsplit_once(':')
+        .filter(|(_, p)| !p.contains(']'))
+        .map_or((authority, None), |(h, p)| (h, Some(p)));
+    let Some(actual) = url.host_str() else {
+        return false;
+    };
+    let host_match = host == "*"
+        || if let Some(suffix) = host.strip_prefix("*.") {
+            !suffix.is_empty()
+                && actual
+                    .to_ascii_lowercase()
+                    .ends_with(&format!(".{}", suffix.to_ascii_lowercase()))
+        } else {
+            actual.eq_ignore_ascii_case(host)
+        };
+    let port_match = match port {
+        Some("*") => true,
+        Some(p) => p
+            .parse::<u16>()
+            .is_ok_and(|p| Some(p) == url.port_or_known_default()),
+        None => url.port().is_none(),
+    };
+    host_match
+        && port_match
+        && (path.is_empty()
+            || if path.ends_with('/') {
+                url.path().starts_with(path)
+            } else {
+                url.path() == path
+            })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Policy;
+
+    fn policy(url: &str, fields: &[(&str, &str)]) -> Policy {
+        Policy::response(
+            url,
+            &fields
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    #[test]
+    fn sources_fallback_and_intersect() {
+        let p = policy("https://example.test/page", &[
+            ("Content-Security-Policy", "default-src 'self'; script-src https://cdn.test; child-src https://frames.test"),
+            ("content-security-policy", "script-src https://cdn.test https://other.test"),
+        ]);
+        assert!(p.allows("script-src-elem", "https://cdn.test/a.js"));
+        assert!(!p.allows("script-src-elem", "https://other.test/a.js"));
+        assert!(p.allows("img-src", "https://example.test/a.png"));
+        assert!(!p.allows("img-src", "https://other.test/a.png"));
+        assert!(p.allows("frame-src", "https://frames.test/"));
+        assert!(p.allows("form-action", "https://other.test/"));
+        assert!(!p.allows_eval());
+        let p = policy(
+            "https://example.test/",
+            &[("Content-Security-Policy", "default-src 'none', img-src *")],
+        );
+        assert!(!p.allows("img-src", "https://example.test/a"));
+    }
+
+    #[test]
+    fn source_host_scheme_port_and_path() {
+        let p = policy(
+            "https://example.test/",
+            &[(
+                "Content-Security-Policy",
+                "img-src https://*.cdn.test:8443/images/",
+            )],
+        );
+        assert!(p.allows("img-src", "https://a.cdn.test:8443/images/a.png"));
+        assert!(!p.allows("img-src", "https://cdn.test:8443/images/a.png"));
+        assert!(!p.allows("img-src", "https://a.cdn.test/images/a.png"));
+        assert!(!p.allows("img-src", "https://a.cdn.test:8443/other"));
+    }
+
+    #[test]
+    fn inline_nonce_hash_and_unsafe_inline() {
+        let p = policy(
+            "https://example.test/",
+            &[(
+                "Content-Security-Policy",
+                "script-src 'unsafe-inline' 'nonce-AbC'",
+            )],
+        );
+        assert!(p.inline("script-src-elem", "anything", Some("AbC")));
+        assert!(!p.inline("script-src-elem", "anything", Some("abc")));
+        assert!(!p.inline("script-src-attr", "anything", Some("AbC")));
+        let hash = "'sha256-LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ='";
+        let p = policy(
+            "https://example.test/",
+            &[(
+                "Content-Security-Policy",
+                &format!("script-src {hash} 'unsafe-hashes'"),
+            )],
+        );
+        assert!(p.inline("script-src-elem", "hello", None));
+        assert!(p.inline("script-src-attr", "hello", None));
+        assert!(!p.inline("script-src-elem", "Hello", None));
+        let p = policy(
+            "https://example.test/",
+            &[("Content-Security-Policy", &format!("script-src {hash}"))],
+        );
+        assert!(!p.inline("script-src-attr", "hello", None));
+    }
+
+    #[test]
+    fn framing_checks_all_ancestors_and_header_precedence() {
+        let top = policy("https://top.test/", &[]);
+        let middle = policy("https://middle.test/", &[]).embedded(&top).unwrap();
+        let child = policy(
+            "https://child.test/",
+            &[
+                (
+                    "Content-Security-Policy",
+                    "frame-ancestors https://middle.test https://top.test",
+                ),
+                ("X-Frame-Options", "DENY"),
+            ],
+        );
+        assert!(child.embedded(&middle).is_some());
+        let child = policy(
+            "https://child.test/",
+            &[(
+                "Content-Security-Policy",
+                "frame-ancestors https://middle.test",
+            )],
+        );
+        assert!(child.embedded(&middle).is_none());
+        let child = policy(
+            "https://child.test/",
+            &[
+                ("X-Frame-Options", "SAMEORIGIN"),
+                ("X-Frame-Options", "DENY"),
+            ],
+        );
+        assert!(child
+            .embedded(&policy("https://child.test/", &[]))
+            .is_none());
+        let child = policy("https://child.test/", &[("X-Frame-Options", "SAMEORIGIN")]);
+        assert!(child
+            .embedded(&policy("https://child.test/", &[]))
+            .is_some());
+        assert!(child.embedded(&middle).is_none());
+        let child = policy(
+            "https://child.test/",
+            &[
+                (
+                    "Content-Security-Policy",
+                    "frame-ancestors https://middle.test https://top.test",
+                ),
+                ("Content-Security-Policy", "frame-ancestors 'none'"),
+            ],
+        );
+        assert!(child.embedded(&middle).is_none());
+    }
+
+    #[test]
+    fn meta_ignores_frame_ancestors_and_inherited_adds_ancestor() {
+        let mut parent = policy("https://parent.test/", &[]);
+        parent.add_meta("frame-ancestors 'none'; img-src 'none'");
+        assert!(!parent.allows("img-src", "https://parent.test/a"));
+        assert!(parent
+            .embedded(&policy("https://other.test/", &[]))
+            .is_some());
+        let srcdoc = parent.inherited();
+        assert!(!srcdoc.allows("img-src", "https://parent.test/a"));
+        let child = policy(
+            "https://child.test/",
+            &[(
+                "Content-Security-Policy",
+                "frame-ancestors https://parent.test",
+            )],
+        );
+        assert!(child.embedded(&srcdoc).is_some());
+        let top = policy("https://top.test/", &[]);
+        let parent = parent.embedded(&top).unwrap();
+        assert!(child.embedded(&parent.inherited()).is_none());
+    }
+}

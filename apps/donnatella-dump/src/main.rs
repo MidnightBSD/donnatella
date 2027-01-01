@@ -56,14 +56,14 @@ fn map_url(url: &str) -> String {
 
 /// Fetch something the page refers to. Only a page from disk may read files;
 /// without `--url` the page is the local file being rendered.
-fn fetch_for_page(page_url: &str, url: &str) -> Option<donnatella_net::FetchResponse> {
+fn fetch_for_page(page_url: &str, url: &str, policy: &donnatella_dom::Policy, kind: &'static str) -> Option<donnatella_net::FetchResponse> {
     let is_file = |u: &str| donnatella_net::Url::parse(u).is_ok_and(|u| u.scheme() == "file");
     if is_file(url) && !page_url.is_empty() && !is_file(page_url) {
         return None;
     }
     let url = map_url(url);
     let client = donnatella_net::Client {
-        policy: donnatella_net::ResourcePolicy::default().for_document(page_url),
+        policy: donnatella_net::ResourcePolicy::default().for_document(page_url).with_csp(policy).destination(kind),
         cookies: Some(store()),
         ..Default::default()
     };
@@ -82,6 +82,20 @@ fn html_document(input: &str, mode: ParserMode, scripting: bool, run_scripts: bo
         (document, Some(parser))
     } else {
         (donnatella_html::parse_with_scripting(input, mode, scripting), None)
+    }
+}
+
+// A scripted parser starts with an empty arena. Inspect the same head
+// metadata before any speculative request, as in the browser front end.
+fn apply_policy(doc: &mut Document, policy: donnatella_dom::Policy, source: &str, scripted: bool) {
+    doc.policy = policy;
+    if scripted && source.as_bytes().windows(5).any(|w| w.eq_ignore_ascii_case(b"<meta")) {
+        let mut snapshot = donnatella_html::parse_document_with_scripting(source, true);
+        snapshot.policy = doc.policy.clone();
+        snapshot.apply_meta_policy();
+        doc.policy = snapshot.policy;
+    } else {
+        doc.apply_meta_policy();
     }
 }
 
@@ -121,18 +135,28 @@ fn frame_document(response: &donnatella_net::FetchResponse, scripting: bool) -> 
         html_document(&decoded.text, ParserMode::Html5, scripting, true)
     };
     doc.character_encoding = decoded.encoding;
+    apply_policy(&mut doc, response.document_policy(), &decoded.text, parser.is_some());
     Some((doc, parser))
 }
 
 /// What a document needs to load its images.
 struct ImageTasks<'a> {
     viewport: donnatella_render::ImageViewport,
-    load: &'a dyn Fn(&str) -> Option<donnatella_render::DecodedImageResource>,
+    client: &'a donnatella_net::Client,
 }
 
 impl ImageTasks<'_> {
     fn pump(&self, engine: &mut donnatella_js::JsEngine) {
-        let _ = engine.pump_image_tasks(self.viewport, self.load);
+        let mut client = self.client.clone();
+        let allow_file = {
+            let doc = engine.host.doc.borrow();
+            let url = doc.url.as_deref().unwrap_or_default();
+            client.policy = client.policy.for_document(url).with_csp(&doc.policy).destination("img-src");
+            donnatella_net::Url::parse(url).is_ok_and(|u| u.scheme() == "file")
+        };
+        let _ = engine.pump_image_tasks(self.viewport, &|url| {
+            donnatella_render::fetch_decoded_image(&client, url, allow_file)
+        });
     }
 }
 
@@ -207,9 +231,11 @@ impl Frames {
             let target = src.as_deref().filter(|src| !src.is_empty() && *src != "about:blank").and_then(|src| {
                 donnatella_net::Url::parse(page_url).and_then(|base| base.join(src)).ok()
             });
+            let parent_policy = engine.host.doc.borrow().policy.clone();
             let document = if let Some(markup) = srcdoc {
                 let (mut doc, parser) = html_document(markup, ParserMode::Html5, scripting, true);
                 doc.url = Some("about:srcdoc".into());
+                apply_policy(&mut doc, parent_policy.inherited(), markup, parser.is_some());
                 doc.inherited_base_url = Some(page_url.to_string());
                 Some((doc, parser))
             } else {
@@ -219,12 +245,13 @@ impl Frames {
                     if !base.same_http_origin(&donnatella_net::Url::parse(&url).ok()?) {
                         return None;
                     }
-                    let response = fetch_for_page(page_url, &url)?;
+                    let response = fetch_for_page(page_url, &url, &parent_policy, "frame-src")?;
                     // a redirect must not bring in another origin's document
                     if response.crossed_origin || !base.same_http_origin(&response.final_url) {
                         return None;
                     }
                     let (mut doc, parser) = frame_document(&response, scripting)?;
+                    doc.policy = doc.policy.embedded(&parent_policy)?;
                     doc.url = Some(response.final_url.to_string());
                     Some((doc, parser))
                 })
@@ -235,26 +262,31 @@ impl Frames {
                 let window = engine.take_initial_frame(node, epoch).ok().flatten()
                     .and_then(|initial| initial.document.window_proxy().cloned());
                 let origin = engine.origin().clone();
+                let policy = document.policy.clone();
+                let network = donnatella_net::ResourcePolicy::default().for_document(&base).with_csp(&policy);
+                let styles = policy.clone();
                 if let Ok(mut realm) = engine.create_window_document_realm(document, None, opaque, Some(&origin), window) {
                     engine.set_frame_document(node, Some(&realm));
                     engine.with_document(&mut realm, |engine| {
                         let stylesheet_page_url = base.clone();
                         engine.set_stylesheet_resource_loader(Rc::new(move |url| {
-                            fetch_for_page(&stylesheet_page_url, url)
+                            fetch_for_page(&stylesheet_page_url, url, &styles, "style-src-elem")
                                 .and_then(|response| donnatella_render::stylesheet_resource(&stylesheet_page_url, response))
                         }));
                         engine.set_script_resource_loader(Rc::new(move |url: &str| {
                             let url = donnatella_net::Url::parse(&base).and_then(|base| base.join(url)).ok()?.to_string();
-                            fetch_for_page(&base, &url).filter(|response| (200..300).contains(&response.status))
+                            fetch_for_page(&base, &url, &policy, "script-src-elem").filter(|response| (200..300).contains(&response.status))
                                 .map(Into::into)
                         }));
                         engine.set_script_cors_client(donnatella_net::Client {
+                            policy: network.clone().destination("script-src-elem"),
                             cookies: Some(store()),
                             timeout: Some(REQUEST_WAIT),
                             ..Default::default()
                         });
                         if !opaque {
                             engine.set_requester(donnatella_js::network_requester(donnatella_net::Client {
+                                policy: network.clone(),
                                 cookies: Some(store()),
                                 ..Default::default()
                             }));
@@ -292,6 +324,7 @@ impl Frames {
             let (Some(target), true) = (target, get) else { return };
             let action = attribute("action", "formaction").unwrap_or_default();
             let Some(mut url) = donnatella_js::form_entries::action_url(doc, action) else { return };
+            if !doc.policy.allows("form-action", &url.to_string()) { return; }
             url.query = Some(donnatella_js::form_entries::urlencoded(doc, form, &entries.entries));
             url.fragment = None;
             submitted.borrow_mut().push((target.to_string(), url.to_string()));
@@ -395,6 +428,7 @@ fn main() -> ExitCode {
     }
 
     let mut content_type = String::new();
+    let mut policy = None;
     let mut default_style = None;
     let mut image_preloads = donnatella_render::ResponseImagePreloads::default();
     let mut image_referrer_policy = donnatella_net::ReferrerPolicy::default();
@@ -411,6 +445,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
         };
+        policy = Some(response.document_policy());
         url = Some(response.final_url.to_string());
         content_type = response.header("content-type").unwrap_or_default().to_owned();
         default_style = donnatella_render::default_stylesheet_set(&response).map(str::to_owned);
@@ -468,6 +503,8 @@ fn main() -> ExitCode {
     doc.character_encoding = decoded.encoding;
     doc.initialize_preferred_stylesheet_set(default_style);
     doc.set_url(url);
+    let policy = policy.unwrap_or_else(|| donnatella_dom::Policy::response(doc.url.as_deref().unwrap_or_default(), &[]));
+    apply_policy(&mut doc, policy, &input, parser.is_some());
     // Subresource fetches (stylesheets, fonts, images, scripts) carry the
     // page URL as Referer; several CDNs refuse font/CSS requests without
     // one. Only http(s) pages produce a Referer.
@@ -483,7 +520,8 @@ fn main() -> ExitCode {
     };
     let image_cache = std::cell::RefCell::new(std::collections::HashMap::new());
     let image_client = donnatella_net::Client {
-        policy: donnatella_net::ResourcePolicy::default().for_document(doc.url.as_deref().unwrap_or_default()),
+        policy: donnatella_net::ResourcePolicy::default().for_document(doc.url.as_deref().unwrap_or_default())
+            .with_csp(&doc.policy).destination("img-src"),
         cookies: Some(store()),
         // Browsers send an image-specific Accept; some CDNs negotiate on it.
         accept: Some("image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8".to_string()),
@@ -510,16 +548,19 @@ fn main() -> ExitCode {
     let mut scripted_css = None;
     if run_scripts && scripting {
         let mut frames = Frames::default();
-        let images = ImageTasks { viewport, load: &load_image };
+        let images = ImageTasks { viewport, client: &image_client };
         // run inline + external <script> elements (external resolved against --url)
         let page_url = doc.url.clone().unwrap_or_default();
         let stylesheet_page_url = page_url.clone();
+        let policy = doc.policy.clone();
+        let styles = policy.clone();
+        let network = donnatella_net::ResourcePolicy::default().for_document(&page_url).with_csp(&policy);
         let loader = move |u: &str| {
             let abs = donnatella_net::Url::parse(&page_url)
                 .and_then(|b| b.join(u))
                 .map(|x| x.to_string())
                 .unwrap_or_else(|_| u.to_string());
-            fetch_for_page(&page_url, &abs).filter(|response| (200..300).contains(&response.status)).map(Into::into)
+            fetch_for_page(&page_url, &abs, &policy, "script-src-elem").filter(|response| (200..300).contains(&response.status)).map(Into::into)
         };
         let mut engine = match donnatella_js::JsEngine::with_storage(
             doc,
@@ -534,6 +575,7 @@ fn main() -> ExitCode {
         };
         engine.set_script_resource_loader(Rc::new(loader));
         engine.set_script_cors_client(donnatella_net::Client {
+            policy: network.clone().destination("script-src-elem"),
             cookies: Some(store()),
             timeout: Some(REQUEST_WAIT),
             ..Default::default()
@@ -543,9 +585,10 @@ fn main() -> ExitCode {
         // XMLHttpRequest and fetch, restricted to the page's own origin
         engine.set_device_pixel_ratio(device_pixel_ratio);
         engine.set_stylesheet_resource_loader(Rc::new(move |url| {
-            fetch_for_page(&stylesheet_page_url, url).and_then(|response| donnatella_render::stylesheet_resource(&stylesheet_page_url, response))
+            fetch_for_page(&stylesheet_page_url, url, &styles, "style-src-elem").and_then(|response| donnatella_render::stylesheet_resource(&stylesheet_page_url, response))
         }));
         engine.set_requester(donnatella_js::network_requester(donnatella_net::Client {
+            policy: network,
             cookies: Some(store()),
             timeout: Some(REQUEST_WAIT),
             ..Default::default()
@@ -628,7 +671,7 @@ fn main() -> ExitCode {
         let page_url = doc.url.clone().unwrap_or_default();
         let mut css = scripted_css.unwrap_or_else(|| {
             donnatella_render::collect_author_css(&doc, viewport, &|url| {
-                let resource = fetch_for_page(&page_url, url)
+                let resource = fetch_for_page(&page_url, url, &doc.policy, "style-src-elem")
                     .and_then(|response| donnatella_render::stylesheet_resource(&page_url, response));
                 if resource.is_none() {
                     eprintln!("[css fetch {url} failed]");
@@ -646,8 +689,8 @@ fn main() -> ExitCode {
             }
         }
         // Register fonts before measuring the content width for sizes=auto.
-        let nfonts = donnatella_render::webfont::install_webfonts(&css, doc.url.as_deref(), &|u| {
-            fetch_for_page(&page_url, u).map(|r| r.body)
+        let nfonts = donnatella_render::webfont::install_webfonts_with_policy(&css, doc.url.as_deref(), &doc.policy, &|u| {
+            fetch_for_page(&page_url, u, &doc.policy, "font-src").map(|r| r.body)
         });
         eprintln!("[{} webfonts installed]", nfonts);
         let metrics = donnatella_render::PangoMetrics::new();
@@ -666,7 +709,7 @@ fn main() -> ExitCode {
         }));
         let page_styles = donnatella_layout::style_page_for_layout(&doc, &css, width, viewport.height, &metrics);
         for (el, img) in donnatella_render::collect_styled_background_images(&doc, &page_styles.elements, &|u| {
-            fetch_for_page(&page_url, u).map(|r| r.body)
+            fetch_for_page(&page_url, u, &doc.policy, "img-src").map(|r| r.body)
         }) {
             images.entry(el).or_insert(img);
         }
@@ -687,7 +730,7 @@ fn main() -> ExitCode {
             &unavailable,
             &Default::default(),
             &Default::default(),
-            &|u| fetch_for_page(&page_url, u).map(|r| r.body),
+            &|u| fetch_for_page(&page_url, u, &doc.policy, "img-src").map(|r| r.body),
         );
         // cairo image surfaces max out at 32767px — clamp (bottom is clipped)
         let height = viewport_height

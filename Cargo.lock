@@ -570,6 +570,7 @@ dependencies = [
 name = "donnatella-dom"
 version = "0.1.1"
 dependencies = [
+ "donnatella-policy",
  "icu_properties",
  "idna",
  "num-bigint",
@@ -644,6 +645,7 @@ name = "donnatella-net"
 version = "0.1.1"
 dependencies = [
  "bytes",
+ "donnatella-policy",
  "donnatella-storage",
  "encoding_rs",
  "flate2",
@@ -659,6 +661,15 @@ dependencies = [
  "tokio-rustls",
  "url",
  "webpki-roots 0.26.11",
+]
+
+[[package]]
+name = "donnatella-policy"
+version = "0.1.1"
+dependencies = [
+ "base64",
+ "ring",
+ "url",
 ]
 
 [[package]]

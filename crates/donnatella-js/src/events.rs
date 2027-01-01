@@ -751,7 +751,9 @@ pub(crate) fn attribute_handler(ctx: &mut Context, host: &Rc<DomHost>, node: Nod
     let code = {
         let doc = host.doc.borrow();
         doc.scripting_enabled
-            .then(|| doc.get_attribute(node, &format!("on{kind}")).map(str::to_owned))
+            .then(|| doc.get_attribute(node, &format!("on{kind}"))
+                .filter(|code| doc.policy.inline("script-src-attr", code, None))
+                .map(str::to_owned))
             .flatten()
     };
     let Some(code) = code else { return JsValue::null() };

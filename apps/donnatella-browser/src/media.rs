@@ -21,6 +21,7 @@ pub(crate) use view::{ControlSeek, MediaView, Scrub};
 pub(crate) struct Request {
     pub(crate) node: NodeId,
     origin: Url,
+    policy: donnatella_dom::Policy,
     urls: Vec<Url>,
     kind: Kind,
     muted: bool,
@@ -167,6 +168,7 @@ fn resolve_request(doc: &Document, node: NodeId) -> Option<Request> {
         return None;
     }
     Some(Request {
+        policy: doc.policy.clone(),
         origin,
         node,
         urls,
@@ -192,7 +194,8 @@ fn embedded_kind(value: &str) -> Option<Kind> {
 
 pub(crate) fn fetch(request: &Request) -> Result<Vec<u8>, String> {
     let client = Client {
-        policy: donnatella_net::ResourcePolicy::default().for_document(&request.origin.to_string()),
+        policy: donnatella_net::ResourcePolicy::default().for_document(&request.origin.to_string())
+            .with_csp(&request.policy).destination("media-src"),
         cookies: Some(crate::store()),
         ..Client::default()
     };

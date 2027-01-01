@@ -168,6 +168,15 @@ pub fn install_webfonts(
     base_url: Option<&str>,
     loader: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> usize {
+    install_webfonts_with_policy(css, base_url, &Default::default(), loader)
+}
+
+pub fn install_webfonts_with_policy(
+    css: &str,
+    base_url: Option<&str>,
+    policy: &donnatella_dom::Policy,
+    loader: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> usize {
     let faces = donnatella_css::collect_font_faces(css);
     let mut installed = 0;
     let mut guard = INSTALLED.lock().unwrap();
@@ -178,6 +187,8 @@ pub fn install_webfonts(
         }
         let Some(src) = pick_src(&face.srcs) else { continue };
         let abs = absolute_url(&src, base_url);
+        // Enforce before consulting the decoded cache as well as on the wire.
+        if !policy.allows("font-src", &abs) { continue; }
         let Some(key) = font_key(base_url, &abs) else { continue };
         if !seen.insert(key.clone()) {
             continue;

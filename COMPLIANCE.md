@@ -657,12 +657,15 @@ In place:
 - Only pages loaded from disk may load `file:` stylesheets, background images, fonts, scripts, images and frames. HTTP redirects to `file:` are refused.
 - A `GET` form submission with a filled password field is refused.
 - Script requests use same-origin and CORS checks, including preflight and redirect checks. Modules and text tracks use their own CORS modes.
-- HTTPS documents block HTTP subresource requests before network or HTTP cache access, including redirect hops. The browser and dump tool block insecure images and media instead of upgrading them. Top-level navigations remain allowed.
+- HSTS uses a profile-local SQLite host table. HTTPS responses set or clear `max-age` and `includeSubDomains`. HTTP responses and cached responses cannot refresh the policy. Upgrades precede mixed-content checks, cache lookup and network access, including redirect hops. Private windows keep their own in-memory HSTS database.
+- HTTPS documents block remaining HTTP subresource requests, including redirects. Top-level HTTP navigation remains available for hosts without HSTS.
+- Enforced `Content-Security-Policy` response fields and head meta policies intersect. The parser applies head policies to the initial document as a whole, including earlier markup. Source checks include `default-src`, script and style elements and attributes, images, fonts, media, connections, frames, objects, base URLs and form destinations. The network client checks typed requests again on redirects. `upgrade-insecure-requests` upgrades HTTP subresources.
+- Embedded documents check every ancestor against CSP `frame-ancestors` or, when absent, `X-Frame-Options: DENY` or `SAMEORIGIN`. Meta elements cannot set embedding restrictions on their own document. Inline frames inherit their creator’s policy.
 
 Missing:
 
-- No Content Security Policy, HSTS, `X-Frame-Options`, `X-Content-Type-Options` or Subresource Integrity enforcement.
-- Mixed-content handling has no automatic upgrades or loopback exceptions. General subresource CORS enforcement remains incomplete.
+- Inline script and style elements support nonces and SHA-256/384/512 hashes. External scripts still require an allowed URL even with a nonce. CSP reporting, `strict-dynamic`, CSP sandboxing, Trusted Types, general `X-Content-Type-Options` enforcement and Subresource Integrity remain incomplete or unsupported. There is no HSTS preload list.
+- Mixed-content handling has no automatic passive-resource upgrades or loopback exceptions. General subresource CORS enforcement remains incomplete.
 - TLS trusts the compiled-in `webpki-roots` set, not the system store.
 
 ## Browser features

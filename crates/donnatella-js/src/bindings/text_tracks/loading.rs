@@ -373,7 +373,7 @@ fn start_fetch(host: &DomHost, source: &Source) -> Option<Phase> {
     let cancellation = RequestCancellation::default();
     let client = Client {
         policy: host.script_cors_client.borrow().as_ref()
-            .map(|client| client.policy.clone()).unwrap_or_default(),
+            .map(|client| client.policy.clone()).unwrap_or_default().destination("media-src"),
         cookies: host.store.clone(),
         cancellation: Some(cancellation.clone()),
         ..Client::default()

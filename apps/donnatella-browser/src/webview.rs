@@ -33,6 +33,7 @@ pub struct PageState {
     pub content_type: String,
     pub(crate) refresh_header: Option<String>,
     pub(crate) default_style: Option<String>,
+    pub(crate) policy: donnatella_dom::Policy,
     pub(crate) referrer_policy: Option<String>,
     pub(crate) image_preloads: donnatella_render::ResponseImagePreloads,
     pub(crate) style_sets: crate::page_styles::StyleSets,

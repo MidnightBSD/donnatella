@@ -319,6 +319,7 @@ pub(crate) fn build_submission_from_entries(
             .unwrap_or_default()
     };
     let mut url = action_url(doc, attribute("action", "formaction"))?;
+    if !doc.policy.allows("form-action", &url.to_string()) { return None; }
     let method = attribute("method", "formmethod");
     if method.eq_ignore_ascii_case("dialog") {
         return None;
@@ -378,6 +379,16 @@ mod tests {
         doc.url = Some("https://example.test/start?existing=1#document".into());
         let form = doc.get_elements_by_tag_name("form")[0];
         (doc, form)
+    }
+
+    #[test]
+    fn form_action_uses_the_resolved_destination_and_submitter() {
+        let (mut doc, form) = document("<form action=/ok><button id=go formaction=https://other.example/submit></button></form>");
+        doc.policy = donnatella_dom::Policy::response(doc.url.as_deref().unwrap(), &[
+            ("Content-Security-Policy".into(), "default-src 'none'; form-action 'self'".into())
+        ]);
+        assert!(build_submission(&doc, form, None).is_some());
+        assert!(build_submission(&doc, form, Some(submitter(&doc, "go"))).is_none());
     }
 
     #[test]
