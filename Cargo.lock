@@ -554,6 +554,7 @@ dependencies = [
  "gstreamer-app",
  "gstreamer-video",
  "gtk4",
+ "tempfile",
  "unicode-segmentation",
 ]
 

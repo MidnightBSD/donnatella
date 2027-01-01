@@ -249,7 +249,7 @@ impl Editor {
     /// Fill or empty the star for the address in the URL bar.
     fn sync_star(&self) {
         let url = self.url_entry.text();
-        let saved = !url.is_empty() && matches!(crate::store().bookmark(&url), Ok(Some(_)));
+        let saved = !url.is_empty() && matches!(crate::profile_store().bookmark(&url), Ok(Some(_)));
         let (label, hint) = if saved {
             ("★", "Edit this bookmark (Ctrl+D)")
         } else {
@@ -280,7 +280,7 @@ impl Editor {
             self.remove.set_visible(false);
             return;
         };
-        let existing = match crate::store().bookmark(&url) {
+        let existing = match crate::profile_store().bookmark(&url) {
             Ok(existing) => existing,
             Err(error) => {
                 set_status(&self.status, &format!("Could not read bookmarks: {error}"));
@@ -313,7 +313,7 @@ impl Editor {
 
     /// List the folders again and select `selected`.
     fn fill_folders(&self, selected: Option<i64>) {
-        let folders = match crate::store().bookmark_folders() {
+        let folders = match crate::profile_store().bookmark_folders() {
             Ok(folders) => folders,
             Err(error) => {
                 set_status(&self.status, &format!("Could not read folders: {error}"));
@@ -337,7 +337,7 @@ impl Editor {
             return;
         };
         let title = self.name.text();
-        match crate::store().save_bookmark(&url, title.trim(), self.selected_folder()) {
+        match crate::profile_store().save_bookmark(&url, title.trim(), self.selected_folder()) {
             Ok(()) => {
                 self.popover.popdown();
                 self.sync_star();
@@ -350,7 +350,7 @@ impl Editor {
         let Some(url) = self.target.borrow().clone() else {
             return;
         };
-        match crate::store().remove_bookmark(&url) {
+        match crate::profile_store().remove_bookmark(&url) {
             Ok(_) => {
                 self.popover.popdown();
                 self.sync_star();
@@ -366,7 +366,7 @@ impl Editor {
             self.new_folder.grab_focus();
             return;
         }
-        match crate::store().add_bookmark_folder(name, self.selected_folder()) {
+        match crate::profile_store().add_bookmark_folder(name, self.selected_folder()) {
             Ok(id) => {
                 self.status.set_visible(false);
                 self.new_folder.set_text("");
@@ -469,7 +469,7 @@ impl Menu {
                     new_folder.grab_focus();
                     return;
                 }
-                match crate::store().add_bookmark_folder(name, None) {
+                match crate::profile_store().add_bookmark_folder(name, None) {
                     Ok(id) => {
                         new_folder.set_text("");
                         menu.expanded.borrow_mut().insert(id);
@@ -493,7 +493,7 @@ impl Menu {
         while let Some(child) = self.tree.first_child() {
             self.tree.remove(&child);
         }
-        let store = crate::store();
+        let store = crate::profile_store();
         let (folders, bookmarks) = match (store.bookmark_folders(), store.bookmarks()) {
             (Ok(folders), Ok(bookmarks)) => (folders, bookmarks),
             (Err(error), _) | (_, Err(error)) => {
@@ -638,7 +638,7 @@ impl Menu {
                 if name.is_empty() {
                     return;
                 }
-                match crate::store().rename_bookmark_folder(id, name) {
+                match crate::profile_store().rename_bookmark_folder(id, name) {
                     Ok(_) => {
                         menu.status.set_visible(false);
                         menu.refresh();
@@ -653,7 +653,7 @@ impl Menu {
                 let Some(menu) = menu.upgrade() else {
                     return;
                 };
-                match crate::store().remove_bookmark_folder(id) {
+                match crate::profile_store().remove_bookmark_folder(id) {
                     Ok(_) => {
                         menu.expanded.borrow_mut().remove(&id);
                         menu.refresh();
@@ -720,7 +720,7 @@ impl Menu {
                 let Some(menu) = menu.upgrade() else {
                     return;
                 };
-                match crate::store().remove_bookmark(&url) {
+                match crate::profile_store().remove_bookmark(&url) {
                     Ok(_) => {
                         menu.refresh();
                         menu.editor.sync_star();

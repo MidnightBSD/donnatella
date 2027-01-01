@@ -11,6 +11,7 @@ use crate::embedded::{EmbeddedResponse, is_http_url};
 pub(crate) struct RefreshReferrer(Arc<ReferrerContext>);
 
 struct ReferrerContext {
+    document: String,
     source: Option<String>,
     policy: ReferrerPolicy,
 }
@@ -37,6 +38,7 @@ pub(crate) fn inherit_for_srcdoc(doc: &mut Document, parent: &Document) {
 impl RefreshReferrer {
     pub(crate) fn capture(doc: &Document, opaque: bool) -> Self {
         Self(Arc::new(ReferrerContext {
+            document: referrer_source(doc).unwrap_or_default().to_owned(),
             source: (!opaque).then(|| referrer_source(doc)).flatten().map(str::to_owned),
             policy: effective_policy(doc).and_then(|value| ReferrerPolicy::parse(value.trim())).unwrap_or_default(),
         }))
@@ -49,6 +51,7 @@ impl RefreshReferrer {
 
     pub(crate) fn client(&self, client: &Client) -> Client {
         Client {
+            policy: client.policy.for_document(&self.0.document),
             referer: self.0.source.clone(),
             // An explicit absence must not fall back to the page worker's referrer.
             referrer_policy: if self.0.source.is_none() { ReferrerPolicy::NoReferrer } else { self.0.policy },

@@ -456,8 +456,10 @@ impl NestedNavigation {
                         );
                         let completed = self.completed_posts.clone();
                         let security_url = security_url.to_owned();
+                        let mut client = crate::page_client();
+                        client.policy = client.policy.for_document(&security_url).for_document(&child.security_url);
                         crate::spawn_worker(move || {
-                            let response = crate::post_navigation(&url, &content_type, &body)
+                            let response = donnatella_net::post_with(&client, &url, &content_type, &body)
                                 .ok()
                                 .and_then(|response| {
                                     if matches!(response.status, 204 | 205)

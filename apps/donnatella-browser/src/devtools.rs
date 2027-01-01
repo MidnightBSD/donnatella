@@ -496,6 +496,11 @@ fn fill_storage(storage_box: &gtk4::Box, url: &str, origin: &str) {
             if c.http_only { Some("HttpOnly") } else { None },
             if c.secure { Some("Secure") } else { None },
             if c.host_only { Some("host-only") } else { None },
+            Some(match c.same_site {
+                donnatella_storage::SameSite::Strict => "SameSite=Strict",
+                donnatella_storage::SameSite::Lax => "SameSite=Lax",
+                donnatella_storage::SameSite::None => "SameSite=None",
+            }),
         ]
         .into_iter()
         .flatten()

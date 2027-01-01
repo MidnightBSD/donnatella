@@ -1123,6 +1123,8 @@ fn paint_embedded_document_bounded(
     preview_policy: PreviewPolicy,
     mut objects: Option<EmbeddedObjectPaint<'_>>,
 ) -> Option<Box<EmbeddedDocument>> {
+    let _policy = crate::DocumentPolicy::enter(doc.url.as_deref()
+        .filter(|url| is_http_url(url)).unwrap_or(security_url));
     let owner = preview.map(|preview| preview.id);
     let document_url = doc.url.clone().unwrap_or_default();
     let effective_base = document_base_url(&doc);
@@ -2063,7 +2065,8 @@ pub(crate) fn fetch_object_in_background(
     referer: Option<&str>, security_url: &str, wake: ObjectWake,
 ) -> Receiver<Option<EmbeddedResponse>> {
     let (sender, receiver) = std::sync::mpsc::channel();
-    let (client, url, security_url) = (client.clone(), url.to_owned(), security_url.to_owned());
+    let (mut client, url, security_url) = (client.clone(), url.to_owned(), security_url.to_owned());
+    client.policy = client.policy.for_document(&security_url);
     let referer = referer.filter(|url| is_http_url(url)).map(str::to_owned);
     let _ = std::thread::Builder::new().spawn(move || {
         donnatella_net::set_thread_referer(referer);

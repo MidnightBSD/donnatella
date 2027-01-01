@@ -26,7 +26,7 @@ pub mod url;
 
 pub use client::{
     fetch, fetch_cors_with, CorsMode, fetch_http_with, fetch_with, fetch_with_version, post_with, request_for_script, Credentials, PageRequest,
-    set_thread_referer, Client, FetchResponse, HttpCache, ReferrerPolicy, RequestCancellation,
+    set_thread_referer, Client, ResourcePolicy, FetchResponse, HttpCache, ReferrerPolicy, RequestCancellation,
 };
 pub use error::{Error, Result};
 pub use proxy::{ProxyKind, ProxyServer, ProxySettings};

@@ -11,6 +11,8 @@ mod cache;
 mod cancellation;
 mod cors;
 mod pool;
+mod policy;
+pub use policy::ResourcePolicy;
 pub use cache::HttpCache;
 pub use cancellation::RequestCancellation;
 pub use cors::{CorsMode, Credentials, PageRequest, fetch_cors_with, request_for_script};
@@ -74,6 +76,7 @@ impl ReferrerPolicy {
 
 #[derive(Debug, Clone)]
 pub struct Client {
+    pub policy: ResourcePolicy,
     pub max_redirects: usize,
     /// For script requests: return a redirect response rather than follow it.
     pub manual_redirect: bool,
@@ -116,6 +119,7 @@ pub struct Client {
 impl Default for Client {
     fn default() -> Self {
         Client {
+            policy: ResourcePolicy::default(),
             max_redirects: 10,
             manual_redirect: false,
             max_response_bytes: None,
@@ -277,7 +281,7 @@ fn send_script_hop(
     headers: &[(String, String)],
     body: &[u8],
 ) -> Result<FetchResponse> {
-    let cookie = client.cookies.as_ref().and_then(|store| store.cookie_header(&url.to_string()));
+    let cookie = client.cookies.as_ref().and_then(|store| store.request_cookie_header(&url.to_string(), client.policy.context(url, false)));
     let version = client.forced_version.unwrap_or(Version::Http11);
     let mut req = http1_req(method, url, &url.request_target(), version, client, cookie.as_deref());
     for (name, value) in headers {
@@ -306,7 +310,7 @@ fn send_script_hop(
     if let Some(store) = &client.cookies {
         for (name, value) in &response.headers {
             if name.eq_ignore_ascii_case("set-cookie") {
-                store.store_set_cookie(&url.to_string(), value);
+                store.store_response_cookie(&url.to_string(), value, client.policy.context(url, false));
             }
         }
     }
@@ -327,22 +331,23 @@ fn request_with(
 ) -> Result<FetchResponse> {
     let mut current = Url::parse(url)?;
     let mut crossed_origin = false;
-    let mut redirected_client = None;
+    let mut hop = client.clone();
+    hop.policy.start(&current);
     for _ in 0..=client.max_redirects {
         if http_only && !matches!(current.scheme(), "http" | "https") {
             return Err(Error::UnsupportedScheme(current.scheme().into()));
         }
-        let hop = redirected_client.as_ref().unwrap_or(client);
+        hop.policy.check(&current)?;
         let mut resp = match post {
-            Some(post) => post_http(hop, &current, post)?,
-            None => fetch_once(hop, &current)?,
+            Some(post) => post_http(&hop, &current, post)?,
+            None => fetch_once(&hop, &current)?,
         };
         // persist any cookies from this hop (including redirect hops)
         if matches!(current.scheme(), "http" | "https") {
             if let Some(store) = &client.cookies {
                 for (k, v) in &resp.headers {
                     if k.eq_ignore_ascii_case("set-cookie") {
-                        store.store_set_cookie(&current.to_string(), v);
+                        store.store_response_cookie(&current.to_string(), v, hop.policy.context(&current, post.is_none()));
                     }
                 }
             }
@@ -357,7 +362,7 @@ fn request_with(
                 crossed_origin |= !current.same_http_origin(&next);
                 // Main fetch stores the calculated referrer before following a
                 // redirect. A subsequent hop can further restrict this value.
-                let referer = referer_for(hop, &current);
+                let referer = referer_for(&hop, &current);
                 let referrer_policy = if referer.is_none() {
                     // Keep the omission explicit, including on workers with a
                     // thread-local referrer and after a policy changes.
@@ -365,7 +370,9 @@ fn request_with(
                 } else {
                     resp.referrer_policy().unwrap_or(hop.referrer_policy)
                 };
-                redirected_client = Some(Client { referer, referrer_policy, ..hop.clone() });
+                hop.referer = referer;
+                hop.referrer_policy = referrer_policy;
+                hop.policy.redirect(&current);
                 current = next;
                 if matches!(resp.status, 301 | 302 | 303) {
                     post = None;
@@ -616,10 +623,11 @@ fn tls_connect(
 
 /// GET one hop, from the cache if the client has one.
 fn fetch_http(client: &Client, url: &Url) -> Result<FetchResponse> {
+    let context = client.policy.context(url, true);
     let cookie = client
         .cookies
         .as_ref()
-        .and_then(|store| store.cookie_header(&url.to_string()));
+        .and_then(|store| store.request_cookie_header(&url.to_string(), context));
     let Some(cache) = client.cache.as_ref().filter(|_| client.forced_version.is_none()) else {
         return fetch_network(client, url, cookie.as_deref(), &[]);
     };
@@ -633,7 +641,7 @@ fn fetch_http(client: &Client, url: &Url) -> Result<FetchResponse> {
         "user-agent" => Some(client.user_agent.clone()),
         _ => None,
     };
-    let key = cache::Key::new(url, client.origin.as_deref(), client.cookies.is_some());
+    let key = cache::Key::new(url, client.origin.as_deref(), client.cookies.is_some(), context);
     let stored = cache.load(&key).filter(|entry| entry.matches(&request_header));
     let response = match stored {
         Some(entry) if entry.is_fresh() && !client.revalidate => entry.into_response(url.clone()),
@@ -781,7 +789,7 @@ fn post_http(client: &Client, url: &Url, post: PostBody<'_>) -> Result<FetchResp
     let cookie = client
         .cookies
         .as_ref()
-        .and_then(|store| store.cookie_header(&url.to_string()));
+        .and_then(|store| store.request_cookie_header(&url.to_string(), client.policy.context(url, false)));
     let mut req = http1_req("POST", url, &url.request_target(), version, client, cookie.as_deref());
     req.header("Content-Type", post.content_type);
     // Browsers send the initiator's origin on POST; derive it from the

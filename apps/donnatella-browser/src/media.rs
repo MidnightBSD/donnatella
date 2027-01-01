@@ -20,6 +20,7 @@ pub(crate) use view::{ControlSeek, MediaView, Scrub};
 #[derive(PartialEq, Eq)]
 pub(crate) struct Request {
     pub(crate) node: NodeId,
+    origin: Url,
     urls: Vec<Url>,
     kind: Kind,
     muted: bool,
@@ -166,6 +167,7 @@ fn resolve_request(doc: &Document, node: NodeId) -> Option<Request> {
         return None;
     }
     Some(Request {
+        origin,
         node,
         urls,
         kind,
@@ -190,6 +192,7 @@ fn embedded_kind(value: &str) -> Option<Kind> {
 
 pub(crate) fn fetch(request: &Request) -> Result<Vec<u8>, String> {
     let client = Client {
+        policy: donnatella_net::ResourcePolicy::default().for_document(&request.origin.to_string()),
         cookies: Some(crate::store()),
         ..Client::default()
     };

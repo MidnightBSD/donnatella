@@ -280,9 +280,9 @@ fn inbox() -> &'static Mutex<Vec<InboxMsg>> {
     INBOX.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-/// Shared cookie jar + localStorage store (sqlite at the default path,
-/// in-memory fallback).
-pub(crate) fn store() -> std::sync::Arc<donnatella_storage::Store> {
+// Browser settings and explicit bookmarks survive a private session. Page
+// data always uses store(), including downloads, media and the inspector.
+fn profile_store() -> Arc<donnatella_storage::Store> {
     static STORE: OnceLock<std::sync::Arc<donnatella_storage::Store>> = OnceLock::new();
     STORE
         .get_or_init(|| {
@@ -291,22 +291,61 @@ pub(crate) fn store() -> std::sync::Arc<donnatella_storage::Store> {
         .clone()
 }
 
-/// Fetch with the shared cookie jar: sends `Cookie`, stores `Set-Cookie`.
+pub(crate) fn store() -> Arc<donnatella_storage::Store> {
+    static PRIVATE: OnceLock<Arc<donnatella_storage::Store>> = OnceLock::new();
+    if visited_links::is_private() {
+        PRIVATE.get_or_init(|| Arc::new(donnatella_storage::Store::in_memory()
+            .expect("private session requires in-memory storage"))).clone()
+    } else {
+        profile_store()
+    }
+}
+
 /// Fetch something a page refers to. Only a page from disk may read files.
 fn fetch_for_page(page_url: &str, url: &str) -> Option<donnatella_net::FetchResponse> {
     if !embedded::allowed_from(page_url, url) {
         return None;
     }
-    fetch_url(url)
+    let mut client = page_client();
+    client.policy = client.policy.for_document(page_url);
+    donnatella_net::fetch_with(&client, url).ok()
 }
 
 fn fetch_url(url: &str) -> Option<donnatella_net::FetchResponse> {
     donnatella_net::fetch_with(&page_client(), url).ok()
 }
 
+// Page workers own one document tree. Copy its security context into
+// spawned workers independently of the optional HTTP Referer.
+thread_local! {
+    static PAGE_POLICY: RefCell<donnatella_net::ResourcePolicy> = RefCell::default();
+}
+
+/// Restrict synchronous child loaders for the duration of recursive layout.
+/// Worker threads inherit a snapshot when spawned.
+struct DocumentPolicy(donnatella_net::ResourcePolicy);
+
+impl DocumentPolicy {
+    fn enter(url: &str) -> Self {
+        let next = PAGE_POLICY.with_borrow(|policy| policy.for_document(url));
+        Self(PAGE_POLICY.replace(next))
+    }
+}
+
+impl Drop for DocumentPolicy {
+    fn drop(&mut self) {
+        PAGE_POLICY.set(std::mem::take(&mut self.0));
+    }
+}
+
 /// Settings for requests on behalf of a page: shared cookies and HTTP cache.
 fn page_client() -> donnatella_net::Client {
-    donnatella_net::Client { cookies: Some(store()), cache: http_cache(), ..Default::default() }
+    donnatella_net::Client {
+        policy: PAGE_POLICY.with_borrow(Clone::clone),
+        cookies: Some(store()),
+        cache: http_cache(),
+        ..Default::default()
+    }
 }
 
 /// Pages loaded while private mode is on are neither read from nor written to the
@@ -330,6 +369,10 @@ fn main() {
         gtk4::gio::ApplicationFlags::default(),
     );
     app.add_main_option(
+        "private", glib::Char(0), glib::OptionFlags::NONE, glib::OptionArg::None,
+        "Open a separate private browsing session", None,
+    );
+    app.add_main_option(
         "no-scripting",
         glib::Char(0),
         glib::OptionFlags::NONE,
@@ -338,6 +381,10 @@ fn main() {
         None,
     );
     app.connect_handle_local_options(|app, options| {
+        if options.contains("private") {
+            PRIVATE_MODE.store(true, Ordering::Relaxed);
+            app.set_flags(app.flags() | gtk4::gio::ApplicationFlags::NON_UNIQUE);
+        }
         if options.contains("no-scripting") {
             SCRIPTING_ENABLED.store(false, Ordering::Relaxed);
             // Run locally even if the normal, script-enabled browser is open.
@@ -347,8 +394,20 @@ fn main() {
     });
     // before the first request
     preferences::apply_proxy();
+    // Process lifetime bounds the cookie jar, connection pool, registered
+    // fonts and workers. Never switch an existing document between profiles.
+    let temp = Rc::new(RefCell::new(None));
+    let font_cache = temp.clone();
+    app.connect_startup(move |_| {
+        if visited_links::is_private() {
+            let dir = tempfile::tempdir().expect("private font directory");
+            donnatella_render::webfont::set_session_cache(dir.path().to_owned());
+            font_cache.replace(Some(dir));
+        }
+    });
     app.connect_activate(build_ui);
     app.run();
+    drop(temp.take());
 }
 
 #[derive(Clone)]
@@ -365,13 +424,16 @@ pub(crate) struct Tab {
 fn build_ui(app: &Application) {
     let window = ApplicationWindow::builder()
         .application(app)
-        .title("Donnatella")
+        .title(if visited_links::is_private() { "Donnatella — Private" } else { "Donnatella" })
         .default_width(1024)
         .default_height(700)
         .build();
 
     // ---- header bar ----
     let header = gtk4::HeaderBar::new();
+    if visited_links::is_private() {
+        header.pack_start(&Label::new(Some("Private")));
+    }
     let back = Button::with_label("←");
     let fwd = Button::with_label("→");
     let reload = Button::with_label("⟳");
@@ -477,7 +539,6 @@ fn build_ui(app: &Application) {
     });
     notebook.add_controller(scroll);
 
-    let private_mode = Rc::new(Cell::new(false));
     let next_id = Rc::new(Cell::new(0usize));
     let bookmark_controls = bookmarks::controls(
         &window,
@@ -498,13 +559,8 @@ fn build_ui(app: &Application) {
             let status = status.clone();
             move |url| {
                 if let Some(tab) = current_tab(&tabs, &notebook) {
-                    load_request(
-                        tab.id,
-                        &tab.page,
-                        Submission::Get { url: url.to_owned() },
-                        &url_entry,
-                        &status,
-                    );
+                    load_request_with_visit(tab.id, &tab.page, Submission::Get { url: url.to_owned() },
+                        HistoryAction::Push, &url_entry, &status, None, None, None);
                 }
             }
         },
@@ -729,7 +785,7 @@ fn build_ui(app: &Application) {
         let notebook = notebook.clone();
         move || current_tab(&tabs, &notebook).map(|tab| tab.page)
     });
-    let mi_private = gtk4::ToggleButton::with_label("Private mode");
+    let mi_private = Button::with_label("New private window");
     let mi_devtools = gtk4::ToggleButton::with_label("Developer tools (F12)");
     let mi_about = Button::with_label("About");
     menu_box.append(&mi_new_tab);
@@ -756,7 +812,7 @@ fn build_ui(app: &Application) {
             let id = next_id.get();
             next_id.set(id + 1);
             let request = Submission::Get { url: preferences::home_url() };
-            make_tab(&notebook, &url_entry, &status, &tabs, id, request, None, id);
+            make_tab(&notebook, &url_entry, &status, &tabs, id, request, None, id, None);
         }
     };
     mi_new_tab.connect_clicked({
@@ -776,18 +832,21 @@ fn build_ui(app: &Application) {
             }
         }
     });
-    mi_private.connect_toggled({
-        let private_mode = private_mode.clone();
+    mi_private.connect_clicked({
         let status = status.clone();
-        let tabs = tabs.clone();
-        move |b| {
-            let on = b.is_active();
-            private_mode.set(on);
-            PRIVATE_MODE.store(on, std::sync::atomic::Ordering::Relaxed);
-            for tab in tabs.borrow().iter() {
-                rerender_page(&tab.page);
+        move |_| {
+            let result = std::env::current_exe().and_then(|exe| {
+                let mut command = std::process::Command::new(exe);
+                command.arg("--private");
+                if !SCRIPTING_ENABLED.load(Ordering::Relaxed) {
+                    command.arg("--no-scripting");
+                }
+                command.spawn()
+            });
+            match result {
+                Ok(mut child) => { std::thread::spawn(move || { let _ = child.wait(); }); }
+                Err(error) => status.set_label(&format!("Cannot open private window: {error}")),
             }
-            status.set_label(if on { "private mode on" } else { "private mode off" });
         }
     });
     mi_devtools.connect_toggled({
@@ -1013,7 +1072,9 @@ fn build_ui(app: &Application) {
                 devtools_due = Instant::now() + Duration::from_millis(100);
                 devtools.tick();
             }
-            let open_tab_target = |group, request, name: Option<String>| {
+            let open_tab_target = |source: &Tab, request, name: Option<String>| {
+                let group = source.context_group;
+                let initiator = Some(source.page.borrow().url.clone());
                 let existing = name.as_ref().and_then(|name| {
                     tabs.borrow().iter().find(|tab| {
                         tab.context_group == group && tab.target_name.as_ref() == Some(name)
@@ -1023,12 +1084,12 @@ fn build_ui(app: &Application) {
                     if let Some(panel) = tab.webview.ancestor(ScrolledWindow::static_type()) {
                         notebook.set_current_page(notebook.page_num(&panel));
                     }
-                    load_request(tab.id, &tab.page, request, &url_entry, &status);
+                    load_request_with_visit(tab.id, &tab.page, request, HistoryAction::Push, &url_entry, &status, None, None, initiator);
                 } else {
                     let id = next_id.get();
                     next_id.set(id + 1);
                     let group = if name.is_some() { group } else { id };
-                    make_tab(&notebook, &url_entry, &status, &tabs, id, request, name, group);
+                    make_tab(&notebook, &url_entry, &status, &tabs, id, request, name, group, initiator);
                 }
             };
             let msgs: Vec<InboxMsg> = std::mem::take(&mut *inbox().lock().unwrap());
@@ -1421,7 +1482,7 @@ fn build_ui(app: &Application) {
                                 if current {
                                     perform_child_action_batch(action, output.additional_actions, &tab,
                                         target.source, &url_entry, &status,
-                                        &|request, name| open_tab_target(tab.context_group, request, name));
+                                        &|request, name| open_tab_target(&tab, request, name));
                                 }
                                 }
                             }
@@ -1494,7 +1555,7 @@ fn build_ui(app: &Application) {
                             load_request(tab_id, &tab.page, request, &url_entry, &status);
                         }
                         for (request, name) in auxiliary_requests {
-                            open_tab_target(tab.context_group, request, name);
+                            open_tab_target(&tab, request, name);
                         }
                     }
                     InboxMsg::ChildInteraction { tab_id, navigation, target, result, output } => {
@@ -1503,7 +1564,7 @@ fn build_ui(app: &Application) {
                         }).cloned();
                         if let Some(tab) = tab {
                             finish_child_interaction(&tab, target, result, output, &url_entry, &status,
-                                &|request, name| open_tab_target(tab.context_group, request, name));
+                                &|request, name| open_tab_target(&tab, request, name));
                         }
                     }
                     InboxMsg::NestedWheel { tab_id, navigation, target, remainder } => {
@@ -1546,15 +1607,15 @@ fn build_ui(app: &Application) {
                             load_request(tab_id, &tab.page, request, &url_entry, &status);
                         }
                         for (request, name) in auxiliary_requests {
-                            open_tab_target(tab.context_group, request, name);
+                            open_tab_target(&tab, request, name);
                         }
                     }
                     InboxMsg::OpenTarget { tab_id, navigation, request, name } => {
-                        let group = tabs.borrow().iter().find(|tab| {
+                        let source = tabs.borrow().iter().find(|tab| {
                             tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
-                        }).map(|tab| tab.context_group);
-                        if let Some(group) = group {
-                            open_tab_target(group, request, name);
+                        }).cloned();
+                        if let Some(source) = source {
+                            open_tab_target(&source, request, name);
                         }
                     }
                     InboxMsg::LoadError { tab_id, seq, message } => {
@@ -1935,6 +1996,7 @@ fn make_tab(
     request: Submission,
     target_name: Option<String>,
     context_group: usize,
+    initiator: Option<String>,
 ) {
     let url = request.url();
     let webview = WebView::new();
@@ -2169,7 +2231,7 @@ fn make_tab(
         tab_icon: icon,
         page: page.clone(),
     });
-    load_request(id, &page, request, url_entry, status);
+    load_request_with_visit(id, &page, request, HistoryAction::Push, url_entry, status, None, None, initiator);
 }
 
 /// Spawn a worker thread with a large stack: parsing, CSS cascade and layout
@@ -2179,9 +2241,13 @@ fn spawn_worker<F>(f: F)
 where
     F: FnOnce() + Send + 'static,
 {
+    let policy = PAGE_POLICY.with_borrow(Clone::clone);
     std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024)
-        .spawn(f)
+        .spawn(move || {
+            PAGE_POLICY.set(policy);
+            f();
+        })
         .expect("spawn worker thread");
 }
 
@@ -2193,7 +2259,7 @@ fn load_url(
     url_entry: &Entry,
     status: &Label,
 ) {
-    load_request(tab_id, page, Submission::Get { url: url_with_default_scheme(url) }, url_entry, status);
+    load_request_with_visit(tab_id, page, Submission::Get { url: url_with_default_scheme(url) }, HistoryAction::Push, url_entry, status, None, None, None);
 }
 
 fn url_with_default_scheme(url: String) -> String {
@@ -2223,7 +2289,8 @@ fn load_request_with_history(
     status: &Label,
     regions: Option<Arc<history_regions::ScrollRegions>>,
 ) {
-    load_request_with_visit(tab_id, page, request, history, url_entry, status, regions, None);
+    let initiator = Some(page.borrow().url.clone());
+    load_request_with_visit(tab_id, page, request, history, url_entry, status, regions, None, initiator);
 }
 
 fn load_request_with_visit(
@@ -2235,6 +2302,7 @@ fn load_request_with_visit(
     status: &Label,
     regions: Option<Arc<history_regions::ScrollRegions>>,
     visit: Option<visited_links::Visit>,
+    initiator: Option<String>,
 ) {
     let private = visited_links::is_private();
     let url = request.url();
@@ -2296,6 +2364,7 @@ fn load_request_with_visit(
         page.navigation_seq
     };
     let client = donnatella_net::Client {
+        policy: donnatella_net::ResourcePolicy::navigation(initiator.as_deref()),
         revalidate: matches!(history, HistoryAction::Reload),
         ..page_client()
     };
@@ -2329,7 +2398,7 @@ fn load_request_with_visit(
                 Err(error) => { failed(&url, &error); return; }
             },
             Submission::Post { url, content_type, body } => {
-                match post_navigation(&url, &content_type, &body) {
+                match donnatella_net::post_with(&client, &url, &content_type, &body) {
                     Ok(response) => response,
                     Err(error) => { failed(&url, &error); return; }
                 }
@@ -2458,10 +2527,6 @@ fn present_viewport_scroll(tab: &Tab, seq: u64, size: [i32; 2], request: donnate
         start_waiting_repaint(&page);
         glib::ControlFlow::Break
     });
-}
-
-fn post_navigation(url: &str, content_type: &str, body: &[u8]) -> donnatella_net::Result<donnatella_net::FetchResponse> {
-    donnatella_net::post_with(&page_client(), url, content_type, body)
 }
 
 /// Keep the native keyboard target in sync when rendering repairs DOM focus.
@@ -2852,6 +2917,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
     let visited_partition = page.borrow().visited_partition.clone();
 
     spawn_worker(move || {
+        PAGE_POLICY.set(donnatella_net::ResourcePolicy::default().for_document(&url));
         // Subresource fetches in this render (CSS, fonts, images, scripts)
         // carry the page URL as Referer.
         donnatella_net::set_thread_referer(Some(url.clone()).filter(|u| {
@@ -6516,7 +6582,8 @@ fn follow_target(
                 }).flatten();
                 (page.tab_id, visit)
             };
-            load_request_with_visit(id, page, request, HistoryAction::Push, entry, status, None, visit);
+            let initiator = Some(page.borrow().url.clone());
+            load_request_with_visit(id, page, request, HistoryAction::Push, entry, status, None, visit, initiator);
         }
         frames::Target::Frame(node) => {
             navigate_child_request(page, frames::Focus::Inline(node), request, status, None, None);
@@ -6670,7 +6737,8 @@ fn reload_child(
         (live.sender.clone(), child_security, reload)
     };
     spawn_worker(move || {
-        let client = referrer.map_or_else(page_client, |referrer| referrer.client(&page_client()));
+        let mut client = referrer.map_or_else(page_client, |referrer| referrer.client(&page_client()));
+        client.policy = client.policy.for_document(&parent_security).for_document(&child_security);
         reload.response = if reload.resource_revision.is_some() {
             child_runtime::reload_entry(
                 &parent, &parent_security, &child_security, reload.previous.clone(), Some(&client), &|_| None,
@@ -6781,9 +6849,14 @@ fn navigate_child_request(
                 };
                 (page.tab_id, page.navigation_seq, ticket, is_object, nested_source)
             };
+            let mut client = page_client();
+            client.policy = client.policy.for_document(&page.borrow().url);
+            if let Some((_, source, _, _)) = &nested_source {
+                client.policy = client.policy.for_document(&source.security_url);
+            }
             status.set_label("Submitting form to embedded frame…");
             spawn_worker(move || {
-                let result = post_navigation(&url, &content_type, &body)
+                let result = donnatella_net::post_with(&client, &url, &content_type, &body)
                     .map_err(|_| "Error submitting form to embedded frame")
                     .and_then(|response| {
                         if matches!(response.status, 204 | 205) {
@@ -9789,5 +9862,64 @@ mod validation_feedback_tests {
         assert!(matches!(submit_form(&mut doc, &mut state, form, None), ControlAction::Validation { node } if node == input));
         let submitter = Submitter { node: button, image_coordinates: (0, 0) };
         assert!(matches!(submit_form(&mut doc, &mut state, form, Some(submitter)), ControlAction::Navigate { .. }));
+    }
+}
+
+#[cfg(test)]
+mod privacy_tests {
+    use super::*;
+
+    #[test]
+    fn private_session_isolated_from_profile() {
+        // Run in a fresh process so concurrent tests never see a mode change.
+        const CHILD: &str = "DONNATELLA_PRIVATE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            for _ in 0..2 {
+                let status = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "privacy_tests::private_session_isolated_from_profile"])
+                    .env(CHILD, "1")
+                    .env("XDG_DATA_HOME", dir.path())
+                    .env("XDG_CACHE_HOME", dir.path())
+                    .status().unwrap();
+                assert!(status.success());
+            }
+            return;
+        }
+        let site = "https://example.org";
+        let regular = profile_store();
+        regular.store_set_cookie(site, "id=regular");
+        regular.local_set(site, "key", "regular");
+        regular.session_set(site, "key", "regular");
+        PRIVATE_MODE.store(true, Ordering::Relaxed);
+        let client = page_client();
+        assert!(client.cache.is_none());
+        let private = client.cookies.unwrap();
+        assert!(private.cookie_header(site).is_none());
+        assert!(private.local_get(site, "key").is_none());
+        assert!(private.session_get(site, "key").is_none());
+        private.store_set_cookie(site, "id=private");
+        private.local_set(site, "key", "private");
+        private.session_set(site, "key", "private");
+        assert_eq!(store().document_cookie_get(site), "id=private");
+        assert_eq!(regular.document_cookie_get(site), "id=regular");
+        assert_eq!(regular.local_get(site, "key").as_deref(), Some("regular"));
+        assert_eq!(regular.session_get(site, "key").as_deref(), Some("regular"));
+    }
+
+    #[test]
+    fn embedded_policy_propagates_to_workers_and_restores_parent() {
+        let target = donnatella_net::Url::parse("http://example.org/").unwrap();
+        let _parent = DocumentPolicy::enter("http://example.org/");
+        {
+            let _child = DocumentPolicy::enter("https://example.org/");
+            let (send, receive) = std::sync::mpsc::channel();
+            let url = target.clone();
+            spawn_worker(move || {
+                send.send(PAGE_POLICY.with_borrow(|policy| policy.check(&url).is_err())).unwrap();
+            });
+            assert!(receive.recv().unwrap());
+        }
+        assert!(PAGE_POLICY.with_borrow(|policy| policy.check(&target).is_ok()));
     }
 }
