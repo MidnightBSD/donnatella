@@ -1312,3 +1312,65 @@ fn different_requests_do_not_share_cached_responses() {
     }
     assert_eq!(log.lock().unwrap().len(), 2);
 }
+
+#[test]
+fn mixed_content_is_refused_before_io_even_without_a_referrer() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let client = Client {
+        policy: donnatella_net::ResourcePolicy::default().for_document("https://secure.example/"),
+        referrer_policy: donnatella_net::ReferrerPolicy::NoReferrer,
+        timeout: Some(Duration::from_millis(250)),
+        ..Default::default()
+    };
+    assert!(matches!(fetch_with(&client, &url), Err(Error::Http(_))));
+    assert!(matches!(post_with(&client, &url, "text/plain", b"x"), Err(Error::Http(_))));
+    assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(fetch_with(&client, "data:,ok").unwrap().body, b"ok");
+}
+
+#[test]
+fn same_site_cookie_selection_uses_navigation_method_and_initiator() {
+    use donnatella_net::ResourcePolicy;
+    let jar = Arc::new(donnatella_storage::Store::in_memory().unwrap());
+    jar.store_set_cookie("http://127.0.0.1/", "strict=1; SameSite=Strict");
+    jar.store_set_cookie("http://127.0.0.1/", "default=1");
+    let request = |policy, post| {
+        let (url, captured) = spawn_capture_server();
+        let client = Client { cookies: Some(jar.clone()), policy, ..post_test_client() };
+        if post {
+            post_with(&client, &url, "text/plain", b"").unwrap();
+        } else {
+            fetch_with(&client, &url).unwrap();
+        }
+        captured.recv().unwrap().to_lowercase()
+    };
+    let cross = ResourcePolicy::navigation(Some("http://elsewhere.example/"));
+    assert!(request(cross.clone(), false).contains("cookie: default=1\r\n"));
+    assert!(!request(cross, true).contains("cookie:"));
+    assert!(!request(ResourcePolicy::default().for_document("http://elsewhere.example/"), false).contains("cookie:"));
+    assert!(request(ResourcePolicy::default().for_document("http://127.0.0.1:80/"), false).contains("strict=1"));
+}
+
+#[test]
+fn fresh_cache_entries_respect_same_site_cookie_context() {
+    use donnatella_net::ResourcePolicy;
+    let (_dir, client) = CacheDir::new("same-site");
+    let (url, log) = keep_alive_server(|_, _, request| {
+        let body = if request.contains("cookie: id=strict") { "signed-in" } else { "anonymous" };
+        ok("Cache-Control: max-age=60\r\n", body)
+    });
+    let jar = Arc::new(donnatella_storage::Store::in_memory().unwrap());
+    jar.store_set_cookie(&url, "id=strict; SameSite=Strict");
+    let client = Client { cookies: Some(jar), ..client };
+    let embedded = Client {
+        policy: ResourcePolicy::default().for_document("http://elsewhere.example/"),
+        ..client.clone()
+    };
+    for _ in 0..2 {
+        assert_eq!(fetch_with(&client, &url).unwrap().text(), "signed-in");
+        assert_eq!(fetch_with(&embedded, &url).unwrap().text(), "anonymous");
+    }
+    assert_eq!(log.lock().unwrap().len(), 2);
+}

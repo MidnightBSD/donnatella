@@ -54,7 +54,7 @@ const SEARCH_ENGINES: &[SearchEngine] = &[
 ];
 
 fn setting(key: &str) -> Option<String> {
-    crate::store().setting(key).ok().flatten()
+    crate::profile_store().setting(key).ok().flatten()
 }
 
 /// The page a new tab and the home button open.
@@ -437,7 +437,7 @@ pub(crate) fn show(window: &gtk4::ApplicationWindow, current_url: impl Fn() -> O
     save.connect_clicked({
         let dialog = dialog.downgrade();
         move |_| {
-            let store = crate::store();
+            let store = crate::profile_store();
             let home = if custom_home.is_active() {
                 match home_address(&address.text()) {
                     Ok(url) => Some(url),

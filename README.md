@@ -29,6 +29,13 @@ crates/
 Each crate is independently buildable and testable (`cargo test -p donnatella-html`).
 The engine crates never depend on a UI toolkit; only the apps do.
 
+## Private browsing
+
+Choose **New private window** or run `donnatella-browser --private`. Each
+private window starts a separate process. Tabs in that window share temporary
+website data. Close the window to end the session. Preferences, bookmarks and
+saved downloads persist. Combine with `--no-scripting` to disable page scripts.
+
 ## Phases
 
 1. **Parsing & DOM** — `donnatella-dom`, `donnatella-html`, `donnatella-xml`, `donnatella-dump`. DONE:

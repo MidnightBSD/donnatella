@@ -32,10 +32,23 @@ pub struct HttpCache {
 pub(super) struct Key(String);
 
 impl Key {
-    pub(super) fn new(url: &Url, origin: Option<&str>, credentials: bool) -> Key {
+    pub(super) fn new(
+        url: &Url, origin: Option<&str>, credentials: bool, context: donnatella_storage::CookieContext,
+    ) -> Key {
         let url = url.to_string();
         let url = url.split('#').next().unwrap_or(&url);
-        Key(format!("{}\n{}\n{}", url, origin.unwrap_or(""), credentials))
+        // A fresh response produced with Strict cookies must not satisfy
+        // a request where only Lax or None cookies are eligible.
+        let scope = if credentials {
+            match context {
+                donnatella_storage::CookieContext::SameSite => "same",
+                donnatella_storage::CookieContext::CrossSiteSafeNavigation => "lax",
+                _ => "cross",
+            }
+        } else {
+            "anonymous"
+        };
+        Key(format!("{}\n{}\n{}", url, origin.unwrap_or(""), scope))
     }
 }
 
@@ -102,8 +115,10 @@ impl HttpCache {
 
     /// Drop what is stored for a URL that a request may have changed.
     pub(super) fn invalidate(&self, url: &Url) {
-        for credentials in [true, false] {
-            self.remove(&Key::new(url, None, credentials));
+        use donnatella_storage::CookieContext::*;
+        self.remove(&Key::new(url, None, false, SameSite));
+        for context in [SameSite, CrossSiteSafeNavigation, CrossSiteResource] {
+            self.remove(&Key::new(url, None, true, context));
         }
     }
 

@@ -61,12 +61,9 @@ fn fetch_for_page(page_url: &str, url: &str) -> Option<donnatella_net::FetchResp
     if is_file(url) && !page_url.is_empty() && !is_file(page_url) {
         return None;
     }
-    fetch_url(url)
-}
-
-fn fetch_url(url: &str) -> Option<donnatella_net::FetchResponse> {
     let url = map_url(url);
     let client = donnatella_net::Client {
+        policy: donnatella_net::ResourcePolicy::default().for_document(page_url),
         cookies: Some(store()),
         ..Default::default()
     };
@@ -486,6 +483,7 @@ fn main() -> ExitCode {
     };
     let image_cache = std::cell::RefCell::new(std::collections::HashMap::new());
     let image_client = donnatella_net::Client {
+        policy: donnatella_net::ResourcePolicy::default().for_document(doc.url.as_deref().unwrap_or_default()),
         cookies: Some(store()),
         // Browsers send an image-specific Accept; some CDNs negotiate on it.
         accept: Some("image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8".to_string()),

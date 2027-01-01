@@ -273,7 +273,7 @@ fn interact_in_child(
                 if !embedded::allowed_from(&containing.security_url, url) {
                     return None;
                 }
-                let response = crate::fetch_url(url)?;
+                let response = crate::fetch_for_page(&containing.security_url, url)?;
                 let response = embedded::EmbeddedResponse::from_fetch(response, "text/html");
                 embedded::allowed_from(&containing.security_url, &response.url).then_some(response)
             };

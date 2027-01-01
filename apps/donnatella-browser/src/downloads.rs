@@ -55,6 +55,7 @@ impl Request {
                 .as_ref()
                 .is_some_and(|source| source.scheme() == "file");
         let client = Client {
+            policy: donnatella_net::ResourcePolicy::default().for_document(&self.source),
             cookies: Some(crate::store()),
             max_response_bytes: Some(64 * 1024 * 1024),
             referer: (!self.opaque_origin).then(|| self.source.clone()),

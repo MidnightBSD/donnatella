@@ -42,9 +42,17 @@ mod fc {
     }
 }
 
-/// `$XDG_CACHE_HOME/donnatella/fonts`. Without a home directory, fonts go to
-/// a directory of this process, not to one that another user could prepare.
+static SESSION_CACHE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Set before starting any page workers in a private browser process.
+pub fn set_session_cache(path: PathBuf) {
+    SESSION_CACHE.set(path).expect("font cache already configured");
+}
+
 fn cache_dir() -> PathBuf {
+    if let Some(path) = SESSION_CACHE.get() {
+        return path.clone();
+    }
     donnatella_storage::dirs::cache_dir()
         .unwrap_or_else(|| std::env::temp_dir().join(format!("donnatella-{}", std::process::id())))
         .join("fonts")
@@ -123,6 +131,21 @@ fn cache_path(url: &str) -> PathBuf {
     cache_dir().join(format!("{:016x}.font", h.finish()))
 }
 
+// A decoded font can bypass the network cache. Keep entries fetched
+// without downgrade checks out of the secure cache, including legacy entries.
+fn font_key(base: Option<&str>, url: &str) -> Option<String> {
+    let base = base.unwrap_or_default();
+    let policy = donnatella_net::ResourcePolicy::default().for_document(base);
+    if let Ok(target) = donnatella_net::Url::parse(url) {
+        policy.check(&target).ok()?;
+    }
+    Some(if donnatella_net::Url::parse(base).is_ok_and(|u| u.scheme() == "https") {
+        format!("secure:{url}")
+    } else {
+        url.to_owned()
+    })
+}
+
 /// URLs that [`install_webfonts`] would have to download, so that a front
 /// end can load them in parallel first.
 pub fn missing_webfont_urls(css: &str, base_url: Option<&str>) -> Vec<String> {
@@ -131,7 +154,9 @@ pub fn missing_webfont_urls(css: &str, base_url: Option<&str>) -> Vec<String> {
         .filter(|face| !face.family.is_empty())
         .filter_map(|face| pick_src(&face.srcs))
         .map(|src| absolute_url(&src, base_url))
-        .filter(|url| !guard.as_ref().is_some_and(|seen| seen.contains(url)) && !cache_path(url).exists())
+        .filter(|url| font_key(base_url, url).is_some_and(|key| {
+            !guard.as_ref().is_some_and(|seen| seen.contains(&key)) && !cache_path(&key).exists()
+        }))
         .collect()
 }
 
@@ -153,14 +178,15 @@ pub fn install_webfonts(
         }
         let Some(src) = pick_src(&face.srcs) else { continue };
         let abs = absolute_url(&src, base_url);
-        if !seen.insert(abs.clone()) {
+        let Some(key) = font_key(base_url, &abs) else { continue };
+        if !seen.insert(key.clone()) {
             continue;
         }
         let dir = cache_dir();
         if donnatella_storage::dirs::create(&dir).is_err() {
             continue;
         }
-        let path = cache_path(&abs);
+        let path = cache_path(&key);
         if path.exists() {
             // drop corrupt or error-page files cached by earlier runs
             let valid = std::fs::read(&path).map(|b| looks_like_font(&b)).unwrap_or(false);
@@ -199,6 +225,15 @@ pub fn install_webfonts(
 #[cfg(test)]
 mod tests {
     use super::looks_like_font;
+
+    #[test]
+    fn secure_font_cache_excludes_http_and_unchecked_redirects() {
+        let secure = Some("https://example.org/");
+        let insecure = Some("http://example.org/");
+        let font = "https://cdn.example.org/a.ttf";
+        assert!(super::font_key(secure, "http://cdn.example.org/a.ttf").is_none());
+        assert_ne!(super::font_key(secure, font), super::font_key(insecure, font));
+    }
 
     #[test]
     fn font_signatures() {

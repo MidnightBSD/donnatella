@@ -19,7 +19,7 @@ pub fn fetch_cors_with(
     mode: CorsMode,
     opaque_origin: bool,
 ) -> Result<FetchResponse> {
-    let document_url = initiator;
+    let policy = client.policy.for_document(&initiator.map(ToString::to_string).unwrap_or_default());
     let initiator = initiator.filter(|_| !opaque_origin);
     let origin = initiator
         .filter(|url| matches!(url.scheme(), "http" | "https"))
@@ -29,6 +29,7 @@ pub fn fetch_cors_with(
     let mut tainted_origin = false;
     let mut cors_response = false;
     let mut hop = client.clone();
+    hop.policy = policy;
     for redirects in 0..=client.max_redirects {
         if !matches!(current.scheme(), "http" | "https") {
             return Err(Error::UnsupportedScheme(current.scheme().into()));
@@ -36,9 +37,7 @@ pub fn fetch_cors_with(
         if !current.username.is_empty() || current.password.is_some() {
             return Err(Error::Http("credentials in subresource URL refused".into()));
         }
-        if document_url.is_some_and(|page| page.scheme() == "https") && current.scheme() == "http" {
-            return Err(Error::Http("insecure subresource URL refused".into()));
-        }
+        hop.policy.check(&current)?;
         let same_origin = initiator.is_some_and(|page| page.same_http_origin(&current));
         if mode == CorsMode::SameOrigin && !same_origin {
             return Err(Error::Http("cross-origin subresource refused".into()));
@@ -52,23 +51,14 @@ pub fn fetch_cors_with(
             }
         });
         hop.origin = origin_header.map(str::to_owned);
-        // The cookie jar does not track SameSite=None. Limit cookies to
-        // requests on the initiator's site until it can make that distinction.
         let request_url = current.to_string();
         let credentials = !cors_response || mode == CorsMode::UseCredentials;
-        hop.cookies = if credentials
-            && initiator.is_some_and(|page| {
-                donnatella_storage::same_cookie_site(&page.to_string(), &request_url)
-            }) {
-            client.cookies.clone()
-        } else {
-            None
-        };
+        hop.cookies = client.cookies.clone().filter(|_| credentials && initiator.is_some());
         let mut response = fetch_http(&hop, &current)?;
         if let Some(store) = &hop.cookies {
             for (name, value) in &response.headers {
                 if name.eq_ignore_ascii_case("set-cookie") {
-                    store.store_set_cookie(&request_url, value);
+                    store.store_response_cookie(&request_url, value, hop.policy.context(&current, true));
                 }
             }
         }
@@ -88,6 +78,7 @@ pub fn fetch_cors_with(
             let changes_origin = !current.same_http_origin(&next);
             crossed_origin |= changes_origin;
             tainted_origin |= changes_origin && !same_origin;
+            hop.policy.redirect(&current);
             current = next;
             continue;
         }
@@ -164,6 +155,7 @@ pub fn request_for_script(client: &Client, request: &PageRequest<'_>) -> Result<
     let mut tainted_origin = false;
     let mut cors_response = false;
     let mut hop = client.clone();
+    hop.policy = client.policy.for_document(&page.to_string());
     for _ in 0..=client.max_redirects {
         if !matches!(current.scheme(), "http" | "https") {
             return Err(Error::UnsupportedScheme(current.scheme().into()));
@@ -172,9 +164,7 @@ pub fn request_for_script(client: &Client, request: &PageRequest<'_>) -> Result<
             return Err(Error::Http("credentials in a request URL refused".into()));
         }
         let same_origin = !request.opaque_origin && page.same_http_origin(&current);
-        if page.scheme() == "https" && current.scheme() == "http" {
-            return Err(Error::Http("insecure request from a secure page refused".into()));
-        }
+        hop.policy.check(&current)?;
         cors_response |= !same_origin;
         if cors_response && request.same_origin_only {
             return Err(Error::Http("cross-origin request refused".into()));
@@ -184,18 +174,12 @@ pub fn request_for_script(client: &Client, request: &PageRequest<'_>) -> Result<
         if cors_response {
             preflight(&hop, &current, &method, &headers, origin, include)?;
         }
-        // The cookie jar does not track SameSite=None. Limit cookies to the
-        // page's site until it can make that distinction.
         let credentials = match request.credentials {
             Credentials::Omit => false,
             Credentials::SameOrigin => !cors_response,
             Credentials::Include => true,
         };
-        hop.cookies = client.cookies.clone().filter(|_| {
-            credentials
-                && !request.opaque_origin
-                && donnatella_storage::same_cookie_site(&page.to_string(), &current.to_string())
-        });
+        hop.cookies = client.cookies.clone().filter(|_| credentials && !request.opaque_origin);
         let mut response = super::send_script_hop(&hop, &method, &current, &headers, body)?;
         if cors_response && !cors_allows(&response, origin, include) {
             return Err(Error::Http("CORS response refused".into()));
@@ -227,6 +211,7 @@ pub fn request_for_script(client: &Client, request: &PageRequest<'_>) -> Result<
                 Some(_) => response.referrer_policy().unwrap_or(hop.referrer_policy),
             };
             hop.referer = referer;
+            hop.policy.redirect(&current);
             current = next;
             continue;
         }

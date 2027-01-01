@@ -346,7 +346,7 @@ Gaps:
 - No plugin formats or autoplay for `object`/`embed`.
 - No lazy poster loading or `object-fit`.
 - WebVTT styling: no CSS animations or transitions, cascade layers, `@import` or resource loads, or other unlisted properties; timestamp selectors ignore fonts.
-- Track cookies are sent for same-site requests only (no `SameSite=None`).
+- Track requests apply the selected CORS credentials mode and SameSite cookie rules.
 - Some WPT media and cue visual reftests still fail.
 
 ## Scripting
@@ -392,7 +392,7 @@ The browser keeps each page's script engine and live document until navigation. 
 | Built-ins | ECMAScript via boa with legacy built-ins and `Intl`; `atob`/`btoa`, `structuredClone`, `crypto.getRandomValues`/`randomUUID`, `requestIdleCallback`, `reportError` | `TextEncoder` is UTF-8 only; a link query is written in the page's character set, a form submission always in UTF-8 |
 | DOM | Interface prototype chain, attribute reflection (ARIA strings and enumerations included; ARIA element references are not), `setHTML`, `setHTMLUnsafe` and the positional and streaming `…HTML` methods with a `sanitizer` dictionary (no `Sanitizer` objects; streaming parses the text received so far again on each write), processing instruction attributes (the HTML parser still makes comments of `<?…>`), `innerText`/`outerText` from computed styles (no `::first-line` or locale casing), `elementFromPoint` (`elementsFromPoint` lists only the hit element and its ancestors), `dataset`, `classList`, `append`/`before`/`replaceWith`/`insertAdjacent*`, `MutationObserver`, `attachShadow` | Many per-tag `HTML*Element`/`SVGElement` interfaces only answer `instanceof`. The common members of `Node`, `Element` and `HTMLElement` are on their prototypes, so a script can take a getter or method from there; each node also has them as own properties, so replacing one on a prototype does not change what a plain property read returns. Called on something that is not a node, the prototype members return `undefined` where the standard throws a `TypeError` |
 | Observers | `IntersectionObserver` and `ResizeObserver` with their entry interfaces, `matchMedia` | `IntersectionObserver` root bounds ignore scrolling; `ResizeObserver` reports the border box for content and padding boxes too |
-| Network | `XMLHttpRequest` (`timeout`, `withCredentials`), `fetch` with `Headers`/`Request`/`Response` (redirect modes, referrer options) in top-level and live embedded HTTP(S) documents; bodies are sent and received as bytes (`arraybuffer`, `blob`, `document`, `json` and `text` response types, `overrideMimeType`, `responseXML`); cross-origin requests follow CORS (preflight, exposed headers, credentials modes, no `https` to `http`) | No `mode: 'no-cors'` responses; cookies go only to and from the page's own site, so no `SameSite=None` cookies elsewhere; script networking from non-HTTP(S) documents remains unsupported; a response arrives whole, not as a stream; `XMLHttpRequest` with `sync` cannot send a `Blob`; `formData()` reads only urlencoded and multipart bodies |
+| Network | `XMLHttpRequest` (`timeout`, `withCredentials`), `fetch` with `Headers`/`Request`/`Response` (redirect modes, referrer options) in top-level and live embedded HTTP(S) documents; bodies are sent and received as bytes (`arraybuffer`, `blob`, `document`, `json` and `text` response types, `overrideMimeType`, `responseXML`); cross-origin requests follow CORS (preflight, exposed headers, credentials modes, no `https` to `http`) | No `mode: 'no-cors'` responses; opaque request origins send no cookies; script networking from non-HTTP(S) documents remains unsupported; a response arrives whole, not as a stream; `XMLHttpRequest` with `sync` cannot send a `Blob`; `formData()` reads only urlencoded and multipart bodies |
 | URL | `URL`, `URLSearchParams` | No IDNA or IPv4 normalization; one percent-encoding set for path, query and fragment; no `createObjectURL` |
 | Messaging | `MessageChannel`, `MessagePort`, `window.postMessage` to the same window and between live parent and child windows | Cross-window messages support primitive values, arrays, ordinary objects, dates, and array buffers. Cross-window transfers support `ArrayBuffer` and `MessagePort`. Further object data types and transferables are unsupported. Port events are plain objects, not `MessageEvent` instances. No `BroadcastChannel`, `WebSocket`, `EventSource` or `Worker` |
 | Animation and matrices | `Element.animate`, `DOMMatrix` | Animations finish at once; `DOMMatrix` arithmetic is approximate |
@@ -645,7 +645,8 @@ Supported: HTTP/0.9, 1.0, 1.1 and HTTP/2; TLS (rustls); redirects; `data:` and `
 ### Storage
 
 - Cookies (Domain, Path, Expires, Max-Age, Secure, HttpOnly) and per-origin `localStorage` persist in `~/.local/share/donnatella/donnatella.sqlite`; `sessionStorage` is in memory only.
-- `SameSite` is parsed but not stored or enforced. Only the text-track loader restricts cookies to same-site requests.
+- Cookies retain `SameSite=Strict|Lax|None`. Missing, unknown and pre-migration values use Lax. Sites include the scheme and registrable domain. Strict cookies require a same-site request. Lax also permits cross-site top-level GETs. Cross-site subresources can send and set only `SameSite=None; Secure` cookies over HTTPS, subject to credentials mode. Redirects retain cross-site status. The HTTP cache separates responses by cookie eligibility. There is no recent-cookie POST grace period.
+- **New private window** or `--private` starts a separate browser process. Its tabs share an in-memory cookie jar and Web Storage, a separate connection pool and a temporary font directory. The HTTP disk cache and visited-link tracking are disabled. The temporary directory is removed on normal exit and may survive a crash. Preferences, deliberately saved bookmarks and downloads persist. Each new private window starts a fresh session.
 
 ### Security
 
@@ -655,12 +656,13 @@ In place:
 - Cookies with control characters are refused. A `Domain` on the Public Suffix List is refused, or limited to the host when it is the request host. The list is compiled in (`psl` crate) and updates only with a rebuild.
 - Only pages loaded from disk may load `file:` stylesheets, background images, fonts, scripts, images and frames. HTTP redirects to `file:` are refused.
 - A `GET` form submission with a filled password field is refused.
-- Script network requests are same-origin only.
+- Script requests use same-origin and CORS checks, including preflight and redirect checks. Modules and text tracks use their own CORS modes.
+- HTTPS documents block HTTP subresource requests before network or HTTP cache access, including redirect hops. The browser and dump tool block insecure images and media instead of upgrading them. Top-level navigations remain allowed.
 
 Missing:
 
 - No Content Security Policy, HSTS, `X-Frame-Options`, `X-Content-Type-Options` or Subresource Integrity enforcement.
-- CORS checks and mixed-content refusal apply to script requests and text tracks only, not to other subresources.
+- Mixed-content handling has no automatic upgrades or loopback exceptions. General subresource CORS enforcement remains incomplete.
 - TLS trusts the compiled-in `webpki-roots` set, not the system store.
 
 ## Browser features

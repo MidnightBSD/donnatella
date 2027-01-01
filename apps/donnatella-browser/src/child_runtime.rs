@@ -265,6 +265,7 @@ impl Child {
         window: Option<WindowProxy>,
         context_name: Option<String>,
     ) -> Result<Self, ChildLoadError> {
+        let _parent_policy = crate::DocumentPolicy::enter(&key.parent_url);
         let inherited_origin = match source {
             Source::Blank { .. } | Source::InitialBlank { .. } | Source::Inline { .. } => true,
             Source::Object(object) => object.document.url.as_deref().is_some_and(embedded::is_about_blank),
@@ -435,6 +436,11 @@ impl Child {
             }),
         };
         let committed_url = document.url.clone().unwrap_or_default();
+        let _document_policy = crate::DocumentPolicy::enter(if inherited_origin {
+            &key.parent_url
+        } else {
+            &committed_url
+        });
         let security_url = if scripts.opaque_origin {
             "about:blank".to_owned()
         } else if let Some(initiator) = &key.blank_initiator {
@@ -523,20 +529,31 @@ impl Child {
                     engine.set_navigation_sandbox(top, top_with_activation);
                 }
                 events.script_actions.attach(engine, scripts.forms_allowed, scripts.link_policy);
+                // These callbacks can run long after initial layout, when
+                // the worker has returned to the embedding document.
+                let client = crate::page_client();
+                let script_client = client.clone();
                 let loader_origin = security_url.clone();
                 engine.set_script_resource_loader(Rc::new(move |url| {
                     if !embedded::allowed_from(&loader_origin, url) {
                         return None;
                     }
-                    let response = crate::fetch_url(url)?;
+                    let response = donnatella_net::fetch_with(&script_client, url).ok()?;
                     ((200..300).contains(&response.status)
                         && embedded::allowed_from(&loader_origin, &response.final_url.to_string()))
                         .then(|| response.into())
                 }));
-                engine.set_script_cors_client(crate::page_client());
+                if images.is_some() {
+                    engine.set_requester(donnatella_js::network_requester(client.clone()));
+                }
+                engine.set_script_cors_client(client.clone());
                 let stylesheet_page = security_url.clone();
                 engine.set_stylesheet_resource_loader(Rc::new(move |url| {
-                    crate::fetch_for_page(&stylesheet_page, url).and_then(|response| donnatella_render::stylesheet_resource(&stylesheet_page, response))
+                    if !embedded::allowed_from(&stylesheet_page, url) {
+                        return None;
+                    }
+                    let response = donnatella_net::fetch_with(&client, url).ok()?;
+                    donnatella_render::stylesheet_resource(&stylesheet_page, response)
                 }));
                 let same_origin = if let Some(parent_origin) = &parent_origin {
                     parent_origin.same_origin(engine.origin())
@@ -850,6 +867,7 @@ pub(crate) fn image_client_for_document<'a>(
         return Some(std::borrow::Cow::Owned(RefreshReferrer::capture(document, opaque).client(client)));
     };
     Some(std::borrow::Cow::Owned(donnatella_net::Client {
+        policy: client.policy.for_document(url),
         referer: Some(url.to_owned()),
         referrer_policy: document.referrer_policy().and_then(donnatella_net::ReferrerPolicy::parse).unwrap_or_default(),
         ..client.clone()

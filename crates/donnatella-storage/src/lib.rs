@@ -102,6 +102,39 @@ pub fn origin_of(url: &str) -> String {
 
 // ---------------------------------------------------------------- cookies
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SameSite {
+    Strict,
+    Lax,
+    None,
+}
+
+impl SameSite {
+    fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "strict" => Self::Strict,
+            "none" => Self::None,
+            _ => Self::Lax,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "Strict",
+            Self::Lax => "Lax",
+            Self::None => "None",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CookieContext {
+    SameSite,
+    CrossSiteSafeNavigation,
+    CrossSiteUnsafeNavigation,
+    CrossSiteResource,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Cookie {
     name: String,
@@ -114,6 +147,7 @@ struct Cookie {
     host_only: bool,
     secure: bool,
     http_only: bool,
+    same_site: SameSite,
     created: i64,
 }
 
@@ -129,6 +163,7 @@ pub struct CookieInfo {
     pub host_only: bool,
     pub secure: bool,
     pub http_only: bool,
+    pub same_site: SameSite,
 }
 
 /// Parse a `Set-Cookie` header value (also usable for `document.cookie=`).
@@ -154,6 +189,7 @@ fn parse_set_cookie(header: &str) -> Option<Cookie> {
         host_only: true,
         secure: false,
         http_only: false,
+        same_site: SameSite::Lax,
         created: now_secs(),
     };
     for attr in parts {
@@ -176,12 +212,12 @@ fn parse_set_cookie(header: &str) -> Option<Cookie> {
             "expires" => c.expires = parse_http_date(v.trim()),
             "max-age" => {
                 if let Ok(secs) = v.trim().parse::<i64>() {
-                    c.expires = Some(if secs <= 0 { 0 } else { now_secs() + secs });
+                    c.expires = Some(if secs <= 0 { 0 } else { now_secs().saturating_add(secs) });
                 }
             }
             "secure" => c.secure = true,
             "httponly" => c.http_only = true,
-            "samesite" => {}
+            "samesite" => c.same_site = SameSite::parse(v),
             _ => {}
         }
     }
@@ -301,7 +337,7 @@ const SCHEMA: &str = "
       domain TEXT NOT NULL, path TEXT NOT NULL,
       expires INTEGER, host_only INTEGER NOT NULL,
       secure INTEGER NOT NULL, http_only INTEGER NOT NULL,
-      created INTEGER NOT NULL,
+      created INTEGER NOT NULL, same_site TEXT NOT NULL DEFAULT 'Lax',
       PRIMARY KEY (name, domain, path)
     );
     CREATE TABLE IF NOT EXISTS local_storage (
@@ -377,6 +413,9 @@ impl Store {
 
     fn initialize(conn: Connection) -> rusqlite::Result<Self> {
         conn.execute_batch(SCHEMA)?;
+        if !conn.prepare("SELECT 1 FROM pragma_table_info('cookies') WHERE name = 'same_site'")?.exists([])? {
+            conn.execute_batch("ALTER TABLE cookies ADD COLUMN same_site TEXT NOT NULL DEFAULT 'Lax';")?;
+        }
         // Profiles written before folders existed lack the column.
         let has_folder = conn
             .prepare("SELECT 1 FROM pragma_table_info('bookmarks') WHERE name = 'folder'")?
@@ -551,13 +590,21 @@ impl Store {
 
     /// Store a `Set-Cookie` header received from `url`.
     pub fn store_set_cookie(&self, url: &str, header: &str) {
-        self.write_cookie(url, header, false);
+        self.store_response_cookie(url, header, CookieContext::SameSite);
     }
 
-    fn write_cookie(&self, url: &str, header: &str, from_script: bool) {
-        let Some((_, host, _, path)) = split_url(url) else { return };
+    pub fn store_response_cookie(&self, url: &str, header: &str, context: CookieContext) {
+        self.write_cookie(url, header, false, context == CookieContext::CrossSiteResource);
+    }
+
+    fn write_cookie(&self, url: &str, header: &str, from_script: bool, cross_site: bool) {
+        let Some((scheme, host, _, path)) = split_url(url) else { return };
         let Some(mut c) = parse_set_cookie(header) else { return };
-        if from_script && c.http_only {
+        if (from_script && c.http_only)
+            || (c.secure && scheme != "https")
+            || (c.same_site == SameSite::None && !c.secure)
+            || (cross_site && c.same_site != SameSite::None)
+        {
             return;
         }
         if c.domain.is_empty() {
@@ -579,16 +626,16 @@ impl Store {
         // and a script's write, even from another process.
         let _ = self.conn.lock().unwrap().execute(
             "INSERT INTO cookies
-             (name, value, domain, path, expires, host_only, secure, http_only, created)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             (name, value, domain, path, expires, host_only, secure, http_only, created, same_site)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?11)
              ON CONFLICT (name, domain, path) DO UPDATE SET
                value = ?2, expires = ?5, host_only = ?6, secure = ?7,
-               http_only = ?8, created = ?9
+               http_only = ?8, created = ?9, same_site = ?11
              WHERE NOT ?10 OR cookies.http_only = 0 OR cookies.expires <= ?9",
             rusqlite::params![
                 c.name, c.value, c.domain, c.path, c.expires,
                 c.host_only as i64, c.secure as i64, c.http_only as i64, c.created,
-                from_script,
+                from_script, c.same_site.as_str(),
             ],
         );
     }
@@ -598,7 +645,7 @@ impl Store {
         let now = now_secs();
         let conn = self.conn.lock().unwrap();
         let mut stmt = match conn.prepare(
-            "SELECT name, value, domain, path, expires, host_only, secure, http_only, created
+            "SELECT name, value, domain, path, expires, host_only, secure, http_only, created, same_site
              FROM cookies",
         ) {
             Ok(s) => s,
@@ -616,6 +663,7 @@ impl Store {
                     secure: r.get::<_, i64>(6)? != 0,
                     http_only: r.get::<_, i64>(7)? != 0,
                     created: r.get(8)?,
+                    same_site: SameSite::parse(&r.get::<_, String>(9)?),
                 })
             })
             .ok()
@@ -662,7 +710,16 @@ impl Store {
 
     /// `Cookie:` header value for a request to `url`, if any cookies apply.
     pub fn cookie_header(&self, url: &str) -> Option<String> {
-        let cookies = self.load_cookies(url);
+        self.request_cookie_header(url, CookieContext::SameSite)
+    }
+
+    pub fn request_cookie_header(&self, url: &str, context: CookieContext) -> Option<String> {
+        let mut cookies = self.load_cookies(url);
+        cookies.retain(|c| match c.same_site {
+            SameSite::Strict => context == CookieContext::SameSite,
+            SameSite::Lax => matches!(context, CookieContext::SameSite | CookieContext::CrossSiteSafeNavigation),
+            SameSite::None => c.secure,
+        });
         if cookies.is_empty() {
             return None;
         }
@@ -688,7 +745,7 @@ impl Store {
     /// `document.cookie = ...` setter. Scripts may not create an HttpOnly
     /// cookie, nor replace or delete one the server set.
     pub fn document_cookie_set(&self, url: &str, value: &str) {
-        self.write_cookie(url, value, true);
+        self.write_cookie(url, value, true, false);
     }
 
     fn into_info(c: Cookie) -> CookieInfo {
@@ -701,6 +758,7 @@ impl Store {
             host_only: c.host_only,
             secure: c.secure,
             http_only: c.http_only,
+            same_site: c.same_site,
         }
     }
 
@@ -712,7 +770,7 @@ impl Store {
         };
         let conn = self.conn.lock().unwrap();
         let mut stmt = match conn.prepare(
-            "SELECT name, value, domain, path, expires, host_only, secure, http_only, created
+            "SELECT name, value, domain, path, expires, host_only, secure, http_only, created, same_site
              FROM cookies ORDER BY domain, path, name",
         ) {
             Ok(s) => s,
@@ -730,6 +788,7 @@ impl Store {
                     secure: r.get(6)?,
                     http_only: r.get(7)?,
                     created: r.get(8)?,
+                    same_site: SameSite::parse(&r.get::<_, String>(9)?),
                 })
             })
             .ok()
@@ -1243,5 +1302,52 @@ mod devtools_tests {
             s.store_set_cookie(url, bad);
             assert_eq!(s.cookie_header(url), None, "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod same_site_tests {
+    use super::*;
+    use CookieContext::*;
+
+    #[test]
+    fn response_and_script_cookies_obey_same_site() {
+        let store = Store::in_memory().unwrap();
+        let url = "https://shop.example.org/";
+        store.store_set_cookie(url, "a=1; SAMEsite=StrICT");
+        store.document_cookie_set(url, "b=2; SameSite=Lax");
+        store.store_set_cookie(url, "c=3; SameSite=bad");
+        store.store_set_cookie(url, "d=4; SameSite=None; Secure");
+        store.document_cookie_set(url, "e=5; SameSite=None");
+        store.store_set_cookie("http://shop.example.org/", "f=6; SameSite=None; Secure");
+        store.store_response_cookie(url, "a=deleted; Max-Age=0", CrossSiteResource);
+        store.store_response_cookie(url, "g=7; SameSite=None; Secure", CrossSiteResource);
+        let sent = |context| {
+            let header = store.request_cookie_header(url, context).unwrap();
+            let mut pairs: Vec<_> = header.split("; ").collect();
+            pairs.sort_unstable();
+            pairs.join("; ")
+        };
+        assert_eq!(sent(CookieContext::SameSite), "a=1; b=2; c=3; d=4; g=7");
+        assert_eq!(sent(CrossSiteSafeNavigation), "b=2; c=3; d=4; g=7");
+        assert_eq!(sent(CrossSiteUnsafeNavigation), "d=4; g=7");
+        assert_eq!(sent(CrossSiteResource), "d=4; g=7");
+    }
+
+    #[test]
+    fn existing_cookies_migrate_to_lax_and_updates_persist() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE cookies(name TEXT, value TEXT, domain TEXT, path TEXT,
+            expires INTEGER, host_only INTEGER, secure INTEGER, http_only INTEGER,
+            created INTEGER, PRIMARY KEY (name,domain,path));
+            INSERT INTO cookies VALUES ('id','old','example.org','/',NULL,1,0,0,1);").unwrap();
+        let store = Store::initialize(conn).unwrap();
+        let url = "https://example.org/";
+        assert_eq!(store.request_cookie_header(url, CrossSiteSafeNavigation).as_deref(), Some("id=old"));
+        assert_eq!(store.request_cookie_header(url, CrossSiteResource), None);
+        store.store_set_cookie(url, "id=new; SameSite=Strict");
+        let reopened = Store::initialize(store.conn.into_inner().unwrap()).unwrap();
+        assert_eq!(reopened.request_cookie_header(url, CrossSiteSafeNavigation), None);
+        assert_eq!(reopened.cookie_header(url).as_deref(), Some("id=new"));
     }
 }
