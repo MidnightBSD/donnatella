@@ -1,6 +1,25 @@
 //! RFC 6797. Consult the profile before dispatch and never refresh max-age on a cache hit.
 use super::{Client, FetchResponse, Url};
 
+// Sorted by hostname, ignoring the leading flag. '+' includes descendants,
+// '=' covers the exact host. Consult the immutable list even without a profile.
+fn preloaded(host: &str) -> bool {
+    static HOSTS: std::sync::OnceLock<Vec<&str>> = std::sync::OnceLock::new();
+    let Ok(url::Host::Domain(name)) = url::Host::parse(host) else { return false };
+    let host = name.strip_suffix('.').unwrap_or(&name);
+    let entries = HOSTS.get_or_init(|| include_str!("../../preload/hosts").lines().collect());
+    let mut suffix = host;
+    loop {
+        if let Ok(i) = entries.binary_search_by(|entry| entry[1..].cmp(suffix)) {
+            if suffix == host || entries[i].starts_with('+') {
+                return true;
+            }
+        }
+        let Some((_, rest)) = suffix.split_once('.') else { return false };
+        suffix = rest;
+    }
+}
+
 fn parse(header: &str) -> Option<(i64, bool)> {
     let mut age = None;
     let mut subdomains = false;
@@ -70,7 +89,7 @@ impl Client {
 
     pub(super) fn upgrade(&self, url: &mut Url) -> super::Result<()> {
         if url.scheme() == "http"
-            && (self.policy.upgrades()
+            && (preloaded(url.host_str()) || self.policy.upgrades(url)
                 || self
                     .hsts_store()
                     .map(|store| store.requires_https(url.host_str()))
@@ -116,6 +135,25 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preload_without_profile_includes_descendants_and_preserves_ports() {
+        for (input, expected) in [
+            ("http://GitHub.COM.:80/", "https://github.com./"),
+            ("http://sub.github.com:8080/", "https://sub.github.com:8080/"),
+            ("http://foo.dev/", "https://foo.dev/"),
+            ("http://notgithub.com/", "http://notgithub.com/"),
+        ] {
+            let mut url = Url::parse(input).unwrap();
+            Client::default().upgrade(&mut url).unwrap();
+            assert_eq!(url.to_string(), expected);
+        }
+        let exact = include_str!("../../preload/hosts").lines()
+            .filter_map(|entry| entry.strip_prefix('='))
+            .filter(|name| name.parse::<std::net::IpAddr>().is_err())
+            .find(|name| !preloaded(&format!("probe.{name}"))).unwrap();
+        assert!(preloaded(exact));
+    }
+
     #[test]
     fn only_https_responses_set_or_clear_transport_state() {
         let store = std::sync::Arc::new(donnatella_storage::Store::in_memory().unwrap());
