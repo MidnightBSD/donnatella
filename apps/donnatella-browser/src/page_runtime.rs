@@ -22,49 +22,53 @@ use crate::{ControlAction, submission_navigation_from_entries};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LinkPolicy {
     Unrestricted,
-    Sandboxed { top: bool, top_with_activation: bool, escaping_popups: bool, downloads: bool },
+    Sandboxed(donnatella_dom::Sandbox),
 }
 
 impl LinkPolicy {
     pub(crate) fn from_sandbox(sandbox: Option<&str>) -> Self {
-        let Some(sandbox) = sandbox else { return Self::Unrestricted };
-        let allows = |name| sandbox.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case(name));
-        Self::Sandboxed {
-            top: allows("allow-top-navigation"),
-            top_with_activation: allows("allow-top-navigation-by-user-activation"),
-            escaping_popups: allows("allow-popups") && allows("allow-popups-to-escape-sandbox"),
-            downloads: allows("allow-downloads"),
-        }
+        sandbox.map_or(Self::Unrestricted, |value| Self::Sandboxed(donnatella_dom::Sandbox::parse(value)))
+    }
+
+    pub(crate) fn from_document(document: &Document) -> Self {
+        document.policy.sandbox().map_or(Self::Unrestricted, Self::Sandboxed)
     }
 
     pub(crate) fn intersect(self, child: Self) -> Self {
         match (self, child) {
             (Self::Unrestricted, policy) | (policy, Self::Unrestricted) => policy,
-            (
-                Self::Sandboxed { top, top_with_activation, escaping_popups, downloads },
-                Self::Sandboxed {
-                    top: child_top, top_with_activation: child_activation,
-                    escaping_popups: child_popups, downloads: child_downloads,
-                },
-            ) => Self::Sandboxed {
-                top: top && child_top,
-                top_with_activation: (top || top_with_activation) && (child_top || child_activation),
-                escaping_popups: escaping_popups && child_popups,
-                downloads: downloads && child_downloads,
-            },
+            (Self::Sandboxed(parent), Self::Sandboxed(child)) => Self::Sandboxed(parent.intersect(child)),
         }
     }
 
     pub(crate) fn allows_downloads(self) -> bool {
-        matches!(self, Self::Unrestricted | Self::Sandboxed { downloads: true, .. })
+        match self {
+            Self::Unrestricted => true,
+            Self::Sandboxed(sandbox) => sandbox.downloads,
+        }
     }
 
     pub(crate) fn permits(self, source: NodeId, target: &crate::frames::Target, user_activation: bool) -> bool {
-        let Self::Sandboxed { top, top_with_activation, escaping_popups, .. } = self else { return true };
+        let Self::Sandboxed(sandbox) = self else { return true };
         match target {
             crate::frames::Target::Frame(node) => *node == source,
-            crate::frames::Target::Top => top || (top_with_activation && user_activation),
-            crate::frames::Target::New(_) => escaping_popups,
+            crate::frames::Target::Top => sandbox.top || (sandbox.top_with_activation && user_activation),
+            crate::frames::Target::New(_) => sandbox.popups,
+        }
+    }
+
+    /// Returns the auxiliary context's permanent sandbox, if one is needed.
+    pub(crate) fn popup_sandbox(self) -> Option<donnatella_dom::Sandbox> {
+        match self {
+            Self::Sandboxed(sandbox) if !sandbox.escaping_popups => Some(sandbox),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn permits_top_level(self, target: &crate::frames::Target) -> bool {
+        match target {
+            crate::frames::Target::New(_) => self.permits(donnatella_dom::DOCUMENT_NODE, target, false),
+            _ => true,
         }
     }
 }
@@ -1152,6 +1156,37 @@ mod tests {
     }
 
     #[test]
+    fn response_sandbox_restricts_navigation_and_passes_popup_permissions() {
+        use crate::frames::Target;
+        let url = "https://example.test/source";
+        let mut doc = donnatella_html::parse("<a href='/next' target='_blank'>Open</a>");
+        for (tokens, popup, inherited) in [
+            ("", false, false),
+            ("allow-popups-to-escape-sandbox", false, false),
+            ("allow-popups", true, true),
+            ("allow-popups allow-popups-to-escape-sandbox", true, false),
+        ] {
+            doc.set_policy(donnatella_dom::Policy::response(url, &[
+                ("Content-Security-Policy".into(), format!("sandbox allow-top-navigation-by-user-activation {tokens}")),
+            ]));
+            let policy = LinkPolicy::from_document(&doc);
+            assert!(!policy.permits(1, &Target::Top, false));
+            assert!(policy.permits(1, &Target::Top, true));
+            assert_eq!(policy.permits_top_level(&Target::New(None)), popup);
+            if popup {
+                let inherited_sandbox = policy.popup_sandbox();
+                assert_eq!(inherited_sandbox.is_some(), inherited);
+                if let Some(sandbox) = inherited_sandbox {
+                    let mut next = donnatella_dom::Policy::response("https://example.test/other", &[]);
+                    next.restrict_sandbox(sandbox);
+                    assert!(next.sandboxed_origin());
+                    assert!(!next.forms_allowed());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn scripted_link_targets_apply_the_committed_sandbox_policy() {
         use crate::frames::Target;
         let ordinary = LinkPolicy::from_sandbox(Some("allow-scripts allow-forms"));
@@ -1164,9 +1199,11 @@ mod tests {
         assert!(top.permits(1, &Target::Top, true));
         assert!(LinkPolicy::from_sandbox(Some("allow-top-navigation")).permits(1, &Target::Top, false));
         let inherited = LinkPolicy::from_sandbox(Some("allow-popups"));
-        assert!(!inherited.permits(1, &Target::New(None), true));
+        assert!(inherited.permits(1, &Target::New(None), true));
+        assert!(inherited.popup_sandbox().is_some());
         let escape = LinkPolicy::from_sandbox(Some("allow-popups allow-popups-to-escape-sandbox"));
         assert!(escape.permits(1, &Target::New(None), false));
+        assert!(escape.popup_sandbox().is_none());
     }
 
     #[test]

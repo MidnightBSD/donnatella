@@ -231,6 +231,7 @@ pub(crate) struct RoutedExternalNavigation {
 }
 
 pub(crate) struct ExternalNavigation {
+    pub(crate) policy: crate::page_runtime::LinkPolicy,
     pub(crate) request: crate::Submission,
     pub(crate) destination: frames::Target,
 }

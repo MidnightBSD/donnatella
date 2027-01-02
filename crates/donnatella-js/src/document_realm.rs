@@ -365,7 +365,7 @@ impl RealmAgent {
         )
         .and_then(|host| {
             if let Some(owner) = window.owner_host() {
-                host.navigation_sandbox.set(owner.navigation_sandbox.get());
+                host.navigation_sandbox.set(owner.navigation_sandbox.get().intersect(host.navigation_sandbox.get()));
                 // Share the transport. Requests still use this document's URL
                 // and origin policy when scripts call fetch or XHR.
                 *host.requester.borrow_mut() = owner.requester.borrow().clone();
@@ -529,7 +529,11 @@ pub(crate) fn ensure_initial_frame(
         .filter(crate::is_about_blank)
         .map_or_else(|| "about:blank".into(), |url| url.to_string());
     doc.set_url(Some(initial_url));
-    doc.set_policy(owner.doc.borrow().policy.inherited());
+    let mut policy = owner.doc.borrow().policy.inherited();
+    if let Some(sandbox) = initialization.sandbox.as_deref() {
+        policy.restrict_sandbox(donnatella_dom::Sandbox::parse(sandbox));
+    }
+    doc.set_policy(policy);
     doc.inherited_base_url = Some(base.map_or_else(|| fallback.to_owned(), |url| url.to_string()));
 
     let opaque_origin = owner.opaque_origin.get() || !permits("allow-same-origin");
@@ -557,7 +561,7 @@ pub(crate) fn ensure_initial_frame(
     document
         .host
         .forms_allowed
-        .set(owner.forms_allowed.get() && permits("allow-forms"));
+        .set(document.host.forms_allowed.get() && owner.forms_allowed.get() && permits("allow-forms"));
     let inherited_navigation = owner.navigation_sandbox.get();
     let navigation = if initialization.sandbox.is_some() {
         inherited_navigation.restrict(
@@ -567,7 +571,7 @@ pub(crate) fn ensure_initial_frame(
     } else {
         inherited_navigation
     };
-    document.host.navigation_sandbox.set(navigation);
+    document.host.navigation_sandbox.set(navigation.intersect(document.host.navigation_sandbox.get()));
     register_child_document(
         owner,
         &owner_origin,
@@ -1117,6 +1121,44 @@ mod tests {
             assert_eq!(result.as_boolean(), Some(true));
         });
         assert!(engine.take_navigation_request().is_none());
+    }
+
+    #[test]
+    fn response_sandbox_checks_top_location_writes_before_and_after_activation() {
+        let url = "https://example.test/child";
+        for permission in [
+            "",
+            "allow-top-navigation-by-user-activation",
+            "allow-top-navigation",
+        ] {
+            let mut engine = JsEngine::new(page("<iframe id=child></iframe>", "https://example.test/parent")).unwrap();
+            let node = engine.host.doc.borrow().get_element_by_id("child").unwrap();
+            let mut document = page("<p>Child</p>", url);
+            document.set_policy(donnatella_dom::Policy::response(url, &[
+                ("Content-Security-Policy".into(), format!("sandbox allow-scripts allow-same-origin {permission}")),
+            ]));
+            let mut child = engine.create_window_document_realm(document, None, false, None, None).unwrap();
+            engine.set_iframe_document(node, Some(&child));
+
+            for activated in [false, true] {
+                let expected = permission == "allow-top-navigation"
+                    || activated && permission == "allow-top-navigation-by-user-activation";
+                engine.with_document(&mut child, |child| {
+                    if activated { child.notify_user_activation(std::time::Instant::now()); }
+                    let allowed = child.eval("
+                        (() => {
+                            try { top.location.href = '/next'; return true; }
+                            catch (error) {
+                                if (error.name !== 'SecurityError') throw error;
+                                return false;
+                            }
+                        })()
+                    ").unwrap();
+                    assert_eq!(allowed.as_boolean(), Some(expected));
+                });
+                assert_eq!(engine.take_navigation_request().is_some(), expected);
+            }
+        }
     }
 
     #[test]

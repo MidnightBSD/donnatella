@@ -7,15 +7,60 @@ use url::Url;
 
 type Directives = HashMap<String, Vec<String>>;
 
+/// Permissions granted by a sandbox. Multiple sandbox sources intersect.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sandbox {
+    pub scripts: bool,
+    pub forms: bool,
+    pub same_origin: bool,
+    pub top: bool,
+    pub top_with_activation: bool,
+    pub popups: bool,
+    pub escaping_popups: bool,
+    pub downloads: bool,
+}
+
+impl Sandbox {
+    pub fn parse(value: &str) -> Self {
+        Self::from_tokens(value.split_ascii_whitespace())
+    }
+
+    fn from_tokens<'a>(tokens: impl Iterator<Item = &'a str> + Clone) -> Self {
+        let allows = |flag: &str| tokens.clone().any(|token| token.eq_ignore_ascii_case(flag));
+        let top = allows("allow-top-navigation");
+        Self {
+            scripts: allows("allow-scripts"),
+            forms: allows("allow-forms"),
+            same_origin: allows("allow-same-origin"),
+            top,
+            top_with_activation: top || allows("allow-top-navigation-by-user-activation"),
+            popups: allows("allow-popups"),
+            escaping_popups: allows("allow-popups-to-escape-sandbox"),
+            downloads: allows("allow-downloads"),
+        }
+    }
+
+    pub fn intersect(self, other: Self) -> Self {
+        Self {
+            scripts: self.scripts && other.scripts,
+            forms: self.forms && other.forms,
+            same_origin: self.same_origin && other.same_origin,
+            top: self.top && other.top,
+            top_with_activation: self.top_with_activation && other.top_with_activation,
+            popups: self.popups && other.popups,
+            escaping_popups: self.escaping_popups && other.escaping_popups,
+            downloads: self.downloads && other.downloads,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Policy {
     owner: Option<Arc<Url>>,
     rules: Arc<Vec<Directives>>,
     ancestors: Arc<Vec<Option<Arc<Url>>>>,
     framing: Framing,
-    sandbox_scripts: bool,
-    sandbox_forms: bool,
-    sandbox_origin: bool,
+    sandbox: Option<Sandbox>,
     header_delivered: bool,
     script: Option<Arc<ScriptContext>>,
 }
@@ -94,10 +139,7 @@ impl Policy {
                     .or_insert_with(|| words.map(str::to_owned).collect());
             }
             if let Some(tokens) = directives.get("sandbox") {
-                let permits = |flag: &str| tokens.iter().any(|s| s.eq_ignore_ascii_case(flag));
-                self.sandbox_scripts |= !permits("allow-scripts");
-                self.sandbox_forms |= !permits("allow-forms");
-                self.sandbox_origin |= !permits("allow-same-origin");
+                self.restrict_sandbox(Sandbox::from_tokens(tokens.iter().map(String::as_str)));
             }
             if !directives.is_empty() {
                 Arc::make_mut(&mut self.rules).push(directives);
@@ -107,7 +149,7 @@ impl Policy {
 
     // Opaque ancestors cannot satisfy origin-based embedding checks.
     fn ancestor_url(&self) -> Option<Arc<Url>> {
-        self.owner.clone().filter(|_| !self.sandbox_origin)
+        self.owner.clone().filter(|_| !self.sandboxed_origin())
     }
 
     /// Blank and srcdoc documents inherit the policy and origin of their creator.
@@ -118,20 +160,29 @@ impl Policy {
     }
 
     pub fn active(&self) -> bool {
-        !self.rules.is_empty() || self.sandbox_scripts || self.sandbox_forms || self.sandbox_origin
+        !self.rules.is_empty() || self.sandbox.is_some()
+    }
+
+    pub fn sandbox(&self) -> Option<Sandbox> {
+        self.sandbox
+    }
+
+    pub fn restrict_sandbox(&mut self, sandbox: Sandbox) {
+        self.sandbox = Some(self.sandbox.map_or(sandbox, |current| current.intersect(sandbox)));
     }
 
     pub fn sandboxed_origin(&self) -> bool {
-        self.sandbox_origin
+        self.sandbox.is_some_and(|sandbox| !sandbox.same_origin)
     }
 
     pub fn scripts_allowed(&self) -> bool {
-        !self.sandbox_scripts
+        self.sandbox.is_none_or(|sandbox| sandbox.scripts)
     }
 
     pub fn forms_allowed(&self) -> bool {
-        !self.sandbox_forms
+        self.sandbox.is_none_or(|sandbox| sandbox.forms)
     }
+
     pub fn upgrades(&self) -> bool {
         self.rules
             .iter()
@@ -177,9 +228,9 @@ impl Policy {
         }
         // A navigation replaces source lists, but cannot relax the active
         // sandbox restrictions of any ancestor browsing context.
-        child.sandbox_scripts |= parent.sandbox_scripts;
-        child.sandbox_forms |= parent.sandbox_forms;
-        child.sandbox_origin |= parent.sandbox_origin;
+        if let Some(sandbox) = parent.sandbox {
+            child.restrict_sandbox(sandbox);
+        }
         child.ancestors = chain;
         Some(child)
     }
@@ -220,9 +271,9 @@ impl Policy {
     }
 
     pub fn allows(&self, kind: &str, target: &str) -> bool {
-        if (self.sandbox_scripts
+        if (!self.scripts_allowed()
             && matches!(kind, "script-src" | "script-src-elem" | "script-src-attr"))
-            || (self.sandbox_forms && kind == "form-action")
+            || (!self.forms_allowed() && kind == "form-action")
         {
             return false;
         }
@@ -270,7 +321,7 @@ impl Policy {
     }
 
     pub fn inline(&self, kind: &str, text: &str, nonce: Option<&str>) -> bool {
-        if self.sandbox_scripts && kind.starts_with("script-src") {
+        if !self.scripts_allowed() && kind.starts_with("script-src") {
             return false;
         }
         let attribute = kind.ends_with("-attr");
@@ -503,6 +554,26 @@ mod tests {
             ],
         );
         assert!(!combined.scripts_allowed() && !combined.forms_allowed());
+    }
+
+    #[test]
+    fn sandbox_navigation_permissions_intersect_and_survive_embedding() {
+        let url = "https://example.org/";
+        let header = "Content-Security-Policy";
+        let mut parent = policy(url, &[
+            (header, "sandbox allow-top-navigation allow-popups allow-popups-to-escape-sandbox"),
+            (header, "sandbox allow-top-navigation-by-user-activation allow-popups"),
+        ]);
+        parent.add_meta("sandbox");
+        let sandbox = parent.sandbox().unwrap();
+        assert!(!sandbox.top);
+        assert!(sandbox.top_with_activation);
+        assert!(sandbox.popups);
+        assert!(!sandbox.escaping_popups);
+        assert!(parent.inherited().sandbox() == Some(sandbox));
+        let child = policy(url, &[(header, "sandbox allow-top-navigation allow-popups")])
+            .embedded(&parent).unwrap();
+        assert_eq!(child.sandbox(), Some(sandbox));
     }
 
     #[test]

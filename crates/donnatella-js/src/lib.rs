@@ -380,7 +380,12 @@ impl JsEngine {
         let allow_local_files = !opaque_origin
             && local_file_policy.unwrap_or_else(|| doc.url.as_deref().is_none_or(is_file_url));
         let loader = loader.map(|loader| confine_to_origin_kind(allow_local_files, loader));
+        let sandbox = doc.policy.sandbox();
         let host = DomHost::with_storage(doc, loader, store);
+        if let Some(sandbox) = sandbox {
+            host.navigation_sandbox.set(host.navigation_sandbox.get().restrict(sandbox.top, sandbox.top_with_activation));
+            host.forms_allowed.set(sandbox.forms);
+        }
         host.ready_state.set(script::ReadyState::Loading);
         {
             let mut doc = host.doc.borrow_mut();
@@ -1227,7 +1232,7 @@ impl JsEngine {
     }
 
     pub fn set_form_submitter(&self, allowed: bool, submit: host::FormSubmitHandler) {
-        self.host.forms_allowed.set(allowed);
+        self.host.forms_allowed.set(allowed && self.host.doc.borrow().policy.forms_allowed());
         *self.host.form_submitter.borrow_mut() = Some(submit);
     }
 
@@ -1256,7 +1261,7 @@ impl JsEngine {
         let inherited = WindowProxy::in_realm(self.ctx.realm())
             .and_then(|window| window.owner_host())
             .map_or_else(Default::default, |host| host.navigation_sandbox.get());
-        self.host.navigation_sandbox.set(inherited.restrict(top, top_with_activation));
+        self.host.navigation_sandbox.set(inherited.intersect(self.host.navigation_sandbox.get()).restrict(top, top_with_activation));
     }
 
     pub fn set_picker_same_origin(&self, same_origin: bool) {

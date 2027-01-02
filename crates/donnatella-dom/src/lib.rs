@@ -59,4 +59,4 @@ pub use text_track::{TextTrackKind, TextTrackMode};
 pub use text_selection::{SelectionDirection, SelectionMode, TextSelection, TextSelectionError};
 pub use validation::{RangeValidity, SelectOption, TemporalInputKind};
 
-pub use donnatella_policy::Policy;
+pub use donnatella_policy::{Policy, Sandbox};
