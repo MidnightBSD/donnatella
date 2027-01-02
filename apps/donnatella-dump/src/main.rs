@@ -414,6 +414,8 @@ impl Frames {
 }
 
 fn main() -> ExitCode {
+    donnatella_net::reporting::enable_reporting(store);
+    let _drain = donnatella_net::reporting::Drain;
     let mut args = std::env::args().skip(1);
     let mut mode = None;
     let mut serialize = false;

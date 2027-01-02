@@ -87,3 +87,4 @@ fn trust_store_honors_explicit_bundle_and_fails_closed() {
 }
 
 pub mod integrity;
+pub mod reporting;
