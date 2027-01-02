@@ -172,6 +172,17 @@ impl Default for Document {
 }
 
 impl Document {
+    /// Snapshot parsers can finish building the tree before the response
+    /// policy is available. Live parsers also hide nonces on insertion.
+    pub fn set_policy(&mut self, policy: crate::Policy) {
+        self.policy = policy;
+        if self.policy.hides_nonces() {
+            for node in self.shadow_including_elements() {
+                self.hide_nonce(node);
+            }
+        }
+    }
+
     pub fn apply_meta_policy(&mut self) {
         for node in self.get_elements_by_tag_name("meta") {
             if !self.is_html_element(node, "meta")
@@ -738,11 +749,28 @@ impl Document {
     /// Assigning the nonce IDL property does not expose its value as an attribute.
     pub fn nonce(&self, node: NodeId) -> Option<&str> {
         self.nonce_overrides.get(&node).map(String::as_str)
-            .or_else(|| self.get_attribute(node, "nonce"))
+            .or_else(|| self.content_attribute(node, "nonce"))
     }
 
     pub fn set_nonce(&mut self, node: NodeId, value: String) {
         self.nonce_overrides.insert(node, value);
+    }
+
+    /// Empty the content attribute before selectors, serialization and DOM
+    /// access can observe its value. Preserve any earlier IDL assignment.
+    pub(crate) fn hide_nonce(&mut self, node: NodeId) {
+        if !self.policy.hides_nonces()
+            || !self.content_attribute(node, "nonce").is_some_and(|value| !value.is_empty())
+            || !matches!(self.element_namespace(node), Some(Namespace::Html | Namespace::Svg | Namespace::MathMl))
+            || self.shadow_including_root(node) != DOCUMENT_NODE
+        {
+            return;
+        }
+        let nonce = self.nonce(node).unwrap_or_default().to_owned();
+        self.set_attribute_ns(node, Attribute {
+            name: "nonce".into(), namespace: None, prefix: None, value: String::new(),
+        });
+        self.set_nonce(node, nonce);
     }
 
     /// Whether the script has been prepared already or was parsed inert.
@@ -2012,6 +2040,9 @@ impl Document {
             if let Some(pos) = attributes.iter().position(|a| attribute_matches_qualified_name(a, name, &name_lc)) {
                 let removed = attributes.remove(pos);
                 if removed.namespace.is_none() {
+                    if removed.name == "nonce" {
+                        self.nonce_overrides.remove(&id);
+                    }
                     self.reconcile_radio_groups(radios);
                     self.reflected_target_changed(id, &removed.name);
                     if removed.name == "popover" { self.popover_attribute_changed(id); }
@@ -2320,5 +2351,43 @@ impl Document {
         };
         self.set_text_content(title, text);
         true
+    }
+}
+
+#[cfg(test)]
+mod nonce_tests {
+    use super::*;
+
+    #[test]
+    fn response_policy_hides_existing_and_inherited_nonces_including_shadow_trees() {
+        let mut doc = Document::new();
+        let host = doc.create_element("div", Namespace::Html);
+        doc.append_child(DOCUMENT_NODE, host);
+        let root = doc.attach_shadow(host, crate::ShadowOptions {
+            mode: crate::ShadowMode::Closed, delegates_focus: false,
+            clonable: false, serializable: false, manual_slot_assignment: false,
+        }, false).unwrap();
+        let style = doc.create_element("style", Namespace::Html);
+        doc.set_attribute(style, "nonce", "original");
+        doc.append_child(root, style);
+        assert_eq!(doc.content_attribute(style, "nonce"), Some("original"));
+        doc.set_policy(crate::Policy::response("https://example.org/", &[
+            ("Content-Security-Policy".into(), "style-src 'nonce-original'".into()),
+        ]));
+        assert_eq!(doc.content_attribute(style, "nonce"), Some(""));
+        assert_eq!(doc.nonce(style), Some("original"));
+        let mut child = Document::new();
+        child.set_policy(doc.policy.inherited());
+        let group = child.create_element("svg", Namespace::Svg);
+        let script = child.create_element("script", Namespace::Svg);
+        child.set_attribute(script, "nonce", "svg");
+        child.append_child(group, script);
+        assert_eq!(child.content_attribute(script, "nonce"), Some("svg"));
+        child.append_child(DOCUMENT_NODE, group);
+        assert_eq!(child.content_attribute(script, "nonce"), Some(""));
+        assert_eq!(child.nonce(script), Some("svg"));
+        let copy = child.clone_node(script, false);
+        assert_eq!(child.content_attribute(copy, "nonce"), Some(""));
+        assert_eq!(child.nonce(copy), Some("svg"));
     }
 }

@@ -16,6 +16,7 @@ pub struct Policy {
     sandbox_scripts: bool,
     sandbox_forms: bool,
     sandbox_origin: bool,
+    header_delivered: bool,
     script: Option<Arc<ScriptContext>>,
 }
 
@@ -41,6 +42,13 @@ impl Policy {
         };
         let mut options = Vec::new();
         for (name, value) in headers {
+            // Report-only headers also trigger nonce hiding, without
+            // contributing any enforced source restrictions.
+            if name.eq_ignore_ascii_case("content-security-policy")
+                || name.eq_ignore_ascii_case("content-security-policy-report-only")
+            {
+                result.header_delivered |= value.split(',').any(|part| !part.trim().is_empty());
+            }
             if name.eq_ignore_ascii_case("content-security-policy") {
                 result.add(value, false);
             } else if name.eq_ignore_ascii_case("x-frame-options") {
@@ -61,6 +69,10 @@ impl Policy {
             };
         }
         result
+    }
+
+    pub fn hides_nonces(&self) -> bool {
+        self.header_delivered
     }
 
     pub fn add_meta(&mut self, content: &str) {

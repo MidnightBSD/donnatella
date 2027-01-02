@@ -369,7 +369,7 @@ impl Child {
                 margins,
             );
             let markup = alternate.map_or(markup, Arc::from);
-            document.policy = policy;
+            document.set_policy(policy);
             document.apply_meta_policy();
             document.character_encoding = encoding;
             document.initialize_preferred_stylesheet_set(response.and_then(|response| response.default_style.clone()));

@@ -124,6 +124,7 @@ impl Document {
     pub(crate) fn inserted_subtree_steps(&mut self, root: NodeId) {
         let mut pending = vec![root];
         while let Some(node) = pending.pop() {
+            self.hide_nonce(node);
             self.enforce_details_group(node, false);
             self.track_open_dialog(node);
             self.record_navigable_container_connection(node);

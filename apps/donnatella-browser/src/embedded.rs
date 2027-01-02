@@ -1502,7 +1502,7 @@ fn load_nested_iframes(
                     markup, parent.url.as_deref().unwrap_or("about:blank"), &source_identity.base_url, "text/html", false, (None, None),
                 );
                 crate::refresh_referrer::inherit_for_srcdoc(&mut child, parent);
-                child.policy = parent.policy.inherited();
+                child.set_policy(parent.policy.inherited());
                 child.apply_meta_policy();
                 (child, Arc::<str>::from(markup), security_url.to_owned(), None, None)
             } else {
@@ -1529,7 +1529,7 @@ fn load_nested_iframes(
                 let mut document = parse_embedded_document(
                     &decoded.text, &response.url, &response.url, &response.content_type, false, (None, None),
                 );
-                document.policy = policy;
+                document.set_policy(policy);
                 document.apply_meta_policy();
                 document.character_encoding = decoded.encoding;
                 document.initialize_preferred_stylesheet_set(response.default_style.clone());
@@ -2552,7 +2552,7 @@ fn fetch_object(
     let mut document = finish_embedded_document(
         document, &response.url, &inherited_base, request.scripting, (None, None),
     );
-    document.policy = policy;
+    document.set_policy(policy);
     document.apply_meta_policy();
     document.character_encoding = encoding;
     document.initialize_preferred_stylesheet_set(response.default_style.clone());
@@ -2619,7 +2619,7 @@ pub(crate) fn frame_history_response(
     let (mut document, alternate) = parse_embedded_document_with_fallback(
         &decoded.text, &response.url, &response.url, &response.content_type, scripts.enabled, margins,
     );
-    document.policy = policy;
+    document.set_policy(policy);
     document.apply_meta_policy();
     document.character_encoding = decoded.encoding;
     document.initialize_preferred_stylesheet_set(response.default_style);

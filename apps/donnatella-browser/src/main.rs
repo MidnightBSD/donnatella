@@ -2967,7 +2967,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         doc.character_encoding = character_encoding;
         doc.initialize_preferred_stylesheet_set(default_style);
         doc.set_referrer_metadata(referrer_policy, None);
-        doc.policy = policy;
+        doc.set_policy(policy);
         doc.apply_meta_policy();
         let _document_policy = DocumentPolicy::with_csp(&doc.policy);
         // The speculative response cache is keyed only by URL. A script,

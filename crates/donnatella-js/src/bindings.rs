@@ -1151,6 +1151,10 @@ fn build_element_object(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsObject> {
         accessor("id", el_get_id, Some(el_set_id))?;
         if host.doc.borrow().element_namespace(node) == Some(&donnatella_dom::Namespace::Html) {
             accessor("dir", el_get_dir, Some(el_set_dir))?;
+        }
+        if matches!(host.doc.borrow().element_namespace(node),
+            Some(donnatella_dom::Namespace::Html | donnatella_dom::Namespace::Svg | donnatella_dom::Namespace::MathMl))
+        {
             accessor("nonce", el_get_nonce, Some(el_set_nonce))?;
         }
         accessor("className", el_get_class_name, Some(el_set_class_name))?;
