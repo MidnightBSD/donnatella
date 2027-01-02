@@ -1946,7 +1946,7 @@ impl Document {
         if name_lc == "media" {
             self.stylesheet_media_overrides.remove(&id);
         }
-        if matches!(name_lc, "type" | "href" | "rel" | "crossorigin") {
+        if matches!(name_lc, "type" | "href" | "rel" | "crossorigin" | "integrity") {
             self.bump_stylesheet_revision(id);
         }
         if name_lc == "type" {
@@ -2057,7 +2057,7 @@ impl Document {
                     if removed.name == "media" {
                         self.stylesheet_media_overrides.remove(&id);
                     }
-                    if matches!(removed.name.as_str(), "type" | "href" | "rel" | "crossorigin") {
+                    if matches!(removed.name.as_str(), "type" | "href" | "rel" | "crossorigin" | "integrity") {
                         self.bump_stylesheet_revision(id);
                     }
                     if removed.name == "type" {

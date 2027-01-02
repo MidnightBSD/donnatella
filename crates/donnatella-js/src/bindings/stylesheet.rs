@@ -578,17 +578,20 @@ fn associated_sheet(
     }
     let (css, href, origin_clean) = match &source {
         AuthorSheet::Inline { text, .. } => (text.clone(), None, true),
-        AuthorSheet::Linked { url, encoding, .. } => {
+        AuthorSheet::Linked { url, encoding, integrity, cors, .. } => {
             if disabled {
                 return Ok(None);
             }
-            let Some(resource) = host.cached_stylesheet_resource(url) else {
+            let Some(resource) = host.cached_stylesheet_resource(url, *cors) else {
                 return Ok(None);
             };
+            if !resource.matches_integrity(integrity) {
+                return Ok(None);
+            }
             (
                 resource.decode(encoding).0,
                 Some(url.clone()),
-                resource.origin_clean && !host.opaque_origin.get(),
+                resource.origin_clean,
             )
         }
     };

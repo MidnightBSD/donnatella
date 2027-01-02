@@ -795,17 +795,16 @@ struct NestedPaint<'a> {
     budget: NestedBudget,
     responses: &'a mut NestedResponseCache,
     iframes: &'a mut crate::nested_iframes::NestedIframes,
-    load_stylesheet: &'a dyn Fn(&str, &str) -> Option<donnatella_render::StylesheetResource>,
+    load_stylesheet: &'a dyn Fn(&str, &str, Option<donnatella_net::CorsMode>, bool) -> Option<donnatella_render::StylesheetResource>,
     image_client: Option<&'a donnatella_net::Client>,
     preview_wake: Option<&'a ObjectWake>,
 }
 
-pub(crate) fn fetch_stylesheet(security_url: &str, url: &str) -> Option<donnatella_render::StylesheetResource> {
-    let response = crate::fetch_for_page(security_url, url)?;
-    if !allowed_from(security_url, &response.final_url.to_string()) {
-        return None;
-    }
-    donnatella_render::stylesheet_resource(security_url, response)
+pub(crate) fn fetch_stylesheet(
+    security_url: &str, url: &str, cors: Option<donnatella_net::CorsMode>, opaque: bool,
+) -> Option<donnatella_render::StylesheetResource> {
+    if !allowed_from(security_url, url) { return None; }
+    donnatella_render::fetch_stylesheet_resource(&crate::page_client(), security_url, url, cors, opaque)
 }
 
 /// Parse, style, lay out, and paint one embedded HTML or XHTML document.
@@ -863,7 +862,8 @@ fn render_embedded_document_with_base(
 ) -> Option<EmbeddedDocument> {
     let doc = parse_embedded_document(source, document_url, inherited_base, content_type, scripting, (margin_width, margin_height));
     let mut nested_responses = NestedResponseCache::default();
-    let load_stylesheet = |_: &str, url: &str| {
+    let load_stylesheet = |_: &str, url: &str, cors: Option<donnatella_net::CorsMode>, _| {
+        if cors.is_some() { return None; }
         load(url).map(|bytes| donnatella_render::StylesheetResource::from_bytes(bytes, false))
     };
     paint_embedded_document(
@@ -977,7 +977,7 @@ pub(crate) fn paint_embedded_document(
     scroll: EmbeddedScroll,
     fetch: &dyn Fn(&str) -> Option<EmbeddedResponse>,
     load: &dyn Fn(&str) -> Option<Vec<u8>>,
-    load_stylesheet: &dyn Fn(&str, &str) -> Option<donnatella_render::StylesheetResource>,
+    load_stylesheet: &dyn Fn(&str, &str, Option<donnatella_net::CorsMode>, bool) -> Option<donnatella_render::StylesheetResource>,
     image_client: Option<&donnatella_net::Client>,
     nested_responses: &mut NestedResponseCache,
     nested_iframes: &mut crate::nested_iframes::NestedIframes,
@@ -1146,9 +1146,9 @@ fn paint_embedded_document_bounded(
         height: Some(f64::from(height)),
         device_pixel_ratio: dpr,
     };
-    let css = css.unwrap_or_else(|| donnatella_render::collect_author_css(&doc, viewport, &|url| {
+    let css = css.unwrap_or_else(|| donnatella_render::collect_author_css_with_request(&doc, viewport, &|url, cors| {
         (resource_allowed(url) && doc.policy.allows("style-src-elem", url))
-            .then(|| (nested_paint.load_stylesheet)(security_url, url))
+            .then(|| (nested_paint.load_stylesheet)(security_url, url, cors, preview_policy.opaque_origin || doc.policy.sandboxed_origin()))
             .flatten()
     }));
     let metrics = PangoMetrics::new();
@@ -2919,7 +2919,7 @@ mod tests {
             paint_embedded_document(
                 doc.clone(), Arc::from(source), [200, 60], 1.0,
                 "https://example.test/parent", "https://example.test/parent",
-                None, None, Default::default(), &|_| None, &|_| None, &|_, _| None,
+                None, None, Default::default(), &|_| None, &|_| None, &|_, _, _, _| None,
                 None, cache, registry, false, None, None,
                 PreviewPolicy { allow_meta_refresh: false, opaque_origin: false },
             ).unwrap()
@@ -3295,7 +3295,7 @@ mod tests {
         };
         let frame = paint_embedded_document(
             doc, Arc::from(source), [400, 200], 1.0, url, url, None, None, Default::default(),
-            &fetch, &|_| None, &|_, _| None, None,
+            &fetch, &|_| None, &|_, _, _, _| None, None,
             &mut Default::default(), &mut Default::default(), false, None, None, Default::default(),
         ).unwrap();
         assert_eq!(frame.nested[&iframe].url, redirected);
@@ -3322,7 +3322,7 @@ mod tests {
                 default_style: None, referrer_policy: None, image_preloads: Default::default(),
             })
         };
-        let load_stylesheet = |security_url: &str, url: &str| {
+        let load_stylesheet = |security_url: &str, url: &str, _, _| {
             assert_eq!(security_url, inner_url);
             match url {
                 "https://child.test/styles/valid.css" => {
@@ -3383,7 +3383,7 @@ mod tests {
         for _ in 0..2 {
             let frame = paint_embedded_document(
                 doc.clone(), Arc::from(""), [80,80], 1.0, "https://example.test/outer", "https://example.test/outer",
-                None, None, Default::default(), &fetch, &|_| None, &|_, _| None,
+                None, None, Default::default(), &fetch, &|_| None, &|_, _, _, _| None,
                 None, &mut responses, &mut iframes, false, None, None, Default::default(),
             ).expect("static preview renders");
             let inner = &frame.nested[&doc.get_elements_by_tag_name("iframe")[0]];
@@ -3500,7 +3500,7 @@ mod tests {
             iframes.begin_paint(HashSet::new());
             let frame = paint_embedded_document(
                 doc.clone(), Arc::from(markup), [600, 190], dpr, &url, &url,
-                None, None, Default::default(), &load_document, &|_| None, &|_, _| None, Some(&client),
+                None, None, Default::default(), &load_document, &|_| None, &|_, _, _, _| None, Some(&client),
                 &mut responses, &mut iframes, false, None, None, Default::default(),
             ).unwrap();
             let child = &frame.nested[&doc.get_elements_by_tag_name("iframe")[0]];
@@ -3607,7 +3607,7 @@ mod tests {
             budget: NestedBudget { remaining: 1, pixels: 10 },
             responses: &mut responses,
             iframes: &mut iframes,
-            load_stylesheet: &|_, _| None,
+            load_stylesheet: &|_, _, _, _| None,
             image_client: None,
             preview_wake: None,
         };
@@ -3640,7 +3640,7 @@ mod tests {
             budget: NestedBudget { remaining: 1, pixels: 0 },
             responses: &mut responses,
             iframes: &mut iframes,
-            load_stylesheet: &|_, _| None,
+            load_stylesheet: &|_, _, _, _| None,
             image_client: None,
             preview_wake: None,
         };
@@ -3679,7 +3679,7 @@ mod tests {
             budget: NestedBudget { remaining: 1, pixels: 100 },
             responses: &mut responses,
             iframes: &mut iframes,
-            load_stylesheet: &|_, _| None,
+            load_stylesheet: &|_, _, _, _| None,
             image_client: Some(&client),
             preview_wake: None,
         };

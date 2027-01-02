@@ -8,6 +8,8 @@ license.workspace = true
 [dependencies]
 donnatella-policy = { path = "../donnatella-policy" }
 url = "2.5"
+base64 = "0.22"
+ring = "0.17"
 encoding_rs = "0.8"
 donnatella-storage = { path = "../donnatella-storage" }
 bytes = "1"

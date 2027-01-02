@@ -28,6 +28,8 @@ struct ModuleEnvironment {
     loader: Option<ScriptResourceLoader>,
     cache: GcRefCell<HashMap<String, Module>>,
     #[unsafe_ignore_trace]
+    cache_bytes: RefCell<HashMap<String, Vec<u8>>>,
+    #[unsafe_ignore_trace]
     import_maps: RefCell<ImportMaps>,
     #[unsafe_ignore_trace]
     mute_errors: Rc<Cell<bool>>,
@@ -45,6 +47,7 @@ pub(crate) fn install(loader: Option<ScriptResourceLoader>, mute_errors: Rc<Cell
     realm.host_defined_mut().insert(ModuleEnvironment {
         loader,
         cache: GcRefCell::new(HashMap::new()),
+        cache_bytes: RefCell::new(HashMap::new()),
         import_maps: RefCell::default(),
         mute_errors,
     });
@@ -88,13 +91,24 @@ pub(crate) fn load_url_with(
     url: &str, realm: &Realm, ctx: &mut Context,
     fetch: impl FnOnce(Option<ScriptResourceLoader>) -> Option<crate::ScriptResource>,
 ) -> JsResult<Option<Module>> {
+    load_url_with_integrity(url, realm, ctx, fetch, "")
+}
+
+pub(crate) fn load_url_with_integrity(
+    url: &str, realm: &Realm, ctx: &mut Context,
+    fetch: impl FnOnce(Option<ScriptResourceLoader>) -> Option<crate::ScriptResource>,
+    integrity: &str,
+) -> JsResult<Option<Module>> {
     let loader = {
         let data = realm.host_defined();
         let environment = data.get::<ModuleEnvironment>().ok_or_else(|| {
             JsNativeError::typ().with_message("missing module environment for referrer")
         })?;
         if let Some(module) = environment.cache.borrow().get(url) {
-            return Ok(Some(module.clone()));
+            let bytes = environment.cache_bytes.borrow();
+            return Ok(if integrity.is_empty() || bytes.get(url).is_some_and(|bytes| donnatella_net::integrity::integrity_allows(integrity, bytes, false)) {
+                Some(module.clone())
+            } else { None });
         }
         note_fetched(url, &environment.mute_errors);
         environment.loader.clone()
@@ -102,6 +116,9 @@ pub(crate) fn load_url_with(
     let Some(resource) = fetch(loader) else {
         return Ok(None);
     };
+    if !donnatella_net::integrity::integrity_allows(integrity, &resource.body, false) {
+        return Ok(None);
+    }
     let javascript = match resource.content_type.as_deref() {
         Some(content_type) => {
             let essence = content_type.split(';').next().unwrap_or_default().trim_ascii();
@@ -121,6 +138,9 @@ pub(crate) fn load_url_with(
         ctx,
     )?;
     insert_cached(url, &module);
+    if let Some(environment) = realm.host_defined().get::<ModuleEnvironment>() {
+        environment.cache_bytes.borrow_mut().insert(url.to_owned(), resource.body);
+    }
     Ok(Some(module))
 }
 

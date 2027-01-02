@@ -567,12 +567,11 @@ impl Child {
                 }
                 let client = donnatella_net::Client { policy: client.policy.clone().destination("style-src-elem"), ..client };
                 let stylesheet_page = security_url.clone();
-                engine.set_stylesheet_resource_loader(Rc::new(move |url| {
+                engine.set_stylesheet_request_loader(Rc::new(move |url, cors, opaque| {
                     if !embedded::allowed_from(&stylesheet_page, url) {
                         return None;
                     }
-                    let response = donnatella_net::fetch_with(&client, url).ok()?;
-                    donnatella_render::stylesheet_resource(&stylesheet_page, response)
+                    donnatella_render::fetch_stylesheet_resource(&client, &stylesheet_page, url, cors, opaque)
                 }));
                 let same_origin = if let Some(parent_origin) = &parent_origin {
                     parent_origin.same_origin(engine.origin())
@@ -1645,8 +1644,8 @@ impl ChildDocuments {
             },
         );
         let css = css.unwrap_or_else(|| {
-            donnatella_render::collect_author_css(&document, image_viewport, &|url| {
-                embedded::fetch_stylesheet(security_url, url)
+            donnatella_render::collect_author_css_with_request(&document, image_viewport, &|url, cors| {
+                embedded::fetch_stylesheet(security_url, url, cors, child.scripts.opaque_origin)
             })
         });
         let image_requests = if images_from_script.is_some() {

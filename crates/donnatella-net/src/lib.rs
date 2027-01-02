@@ -85,3 +85,5 @@ fn trust_store_honors_explicit_bundle_and_fails_closed() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+pub mod integrity;

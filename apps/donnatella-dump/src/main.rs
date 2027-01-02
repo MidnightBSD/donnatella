@@ -84,6 +84,23 @@ fn fetch_for_page_with_form(
     donnatella_net::fetch_with(&client, &url).ok()
 }
 
+fn fetch_stylesheet_for_page(
+    page_url: &str,
+    url: &str,
+    policy: &donnatella_dom::Policy,
+    cors: Option<donnatella_net::CorsMode>,
+    opaque: bool,
+) -> Option<donnatella_render::StylesheetResource> {
+    let is_file = |url: &str| donnatella_net::Url::parse(url).is_ok_and(|url| url.scheme() == "file");
+    if is_file(url) && !page_url.is_empty() && !is_file(page_url) { return None; }
+    let client = donnatella_net::Client {
+        policy: donnatella_net::ResourcePolicy::default().with_csp(policy),
+        cookies: Some(store()),
+        ..Default::default()
+    };
+    donnatella_render::fetch_stylesheet_resource(&client, page_url, &map_url(url), cors, opaque)
+}
+
 /// How long to wait for the servers scripts talk to, each time.
 const REQUEST_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -299,9 +316,8 @@ impl Frames {
                     engine.set_frame_document(node, Some(&realm));
                     engine.with_document(&mut realm, |engine| {
                         let stylesheet_page_url = base.clone();
-                        engine.set_stylesheet_resource_loader(Rc::new(move |url| {
-                            fetch_for_page(&stylesheet_page_url, url, &styles, "style-src-elem")
-                                .and_then(|response| donnatella_render::stylesheet_resource(&stylesheet_page_url, response))
+                        engine.set_stylesheet_request_loader(Rc::new(move |url, cors, opaque| {
+                            fetch_stylesheet_for_page(&stylesheet_page_url, url, &styles, cors, opaque)
                         }));
                         engine.set_policy_script_loader(Rc::new(move |url: &str, policy| {
                             let url = donnatella_net::Url::parse(&base).and_then(|base| base.join(url)).ok()?.to_string();
@@ -621,8 +637,8 @@ fn main() -> ExitCode {
         frames.submit_into_frames(&engine);
         // XMLHttpRequest and fetch, restricted to the page's own origin
         engine.set_device_pixel_ratio(device_pixel_ratio);
-        engine.set_stylesheet_resource_loader(Rc::new(move |url| {
-            fetch_for_page(&stylesheet_page_url, url, &styles, "style-src-elem").and_then(|response| donnatella_render::stylesheet_resource(&stylesheet_page_url, response))
+        engine.set_stylesheet_request_loader(Rc::new(move |url, cors, opaque| {
+            fetch_stylesheet_for_page(&stylesheet_page_url, url, &styles, cors, opaque)
         }));
         engine.set_requester(donnatella_js::network_requester(donnatella_net::Client {
             policy: network,
@@ -707,9 +723,8 @@ fn main() -> ExitCode {
     if let Some(png) = render {
         let page_url = doc.url.clone().unwrap_or_default();
         let mut css = scripted_css.unwrap_or_else(|| {
-            donnatella_render::collect_author_css(&doc, viewport, &|url| {
-                let resource = fetch_for_page(&page_url, url, &doc.policy, "style-src-elem")
-                    .and_then(|response| donnatella_render::stylesheet_resource(&page_url, response));
+            donnatella_render::collect_author_css_with_request(&doc, viewport, &|url, cors| {
+                let resource = fetch_stylesheet_for_page(&page_url, url, &doc.policy, cors, doc.policy.sandboxed_origin());
                 if resource.is_none() {
                     eprintln!("[css fetch {url} failed]");
                 }
