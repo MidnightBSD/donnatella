@@ -34,6 +34,8 @@ pub struct PageState {
     pub(crate) refresh_header: Option<String>,
     pub(crate) default_style: Option<String>,
     pub(crate) policy: donnatella_dom::Policy,
+    /// A sandbox inherited when this auxiliary browsing context was created.
+    pub(crate) auxiliary_sandbox: Option<donnatella_dom::Sandbox>,
     pub(crate) referrer_policy: Option<String>,
     pub(crate) image_preloads: donnatella_render::ResponseImagePreloads,
     pub(crate) style_sets: crate::page_styles::StyleSets,

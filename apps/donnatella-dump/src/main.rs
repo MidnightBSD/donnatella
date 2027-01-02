@@ -280,7 +280,10 @@ impl Frames {
                     Some((doc, parser))
                 })
             };
-            if let Some((document, parser)) = document {
+            if let Some((mut document, parser)) = document {
+                if let Some(sandbox) = sandbox.as_deref() {
+                    document.policy.restrict_sandbox(donnatella_dom::Sandbox::parse(sandbox));
+                }
                 let base = document.url.clone().filter(|url| url != "about:srcdoc")
                     .unwrap_or_else(|| page_url.to_string());
                 let window = engine.take_initial_frame(node, epoch).ok().flatten()

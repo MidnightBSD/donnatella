@@ -351,7 +351,7 @@ fn external_link(
     policy: crate::page_runtime::LinkPolicy, user_activation: bool,
 ) -> Option<ExternalNavigation> {
     let destination = permitted_external_destination(url, target, source, security_url, policy, user_activation)?;
-    Some(ExternalNavigation { request: Submission::Get { form_policy: None, url: url.to_owned() }, destination })
+    Some(ExternalNavigation { request: Submission::Get { form_policy: None, url: url.to_owned() }, destination, policy })
 }
 
 pub(super) fn external_form(
@@ -362,7 +362,7 @@ pub(super) fn external_form(
     let destination = permitted_external_destination(
         request.url(), target, source, security_url, scripts.link_policy, user_activation,
     )?;
-    Some(ExternalNavigation { request, destination })
+    Some(ExternalNavigation { request, destination, policy: scripts.link_policy })
 }
 
 fn permitted_external_destination(
@@ -658,7 +658,9 @@ mod tests {
         assert!(resolve("_top", false, activation_policy, true).is_none());
         assert!(resolve("_top", true, denied.intersect(activation_policy), true).is_none());
         assert!(resolve("_blank", false, escaping_popup, true).is_none());
-        assert!(resolve("_blank", true, sandboxed_popup, true).is_none());
+        let inherited = resolve("_blank", true, sandboxed_popup, true).unwrap();
+        assert_eq!(inherited.destination, Target::New(None));
+        assert!(inherited.policy.popup_sandbox().is_some());
         assert!(resolve("named", true, LinkPolicy::Unrestricted, true).is_none());
     }
 

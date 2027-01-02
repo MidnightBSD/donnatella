@@ -423,6 +423,10 @@ impl Child {
         scripts.forms_allowed &= document.policy.forms_allowed();
         scripts.opaque_origin |= document.policy.sandboxed_origin();
         scripts.meta_refresh_allowed &= document.policy.scripts_allowed();
+        scripts.link_policy = scripts.link_policy.intersect(crate::page_runtime::LinkPolicy::from_document(&document));
+        if let crate::page_runtime::LinkPolicy::Sandboxed(sandbox) = scripts.link_policy {
+            document.policy.restrict_sandbox(sandbox);
+        }
         document.scripting_enabled &= scripts.enabled;
         let history_response = match source {
             Source::History(entry) => entry.response.clone(),
@@ -536,8 +540,8 @@ impl Child {
         let mut pending_window_load = false;
         let document = if let Some(mut runtime) = runtime {
             runtime.with_engine(agent, |engine| {
-                if let crate::page_runtime::LinkPolicy::Sandboxed { top, top_with_activation, .. } = scripts.link_policy {
-                    engine.set_navigation_sandbox(top, top_with_activation);
+                if let crate::page_runtime::LinkPolicy::Sandboxed(sandbox) = scripts.link_policy {
+                    engine.set_navigation_sandbox(sandbox.top, sandbox.top_with_activation);
                 }
                 events.script_actions.attach(engine, scripts.forms_allowed, scripts.link_policy);
                 // These callbacks can run long after initial layout, when

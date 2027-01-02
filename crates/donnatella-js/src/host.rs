@@ -168,6 +168,13 @@ impl NavigationSandbox {
         }
     }
 
+    pub(crate) fn intersect(self, policy: Self) -> Self {
+        match policy {
+            Self::Unrestricted => self,
+            Self::Restricted { top, top_with_activation } => self.restrict(top, top_with_activation),
+        }
+    }
+
     pub(crate) fn permits(self, source: &DomHost, destination: &DomHost) -> bool {
         let Self::Restricted { top, top_with_activation } = self else { return true };
         if std::ptr::eq(source, destination) {
