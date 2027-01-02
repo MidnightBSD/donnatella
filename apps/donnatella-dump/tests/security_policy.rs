@@ -557,3 +557,93 @@ fn image_cors_modes_stay_separate_for_events_and_canvas() {
     assert!(requests.contains(&("/plain.svg".to_owned(), Some(page_origin.to_owned()))));
     assert_eq!(requests.iter().filter(|(path, _)| path == "/shared.svg").count(), 2);
 }
+
+#[test]
+fn stylesheet_cors_controls_cssom_and_cross_origin_integrity() {
+    const CSS: &str = ".target { color: red }";
+    const INTEGRITY: &str = "sha384-f4IJY1/A5QwLyEOPWFL8LGhiCwGVNa6SFmeBoown24QRW1YG5Rohm12f74WQ57eJ";
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let style_origin = format!("http://{}", server.local_addr().unwrap());
+    let page_origin = "http://127.0.0.1:1";
+    let (done, stop) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        server.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut requests = Vec::new();
+        while std::time::Instant::now() < deadline {
+            let Ok((mut stream, _)) = server.accept() else {
+                if stop.try_recv().is_ok() { break; }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            let request = String::from_utf8(request).unwrap();
+            let path = request.split_whitespace().nth(1).unwrap();
+            let origin = request.lines().find_map(|header| {
+                let (name, value) = header.split_once(':')?;
+                name.eq_ignore_ascii_case("origin").then(|| value.trim())
+            });
+            requests.push((path.to_owned(), origin.map(str::to_owned)));
+            let cors = match path {
+                "/shared.css" | "/wrong-integrity.css" => "Access-Control-Allow-Origin: *\r\n",
+                "/denied.css" => "",
+                _ => panic!("unexpected stylesheet request {path}"),
+            };
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nCache-Control: no-store\r\n{cors}Content-Length: {}\r\nConnection: close\r\n\r\n{CSS}", CSS.len()).unwrap();
+        }
+        requests
+    });
+
+    let directory = std::env::temp_dir().join(format!("donna-style-cors-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let markup_path = directory.join("styles.html");
+    std::fs::write(&markup_path, format!(r#"
+        <link id=plain rel=stylesheet href={style_origin}/shared.css>
+        <link id=opaqueSRI rel=stylesheet href={style_origin}/shared.css integrity="{INTEGRITY}">
+        <link id=valid rel=stylesheet href={style_origin}/shared.css crossorigin integrity="{INTEGRITY}">
+        <link id=denied rel=stylesheet href={style_origin}/denied.css crossorigin integrity="{INTEGRITY}">
+        <link id=mismatch rel=stylesheet href={style_origin}/wrong-integrity.css crossorigin integrity="sha384-{mismatch}">
+        <p class=target>styled</p>
+        <script>
+            function check(id) {{
+                const sheet = document.getElementById(id).sheet;
+                if (!sheet) {{ console.log(id + "-missing"); return; }}
+                try {{ console.log(id + "-" + sheet.cssRules.length); }}
+                catch (e) {{ console.log(id + "-" + e.name); }}
+            }}
+            for (const id of ["plain", "opaqueSRI", "valid", "denied", "mismatch"]) check(id);
+        </script>
+    "#, mismatch = "A".repeat(64))).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_donnatella-dump"))
+        .env("XDG_DATA_HOME", &directory)
+        .env("XDG_CACHE_HOME", &directory)
+        .args(["--run-scripts", "--url", page_origin])
+        .arg(&markup_path)
+        .output()
+        .unwrap();
+    let _ = done.send(());
+    let requests = worker.join().unwrap();
+    let _ = std::fs::remove_dir_all(directory);
+
+    let console = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{console}");
+    for expected in [
+        "plain-SecurityError",
+        "opaqueSRI-missing",
+        "valid-1",
+        "denied-missing",
+        "mismatch-missing",
+    ] {
+        assert!(console.contains(&format!("[console.log] {expected}")), "{console}");
+    }
+    assert!(requests.contains(&("/shared.css".to_owned(), None)));
+    assert!(requests.contains(&("/shared.css".to_owned(), Some(page_origin.to_owned()))));
+    assert_eq!(requests.iter().filter(|(path, _)| path == "/shared.css").count(), 2);
+}

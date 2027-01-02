@@ -51,6 +51,7 @@ pub struct ScriptResource {
     pub final_url: Option<String>,
     /// The response followed at least one redirect across HTTP origins.
     pub crossed_origin: bool,
+    pub nosniff: bool,
 }
 
 impl From<donnatella_net::FetchResponse> for ScriptResource {
@@ -59,6 +60,7 @@ impl From<donnatella_net::FetchResponse> for ScriptResource {
             content_type: response.header("content-type").map(str::to_owned),
             final_url: Some(response.final_url.to_string()),
             crossed_origin: response.crossed_origin,
+            nosniff: response.headers.iter().any(|(name, value)| name.eq_ignore_ascii_case("x-content-type-options") && value.split(',').next().is_some_and(|v| v.trim().eq_ignore_ascii_case("nosniff"))),
             body: response.body,
         }
     }
@@ -213,7 +215,7 @@ pub struct DomHost {
     #[unsafe_ignore_trace]
     pub(crate) completed_stylesheets: RefCell<HashMap<NodeId, donnatella_render::AuthorSheet>>,
     #[unsafe_ignore_trace]
-    pub(crate) completed_preloads: RefCell<HashMap<NodeId, String>>,
+    pub(crate) completed_preloads: RefCell<HashMap<NodeId, (String, bool, Option<donnatella_net::CorsMode>, String)>>,
     #[unsafe_ignore_trace]
     pub(crate) realm_agent: RefCell<Option<(Weak<crate::document_realm::RealmAgent>, crate::Origin)>>,
     /// Detached documents can queue element tasks in this realm.
@@ -524,6 +526,7 @@ impl DomHost {
                     content_type: None,
                     final_url: None,
                     crossed_origin: false,
+            nosniff: false,
                 })
             })
         });

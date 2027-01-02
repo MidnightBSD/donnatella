@@ -3063,8 +3063,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         prefetch.request_image_sources(header_images.iter().cloned());
         if !use_frameset {
             let sheets = donnatella_render::author_sheets(&doc).into_iter().filter_map(|(_, sheet)| match sheet {
-                donnatella_render::AuthorSheet::Linked { url, .. } => Some(url),
-                donnatella_render::AuthorSheet::Inline { .. } => None,
+                donnatella_render::AuthorSheet::Linked { url, cors: None, .. } => Some(url),
+                _ => None,
             });
             if speculative {
                 prefetch.request_responses(sheets.chain(donnatella_js::document_script_urls(&doc)));
@@ -3087,10 +3087,12 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let early_sheets = Rc::new(RefCell::new(HashMap::new()));
         let load_stylesheet = {
             let (page_url, prefetch) = (url.clone(), prefetch.clone());
-            move |url: &str| {
-                let resource = prefetch.response(url)
-                    .unwrap_or_else(|| fetch_for_page(&page_url, url))
-                    .and_then(|response| donnatella_render::stylesheet_resource(&page_url, response));
+            move |url: &str, cors: Option<donnatella_net::CorsMode>, opaque: bool| {
+                let resource = if cors.is_none() && !opaque {
+                    prefetch.response(url).map(|response| {
+                        response.and_then(|response| donnatella_render::stylesheet_resource(&page_url, response))
+                    })
+                } else { None }.unwrap_or_else(|| embedded::fetch_stylesheet(&page_url, url, cors, opaque));
                 if resource.is_none() {
                     eprintln!("[donnatella] css fetch {url} failed");
                 }
@@ -3106,8 +3108,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 width, height: (vh > 0.0).then_some(vh), device_pixel_ratio: dpr,
             };
             let metrics = &*page_metrics.get_or_insert_with(donnatella_render::PangoMetrics::new);
-            let snapshot = early_paint::Snapshot::new(&doc, viewport, metrics, &|url| {
-                early_sheets.borrow_mut().entry(url.to_owned()).or_insert_with(|| load_stylesheet(url))
+            let opaque = doc.policy.sandboxed_origin();
+            let snapshot = early_paint::Snapshot::new(&doc, viewport, metrics, &|url, cors| {
+                early_sheets.borrow_mut().entry((url.to_owned(), cors, opaque)).or_insert_with(|| load_stylesheet(url, cors, opaque))
                     .clone()
             });
             if let Some(mut paint) = snapshot.paint(metrics, &Default::default()) {
@@ -3180,9 +3183,9 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let _ = engine.set_child_history_position(&history_position, false);
         engine.set_tab_history_scroll_restoration(restoration);
         eprintln!("[donnatella] render tab={} phase=js", tab_id);
-        engine.set_stylesheet_resource_loader(Rc::new(move |url| {
-            let early = early_sheets.borrow_mut().remove(url);
-            early.unwrap_or_else(|| load_stylesheet(url))
+        engine.set_stylesheet_request_loader(Rc::new(move |url, cors, opaque| {
+            let early = early_sheets.borrow_mut().remove(&(url.to_owned(), cors, opaque));
+            early.unwrap_or_else(|| load_stylesheet(url, cors, opaque))
         }));
         let script_actions = Rc::new(ScriptActions::default());
         let link_policy = page_runtime::LinkPolicy::from_document(&engine.host.doc.borrow());

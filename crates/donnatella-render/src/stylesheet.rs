@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use donnatella_css::{Tokenizer, expand_imports_with_response_url, matches_screen_media};
 use donnatella_dom::{Document, NodeId};
-use donnatella_net::{FetchResponse, Url};
+use donnatella_net::{Client, CorsMode, FetchResponse, Url};
 use donnatella_net::url::ParseError;
 use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE};
 
@@ -30,6 +30,8 @@ pub enum AuthorSheet {
         url: String,
         encoding: &'static Encoding,
         instruction: Option<StylesheetInstruction>,
+        integrity: String,
+        cors: Option<CorsMode>,
     },
 }
 
@@ -72,32 +74,39 @@ impl AuthorSheet {
 
     /// The CSS that could be loaded and whether all its imports succeeded.
     pub fn load(&self, load: &dyn Fn(&str) -> Option<StylesheetResource>) -> (String, bool) {
+        self.load_with_request(&|url, cors| cors.is_none().then(|| load(url)).flatten())
+    }
+
+    pub fn load_with_request(&self, load: &dyn Fn(&str, Option<CorsMode>) -> Option<StylesheetResource>) -> (String, bool) {
         self.load_with_override(load, None)
     }
 
     fn load_with_override(
         &self,
-        load: &dyn Fn(&str) -> Option<StylesheetResource>,
+        load: &dyn Fn(&str, Option<CorsMode>) -> Option<StylesheetResource>,
         override_text: Option<&str>,
     ) -> (String, bool) {
         let linked;
         let response_url;
-        let (base, text, encoding) = match self {
-            Self::Inline { base, text, encoding } => (base.as_str(), text.as_str(), *encoding),
-            Self::Linked { url, encoding, .. } => {
-                let Some(resource) = load(url) else {
+        let (base, text, encoding, cors) = match self {
+            Self::Inline { base, text, encoding } => (base.as_str(), text.as_str(), *encoding, None),
+            Self::Linked { url, encoding, integrity, cors, .. } => {
+                let Some(resource) = load(url, *cors) else {
                     return (String::new(), false);
                 };
+                if !resource.matches_integrity(integrity) {
+                    return (String::new(), false);
+                }
                 let (text, encoding) = resource.decode(encoding);
                 linked = text;
                 response_url = resource.response_url;
-                (response_url.as_deref().unwrap_or(url), linked.as_str(), encoding)
+                (response_url.as_deref().unwrap_or(url), linked.as_str(), encoding, *cors)
             }
         };
         let success = Cell::new(true);
         let css = expand_imports_with_response_url(
             override_text.unwrap_or(text), base, encoding, &join, &|url, encoding| {
-                let response = load(url);
+                let response = load(url, cors);
                 // Without a base, an unresolved relative URL cannot start a fetch.
                 // A caller can still provide a resource through a virtual loader.
                 if response.is_none()
@@ -226,7 +235,7 @@ fn stylesheet_candidate_with_base(doc: &Document, node: NodeId, base: &str) -> O
             alternate,
         };
         if !doc.policy.allows("style-src-elem", &url.to_string()) { return None; }
-        return Some(AuthorSheet::Linked { url: url.to_string(), encoding, instruction: Some(instruction) });
+        return Some(AuthorSheet::Linked { url: url.to_string(), encoding, instruction: Some(instruction), integrity: String::new(), cors: None });
     }
     if !doc.is_html_element(node, "link")
         || !doc.accepts_css_type(node)
@@ -239,7 +248,16 @@ fn stylesheet_candidate_with_base(doc: &Document, node: NodeId, base: &str) -> O
         .and_then(|charset| Encoding::for_label(charset.as_bytes()))
         .unwrap_or(document_encoding);
     let url = link_address(doc, base, href);
-    doc.policy.allows("style-src-elem", &url).then_some(AuthorSheet::Linked { url, encoding, instruction: None })
+    let cors = stylesheet_cors_mode(doc, node);
+    doc.policy.allows("style-src-elem", &url).then_some(AuthorSheet::Linked {
+        url, encoding, instruction: None, integrity: doc.get_attribute(node, "integrity").unwrap_or("").to_owned(), cors,
+    })
+}
+
+pub fn stylesheet_cors_mode(doc: &Document, node: NodeId) -> Option<CorsMode> {
+    doc.get_attribute(node, "crossorigin").map(|value| {
+        if value.eq_ignore_ascii_case("use-credentials") { CorsMode::UseCredentials } else { CorsMode::Anonymous }
+    })
 }
 
 fn link_has_relation(doc: &Document, node: NodeId, relation: &str) -> bool {
@@ -254,18 +272,18 @@ pub fn preferred_stylesheet_candidate<'a>(
     doc: &'a Document,
     node: NodeId,
     sheet: &'a AuthorSheet,
-    resource_available: &dyn Fn(&str) -> bool,
+    resource_available: &dyn Fn(&str, Option<CorsMode>, &str) -> bool,
 ) -> Option<&'a str> {
     let title = sheet.title(doc, node)?;
     if doc.stylesheet_disabled_override(node) == Some(true) {
         return None;
     }
-    if let AuthorSheet::Linked { url, .. } = sheet {
+    if let AuthorSheet::Linked { url, cors, integrity, .. } = sheet {
         let alternate = sheet.instruction().map_or_else(
             || link_has_relation(doc, node, "alternate") && !doc.link_stylesheet_explicitly_enabled(node),
             |pi| pi.alternate,
         );
-        if alternate || !resource_available(url) {
+        if alternate || !resource_available(url, *cors, integrity) {
             return None;
         }
     }
@@ -273,12 +291,12 @@ pub fn preferred_stylesheet_candidate<'a>(
 }
 
 /// List the distinct titles of associated document sheets in document order.
-pub fn stylesheet_set_titles(doc: &Document, resource_available: &dyn Fn(&str) -> bool) -> Vec<String> {
+pub fn stylesheet_set_titles(doc: &Document, resource_available: &dyn Fn(&str, Option<CorsMode>, &str) -> bool) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let sheets = author_sheets(doc);
     sheets.iter().filter_map(|(node, sheet)| {
         let title = sheet.title(doc, *node)?;
-        if matches!(sheet, AuthorSheet::Linked { url, .. } if !resource_available(url)) {
+        if matches!(sheet, AuthorSheet::Linked { url, cors, integrity, .. } if !resource_available(url, *cors, integrity)) {
             return None;
         }
         seen.insert(title).then(|| title.to_owned())
@@ -292,14 +310,22 @@ pub fn collect_author_css(
     viewport: ImageViewport,
     load: &dyn Fn(&str) -> Option<StylesheetResource>,
 ) -> String {
+    collect_author_css_with_request(doc, viewport, &|url, cors| cors.is_none().then(|| load(url)).flatten())
+}
+
+pub fn collect_author_css_with_request(
+    doc: &Document,
+    viewport: ImageViewport,
+    load: &dyn Fn(&str, Option<CorsMode>) -> Option<StylesheetResource>,
+) -> String {
     let mut css = String::new();
     let sheets = author_sheets(doc);
     let preferred_probe = std::cell::RefCell::new(HashMap::new());
     let preferred = doc.preferred_stylesheet_set().or_else(|| {
         let title = sheets.iter().find_map(|(node, sheet)| {
-            preferred_stylesheet_candidate(doc, *node, sheet, &|url| {
-                preferred_probe.borrow_mut().entry(url.to_owned())
-                    .or_insert_with(|| load(url)).is_some()
+            preferred_stylesheet_candidate(doc, *node, sheet, &|url, cors, integrity| {
+                preferred_probe.borrow_mut().entry((url.to_owned(), cors))
+                    .or_insert_with(|| load(url, cors)).as_ref().is_some_and(|resource| resource.matches_integrity(integrity))
             })
         })?;
         doc.record_preferred_stylesheet(title);
@@ -307,7 +333,7 @@ pub fn collect_author_css(
     });
     let active = doc.selected_stylesheet_set().or(preferred);
     let preferred_probe = preferred_probe.into_inner();
-    let load = |url: &str| preferred_probe.get(url).cloned().unwrap_or_else(|| load(url));
+    let load = |url: &str, cors| preferred_probe.get(&(url.to_owned(), cors)).cloned().unwrap_or_else(|| load(url, cors));
     for &(node, ref sheet) in &sheets {
         if doc.stylesheet_disabled_override(node) == Some(true) {
             continue;
@@ -316,8 +342,8 @@ pub fn collect_author_css(
         if sheet.disabled_for_set(doc, node, active)
             || !matches_screen_media(&Tokenizer::tokenize(media), viewport.width, viewport.height)
         {
-            if let AuthorSheet::Linked { url, .. } = sheet {
-                load(url);
+            if let AuthorSheet::Linked { url, cors, .. } = sheet {
+                load(url, *cors);
             }
             continue;
         }
@@ -338,6 +364,9 @@ pub struct StylesheetResource {
 }
 
 impl StylesheetResource {
+    pub fn matches_integrity(&self, metadata: &str) -> bool {
+        donnatella_net::integrity::integrity_allows(metadata, &self.bytes, !self.origin_clean)
+    }
     pub fn from_bytes(bytes: Vec<u8>, origin_clean: bool) -> Self {
         Self { origin_clean, bytes: bytes.into(), transport_encoding: None, response_url: None }
     }
@@ -367,8 +396,42 @@ fn declared_encoding(bytes: &[u8]) -> Option<&'static Encoding> {
     })
 }
 
+/// Validate a stylesheet through its requested transport. A cross-origin
+/// response is origin-clean only after every hop passes the CORS algorithm.
+pub fn fetch_stylesheet_resource(
+    client: &Client,
+    page_url: &str,
+    url: &str,
+    cors: Option<CorsMode>,
+    opaque_origin: bool,
+) -> Option<StylesheetResource> {
+    let parsed = Url::parse(url).ok()?;
+    let mut client = client.clone();
+    client.policy = client.policy.for_document(page_url).destination("style-src-elem");
+    let (response, passed_cors) = match parsed.scheme() {
+        "http" | "https" => if let Some(cors) = cors {
+            let initiator = Url::parse(page_url).ok();
+            (donnatella_net::fetch_cors_with(&client, &parsed, initiator.as_ref(), cors, opaque_origin).ok()?, true)
+        } else {
+            (donnatella_net::fetch_http_with(&client, url).ok()?, false)
+        },
+        "data" => (donnatella_net::fetch_with(&client, url).ok()?, false),
+        "file" if cors.is_none() => (donnatella_net::fetch_with(&client, url).ok()?, false),
+        _ => return None,
+    };
+    let data = response.final_url.scheme() == "data";
+    let mut resource = stylesheet_resource(page_url, response)?;
+    resource.origin_clean = passed_cors || (resource.origin_clean && (!opaque_origin || data));
+    Some(resource)
+}
+
 pub fn stylesheet_resource(page_url: &str, response: FetchResponse) -> Option<StylesheetResource> {
     if !(200..300).contains(&response.status) {
+        return None;
+    }
+    if response.headers.iter().any(|(name, value)| name.eq_ignore_ascii_case("x-content-type-options") && value.split(',').next().is_some_and(|v| v.trim().eq_ignore_ascii_case("nosniff")))
+        && !donnatella_net::integrity::nosniff_allows(response.header("content-type"), true, false)
+    {
         return None;
     }
     let mut mime = None;
@@ -506,7 +569,7 @@ mod tests {
             _ => None,
         };
         assert_eq!(
-            stylesheet_set_titles(&doc, &|url| load(url).is_some()),
+            stylesheet_set_titles(&doc, &|url, _, _| load(url).is_some()),
             ["Preferred", "Header", "Other"],
         );
         doc.set_style_element_disabled(doc.get_element_by_id("off").unwrap(), true);

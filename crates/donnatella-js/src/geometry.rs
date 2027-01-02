@@ -7,12 +7,13 @@ use donnatella_css::selector::PseudoElement;
 use donnatella_dom::{DOCUMENT_NODE, Document, NodeId};
 use donnatella_layout::box_tree::{BorderStyle, BoxKind, BoxNode, BoxSizing, BoxTree, Display, LegacyBaseFonts, Position};
 use donnatella_layout::frameset::{DividerAxis, TrackOverride, frame_box_tree, frame_layout};
+use donnatella_net::CorsMode;
 use donnatella_render::{ImageViewport, StylesheetResource};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
-type StylesheetLoader = Rc<dyn Fn(&str) -> Option<StylesheetResource>>;
+type StylesheetLoader = Rc<dyn Fn(&str, Option<CorsMode>, bool) -> Option<StylesheetResource>>;
 use std::time::{Duration, Instant};
 
 /// A layout that observers may repeat as often as they like.
@@ -128,7 +129,7 @@ pub(crate) struct Geometry {
     styler: donnatella_layout::PageStyler,
     stylesheet_loader: Option<StylesheetLoader>,
     /// Original stylesheet responses, reused when viewport or sheet state changes.
-    sheets: RefCell<HashMap<String, Option<StylesheetResource>>>,
+    sheets: RefCell<HashMap<(String, Option<CorsMode>), Option<StylesheetResource>>>,
     cache: Option<Boxes>,
     /// A separate layout for script queries into one path of skipped disclosures.
     details_measurement: Option<(Vec<NodeId>, Boxes)>,
@@ -368,14 +369,18 @@ impl crate::JsEngine {
         }));
     }
 
-    pub fn set_stylesheet_resource_loader(&self, loader: StylesheetLoader) {
+    pub fn set_stylesheet_resource_loader(&self, loader: Rc<dyn Fn(&str) -> Option<StylesheetResource>>) {
+        self.set_stylesheet_request_loader(Rc::new(move |url, cors, _| cors.is_none().then(|| loader(url)).flatten()));
+    }
+
+    pub fn set_stylesheet_request_loader(&self, loader: StylesheetLoader) {
         let allow_files = self.host.allow_local_files.get();
         let mut geometry = self.host.geometry.borrow_mut();
-        geometry.stylesheet_loader = Some(Rc::new(move |url| {
+        geometry.stylesheet_loader = Some(Rc::new(move |url, cors, opaque| {
             if !allow_files && crate::is_file_url(url) {
                 return None;
             }
-            loader(url)
+            loader(url, cors, opaque)
         }));
         geometry.sheets.get_mut().clear();
         geometry.cache = None;
@@ -446,7 +451,7 @@ impl crate::JsEngine {
                 }
                 let success = {
                     let geometry = host.geometry.borrow();
-                    let success = sheet.load(&|url| host.load_stylesheet(&geometry, url)).1;
+                    let success = sheet.load_with_request(&|url, cors| host.load_stylesheet(&geometry, url, cors)).1;
                     host.record_stylesheet_association(node, &sheet, &geometry);
                     success
                 };
@@ -471,7 +476,9 @@ impl crate::JsEngine {
         let doc = self.host.doc.borrow();
         let geometry = self.host.geometry.borrow();
         let sheets = geometry.sheets.borrow();
-        donnatella_render::stylesheet_set_titles(&doc, &|url| sheets.get(url).is_some_and(Option::is_some))
+        donnatella_render::stylesheet_set_titles(&doc, &|url, cors, integrity| {
+            sheets.get(&(url.to_owned(), cors)).and_then(Option::as_ref).is_some_and(|sheet| sheet.matches_integrity(integrity))
+        })
     }
 
     /// Select a currently associated set, or restore the document default.
@@ -490,7 +497,7 @@ impl crate::JsEngine {
     /// wait for that before they use it. Stylesheets are fetched here. Other
     /// kinds are fetched when they are used, so they always report success.
     fn report_preloads(host: &Rc<DomHost>, ctx: &mut boa_engine::Context) -> boa_engine::JsResult<bool> {
-        let links: Vec<(NodeId, String, bool)> = {
+        let links: Vec<_> = {
             let doc = host.doc.borrow();
             doc.get_elements_by_tag_name("link").into_iter().filter_map(|node| {
                 let rel = doc.get_attribute(node, "rel")?;
@@ -506,21 +513,25 @@ impl crate::JsEngine {
                 }
                 let url = donnatella_render::resolve_link(&doc, doc.get_attribute(node, "href")?)?;
                 let style = is("style");
-                Some((node, url, style))
+                let cors = style.then(|| donnatella_render::stylesheet_cors_mode(&doc, node)).flatten();
+                let integrity = doc.get_attribute(node, "integrity").unwrap_or_default().to_owned();
+                Some((node, (url, style, cors, integrity)))
             }).collect()
         };
         let present: HashSet<_> = links.iter().map(|(node, ..)| *node).collect();
         host.completed_preloads.borrow_mut().retain(|node, _| present.contains(node));
         let mut fired = false;
-        for (node, url, style) in links {
+        for (node, request) in links {
+            let (url, style, cors, integrity) = &request;
             if host.retired.get() {
                 break;
             }
-            if host.completed_preloads.borrow().get(&node) == Some(&url) {
+            if host.completed_preloads.borrow().get(&node) == Some(&request) {
                 continue;
             }
-            let success = !style || host.load_stylesheet(&host.geometry.borrow(), &url).is_some();
-            host.completed_preloads.borrow_mut().insert(node, url);
+            let success = !style || host.load_stylesheet(&host.geometry.borrow(), url, *cors)
+                .is_some_and(|resource| resource.matches_integrity(integrity));
+            host.completed_preloads.borrow_mut().insert(node, request);
             Self::dispatch_stylesheet_result(host, node, success, ctx)?;
             fired = true;
         }
@@ -1163,7 +1174,7 @@ impl DomHost {
 
     /// The document's author CSS: `<style>` elements and linked sheets.
     fn stylesheets(&self, doc: &Document, geometry: &Geometry, viewport: ImageViewport) -> String {
-        donnatella_render::collect_author_css(doc, viewport, &|url| self.load_stylesheet(geometry, url))
+        donnatella_render::collect_author_css_with_request(doc, viewport, &|url, cors| self.load_stylesheet(geometry, url, cors))
     }
 
     pub(crate) fn load_preceding_stylesheets(&self, before: Option<NodeId>) {
@@ -1171,7 +1182,7 @@ impl DomHost {
         let sheets = donnatella_render::author_sheets_before(&self.doc.borrow(), before);
         let geometry = self.geometry.borrow();
         for (node, sheet) in sheets {
-            sheet.load(&|url| self.load_stylesheet(&geometry, url));
+            sheet.load_with_request(&|url, cors| self.load_stylesheet(&geometry, url, cors));
             self.record_stylesheet_association(node, &sheet, &geometry);
         }
     }
@@ -1186,8 +1197,8 @@ impl DomHost {
         }
         let geometry = self.geometry.borrow();
         for (node, sheet) in donnatella_render::author_sheets(&doc) {
-            let title = donnatella_render::preferred_stylesheet_candidate(&doc, node, &sheet, &|url| {
-                self.load_stylesheet(&geometry, url).is_some()
+            let title = donnatella_render::preferred_stylesheet_candidate(&doc, node, &sheet, &|url, cors, integrity| {
+                self.load_stylesheet(&geometry, url, cors).is_some_and(|sheet| sheet.matches_integrity(integrity))
             });
             if title.is_some_and(|title| doc.record_preferred_stylesheet(title)) {
                 self.mark_dirty();
@@ -1199,8 +1210,8 @@ impl DomHost {
     fn record_stylesheet_association(&self, node: NodeId, sheet: &donnatella_render::AuthorSheet, geometry: &Geometry) {
         let doc = self.doc.borrow();
         if doc.preferred_stylesheet_set().is_none() {
-            let title = donnatella_render::preferred_stylesheet_candidate(&doc, node, sheet, &|url| {
-                geometry.sheets.borrow().get(url).is_some_and(Option::is_some)
+            let title = donnatella_render::preferred_stylesheet_candidate(&doc, node, sheet, &|url, cors, integrity| {
+                geometry.sheets.borrow().get(&(url.to_owned(), cors)).and_then(Option::as_ref).is_some_and(|sheet| sheet.matches_integrity(integrity))
             });
             if title.is_some_and(|title| doc.record_preferred_stylesheet(title)) {
                 self.mark_dirty();
@@ -1208,22 +1219,23 @@ impl DomHost {
         }
     }
 
-    pub(crate) fn cached_stylesheet_resource(&self, url: &str) -> Option<StylesheetResource> {
-        self.geometry.borrow().sheets.borrow().get(url)?.clone()
+    pub(crate) fn cached_stylesheet_resource(&self, url: &str, cors: Option<CorsMode>) -> Option<StylesheetResource> {
+        self.geometry.borrow().sheets.borrow().get(&(url.to_owned(), cors))?.clone()
     }
 
     pub(crate) fn inherit_initial_stylesheet_loader(&self, owner: &DomHost) {
         self.geometry.borrow_mut().stylesheet_loader = owner.geometry.borrow().stylesheet_loader.clone();
     }
 
-    fn load_stylesheet(&self, geometry: &Geometry, url: &str) -> Option<StylesheetResource> {
+    fn load_stylesheet(&self, geometry: &Geometry, url: &str, cors: Option<CorsMode>) -> Option<StylesheetResource> {
         if !self.allow_local_files.get() && crate::is_file_url(url) {
             return None;
         }
-        geometry.sheets.borrow_mut().entry(url.to_owned()).or_insert_with(|| {
+        geometry.sheets.borrow_mut().entry((url.to_owned(), cors)).or_insert_with(|| {
             if let Some(load) = &geometry.stylesheet_loader {
-                return load(url);
+                return load(url, cors, self.opaque_origin.get());
             }
+            if cors.is_some() { return None; }
             let bytes = self.loader.as_ref()?(url)?;
             Some(StylesheetResource::from_bytes(bytes, false))
         }).clone()

@@ -42,7 +42,7 @@ mod table_border;
 mod response_preload;
 mod responsive_image;
 mod stylesheet;
-pub use stylesheet::{AuthorSheet, author_sheet, author_sheets, author_sheets_before, collect_author_css, default_stylesheet_set, preferred_stylesheet_candidate, resolve_link, stylesheet_candidate, stylesheet_candidates, stylesheet_resource, stylesheet_set_titles, StylesheetResource};
+pub use stylesheet::{AuthorSheet, author_sheet, author_sheets, author_sheets_before, collect_author_css, collect_author_css_with_request, default_stylesheet_set, fetch_stylesheet_resource, preferred_stylesheet_candidate, resolve_link, stylesheet_candidate, stylesheet_candidates, stylesheet_cors_mode, stylesheet_resource, stylesheet_set_titles, StylesheetResource};
 pub use response_preload::ResponseImagePreloads;
 pub use responsive_image::{hydrate_lazy_pictures, ImageRequestOptions, ImageSourceSize, ImageViewport, SelectedImage, auto_image_sizes, has_auto_sized_images, image_preload_request, image_preload_url, image_preloads, resolve_document_base, resolve_document_base_before,
     select_image_sources, select_image_requests, select_images_for_layout, select_sized_image_requests, select_video_posters};

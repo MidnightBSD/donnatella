@@ -71,11 +71,11 @@ impl Snapshot {
         doc: &Document,
         viewport: ImageViewport,
         metrics: &PangoMetrics,
-        load_stylesheet: &dyn Fn(&str) -> Option<donnatella_render::StylesheetResource>,
+        load_stylesheet: &dyn Fn(&str, Option<donnatella_net::CorsMode>) -> Option<donnatella_render::StylesheetResource>,
     ) -> Snapshot {
         let mut doc = doc.clone();
         donnatella_render::hydrate_lazy_pictures(&mut doc);
-        let css = donnatella_render::collect_author_css(&doc, viewport, load_stylesheet);
+        let css = donnatella_render::collect_author_css_with_request(&doc, viewport, load_stylesheet);
         let styles = donnatella_layout::style_page_for_layout(&doc, &css, viewport.width, viewport.height, metrics);
         let sources = donnatella_render::select_image_sources(&doc, viewport);
         Snapshot { doc, styles: Arc::new(styles), viewport, sources }
@@ -312,7 +312,7 @@ mod tests {
              <noscript><div style='height:500px'></div></noscript><script>document.title='x'</script>",
         );
         assert!(is_useful(&doc));
-        let snapshot = Snapshot::new(&doc, VIEWPORT, &PangoMetrics::new(), &|url| {
+        let snapshot = Snapshot::new(&doc, VIEWPORT, &PangoMetrics::new(), &|url, _| {
             assert_eq!(url, "http://example.test/a.css");
             Some(donnatella_render::StylesheetResource::from_bytes(
                 b"body{margin:0} img{display:block} p{margin:0;height:20px;background:#f00}".to_vec(),
@@ -329,7 +329,7 @@ mod tests {
     #[test]
     fn images_are_added_as_they_arrive() {
         let doc = donnatella_html::parse_document("<img src=http://example.test/a.png>");
-        let snapshot = Snapshot::new(&doc, VIEWPORT, &PangoMetrics::new(), &|_| None);
+        let snapshot = Snapshot::new(&doc, VIEWPORT, &PangoMetrics::new(), &|_, _| None);
         let (sender, receiver) = channel();
         let (painter, reports) = Painter::new(move |paint| sender.send(paint).unwrap());
         // It may finish before the page is ready to be painted.
@@ -347,7 +347,7 @@ mod tests {
     #[test]
     fn css_backgrounds_are_requested_and_painted() {
         let doc = donnatella_html::parse_document("<style>body{margin:0} p{margin:0;height:20px;background:url(http://example.test/b.gif)}</style><p></p>");
-        let snapshot = Snapshot::new(&doc, VIEWPORT, &PangoMetrics::new(), &|_| None);
+        let snapshot = Snapshot::new(&doc, VIEWPORT, &PangoMetrics::new(), &|_, _| None);
         assert_eq!(snapshot.background_urls(), ["http://example.test/b.gif"]);
         // one opaque red pixel
         let gif = b"GIF89a\x01\0\x01\0\x80\0\0\xff\0\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
@@ -362,7 +362,7 @@ mod tests {
         let html = "<object data='/resource' standby='Loading &amp; preparing'>Fallback</object>";
         let doc = donnatella_html::parse_with_mode(html, donnatella_html::ParserMode::Html4);
         let node = doc.get_elements_by_tag_name("object")[0];
-        let snapshot = Snapshot::new(&doc, VIEWPORT, &PangoMetrics::new(), &|_| None);
+        let snapshot = Snapshot::new(&doc, VIEWPORT, &PangoMetrics::new(), &|_, _| None);
         let standby = Snapshot::object_standby(&doc, &snapshot.styles, VIEWPORT, node).unwrap();
         assert_eq!(standby.doc.text_content(node), "Loading & preparing");
         assert_eq!(snapshot.doc.text_content(node), "Fallback");
@@ -381,7 +381,7 @@ mod tests {
         );
         let find = |height| {
             let viewport = ImageViewport { height, ..VIEWPORT };
-            let snapshot = Snapshot::new(&doc, viewport, &PangoMetrics::new(), &|_| None);
+            let snapshot = Snapshot::new(&doc, viewport, &PangoMetrics::new(), &|_, _| None);
             let paint = snapshot.paint(&PangoMetrics::new(), &Loaded::default()).unwrap();
             let mut urls: Vec<_> = paint.visible_lazy_images.into_values().collect();
             urls.sort();

@@ -65,6 +65,7 @@ pub(crate) struct PreparedScript {
     timing: Timing,
     source: ScriptSource,
     policy: donnatella_dom::Policy,
+    integrity: String,
 }
 
 enum ScriptSource {
@@ -181,7 +182,7 @@ fn resolve_script_url(doc: &Document, node: NodeId, source: &str) -> Option<Stri
 }
 
 fn prepare(host: &Rc<DomHost>, node: NodeId, parser_inserted: bool) -> Option<PreparedScript> {
-    let (kind, timing, source, policy) = {
+    let (kind, timing, source, policy, integrity) = {
         let mut doc = host.doc.borrow_mut();
         if !doc.scripting_enabled
             || !doc.is_live_node(node)
@@ -207,6 +208,7 @@ fn prepare(host: &Rc<DomHost>, node: NodeId, parser_inserted: bool) -> Option<Pr
         if !external && text.is_empty() {
             return None;
         }
+        let integrity = doc.get_attribute(node, "integrity").unwrap_or("").to_owned();
         let nonce = doc.nonce(node);
         let policy = doc.policy.for_script(nonce, parser_inserted);
         if !external && !policy.inline("script-src-elem", &text, nonce) {
@@ -257,7 +259,7 @@ fn prepare(host: &Rc<DomHost>, node: NodeId, parser_inserted: bool) -> Option<Pr
         if skip_classic {
             return None;
         }
-        (kind, timing, source, policy)
+        (kind, timing, source, policy, integrity)
     };
     Some(PreparedScript {
         node,
@@ -265,6 +267,7 @@ fn prepare(host: &Rc<DomHost>, node: NodeId, parser_inserted: bool) -> Option<Pr
         timing,
         source,
         policy,
+        integrity,
     })
 }
 
@@ -496,6 +499,12 @@ fn execute(host: &Rc<DomHost>, script: PreparedScript, ctx: &mut Context) -> JsR
             let Some(resource) = resource else {
                 return notify(host, node, "error", ctx);
             };
+            let opaque = classic_response_base(host, &url, &resource, cors_readable) == "about:blank";
+            if !donnatella_net::integrity::nosniff_allows(resource.content_type.as_deref(), resource.nosniff, true)
+                || !donnatella_net::integrity::integrity_allows(&script.integrity, &resource.body, opaque)
+            {
+                return notify(host, node, "error", ctx);
+            }
             crate::module_loader::note_fetched(&url, &host.mute_errors);
             let encoding = resource.content_type.as_deref()
                 .and_then(|content_type| donnatella_html::content_type_charset_parameter(content_type.as_bytes()))
@@ -532,9 +541,9 @@ fn execute(host: &Rc<DomHost>, script: PreparedScript, ctx: &mut Context) -> JsR
             evaluate_module(host, module, ctx).is_ok()
         }
         None => {
-            let module = module_loader::load_url_with(&url, &ctx.realm().clone(), ctx, |_| {
+            let module = module_loader::load_url_with_integrity(&url, &ctx.realm().clone(), ctx, |_| {
                 load_module_with_policy(host, &url, &script.policy)
-            });
+            }, &script.integrity);
             match module.transpose() {
                 None => false,
                 Some(module) => evaluate_module(host, module, ctx).is_ok(),

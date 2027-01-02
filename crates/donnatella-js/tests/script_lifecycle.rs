@@ -30,6 +30,7 @@ fn fetched_javascript_modules_require_a_javascript_mime_type() {
             content_type: content_type.map(str::to_owned),
             final_url: Some(url.to_owned()),
             crossed_origin: false,
+            nosniff: false,
         })
     }));
     engine.run_document_scripts().unwrap();
@@ -54,6 +55,7 @@ fn classic_script_bom_overrides_the_response_and_element_encodings() {
             content_type: Some("text/javascript; charset=utf-8".into()),
             final_url: None,
             crossed_origin: false,
+            nosniff: false,
         })
     }));
     engine.run_document_scripts().unwrap();
@@ -101,6 +103,7 @@ fn redirected_modules_use_response_bases_and_share_records_by_request_url() {
             content_type: Some("text/javascript".into()),
             final_url: Some(format!("https://example.test{final_path}")),
             crossed_origin: false,
+            nosniff: false,
         })
     }));
     engine.run_document_scripts().unwrap();
@@ -149,6 +152,7 @@ fn classic_dynamic_import_sanitizes_opaque_response_bases() {
             content_type: Some("text/javascript".into()),
             final_url: Some(final_url.to_owned()),
             crossed_origin,
+            nosniff: false,
         })
     }));
     engine.run_document_scripts().unwrap();
@@ -190,6 +194,7 @@ fn custom_classic_loader_accepts_same_origin_crossorigin_scripts() {
             content_type: None,
             final_url: final_url.map(str::to_owned),
             crossed_origin,
+            nosniff: false,
         })
     }));
     engine.run_document_scripts().unwrap();
@@ -207,6 +212,7 @@ fn timer_errors_dispatch_the_original_value_to_window_handlers() {
         content_type: Some("text/javascript".into()),
         final_url: Some(url.into()),
         crossed_origin: false,
+        nosniff: false,
     })));
     engine.run_document_scripts().unwrap();
     engine.eval(r#"
@@ -261,6 +267,7 @@ fn timer_errors_do_not_expose_values_from_opaque_classic_scripts() {
         content_type: Some("text/javascript".into()),
         final_url: Some(url.into()),
         crossed_origin: false,
+        nosniff: false,
     })));
     engine.run_document_scripts().unwrap();
     engine.pump_timers_until_quiet(5).unwrap();
@@ -379,6 +386,7 @@ fn string_timers_execute_classic_scripts_with_the_prepared_base() {
             content_type: Some("text/javascript".into()),
             final_url: Some(final_url.to_owned()),
             crossed_origin: false,
+            nosniff: false,
         })
     }));
     engine.run_document_scripts().unwrap();
@@ -663,4 +671,51 @@ fn script_interface_reflects_live_attributes_in_html4_html5_and_xhtml() {
         engine.run_document_scripts().unwrap();
         assert!(engine.eval("parsed.async").unwrap().to_boolean());
     }
+}
+
+#[test]
+fn classic_scripts_enforce_nosniff_and_integrity() {
+    let mut doc = donnatella_html::parse(r#"
+        <script>globalThis.events = [];</script>
+        <script src=/bad-mime onerror="events.push('mime')"></script>
+        <script src=/bad-hash integrity="sha256-LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=" onerror="events.push('hash')"></script>
+        <script src=/good></script>
+    "#);
+    doc.set_url(Some("https://example.test/index.html".into()));
+    let mut engine = JsEngine::new(doc).unwrap();
+    engine.set_script_resource_loader(Rc::new(|url| Some(ScriptResource {
+        body: b"events.push('ran');".to_vec(),
+        content_type: Some(if url.ends_with("bad-mime") { "text/plain" } else { "text/javascript" }.into()),
+        final_url: Some(url.to_owned()),
+        crossed_origin: false,
+        nosniff: true,
+    })));
+    engine.run_document_scripts().unwrap();
+    assert!(engine.eval("events.join(',') === 'mime,hash,ran'").unwrap().to_boolean());
+}
+
+#[test]
+fn module_integrity_uses_cached_response_bytes() {
+    let mut doc = donnatella_html::parse(r#"
+        <script type=module src=/module.js integrity="sha256-ppt3trt4hI+qb61LgWDbJApyHEKcw0jddj0/EyN4OlY="></script>
+        <script type=module src=/module.js integrity="sha256-YQ==" onerror="globalThis.mismatch = true"></script>
+    "#);
+    doc.set_url(Some("https://example.test/index.html".into()));
+    let mut engine = JsEngine::new(doc).unwrap();
+    let calls = Rc::new(std::cell::Cell::new(0));
+    let counter = calls.clone();
+    engine.set_script_resource_loader(Rc::new(move |url| {
+        counter.set(counter.get() + 1);
+        Some(ScriptResource {
+            body: b"globalThis.moduleRuns = (globalThis.moduleRuns || 0) + 1;".to_vec(),
+            content_type: Some("text/javascript".into()),
+            final_url: Some(url.into()),
+            crossed_origin: false,
+            nosniff: true,
+        })
+    }));
+    engine.run_document_scripts().unwrap();
+    engine.pump_timers_until_quiet(5).unwrap();
+    assert_eq!(calls.get(), 1);
+    assert!(engine.eval("globalThis.moduleRuns === 1 && globalThis.mismatch === true").unwrap().to_boolean());
 }
