@@ -16,6 +16,13 @@ pub struct Policy {
     sandbox_scripts: bool,
     sandbox_forms: bool,
     sandbox_origin: bool,
+    script: Option<Arc<ScriptContext>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ScriptContext {
+    nonce: Option<String>,
+    parser_inserted: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -181,6 +188,25 @@ impl Policy {
         })
     }
 
+    /// Capture element metadata at preparation time. Only this request and
+    /// its redirects use the snapshot, never the document or other elements.
+    pub fn for_script(&self, nonce: Option<&str>, parser_inserted: bool) -> Self {
+        let mut policy = self.clone();
+        if self.active() {
+            policy.script = Some(Arc::new(ScriptContext {
+                nonce: nonce.filter(|s| !s.is_empty()).map(str::to_owned),
+                parser_inserted,
+            }));
+        }
+        policy
+    }
+
+    fn dynamic_script(&self) -> bool {
+        self.script
+            .as_ref()
+            .is_some_and(|script| !script.parser_inserted)
+    }
+
     pub fn allows(&self, kind: &str, target: &str) -> bool {
         if (self.sandbox_scripts
             && matches!(kind, "script-src" | "script-src-elem" | "script-src-attr"))
@@ -204,6 +230,19 @@ impl Policy {
             url
         });
         self.lists(kind).all(|list| {
+            if kind == "script-src-elem" {
+                if let Some(nonce) = self.script.as_ref().and_then(|s| s.nonce.as_deref()) {
+                    if list.iter().any(|token| nonce_source(token) == Some(nonce)) {
+                        return true;
+                    }
+                }
+                if list
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case("'strict-dynamic'"))
+                {
+                    return self.dynamic_script();
+                }
+            }
             url.as_ref().is_some_and(|url| {
                 list.iter()
                     .any(|src| matches_source(src, self.owner.as_deref(), url))
@@ -231,6 +270,13 @@ impl Policy {
                     .iter()
                     .any(|s| s.eq_ignore_ascii_case("'unsafe-hashes'"));
             for token in list {
+                if kind.starts_with("script-src") && token.eq_ignore_ascii_case("'strict-dynamic'")
+                {
+                    if !attribute && self.dynamic_script() {
+                        return true;
+                    }
+                    pinned = true;
+                }
                 if token.eq_ignore_ascii_case("'unsafe-inline'") {
                     unrestricted = true;
                 }
@@ -247,7 +293,7 @@ impl Policy {
                 let algorithm = match name.to_ascii_lowercase().as_str() {
                     "nonce" => {
                         pinned = true;
-                        if !attribute && Some(data) == nonce {
+                        if !attribute && nonce.is_some() && nonce_source(token) == nonce {
                             return true;
                         }
                         continue;
@@ -273,6 +319,21 @@ impl Policy {
             unrestricted && !pinned
         })
     }
+}
+
+fn nonce_source(token: &str) -> Option<&str> {
+    let (name, value) = token
+        .strip_prefix('\'')?
+        .strip_suffix('\'')?
+        .split_once('-')?;
+    let raw = value.trim_end_matches('=');
+    (name.eq_ignore_ascii_case("nonce")
+        && !raw.is_empty()
+        && value.len() - raw.len() <= 2
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_')))
+    .then_some(value)
 }
 
 fn scheme_matches(source: &str, scheme: &str) -> bool {
@@ -345,6 +406,54 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect::<Vec<_>>(),
         )
+    }
+
+    #[test]
+    fn script_metadata_is_scoped_to_each_policy_and_request() {
+        let url = "https://example.test/";
+        let header = "Content-Security-Policy";
+        let p = policy(
+            url,
+            &[
+                (
+                    header,
+                    "script-src https: 'unsafe-inline' 'strict-dynamic' 'nonce-Ok'",
+                ),
+                (header, "default-src 'self'"),
+            ],
+        );
+        assert!(!p.allows("script-src-elem", url));
+        assert!(!p.inline("script-src-elem", "go()", None));
+        assert!(!p.inline("script-src-attr", "go()", None));
+        assert!(!p
+            .for_script(Some("ok"), true)
+            .allows("script-src-elem", url));
+        for authorized in [p.for_script(Some("Ok"), true), p.for_script(None, false)] {
+            assert!(authorized.allows("script-src-elem", url));
+            assert!(!authorized.allows("script-src-elem", "https://other.test/"));
+            assert!(!authorized.allows("img-src", "https://other.test/"));
+        }
+        let invalid = policy(url, &[(header, "script-src 'nonce-invalid!'")]);
+        assert!(!invalid
+            .for_script(Some("invalid!"), true)
+            .allows("script-src-elem", url));
+        assert!(!invalid.inline("script-src-elem", "go()", Some("invalid!")));
+        let strict = policy(
+            url,
+            &[(header, "default-src 'strict-dynamic' 'unsafe-inline'")],
+        );
+        assert!(!strict.inline("script-src-elem", "go()", None));
+        assert!(strict
+            .for_script(None, false)
+            .inline("script-src-elem", "go()", None));
+        assert!(strict.inline("style-src-elem", "p {}", None));
+        let sandbox = policy(
+            url,
+            &[(header, "sandbox; script-src 'strict-dynamic' 'nonce-Ok'")],
+        );
+        assert!(!sandbox
+            .for_script(Some("Ok"), false)
+            .allows("script-src-elem", url));
     }
 
     #[test]

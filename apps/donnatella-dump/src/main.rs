@@ -299,9 +299,9 @@ impl Frames {
                             fetch_for_page(&stylesheet_page_url, url, &styles, "style-src-elem")
                                 .and_then(|response| donnatella_render::stylesheet_resource(&stylesheet_page_url, response))
                         }));
-                        engine.set_script_resource_loader(Rc::new(move |url: &str| {
+                        engine.set_policy_script_loader(Rc::new(move |url: &str, policy| {
                             let url = donnatella_net::Url::parse(&base).and_then(|base| base.join(url)).ok()?.to_string();
-                            fetch_for_page(&base, &url, &policy, "script-src-elem").filter(|response| (200..300).contains(&response.status))
+                            fetch_for_page(&base, &url, policy, "script-src-elem").filter(|response| (200..300).contains(&response.status))
                                 .map(Into::into)
                         }));
                         engine.set_script_cors_client(donnatella_net::Client {
@@ -586,12 +586,12 @@ fn main() -> ExitCode {
         let policy = doc.policy.clone();
         let styles = policy.clone();
         let network = donnatella_net::ResourcePolicy::default().for_document(&page_url).with_csp(&policy);
-        let loader = move |u: &str| {
+        let loader = move |u: &str, policy: &donnatella_dom::Policy| {
             let abs = donnatella_net::Url::parse(&page_url)
                 .and_then(|b| b.join(u))
                 .map(|x| x.to_string())
                 .unwrap_or_else(|_| u.to_string());
-            fetch_for_page(&page_url, &abs, &policy, "script-src-elem").filter(|response| (200..300).contains(&response.status)).map(Into::into)
+            fetch_for_page(&page_url, &abs, policy, "script-src-elem").filter(|response| (200..300).contains(&response.status)).map(Into::into)
         };
         let mut engine = match donnatella_js::JsEngine::with_storage(
             doc,
@@ -604,7 +604,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        engine.set_script_resource_loader(Rc::new(loader));
+        engine.set_policy_script_loader(Rc::new(loader));
         engine.set_script_cors_client(donnatella_net::Client {
             policy: network.clone().destination("script-src-elem"),
             cookies: Some(store()),

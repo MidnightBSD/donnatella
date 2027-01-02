@@ -77,7 +77,7 @@ use donnatella_dom::{Document, NodeId, DOCUMENT_NODE};
 pub use events::UiEvent;
 pub use bindings::{MousePosition, PointerClick};
 pub use bindings::media_playback::{MediaCommand, MediaPosition, MediaSeek};
-pub use host::{DomHost, FocusStamp, ImageRequest, Loader, ModulePrefetch, NativeFocus, ScriptResource, ScriptResourceLoader, ValidationStamp};
+pub use host::{DomHost, FocusStamp, ImageRequest, Loader, ModulePrefetch, NativeFocus, ScriptResource, ScriptResourceLoader, PolicyScriptLoader, ValidationStamp};
 pub use history_state::{HistoryEdit, HistoryPosition, HistoryScrollRestoration, HistoryState};
 pub use xhr::{network_requester, Credentials, Requester, ScriptRequest, ScriptResponse};
 
@@ -184,13 +184,13 @@ fn is_file_url(url: &str) -> bool {
     donnatella_net::Url::parse(url).is_ok_and(|url| url.scheme() == "file")
 }
 
-fn set_script_resource_loader(host: &DomHost, loader: ScriptResourceLoader) {
+fn set_script_resource_loader(host: &DomHost, loader: PolicyScriptLoader) {
     let allow_local_files = host.allow_local_files.get();
-    host.script_loader.replace(Some(Rc::new(move |url| {
+    host.script_loader.replace(Some(Rc::new(move |url, policy| {
         if !allow_local_files && is_file_url(url) {
             return None;
         }
-        loader(url)
+        loader(url, policy)
     })));
 }
 
@@ -283,6 +283,11 @@ impl JsEngine {
 
     /// Use a script loader that preserves the response Content-Type.
     pub fn set_script_resource_loader(&self, loader: ScriptResourceLoader) {
+        self.set_policy_script_loader(Rc::new(move |url, _| loader(url)));
+    }
+
+    /// Network loaders must enforce the supplied policy on every redirect.
+    pub fn set_policy_script_loader(&self, loader: PolicyScriptLoader) {
         set_script_resource_loader(&self.host, loader);
     }
 

@@ -751,11 +751,6 @@
   const html = proto('HTMLElement');
   reflectString(html, 'lang', 'lang');
   reflectString(html, 'accessKey', 'accesskey');
-  // the value is kept apart from the attribute once a script sets it
-  const nonces = new WeakMap();
-  getter(html, 'nonce', function () {
-    return nonces.has(this) ? nonces.get(this) : this.getAttribute('nonce') || '';
-  }, function (value) { nonces.set(this, String(value)); });
   const reflectKeyword = (target, property, attribute, keywords) =>
     getter(target, property, function () {
       const value = (this.getAttribute(attribute) || '').toLowerCase();
