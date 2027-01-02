@@ -1,4 +1,4 @@
-//! Referrer provenance for a refresh initiated by a child document.
+//! Request context retained across refreshes and targeted form navigations.
 
 use std::sync::Arc;
 
@@ -8,7 +8,10 @@ use donnatella_net::{Client, ReferrerPolicy};
 use crate::embedded::{EmbeddedResponse, is_http_url};
 
 #[derive(Clone)]
-pub(crate) struct RefreshReferrer(Arc<ReferrerContext>);
+pub(crate) struct RefreshReferrer {
+    referrer: Option<Arc<ReferrerContext>>,
+    form_policy: Option<std::sync::Arc<donnatella_dom::Policy>>,
+}
 
 struct ReferrerContext {
     document: String,
@@ -37,11 +40,39 @@ pub(crate) fn inherit_for_srcdoc(doc: &mut Document, parent: &Document) {
 
 impl RefreshReferrer {
     pub(crate) fn capture(doc: &Document, opaque: bool) -> Self {
-        Self(Arc::new(ReferrerContext {
-            document: referrer_source(doc).unwrap_or_default().to_owned(),
-            source: (!opaque).then(|| referrer_source(doc)).flatten().map(str::to_owned),
-            policy: effective_policy(doc).and_then(|value| ReferrerPolicy::parse(value.trim())).unwrap_or_default(),
-        }))
+        Self {
+            referrer: Some(Arc::new(ReferrerContext {
+                document: referrer_source(doc).unwrap_or_default().to_owned(),
+                source: (!opaque).then(|| referrer_source(doc)).flatten().map(str::to_owned),
+                policy: effective_policy(doc).and_then(|value| ReferrerPolicy::parse(value.trim())).unwrap_or_default(),
+            })),
+            form_policy: None,
+        }
+    }
+
+    pub(crate) fn for_form(policy: std::sync::Arc<donnatella_dom::Policy>) -> Self {
+        Self { referrer: None, form_policy: Some(policy) }
+    }
+
+    fn allows_form_action(&self, url: &str) -> bool {
+        self.form_policy.as_ref().is_none_or(|policy| policy.allows("form-action", url))
+    }
+
+    /// A custom fixture loader cannot enforce policy on intermediate hops.
+    /// Always route HTTP form submissions through the policy-aware client.
+    pub(crate) fn fetch_navigation(
+        &self, url: &str, directive: &'static str, network: bool,
+        fallback: impl FnOnce(&str) -> Option<EmbeddedResponse>,
+    ) -> Option<EmbeddedResponse> {
+        if !self.allows_form_action(url) {
+            return None;
+        }
+        if is_http_url(url) && (network || self.form_policy.is_some()) {
+            let mut client = crate::page_client();
+            client.policy = client.policy.destination(directive);
+            return self.fetch(url, &client);
+        }
+        fallback(url).filter(|response| self.allows_form_action(&response.url))
     }
 
     pub(crate) fn fetch(&self, url: &str, client: &Client) -> Option<EmbeddedResponse> {
@@ -50,13 +81,17 @@ impl RefreshReferrer {
     }
 
     pub(crate) fn client(&self, client: &Client) -> Client {
-        Client {
-            policy: client.policy.for_document(&self.0.document),
-            referer: self.0.source.clone(),
+        let mut client = client.clone();
+        if let Some(context) = &self.referrer {
+            client.policy = client.policy.for_document(&context.document);
+            client.referer = context.source.clone();
             // An explicit absence must not fall back to the page worker's referrer.
-            referrer_policy: if self.0.source.is_none() { ReferrerPolicy::NoReferrer } else { self.0.policy },
-            ..client.clone()
+            client.referrer_policy = if context.source.is_none() { ReferrerPolicy::NoReferrer } else { context.policy };
         }
+        if let Some(policy) = &self.form_policy {
+            client.policy = client.policy.with_form_action(policy);
+        }
+        client
     }
 }
 

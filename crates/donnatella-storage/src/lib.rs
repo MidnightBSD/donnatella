@@ -28,8 +28,10 @@
 pub mod dirs;
 
 use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock, RwLockReadGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
@@ -390,11 +392,20 @@ pub struct BookmarkFolder {
     pub parent: Option<i64>,
 }
 
+/// Keep both the in-process and the cross-process read locks until dispatch.
+#[derive(Debug)]
+pub struct HttpDispatch<'a> {
+    _local: RwLockReadGuard<'a, ()>,
+    _profile: Option<File>,
+}
+
 /// One SQLite database holding cookies, localStorage, bookmarks and settings.
 /// SessionStorage stays in memory.
 #[derive(Debug)]
 pub struct Store {
     conn: Mutex<Connection>,
+    hsts_dispatch: RwLock<()>,
+    hsts_lock: Option<PathBuf>,
     session: Mutex<HashMap<(String, String), String>>,
 }
 
@@ -406,16 +417,27 @@ impl Store {
         }
         let conn = Connection::open(path)?;
         conn.execute_batch("PRAGMA journal_mode=WAL;")?;
-        Self::initialize(conn)
+        // Use the resolved SQLite filename so aliases to the same profile
+        // coordinate on one file, separate from SQLite's own byte-range locks.
+        let mut lock = path.canonicalize().map_err(|_| rusqlite::Error::InvalidPath(path.to_owned()))?.into_os_string();
+        lock.push(".hsts-lock");
+        Self::initialize(conn, Some(lock.into()))
     }
 
     /// In-memory database (tests).
     pub fn in_memory() -> rusqlite::Result<Store> {
-        Self::initialize(Connection::open_in_memory()?)
+        Self::initialize(Connection::open_in_memory()?, None)
     }
 
-    fn initialize(conn: Connection) -> rusqlite::Result<Self> {
+    fn initialize(conn: Connection, hsts_lock: Option<PathBuf>) -> rusqlite::Result<Self> {
         conn.execute_batch(SCHEMA)?;
+        // Expired rows are ignored on lookup. Cleanup may wait for another
+        // open when the profile has an active writer.
+        if let Err(error) = conn.execute("DELETE FROM hsts WHERE expires<=?1", [now_secs()]) {
+            if !matches!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)) {
+                return Err(error);
+            }
+        }
         if !conn.prepare("SELECT 1 FROM pragma_table_info('cookies') WHERE name = 'same_site'")?.exists([])? {
             conn.execute_batch("ALTER TABLE cookies ADD COLUMN same_site TEXT NOT NULL DEFAULT 'Lax';")?;
         }
@@ -428,6 +450,8 @@ impl Store {
         }
         Ok(Self {
             conn: Mutex::new(conn),
+            hsts_dispatch: RwLock::new(()),
+            hsts_lock,
             session: Mutex::new(HashMap::new()),
         })
     }
@@ -591,37 +615,64 @@ impl Store {
 
     // ---- transport security ----------------------------------------------
 
+    // A fresh descriptor for every guard keeps concurrent readers independent.
+    // Closing it releases the advisory lock, including on process exit.
+    fn profile_lock(&self, exclusive: bool) -> std::io::Result<Option<File>> {
+        let Some(path) = &self.hsts_lock else { return Ok(None) };
+        let file = OpenOptions::new().read(true).write(true).create(true)
+            .truncate(false).mode(0o600).open(path)?;
+        if exclusive {
+            file.lock()?;
+        } else {
+            file.lock_shared()?;
+        }
+        Ok(Some(file))
+    }
+
     /// Record a verified HTTPS host policy. Never accept a policy for an
     /// IP address or allow one site to cover a shared public suffix.
-    pub fn set_hsts(&self, host: &str, seconds: i64, subdomains: bool) {
+    pub fn set_hsts(&self, host: &str, seconds: i64, subdomains: bool) -> std::io::Result<()> {
         let host = host.trim_end_matches('.').to_ascii_lowercase();
         if host.is_empty() || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok()
             || (is_public_suffix(&host) && psl::suffix(host.as_bytes()).is_some_and(|s| s.is_known()))
         {
-            return;
+            return Ok(());
         }
+        let _update = self.hsts_dispatch.write().unwrap();
+        let _profile = self.profile_lock(true)?;
         let db = self.conn.lock().unwrap();
         if seconds <= 0 {
-            let _ = db.execute("DELETE FROM hsts WHERE host=?1", [&host]);
+            db.execute("DELETE FROM hsts WHERE host=?1", [&host]).map_err(std::io::Error::other)?;
         } else {
-            let _ = db.execute("INSERT OR REPLACE INTO hsts VALUES (?1, ?2, ?3)",
-                rusqlite::params![host, now_secs().saturating_add(seconds), subdomains]);
+            db.execute("INSERT OR REPLACE INTO hsts VALUES (?1, ?2, ?3)",
+                rusqlite::params![host, now_secs().saturating_add(seconds), subdomains]).map_err(std::io::Error::other)?;
         }
+        Ok(())
     }
 
-    pub fn requires_https(&self, host: &str) -> bool {
+    /// Serialize the final plaintext dispatch decision with HSTS updates.
+    /// Drop the guard as soon as the request is committed to the transport.
+    pub fn http_dispatch(&self, host: &str) -> std::io::Result<Option<HttpDispatch<'_>>> {
+        let guard = HttpDispatch {
+            _local: self.hsts_dispatch.read().unwrap(),
+            _profile: self.profile_lock(false)?,
+        };
+        Ok((!self.requires_https(host).map_err(std::io::Error::other)?).then_some(guard))
+    }
+
+    pub fn requires_https(&self, host: &str) -> rusqlite::Result<bool> {
         let host = host.trim_end_matches('.').to_ascii_lowercase();
         let db = self.conn.lock().unwrap();
-        let Ok(mut query) = db.prepare_cached(
+        let mut query = db.prepare_cached(
             "SELECT 1 FROM hsts WHERE host=?1 AND expires>?2 AND (subdomains OR host=?3)"
-        ) else { return false };
+        )?;
         let mut candidate = host.as_str();
         let now = now_secs();
         loop {
-            if query.exists(rusqlite::params![candidate, now, &host]).unwrap_or(false) {
-                return true;
+            if query.exists(rusqlite::params![candidate, now, &host])? {
+                return Ok(true);
             }
-            let Some((_, parent)) = candidate.split_once('.') else { return false };
+            let Some((_, parent)) = candidate.split_once('.') else { return Ok(false) };
             candidate = parent;
         }
     }
@@ -1087,25 +1138,88 @@ mod tests {
         let path = dir.join("profile.sqlite");
         {
             let s = Store::open(&path).unwrap();
-            s.set_hsts("Example.org.", 60, false);
-            assert!(s.requires_https("example.org"));
-            assert!(!s.requires_https("a.example.org"));
-            s.set_hsts("example.org", 60, true);
+            s.set_hsts("Example.org.", 60, false).unwrap();
+            assert!(s.requires_https("example.org").unwrap());
+            assert!(!s.requires_https("a.example.org").unwrap());
+            s.set_hsts("example.org", 60, true).unwrap();
             for host in ["127.0.0.1", "[::1]", "com", "co.uk", "github.io"] {
-                s.set_hsts(host, 60, true);
-                assert!(!s.requires_https(host), "{host}");
+                s.set_hsts(host, 60, true).unwrap();
+                assert!(!s.requires_https(host).unwrap(), "{host}");
             }
         }
         {
             let s = Store::open(&path).unwrap();
-            assert!(s.requires_https("a.b.example.org"));
-            assert!(!Store::in_memory().unwrap().requires_https("example.org"));
-            s.set_hsts("a.example.org", 0, false);
-            assert!(s.requires_https("a.example.org"));
+            assert!(s.requires_https("a.b.example.org").unwrap());
+            assert!(!Store::in_memory().unwrap().requires_https("example.org").unwrap());
+            s.set_hsts("a.example.org", 0, false).unwrap();
+            assert!(s.requires_https("a.example.org").unwrap());
             s.conn.lock().unwrap().execute("UPDATE hsts SET expires=0", []).unwrap();
-            assert!(!s.requires_https("example.org"));
+            assert!(!s.requires_https("example.org").unwrap());
+        }
+        {
+            let s = Store::open(&path).unwrap();
+            assert!(!s.conn.lock().unwrap().prepare("SELECT 1 FROM hsts").unwrap().exists([]).unwrap());
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hsts_dispatch_coordinates_profile_handles_and_processes() {
+        const CHILD: &str = "DONNATELLA_TEST_HSTS_PROFILE";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let other = Store::open(Path::new(&path)).unwrap();
+            let file = OpenOptions::new().write(true).open(other.hsts_lock.unwrap()).unwrap();
+            assert!(matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("donna-hsts-process-{}", std::process::id()));
+        let path = dir.join("profile.sqlite");
+        let s = Store::open(&path).unwrap();
+        let other = Store::open(&path).unwrap();
+        let first = s.http_dispatch("example.org").unwrap().unwrap();
+        let second = other.http_dispatch("example.org").unwrap().unwrap();
+        drop(first);
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::hsts_dispatch_coordinates_profile_handles_and_processes"])
+            .env(CHILD, &path).output().unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+        drop(second);
+        s.set_hsts("example.org", 60, true).unwrap();
+        assert!(other.http_dispatch("a.example.org").unwrap().is_none());
+        drop((s, other));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hsts_cleanup_contention_keeps_the_profile_available() {
+        let dir = std::env::temp_dir().join(format!("donna-hsts-busy-{}", std::process::id()));
+        let path = dir.join("profile.sqlite");
+        let s = Store::open(&path).unwrap();
+        s.set_setting("test", "saved").unwrap();
+        s.conn.lock().unwrap().execute_batch("BEGIN IMMEDIATE").unwrap();
+        let conn = Connection::open(&path).unwrap();
+        conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let other = Store::initialize(conn, s.hsts_lock.clone()).unwrap();
+        assert_eq!(other.setting("test").unwrap().as_deref(), Some("saved"));
+        s.conn.lock().unwrap().execute_batch("ROLLBACK").unwrap();
+        other.set_setting("test", "updated").unwrap();
+        assert_eq!(s.setting("test").unwrap().as_deref(), Some("updated"));
+        drop((s, other));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hsts_dispatch_excludes_updates_and_surfaces_database_failures() {
+        let s = Store::in_memory().unwrap();
+        let permit = s.http_dispatch("a.example.org").unwrap().unwrap();
+        assert!(s.hsts_dispatch.try_write().is_err());
+        drop(permit);
+        s.set_hsts("example.org", 60, true).unwrap();
+        assert!(s.http_dispatch("a.example.org").unwrap().is_none());
+        s.conn.lock().unwrap().execute_batch("DROP TABLE hsts").unwrap();
+        assert!(s.set_hsts("example.org", 60, true).is_err());
+        assert!(s.requires_https("example.org").is_err());
+        assert!(s.http_dispatch("example.org").is_err());
     }
 
     #[test]
@@ -1408,12 +1522,12 @@ mod same_site_tests {
             expires INTEGER, host_only INTEGER, secure INTEGER, http_only INTEGER,
             created INTEGER, PRIMARY KEY (name,domain,path));
             INSERT INTO cookies VALUES ('id','old','example.org','/',NULL,1,0,0,1);").unwrap();
-        let store = Store::initialize(conn).unwrap();
+        let store = Store::initialize(conn, None).unwrap();
         let url = "https://example.org/";
         assert_eq!(store.request_cookie_header(url, CrossSiteSafeNavigation).as_deref(), Some("id=old"));
         assert_eq!(store.request_cookie_header(url, CrossSiteResource), None);
         store.store_set_cookie(url, "id=new; SameSite=Strict");
-        let reopened = Store::initialize(store.conn.into_inner().unwrap()).unwrap();
+        let reopened = Store::initialize(store.conn.into_inner().unwrap(), None).unwrap();
         assert_eq!(reopened.request_cookie_header(url, CrossSiteSafeNavigation), None);
         assert_eq!(reopened.cookie_header(url).as_deref(), Some("id=new"));
     }

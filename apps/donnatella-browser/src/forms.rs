@@ -8,9 +8,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Submission {
     Get {
+        form_policy: Option<std::sync::Arc<donnatella_dom::Policy>>,
         url: String,
     },
     Post {
+        form_policy: Option<std::sync::Arc<donnatella_dom::Policy>>,
         url: String,
         content_type: String,
         body: Vec<u8>,
@@ -18,9 +20,15 @@ pub(crate) enum Submission {
 }
 
 impl Submission {
+    pub(crate) fn form_policy(&self) -> Option<&std::sync::Arc<donnatella_dom::Policy>> {
+        match self {
+            Self::Get { form_policy, .. } | Self::Post { form_policy, .. } => form_policy.as_ref(),
+        }
+    }
+
     pub(crate) fn url(&self) -> &str {
         match self {
-            Self::Get { url } | Self::Post { url, .. } => url,
+            Self::Get { url, .. } | Self::Post { url, .. } => url,
         }
     }
 }
@@ -320,6 +328,7 @@ pub(crate) fn build_submission_from_entries(
     };
     let mut url = action_url(doc, attribute("action", "formaction"))?;
     if !doc.policy.allows("form-action", &url.to_string()) { return None; }
+    let form_policy = doc.policy.active().then(|| std::sync::Arc::new(doc.policy.clone()));
     let method = attribute("method", "formmethod");
     if method.eq_ignore_ascii_case("dialog") {
         return None;
@@ -332,6 +341,7 @@ pub(crate) fn build_submission_from_entries(
     }
     if !http && url.scheme != "data" {
         return Some(Submission::Get {
+            form_policy,
             url: url.to_string(),
         });
     }
@@ -345,6 +355,7 @@ pub(crate) fn build_submission_from_entries(
         }
         url.query = Some(urlencoded(&entries, encoding));
         return Some(Submission::Get {
+            form_policy,
             url: url.to_string(),
         });
     }
@@ -364,6 +375,7 @@ pub(crate) fn build_submission_from_entries(
         )
     };
     Some(Submission::Post {
+        form_policy,
         url: url.to_string(),
         content_type,
         body,
@@ -382,6 +394,17 @@ mod tests {
     }
 
     #[test]
+    fn response_sandbox_controls_native_form_submission() {
+        let (mut doc, form) = document("<form action=/ok method=post></form>");
+        for (sandbox, allowed) in [("sandbox allow-scripts", false), ("sandbox allow-forms", true)] {
+            doc.policy = donnatella_dom::Policy::response(doc.url.as_deref().unwrap(), &[
+                ("Content-Security-Policy".into(), sandbox.into())
+            ]);
+            assert_eq!(build_submission(&doc, form, None).is_some(), allowed);
+        }
+    }
+
+    #[test]
     fn form_action_uses_the_resolved_destination_and_submitter() {
         let (mut doc, form) = document("<form action=/ok><button id=go formaction=https://other.example/submit></button></form>");
         doc.policy = donnatella_dom::Policy::response(doc.url.as_deref().unwrap(), &[
@@ -392,21 +415,46 @@ mod tests {
     }
 
     #[test]
+    fn get_and_post_retain_the_submitting_document_policy() {
+        let (mut doc, form) = document("<form action=/submit target=receipt><input name=q value=ok></form>");
+        doc.policy = donnatella_dom::Policy::response(doc.url.as_deref().unwrap(), &[
+            ("Content-Security-Policy".into(), "form-action 'self'".into())
+        ]);
+        for method in ["get", "post"] {
+            doc.set_attribute(form, "method", method);
+            let submission = build_submission(&doc, form, None).unwrap();
+            let policy = submission.form_policy().unwrap();
+            let destination_policy = donnatella_dom::Policy::response("https://parent.test/", &[
+                ("Content-Security-Policy".into(), "frame-src https:".into())
+            ]);
+            let client = crate::refresh_referrer::RefreshReferrer::for_form(policy.clone()).client(&donnatella_net::Client {
+                policy: donnatella_net::ResourcePolicy::default().with_csp(&destination_policy).destination("frame-src"),
+                ..Default::default()
+            });
+            assert!(client.policy.check(&donnatella_net::Url::parse(submission.url()).unwrap()).is_ok());
+            assert!(client.policy.check(&donnatella_net::Url::parse("https://other.test/redirect").unwrap()).is_err());
+        }
+    }
+
+    #[test]
     fn get_uses_the_document_encoding_and_legacy_charset_list() {
         let (mut doc, form) = document("<form action=/result><input name=café value='€😀'><input type=hidden name=_charset_></form>");
         doc.character_encoding = "windows-1252";
         let get = |doc: &Document| build_submission(doc, form, None).unwrap();
         assert_eq!(get(&doc), Submission::Get {
+            form_policy: None,
             url: "https://example.test/result?caf%E9=%80%26%23128512%3B&_charset_=windows-1252".into(),
         });
 
         doc.set_attribute(form, "accept-charset", "unknown,windows-1252");
         assert_eq!(get(&doc), Submission::Get {
+            form_policy: None,
             url: "https://example.test/result?caf%C3%A9=%E2%82%AC%F0%9F%98%80&_charset_=UTF-8".into(),
         });
 
         doc.legacy_html_compatibility = true;
         assert_eq!(get(&doc), Submission::Get {
+            form_policy: None,
             url: "https://example.test/result?caf%E9=%80%26%23128512%3B&_charset_=windows-1252".into(),
         });
     }
@@ -418,6 +466,7 @@ mod tests {
 あ</textarea></form>",
         );
         assert_eq!(build_submission(&doc, form, None).unwrap(), Submission::Post {
+            form_policy: None,
             url: "https://example.test/result".into(),
             content_type: "application/x-www-form-urlencoded".into(),
             body: b"%82%A0=%82%A0%0D%0A%82%A0".to_vec(),
@@ -425,6 +474,7 @@ mod tests {
 
         doc.set_attribute(form, "enctype", "text/plain");
         assert_eq!(build_submission(&doc, form, None).unwrap(), Submission::Post {
+            form_policy: None,
             url: "https://example.test/result".into(),
             content_type: "text/plain".into(),
             body: b"\x82\xA0=\x82\xA0\r\n\x82\xA0\r\n".to_vec(),
@@ -470,11 +520,13 @@ mod tests {
         doc.set_attribute(node, "value", "cats & dogs");
         assert_eq!(form_owner(&doc, node), Some(node));
         assert_eq!(build_submission(&doc, node, None), Some(Submission::Get {
+            form_policy: None,
             url: "https://example.test/search?cats+%26+dogs".into(),
         }));
         doc.character_encoding = "windows-1252";
         doc.set_attribute(node, "value", "café");
         assert_eq!(build_submission(&doc, node, None), Some(Submission::Get {
+            form_policy: None,
             url: "https://example.test/search?caf%E9".into(),
         }));
     }
@@ -498,6 +550,7 @@ mod tests {
         assert_eq!(form_owner(&doc, node), Some(node));
         doc.set_attribute(node, "value", "cats & dogs");
         assert_eq!(build_submission(&doc, node, None), Some(Submission::Get {
+            form_policy: None,
             url: "https://example.test/search.xhtml?cats+%26+dogs".into(),
         }));
     }
@@ -511,15 +564,18 @@ mod tests {
         doc.url = Some("https://example.test/start".into());
         let form = doc.get_elements_by_tag_name("form")[0];
         assert_eq!(build_submission(&doc, form, None), Some(Submission::Get {
+            form_policy: None,
             url: "https://example.test/search?cats+%26+dogs".into(),
         }));
         let input = doc.get_elements_by_tag_name("input")[0];
         doc.set_attribute(input, "name", "other");
         assert_eq!(build_submission(&doc, form, None), Some(Submission::Get {
+            form_policy: None,
             url: "https://example.test/search?other=cats+%26+dogs".into(),
         }));
         let (modern, form) = document("<form><input name=isindex value=hello></form>");
         assert_eq!(build_submission(&modern, form, None), Some(Submission::Get {
+            form_policy: None,
             url: "https://example.test/start?isindex=hello#document".into(),
         }));
     }
@@ -542,6 +598,7 @@ mod tests {
         assert_eq!(
             build_submission(&doc, form, None),
             Some(Submission::Get {
+                form_policy: None,
                 url: "https://example.test/result?x=before&x=textarea&x=a*b%7E%2B+%C3%BC&x=selected&_ChArSeT_=UTF-8&x=after#anchor".into()
             })
         );
@@ -556,6 +613,7 @@ mod tests {
         assert_eq!(
             build_submission(&doc, form, None),
             Some(Submission::Get {
+                form_policy: None,
                 url: "https://example.test/start?inside=yes#document".into()
             })
         );
@@ -584,6 +642,7 @@ mod tests {
         assert_eq!(
             build_submission(&doc, form, None),
             Some(Submission::Get {
+                form_policy: None,
                 url: "https://example.test/target?#fragment".into()
             })
         );
@@ -616,6 +675,7 @@ mod tests {
         assert_eq!(
             build_submission(&doc, form, None),
             Some(Submission::Get {
+                form_policy: None,
                 url: "https://example.test/start?first=yes&nested=yes&tick=on&radio=new#document"
                     .into()
             })
@@ -650,6 +710,7 @@ mod tests {
         assert_eq!(state[1].label, "Displayed");
         assert_eq!(state[1].value, "A \u{a0} B");
         assert_eq!(build_submission(&doc, form, None), Some(Submission::Get {
+            form_policy: None,
             url: "https://example.test/start?fallback=A+%C2%A0+B&last=two&multi=&multi=second#document".into()
         }));
     }
@@ -660,6 +721,7 @@ mod tests {
             "<form><select name=pick size=0><option value=first>First</option><option value=second>Second</option></select></form>",
         );
         assert_eq!(build_submission(&doc, form, None), Some(Submission::Get {
+            form_policy: None,
             url: "https://example.test/start?pick=first#document".into(),
         }));
     }
@@ -676,6 +738,7 @@ mod tests {
         assert_eq!(
             build_submission(&doc, form, None),
             Some(Submission::Get {
+                form_policy: None,
                 url: "https://example.test/start?pick=new#document".into()
             })
         );
@@ -697,6 +760,7 @@ mod tests {
         assert_eq!(
             build_submission(&doc, form, Some(submitter(&doc, "go"))),
             Some(Submission::Post {
+                form_policy: None,
                 url: "https://example.test/folder/next?keep=1#local".into(),
                 content_type: "text/plain".into(),
                 body: b"q=caf\xc3\xa9\r\ngo=selected\r\n".to_vec(),
@@ -721,6 +785,7 @@ mod tests {
         assert_eq!(submission_target(&doc, form, external), Some("receipt"));
         assert_eq!(submission_target(&doc, form, empty), Some(""));
         assert_eq!(build_submission(&doc, form, external), Some(Submission::Post {
+            form_policy: None,
             url: "https://example.test/save".into(),
             content_type: "application/x-www-form-urlencoded".into(),
             body: b"q=hello&go=send".to_vec(),
@@ -780,6 +845,7 @@ mod tests {
             assert_eq!(
                 build_submission(&doc, form, Some(image)),
                 Some(Submission::Get {
+                    form_policy: None,
                     url: format!("https://example.test/map?region=sea{suffix}")
                 })
             );
@@ -798,6 +864,7 @@ mod tests {
         doc.character_encoding = "windows-1252";
         for (submitter, path) in [(None, "caf%C3%A9"), (Some(submitter(&doc, "override")), "over")] {
             assert_eq!(build_submission(&doc, form, submitter), Some(Submission::Post {
+                form_policy: None,
                 url: format!("https://example.test/forms/{path}?keep=%DF#caf%C3%A9"),
                 content_type: "application/x-www-form-urlencoded".into(),
                 body: b"entry=%C3%9F".to_vec(),
@@ -819,6 +886,7 @@ mod tests {
         assert_eq!(
             build_submission(&doc, form, None),
             Some(Submission::Post {
+                form_policy: None,
                 url: "https://example.test/post?keep=1".into(),
                 content_type: "application/x-www-form-urlencoded".into(),
                 body: b"a%0D%0Ab=one%0D%0Atwo%0D%0Athree%0D%0Alast&file=".to_vec(),
@@ -827,6 +895,7 @@ mod tests {
         assert_eq!(
             build_submission(&doc, form, Some(submitter(&doc, "plain"))),
             Some(Submission::Post {
+                form_policy: None,
                 url: "https://example.test/start?existing=1#document".into(),
                 content_type: "text/plain".into(),
                 body: b"a\r\nb=one\r\ntwo\r\nthree\r\nlast\r\nfile=\r\n".to_vec(),
@@ -845,6 +914,7 @@ mod tests {
         assert_eq!(
             build_submission(&doc, form, None),
             Some(Submission::Post {
+                form_policy: None,
                 url: "https://example.test/start?existing=1#document".into(),
                 content_type: "application/x-www-form-urlencoded".into(),
                 body: b"field=%F0%9F%98%80a%0D%0A%D0%B1c%0D%0A%0D%0AZ&soft=unchanged".to_vec(),
@@ -920,6 +990,7 @@ mod tests {
             build_submission_with_files(&doc, form, None, false, |element| (element == node)
                 .then_some(uploads.as_slice())),
             Some(Submission::Get {
+                form_policy: None,
                 url: "https://example.test/start?doc=first+file#document".into()
             })
         );
@@ -937,6 +1008,7 @@ mod tests {
         assert_eq!(
             build_submission(&doc, form, None),
             Some(Submission::Get {
+                form_policy: None,
                 url: "https://example.test/start?q=123+%D7%A9%D7%9C%D7%95%D7%9D&q.dir=rtl#document"
                     .into()
             })
@@ -952,6 +1024,7 @@ mod tests {
         assert_eq!(
             build_submission(&doc, form, Some(submitter(&doc, "send"))),
             Some(Submission::Get {
+                form_policy: None,
                 url: "https://example.test/start?_charset_=UTF-8&charset.dir=rtl&go=yes&go.dir=rtl#document".into(),
             })
         );

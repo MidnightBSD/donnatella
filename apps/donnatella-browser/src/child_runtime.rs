@@ -303,11 +303,8 @@ impl Child {
                 }
                 Source::Refresh(url, referrer) => {
                     if !embedded::allowed_from(parent, url) || !parent_csp.allows("frame-src", url) { return Err(ChildLoadError::Failed); }
-                    fetched = if images.is_some() && embedded::is_http_url(url) {
-                        referrer.fetch(url, &donnatella_net::Client { policy: crate::PAGE_POLICY.with_borrow(|policy| policy.clone().destination("frame-src")), ..crate::page_client() })
-                    } else {
-                        fetch_document(url)
-                    }.ok_or(ChildLoadError::Failed)?;
+                    fetched = referrer.fetch_navigation(url, "frame-src", images.is_some(), fetch_document)
+                        .ok_or(ChildLoadError::Failed)?;
                     Some(&fetched)
                 }
                 Source::Posted(response) => Some(response),
@@ -358,20 +355,21 @@ impl Child {
                     return Err(ChildLoadError::Failed);
                 };
 
+            let policy = if let Some(response) = response {
+                response.policy.embedded(&parent_csp).ok_or(ChildLoadError::Failed)?
+            } else {
+                parent_csp.inherited()
+            };
             let (mut document, alternate) = embedded::parse_embedded_document_with_fallback(
                 &markup,
                 url,
                 base,
                 content_type,
-                key.scripts.enabled,
+                key.scripts.enabled && policy.scripts_allowed(),
                 margins,
             );
             let markup = alternate.map_or(markup, Arc::from);
-            document.policy = if let Some(response) = response {
-                response.policy.embedded(&parent_csp).ok_or(ChildLoadError::Failed)?
-            } else {
-                parent_csp.inherited()
-            };
+            document.policy = policy;
             document.apply_meta_policy();
             document.character_encoding = encoding;
             document.initialize_preferred_stylesheet_set(response.and_then(|response| response.default_style.clone()));
@@ -409,7 +407,7 @@ impl Child {
                 _ => false,
             }
         });
-        let scripts = if let Some(initial) = initial.as_ref().filter(|_| adopt_initial) {
+        let mut scripts = if let Some(initial) = initial.as_ref().filter(|_| adopt_initial) {
             let live_doc = initial.document.host().doc.borrow();
             document.inherited_base_url.clone_from(&live_doc.inherited_base_url);
             document.scripting_enabled = live_doc.scripting_enabled;
@@ -421,6 +419,11 @@ impl Child {
         } else {
             key.scripts
         };
+        scripts.enabled &= document.policy.scripts_allowed();
+        scripts.forms_allowed &= document.policy.forms_allowed();
+        scripts.opaque_origin |= document.policy.sandboxed_origin();
+        scripts.meta_refresh_allowed &= document.policy.scripts_allowed();
+        document.scripting_enabled &= scripts.enabled;
         let history_response = match source {
             Source::History(entry) => entry.response.clone(),
             _ => Arc::new(child_history::Response {
@@ -710,7 +713,7 @@ impl Child {
             let parent_request = match self.nested_navigation.take_parent_request(
                 &engine.host.doc.borrow(), &self.embedded_objects,
             ) {
-                Some(nested_navigation::ParentPayload::Get(request)) => Some(request),
+                Some(nested_navigation::ParentPayload::Get(request, referrer)) => Some((request, referrer)),
                 Some(nested_navigation::ParentPayload::Post(post)) => { parent_post = Some(post); None },
                 None => None,
             };
@@ -735,7 +738,10 @@ impl Child {
                             initiator: embedded::is_about_blank(&url).then(|| engine.navigation_initiator()),
                             url, replace: true,
                         }
-                    })).or(parent_request),
+                    })).or_else(|| parent_request.map(|(request, referrer)| {
+                        refresh_referrer = referrer;
+                        request
+                    })),
                 validation.or_else(|| engine.take_picker_request().and_then(|node| {
                     crate::script_picker_action(&engine.host.doc.borrow(), node)
                 })),
@@ -3329,6 +3335,22 @@ mod tests {
     }
 
     #[test]
+    fn targeted_get_checks_redirects_without_an_image_client() {
+        let (start, finish, referrer, server) = super::form_redirect_server();
+        let mut children = ChildDocuments::default();
+        let render = |children: &mut ChildDocuments, url: &str| {
+            children.render(
+                1, 0, Source::Refresh(url, &referrer), &start, None,
+                ScriptSettings::for_frame(false, None), [160, 100], (None, None),
+                &|_| panic!("form bypassed policy-aware fetch"), &|_| None,
+            )
+        };
+        assert!(render(&mut children, &start).is_none());
+        assert_eq!(render(&mut children, &finish).unwrap().url, finish);
+        server.join().unwrap();
+    }
+
+    #[test]
     fn runtime_and_fetched_document_survive_resize_but_restart_on_navigation() {
         let mut children = ChildDocuments::default();
         let fetches = Cell::new(0);
@@ -3512,7 +3534,7 @@ mod tests {
         assert_eq!(ready.len(), 2);
         assert!(ready.iter().all(|entry| Arc::ptr_eq(&entry.token, token)));
         assert!(matches!(ready[0].output.action.as_ref(),
-            Some(crate::ControlAction::Navigate { request: crate::Submission::Get { url }, target: None, .. })
+            Some(crate::ControlAction::Navigate { request: crate::Submission::Get { url, .. }, target: None, .. })
                 if url == "https://example.test/inside?"));
         assert!(matches!(ready[1].output.action.as_ref(),
             Some(crate::ControlAction::Navigate { request: crate::Submission::Post { url, .. }, target: Some(target), .. })
@@ -3615,4 +3637,42 @@ mod tests {
         assert_eq!(cache.len(), 128);
         assert!(cache.bytes() <= embedded::MAX_NESTED_RESPONSE_CACHE_BYTES);
     }
+}
+
+// The second request must be the allowed control, never the 302 target.
+#[cfg(test)]
+fn form_redirect_server() -> (String, String, RefreshReferrer, std::thread::JoinHandle<()>) {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let start = format!("{base}/start");
+    let finish = format!("{base}/finish");
+    let policy = donnatella_dom::Policy::response(&start, &[
+        ("Content-Security-Policy".into(), format!("form-action {start} {finish}")),
+    ]);
+    let server = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        for path in ["/start", "/finish"] {
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                        std::thread::sleep(Duration::from_millis(5)),
+                    Err(error) => panic!("waiting for {path}: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut lines = BufReader::new(&stream).lines();
+            let request = lines.next().unwrap().unwrap();
+            assert_eq!(request.split_whitespace().nth(1), Some(path));
+            for line in lines {
+                if line.unwrap().is_empty() { break; }
+            }
+            let status = if path == "/start" { "302 Found\r\nLocation: /blocked" } else { "200 OK" };
+            write!(stream, "HTTP/1.1 {status}\r\nCache-Control: no-store\r\nContent-Type: text/html\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone").unwrap();
+        }
+    });
+    (start, finish, RefreshReferrer::for_form(Arc::new(policy)), server)
 }

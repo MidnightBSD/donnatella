@@ -340,6 +340,10 @@ impl JsEngine {
             loaded_opaque_classic: Default::default(),
             reflection: window_proxy::Reflection::new(&mut ctx)?,
         });
+        // A response sandbox also applies to the top-level browsing context.
+        // Keep network credentials separate from script-visible storage.
+        let opaque_origin = opaque_origin || doc.policy.sandboxed_origin();
+        let store = store.filter(|_| !opaque_origin);
         let origin = Origin::for_url(doc.url.as_deref(), opaque_origin);
         let window = WindowProxy::new_root(agent.reflection.clone(), &mut ctx)?;
         agent.enter_window_realm(&window, &origin, &mut ctx)?;
@@ -383,6 +387,7 @@ impl JsEngine {
             host.parser_scripts.borrow_mut().extend(scripts);
         }
         host.opaque_origin.set(opaque_origin);
+        host.opaque_child_history.set(opaque_origin);
         host.allow_local_files.set(allow_local_files);
         host.realm_agent.replace(Some((Rc::downgrade(agent), origin.clone())));
         ctx.realm().host_defined_mut().insert(origin.clone());
@@ -1649,7 +1654,7 @@ impl JsEngine {
     pub fn set_child_history_position(&mut self, position: &HistoryPosition, opaque_origin: bool) -> JsResult<()> {
         self.host.child_history_length.set(Some(position.length));
         self.host.child_history_index.set(position.index);
-        self.host.opaque_child_history.set(opaque_origin);
+        self.host.opaque_child_history.set(opaque_origin || self.host.opaque_origin.get());
         self.host.history_scroll_restoration.set(Some(position.scroll_restoration));
         *self.host.child_history_state.borrow_mut() = match &position.state {
             Some(state) => state.deserialize(&mut self.ctx)?,

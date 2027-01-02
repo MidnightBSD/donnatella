@@ -1195,19 +1195,25 @@ fn concurrent_requests_share_one_http2_connection() {
             });
         }
     });
-    let client = Client { h2c_prior_knowledge: true, ..Default::default() };
-    for _ in 0..2 {
-        thread::scope(|scope| {
-            for n in 0..6 {
-                let (client, url) = (&client, &url);
-                scope.spawn(move || {
-                    let response = fetch_with(client, &format!("{url}{n}")).unwrap();
-                    assert_eq!(response.text(), format!("/{n}"));
-                });
-            }
-        });
+    let client = Client { h2c_prior_knowledge: true, timeout: Some(Duration::from_secs(10)), ..Default::default() };
+    // Each profile needs its own socket-level dispatch check. Within a
+    // profile, concurrent requests should still share one connection.
+    for store in [None, Some(Arc::new(donnatella_storage::Store::in_memory().unwrap())),
+                  Some(Arc::new(donnatella_storage::Store::in_memory().unwrap()))] {
+        let client = Client { transport_store: store, ..client.clone() };
+        for _ in 0..2 {
+            thread::scope(|scope| {
+                for n in 0..6 {
+                    let (client, url) = (&client, &url);
+                    scope.spawn(move || {
+                        let response = fetch_with(client, &format!("{url}{n}")).unwrap();
+                        assert_eq!(response.text(), format!("/{n}"));
+                    });
+                }
+            });
+        }
     }
-    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    assert_eq!(accepted.load(Ordering::SeqCst), 3);
 }
 
 struct CacheDir(std::path::PathBuf);
@@ -1422,4 +1428,33 @@ fn csp_blocks_connections_before_cors_preflight() {
     assert!(matches!(request_for_script(&client, &request),
         Err(Error::Http(message)) if message.contains("connect-src")));
     assert!(log.lock().unwrap().is_empty());
+}
+
+#[test]
+fn form_action_redirects_preserve_the_submitter_policy_alongside_frame_src() {
+    use donnatella_net::{Policy, ResourcePolicy};
+    for status in [303, 307, 308] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/submit", listener.local_addr().unwrap());
+        let blocked = TcpListener::bind("127.0.0.1:0").unwrap();
+        let location = format!("http://{}/finish", blocked.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = capture_request(&mut stream);
+            assert_eq!(request.body, b"data=test");
+            write!(stream, "HTTP/1.1 {status} Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n").unwrap();
+        });
+        let submitting = Policy::response(&url, &[("Content-Security-Policy".into(), "form-action 'self'".into())]);
+        let parent = Policy::response(&url, &[("Content-Security-Policy".into(), "frame-src http:; form-action 'none'".into())]);
+        let client = Client {
+            policy: ResourcePolicy::default().for_document(&url).with_csp(&parent)
+                .destination("frame-src").with_form_action(&submitting),
+            ..post_test_client()
+        };
+        let result = post_with(&client, &url, "application/x-www-form-urlencoded", b"data=test");
+        assert!(matches!(result, Err(Error::Http(e)) if e.contains("form-action")));
+        server.join().unwrap();
+        blocked.set_nonblocking(true).unwrap();
+        assert_eq!(blocked.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
 }

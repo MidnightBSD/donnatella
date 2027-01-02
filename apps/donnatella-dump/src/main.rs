@@ -57,13 +57,27 @@ fn map_url(url: &str) -> String {
 /// Fetch something the page refers to. Only a page from disk may read files;
 /// without `--url` the page is the local file being rendered.
 fn fetch_for_page(page_url: &str, url: &str, policy: &donnatella_dom::Policy, kind: &'static str) -> Option<donnatella_net::FetchResponse> {
+    fetch_for_page_with_form(page_url, url, policy, kind, None)
+}
+
+fn fetch_for_page_with_form(
+    page_url: &str,
+    url: &str,
+    policy: &donnatella_dom::Policy,
+    kind: &'static str,
+    form_policy: Option<&donnatella_dom::Policy>,
+) -> Option<donnatella_net::FetchResponse> {
     let is_file = |u: &str| donnatella_net::Url::parse(u).is_ok_and(|u| u.scheme() == "file");
     if is_file(url) && !page_url.is_empty() && !is_file(page_url) {
         return None;
     }
     let url = map_url(url);
+    let mut policy = donnatella_net::ResourcePolicy::default().for_document(page_url).with_csp(policy).destination(kind);
+    if let Some(form_policy) = form_policy {
+        policy = policy.with_form_action(form_policy);
+    }
     let client = donnatella_net::Client {
-        policy: donnatella_net::ResourcePolicy::default().for_document(page_url).with_csp(policy).destination(kind),
+        policy,
         cookies: Some(store()),
         ..Default::default()
     };
@@ -75,6 +89,12 @@ const REQUEST_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// A frame element, its connection, and its `src`, `srcdoc` and `sandbox`.
 type FrameSource = (donnatella_dom::NodeId, u64, Option<String>, Option<String>, Option<String>);
+
+struct FrameSubmission {
+    target: String,
+    url: String,
+    policy: donnatella_dom::Policy,
+}
 
 fn html_document(input: &str, mode: ParserMode, scripting: bool, run_scripts: bool) -> (Document, Option<ScriptedParser>) {
     if scripting && run_scripts {
@@ -126,6 +146,8 @@ fn frame_document(response: &donnatella_net::FetchResponse, scripting: bool) -> 
     if !xml && essence != "text/html" {
         return None;
     }
+    let policy = response.document_policy();
+    let scripting = scripting && policy.scripts_allowed();
     let decoded = donnatella_html::decode_markup_with_scripting(&response.body, content_type, xml, None, scripting);
     let (mut doc, parser) = if xml {
         let mut doc = donnatella_xml::parse(&decoded.text).ok()?;
@@ -135,7 +157,7 @@ fn frame_document(response: &donnatella_net::FetchResponse, scripting: bool) -> 
         html_document(&decoded.text, ParserMode::Html5, scripting, true)
     };
     doc.character_encoding = decoded.encoding;
-    apply_policy(&mut doc, response.document_policy(), &decoded.text, parser.is_some());
+    apply_policy(&mut doc, policy, &decoded.text, parser.is_some());
     Some((doc, parser))
 }
 
@@ -165,7 +187,7 @@ impl ImageTasks<'_> {
 struct Frames {
     seen: std::collections::HashSet<FrameSource>,
     /// Form submissions waiting to load: the target frame's name and the URL.
-    submitted: Rc<std::cell::RefCell<Vec<(String, String)>>>,
+    submitted: Rc<std::cell::RefCell<Vec<FrameSubmission>>>,
     navigations: usize,
     realms: Vec<donnatella_js::DocumentRealm>,
 }
@@ -189,20 +211,21 @@ impl Frames {
                 .filter(|frame| !self.seen.contains(frame))
                 .collect()
         };
-        let submitted: Vec<(String, String)> = self.submitted.borrow_mut().drain(..).collect();
-        let navigated: Vec<FrameSource> = {
+        let submitted: Vec<_> = self.submitted.borrow_mut().drain(..).collect();
+        let navigated: Vec<_> = {
             let doc = engine.host.doc.borrow();
-            submitted.into_iter().filter_map(|(target, url)| {
+            submitted.into_iter().filter_map(|FrameSubmission { target, url, policy }| {
                 let node = doc.get_elements_by_tag_name("iframe").into_iter()
                     .chain(doc.get_elements_by_tag_name("frame"))
                     .find(|&node| doc.is_frame_element(node) && doc.get_attribute(node, "name") == Some(&target))?;
                 let sandbox = doc.get_attribute(node, "sandbox").map(str::to_owned);
-                Some((node, doc.frame_connection_epoch(node), Some(url), None, sandbox))
+                Some(((node, doc.frame_connection_epoch(node), Some(url), None, sandbox), policy))
             }).collect()
         };
-        let loads = pending.iter().map(|frame| (frame, false))
-            .chain(navigated.iter().map(|frame| (frame, true)));
-        for (frame, navigation) in loads {
+        let loads = pending.iter().map(|frame| (frame, None))
+            .chain(navigated.iter().map(|(frame, policy)| (frame, Some(policy))));
+        for (frame, form_policy) in loads {
+            let navigation = form_policy.is_some();
             let (node, epoch, src, srcdoc, sandbox) = frame;
             let (node, epoch) = (*node, *epoch);
             let permits = |flag: &str| sandbox.as_deref().is_none_or(|tokens| {
@@ -232,6 +255,7 @@ impl Frames {
                 donnatella_net::Url::parse(page_url).and_then(|base| base.join(src)).ok()
             });
             let parent_policy = engine.host.doc.borrow().policy.clone();
+            let scripting = scripting && parent_policy.scripts_allowed();
             let document = if let Some(markup) = srcdoc {
                 let (mut doc, parser) = html_document(markup, ParserMode::Html5, scripting, true);
                 doc.url = Some("about:srcdoc".into());
@@ -245,7 +269,7 @@ impl Frames {
                     if !base.same_http_origin(&donnatella_net::Url::parse(&url).ok()?) {
                         return None;
                     }
-                    let response = fetch_for_page(page_url, &url, &parent_policy, "frame-src")?;
+                    let response = fetch_for_page_with_form(page_url, &url, &parent_policy, "frame-src", form_policy)?;
                     // a redirect must not bring in another origin's document
                     if response.crossed_origin || !base.same_http_origin(&response.final_url) {
                         return None;
@@ -263,6 +287,8 @@ impl Frames {
                     .and_then(|initial| initial.document.window_proxy().cloned());
                 let origin = engine.origin().clone();
                 let policy = document.policy.clone();
+                let scripting = scripting && policy.scripts_allowed();
+                let opaque = opaque || policy.sandboxed_origin();
                 let network = donnatella_net::ResourcePolicy::default().for_document(&base).with_csp(&policy);
                 let styles = policy.clone();
                 if let Ok(mut realm) = engine.create_window_document_realm(document, None, opaque, Some(&origin), window) {
@@ -327,7 +353,11 @@ impl Frames {
             if !doc.policy.allows("form-action", &url.to_string()) { return; }
             url.query = Some(donnatella_js::form_entries::urlencoded(doc, form, &entries.entries));
             url.fragment = None;
-            submitted.borrow_mut().push((target.to_string(), url.to_string()));
+            submitted.borrow_mut().push(FrameSubmission {
+                target: target.to_string(),
+                url: url.to_string(),
+                policy: doc.policy.clone(),
+            });
         }));
     }
 
@@ -479,6 +509,7 @@ fn main() -> ExitCode {
     };
     let media_type = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
     let xml = matches!(media_type.as_str(), "application/xml" | "text/xml") || media_type.ends_with("+xml");
+    let scripting = scripting && policy.as_ref().is_none_or(|policy| policy.scripts_allowed());
     let mode = mode.as_deref().unwrap_or(if xml { "xhtml" } else { "html5" });
     let decoded = donnatella_html::decode_markup_with_scripting(
         &input, &content_type, matches!(mode, "xhtml" | "xml"), None, scripting,

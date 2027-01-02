@@ -167,7 +167,8 @@ fn interact_in_child(
                             name.eq_ignore_ascii_case("_parent")
                                 || super::nested_targets::is_other_context_name(name, context_name.as_deref())
                         })?;
-                        Some(ControlAction::Navigate { request: Submission::Get { url }, target: Some(target), user_activation: false })
+                        let form_policy = form_navigation_policy(&result.effect).cloned();
+                        Some(ControlAction::Navigate { request: Submission::Get { url, form_policy }, target: Some(target), user_activation: false })
                     }).flatten();
                     (result, request, targeted_get, native_link, leaf_engine.focused_node(), leaf_engine.host.validation_stamp())
                 })?;
@@ -195,6 +196,7 @@ fn interact_in_child(
                     || std::mem::replace(&mut result.effect, Effect::None),
                     Effect::Control,
                 );
+                let form_policy = form_navigation_policy(&effect).cloned();
                 match effect {
                     Effect::CssWheel(remainder) => wheel = remainder,
                     Effect::Control(ControlAction::FollowLink(ref scripted_link))
@@ -263,6 +265,10 @@ fn interact_in_child(
                         if !scripted {
                             output.action = targeted_get;
                             external = native_link;
+                            if request.is_some() {
+                                output.refresh_referrer = form_policy
+                                    .map(crate::refresh_referrer::RefreshReferrer::for_form);
+                            }
                             output.request = request;
                         }
                     }
@@ -345,7 +351,7 @@ fn external_link(
     policy: crate::page_runtime::LinkPolicy, user_activation: bool,
 ) -> Option<ExternalNavigation> {
     let destination = permitted_external_destination(url, target, source, security_url, policy, user_activation)?;
-    Some(ExternalNavigation { request: Submission::Get { url: url.to_owned() }, destination })
+    Some(ExternalNavigation { request: Submission::Get { form_policy: None, url: url.to_owned() }, destination })
 }
 
 pub(super) fn external_form(
@@ -471,6 +477,13 @@ fn request_for_target(
     })
 }
 
+pub(super) fn form_navigation_policy(effect: &Effect) -> Option<&std::sync::Arc<donnatella_dom::Policy>> {
+    match effect {
+        Effect::Control(ControlAction::Navigate { request, .. }) => request.form_policy(),
+        _ => None,
+    }
+}
+
 fn navigation_destination(effect: &Effect, host: &DomHost, forms_allowed: bool) -> Option<(String, Option<String>)> {
     Some(match effect {
         Effect::Link(hit) | Effect::ServerMap { image: hit, .. } => {
@@ -486,7 +499,7 @@ fn navigation_destination(effect: &Effect, host: &DomHost, forms_allowed: bool) 
         }
         Effect::Control(ControlAction::FollowLink(link)) => (link.url.clone(), link.target.clone()),
         Effect::Control(ControlAction::Navigate {
-            request: Submission::Get { url },
+            request: Submission::Get { url, .. },
             target,
             ..
         }) if forms_allowed => (url.clone(), target.clone()),
@@ -610,6 +623,7 @@ mod tests {
 
         let security_url = "https://example.test/form";
         let post = || Submission::Post {
+            form_policy: None,
             url: "https://example.test/receiver".to_owned(),
             content_type: "application/x-www-form-urlencoded".to_owned(),
             body: b"kind=form".to_vec(),

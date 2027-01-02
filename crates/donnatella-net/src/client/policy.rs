@@ -7,6 +7,7 @@ use donnatella_storage::{same_cookie_site, CookieContext};
 pub struct ResourcePolicy {
     site: Option<String>,
     csp: crate::Policy,
+    form_action: Option<std::sync::Arc<crate::Policy>>,
     destination: Option<&'static str>,
     subresource: bool,
     secure: bool,
@@ -38,6 +39,12 @@ impl ResourcePolicy {
         self
     }
 
+    /// The submitting document can differ from the target frame's parent.
+    pub fn with_form_action(mut self, policy: &crate::Policy) -> Self {
+        self.form_action = Some(std::sync::Arc::new(policy.clone()));
+        self
+    }
+
     pub fn csp(&self) -> &crate::Policy {
         &self.csp
     }
@@ -52,6 +59,9 @@ impl ResourcePolicy {
     }
 
     pub fn check(&self, target: &Url) -> Result<()> {
+        if self.form_action.as_ref().is_some_and(|policy| !policy.allows("form-action", &target.to_string())) {
+            return Err(Error::Http("Content Security Policy blocked form-action".into()));
+        }
         if let Some(kind) = self.destination {
             if self.csp.active() && !self.csp.allows(kind, &target.to_string()) {
                 return Err(Error::Http(format!(

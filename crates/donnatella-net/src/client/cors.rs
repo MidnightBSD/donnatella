@@ -31,7 +31,7 @@ pub fn fetch_cors_with(
     let mut hop = client.clone();
     hop.transport_store = client.transport_store.clone().or_else(|| client.cookies.clone());
     hop.policy = policy;
-    hop.upgrade(&mut current);
+    hop.upgrade(&mut current)?;
     for redirects in 0..=client.max_redirects {
         if !matches!(current.scheme(), "http" | "https") {
             return Err(Error::UnsupportedScheme(current.scheme().into()));
@@ -77,7 +77,7 @@ pub fn fetch_cors_with(
                 return Err(Error::TooManyRedirects);
             }
             let mut next = current.join(location)?;
-            hop.upgrade(&mut next);
+            hop.upgrade(&mut next)?;
             let changes_origin = !current.same_http_origin(&next);
             crossed_origin |= changes_origin;
             tainted_origin |= changes_origin && !same_origin;
@@ -160,7 +160,7 @@ pub fn request_for_script(client: &Client, request: &PageRequest<'_>) -> Result<
     let mut hop = client.clone();
     hop.transport_store = client.transport_store.clone().or_else(|| client.cookies.clone());
     hop.policy = client.policy.for_document(&page.to_string()).destination("connect-src");
-    hop.upgrade(&mut current);
+    hop.upgrade(&mut current)?;
     for _ in 0..=client.max_redirects {
         if !matches!(current.scheme(), "http" | "https") {
             return Err(Error::UnsupportedScheme(current.scheme().into()));
@@ -192,7 +192,7 @@ pub fn request_for_script(client: &Client, request: &PageRequest<'_>) -> Result<
         let follow = response.is_redirect() && !client.manual_redirect;
         if let Some(location) = response.header("location").filter(|_| follow) {
             let mut next = current.join(location)?;
-            hop.upgrade(&mut next);
+            hop.upgrade(&mut next)?;
             let changes_origin = !current.same_http_origin(&next);
             crossed_origin |= changes_origin;
             tainted_origin |= changes_origin && !same_origin;

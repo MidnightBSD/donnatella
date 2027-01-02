@@ -2127,7 +2127,7 @@ mod navigation_tests {
         let form = filled.get_elements_by_tag_name("form")[0];
         assert_eq!(
             crate::forms::build_submission(&filled, form, None),
-            Some(crate::forms::Submission::Get { url: "https://example.test/submit?query=a+b".into() }),
+            Some(crate::forms::Submission::Get { form_policy: None, url: "https://example.test/submit?query=a+b".into() }),
         );
         let mut changed = make_frame("<form><input name='other'></form>");
         changed.restore_child_state(&snapshots, &metrics);
@@ -2185,6 +2185,7 @@ mod navigation_tests {
         assert_eq!(
             crate::forms::build_submission(&submitted, form, None),
             Some(crate::forms::Submission::Get {
+                form_policy: None,
                 url: "https://example.test/select?choice=two".into(),
             }),
         );

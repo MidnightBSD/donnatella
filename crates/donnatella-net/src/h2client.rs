@@ -40,7 +40,7 @@ async fn fetch_async<S: NonBlock + Send + 'static>(
     url: Url,
 ) -> Result<FetchResponse> {
     let (send_request, conn) = connection_settings()
-        .handshake::<_, bytes::Bytes>(BlockingIo::new(stream))
+        .handshake::<_, bytes::Bytes>(BlockingIo::with_dispatch(stream, client.dispatch(&url)))
         .await
         .map_err(h2_error)?;
     let request = request(authority, method, target, client, cookie, &url, &[])?;

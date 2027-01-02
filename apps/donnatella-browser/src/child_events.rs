@@ -1034,7 +1034,7 @@ mod tests {
         engine.eval("image.removeEventListener('click', cancel)").unwrap();
         let (accepted, _) = state.key_default(&mut engine, field, Key::Return, PhysicalSide::Left);
         assert!(matches!(accepted,
-            Effect::Control(ControlAction::Navigate { request: crate::Submission::Get { url }, .. })
+            Effect::Control(ControlAction::Navigate { request: crate::Submission::Get { url, .. }, .. })
                 if url == "https://example.test/target?point.x=17&point.y=16&q=search"));
         assert!(engine.eval("seen.length === 3 && seen.every(Boolean)").unwrap().to_boolean());
     }

@@ -343,6 +343,7 @@ impl RealmAgent {
         window: WindowProxy,
         ctx: &mut boa_engine::Context,
     ) -> JsResult<DocumentRealm> {
+        let opaque_origin = opaque_origin || doc.policy.sandboxed_origin();
         let origin = inheritance.map_or_else(
             || Origin::for_url(doc.url.as_deref(), opaque_origin),
             |(origin, _)| Origin::for_document(OriginSource::Inherited(origin), opaque_origin),
