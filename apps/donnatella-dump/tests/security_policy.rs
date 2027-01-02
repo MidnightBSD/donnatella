@@ -406,3 +406,57 @@ fn nonce_property_authorizes_only_the_prepared_dynamic_script() {
     assert!(console.contains("private-property"), "{console}");
     assert!(console.contains("loaded /allowed.js"), "{console}");
 }
+
+#[test]
+fn header_nonces_authorize_scripts_and_styles_without_matching_value_selectors() {
+    let output = run(
+        "hidden-nonce",
+        "Content-Security-Policy: script-src 'nonce-secret'; style-src 'nonce-secret'\r\n",
+        r#"<style id=sheet nonce=secret>
+          #probe { width: 10px }
+          #probe[nonce] { width: 42px }
+          #probe[nonce^="sec"] { width: 100px }
+        </style>
+        <div id=probe nonce=secret></div>
+        <script id=run nonce=secret>
+          for (const id of ['sheet', 'probe', 'run']) {
+            const node = document.getElementById(id);
+            if (node.nonce !== 'secret' || node.getAttribute('nonce') !== '') throw Error(id);
+          }
+          if (document.querySelector('[nonce^="sec"]')) throw Error('selector leak');
+          console.log('hidden-width=' + getComputedStyle(document.getElementById('probe')).width);
+        </script>"#,
+    );
+    assert!(
+        output.contains("[console.log] hidden-width=42px"),
+        "{output}"
+    );
+}
+
+#[test]
+fn only_header_policies_hide_nonces_on_connection() {
+    let page = r#"<meta http-equiv="Content-Security-Policy" content="script-src 'nonce-ok'">
+        <body><script nonce=ok>
+          const div = document.createElement('div');
+          div.setAttribute('nonce', 'markup');
+          div.nonce = 'property';
+          if (div.getAttribute('nonce') !== 'markup') throw Error('detached');
+          document.body.appendChild(div);
+          if (div.nonce !== 'property') throw Error('lost property');
+          console.log('connected=[' + div.getAttribute('nonce') + ']');
+          div.removeAttribute('nonce');
+          if (div.nonce === '') console.log('cleared');
+        </script>"#;
+    for (name, header, expected) in [
+        ("meta-only", "", "connected=[markup]"),
+        (
+            "report-nonce",
+            "Content-Security-Policy-Report-Only: script-src 'none'\r\n",
+            "connected=[]",
+        ),
+    ] {
+        let output = run(name, header, page);
+        assert!(output.contains(expected), "{output}");
+        assert!(output.contains("[console.log] cleared"), "{output}");
+    }
+}

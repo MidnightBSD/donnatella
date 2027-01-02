@@ -108,12 +108,12 @@ fn html_document(input: &str, mode: ParserMode, scripting: bool, run_scripts: bo
 // A scripted parser starts with an empty arena. Inspect the same head
 // metadata before any speculative request, as in the browser front end.
 fn apply_policy(doc: &mut Document, policy: donnatella_dom::Policy, source: &str, scripted: bool) {
-    doc.policy = policy;
+    doc.set_policy(policy);
     if scripted && source.as_bytes().windows(5).any(|w| w.eq_ignore_ascii_case(b"<meta")) {
         let mut snapshot = donnatella_html::parse_document_with_scripting(source, true);
-        snapshot.policy = doc.policy.clone();
+        snapshot.set_policy(doc.policy.clone());
         snapshot.apply_meta_policy();
-        doc.policy = snapshot.policy;
+        doc.set_policy(snapshot.policy);
     } else {
         doc.apply_meta_policy();
     }
@@ -275,7 +275,7 @@ impl Frames {
                         return None;
                     }
                     let (mut doc, parser) = frame_document(&response, scripting)?;
-                    doc.policy = doc.policy.embedded(&parent_policy)?;
+                    doc.set_policy(doc.policy.embedded(&parent_policy)?);
                     doc.url = Some(response.final_url.to_string());
                     Some((doc, parser))
                 })
