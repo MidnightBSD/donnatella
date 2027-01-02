@@ -596,9 +596,7 @@ fn tls_config(alpn: &[&[u8]]) -> Result<Arc<rustls::ClientConfig>> {
     if let Some((_, cfg)) = configs.iter().find(|(protocols, _)| protocols == alpn) {
         return Ok(cfg.clone());
     }
-    let root_store = rustls::RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-    };
+    let root_store = crate::system_roots()?;
     let provider = rustls::crypto::ring::default_provider();
     let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()

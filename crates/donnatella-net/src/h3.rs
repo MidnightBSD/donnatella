@@ -26,10 +26,8 @@ async fn fetch_async(url: &Url, user_agent: &str, timeout: Option<Duration>) -> 
     let port = url.port_or_default().unwrap_or(443);
     let server_name = host.to_string();
 
-    // TLS config trusting webpki roots, ALPN "h3".
-    let root_store = rustls::RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-    };
+    // TLS config trusting system roots, ALPN "h3".
+    let root_store = crate::system_roots()?;
     #[allow(deprecated)] // ring provider is deprecated upstream (no PQ), still fine for us
     let provider = rustls::crypto::ring::default_provider();
     let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))

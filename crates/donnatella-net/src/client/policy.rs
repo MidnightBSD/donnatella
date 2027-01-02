@@ -14,6 +14,18 @@ pub struct ResourcePolicy {
     cross_site: bool,
 }
 
+fn trustworthy_local(host: &str) -> bool {
+    match url::Host::parse(host) {
+        Ok(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Ok(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Ok(url::Host::Domain(name)) => {
+            let name = name.strip_suffix('.').unwrap_or(&name);
+            name == "localhost" || name.ends_with(".localhost")
+        }
+        Err(_) => false,
+    }
+}
+
 impl ResourcePolicy {
     /// No initiator (address bar or standalone client) starts at the first URL.
     pub fn navigation(initiator: Option<&str>) -> Self {
@@ -54,8 +66,12 @@ impl ResourcePolicy {
         self
     }
 
-    pub(super) fn upgrades(&self) -> bool {
-        self.subresource && self.csp.upgrades()
+    pub(super) fn upgrades(&self, target: &Url) -> bool {
+        (self.subresource && self.csp.upgrades())
+            || (self.secure
+                && matches!(self.destination, Some("img-src" | "media-src"))
+                && !trustworthy_local(target.host_str())
+                && matches!(url::Host::parse(target.host_str()), Ok(url::Host::Domain(_))))
     }
 
     pub fn check(&self, target: &Url) -> Result<()> {
@@ -69,7 +85,7 @@ impl ResourcePolicy {
                 )));
             }
         }
-        if self.secure && target.scheme() == "http" {
+        if self.secure && target.scheme() == "http" && !trustworthy_local(target.host_str()) {
             return Err(Error::Http("insecure subresource URL refused".into()));
         }
         Ok(())
@@ -104,6 +120,27 @@ impl ResourcePolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_content_classification() {
+        let policy = ResourcePolicy::default().for_document("https://one.example.org/");
+        for host in ["localhost", "x.localhost.", "127.0.0.8", "[::1]"] {
+            let url = Url::parse(&format!("http://{host}/")).unwrap();
+            assert!(policy.check(&url).is_ok());
+            assert!(!policy.clone().destination("img-src").upgrades(&url));
+        }
+        let image = policy.clone().destination("img-src");
+        for host in ["192.0.2.1", "[::2]"] {
+            let url = Url::parse(&format!("http://{host}/")).unwrap();
+            assert!(!image.upgrades(&url));
+            assert!(image.check(&url).is_err());
+        }
+        let url = Url::parse("http://localhost.example.org/").unwrap();
+        assert!(image.upgrades(&url));
+        assert!(policy.clone().destination("media-src").upgrades(&url));
+        assert!(!policy.clone().destination("script-src-elem").upgrades(&url));
+        assert!(policy.check(&url).is_err());
+    }
 
     #[test]
     fn redirect_chain_retains_site_and_transport_restrictions() {

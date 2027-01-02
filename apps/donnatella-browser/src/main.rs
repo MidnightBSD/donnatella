@@ -36,6 +36,7 @@ mod refresh_referrer;
 mod page_styles;
 mod prefetch;
 mod preferences;
+mod private_cache;
 mod print;
 mod dialog_input;
 mod forms;
@@ -411,8 +412,13 @@ fn main() {
     let temp = Rc::new(RefCell::new(None));
     let font_cache = temp.clone();
     app.connect_startup(move |_| {
-        if visited_links::is_private() {
-            let dir = tempfile::tempdir().expect("private font directory");
+        let private = visited_links::is_private();
+        let session = private_cache::startup(private).unwrap_or_else(|err| {
+            if private { panic!("cannot isolate private fonts: {err}"); }
+            eprintln!("Private cache cleanup failed: {err}");
+            None
+        });
+        if let Some(dir) = session {
             donnatella_render::webfont::set_session_cache(dir.path().to_owned());
             font_cache.replace(Some(dir));
         }
