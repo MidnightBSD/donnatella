@@ -52,6 +52,7 @@ mod mutation;
 mod matrix;
 mod observers;
 mod xhr;
+mod trusted_types;
 mod script;
 pub use script::{document_module_urls, document_script_urls};
 mod document_realm;

@@ -241,7 +241,7 @@ fn get_element_by_id(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsR
 
 fn set_html_unsafe(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult2<JsValue> {
     let cap = element_receiver(this, ctx).or_else(|_| root_receiver(this, ctx).map(|(cap, _)| cap))?;
-    let html = required_string(args, ctx)?;
+    let html = crate::trusted_types::convert(&cap.host, args.first().unwrap_or(&JsValue::undefined()), "TrustedHTML", "Element setHTMLUnsafe", ctx)?;
     if let Some(options) = dictionary(args, 1)? {
         if !options.get(js_string!("sanitizer"), ctx)?.is_undefined() {
             return Err(JsNativeError::typ().with_message("HTML sanitizer options are unsupported").into());

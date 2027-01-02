@@ -284,6 +284,8 @@ pub struct DomHost {
     pub(crate) completed_image_preloads: RefCell<HashMap<NodeId, (String, donnatella_render::ImageRequestOptions)>>,
     #[unsafe_ignore_trace]
     pub(crate) script_images: RefCell<BTreeSet<NodeId>>,
+    #[unsafe_ignore_trace]
+    pub(crate) trusted_script_text: RefCell<HashMap<NodeId, String>>,
     pub(crate) image_decodes: GcRefCell<Vec<crate::image_loading::DecodeTask>>,
     #[unsafe_ignore_trace]
     pub(crate) canvas_budget: crate::canvas::BackingBudget,
@@ -576,6 +578,7 @@ impl DomHost {
             image_requests: RefCell::new(HashMap::new()),
             completed_image_preloads: RefCell::default(),
             script_images: RefCell::new(BTreeSet::new()),
+            trusted_script_text: RefCell::default(),
             image_decodes: GcRefCell::new(Vec::new()),
             canvas_budget: Default::default(),
             canvas_placeholders: GcRefCell::new(HashMap::new()),

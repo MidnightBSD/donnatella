@@ -119,7 +119,7 @@ fn parse_from_string(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsR
     let [source, mime, ..] = args else {
         return Err(JsNativeError::typ().with_message("parseFromString requires markup and a MIME type").into());
     };
-    let source = source.to_string(ctx)?.to_std_string_lossy();
+    let source = crate::trusted_types::convert(&host, source, "TrustedHTML", "DOMParser parseFromString", ctx)?;
     let mime = match mime.to_string(ctx)?.to_std_string_lossy().as_str() {
         "text/html" => "text/html",
         "text/xml" => "text/xml",
