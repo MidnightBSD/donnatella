@@ -306,6 +306,7 @@ pub(crate) fn install_prototype_members(ctx: &mut Context) -> JsResult2<()> {
     let html_accessors: &[Accessor] = &[
         ("style", el_get_style, Some(el_set_style)),
         ("title", el_get_title, Some(el_set_title)),
+        ("nonce", el_get_nonce, Some(el_set_nonce)),
     ];
     let html_methods: &[Method] = &[("focus", el_focus), ("blur", el_blur), ("click", el_click)];
     for (prototype, accessors, methods) in [
@@ -1150,6 +1151,7 @@ fn build_element_object(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsObject> {
         accessor("id", el_get_id, Some(el_set_id))?;
         if host.doc.borrow().element_namespace(node) == Some(&donnatella_dom::Namespace::Html) {
             accessor("dir", el_get_dir, Some(el_set_dir))?;
+            accessor("nonce", el_get_nonce, Some(el_set_nonce))?;
         }
         accessor("className", el_get_class_name, Some(el_set_class_name))?;
         accessor("tagName", el_get_tag_name, None)?;
@@ -1779,6 +1781,19 @@ fn el_get_dir(_: &JsValue, _: &[JsValue], cap: &ElCap, _: &mut Context) -> JsRes
 
 fn el_set_dir(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     el_set_attr_string("dir", args, cap, ctx)
+}
+
+fn el_get_nonce(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {
+    let doc = cap.host.doc.borrow();
+    Ok(JsValue::from(JsString::from(doc.nonce(cap.node).unwrap_or(""))))
+}
+
+fn el_set_nonce(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
+    let value = arg_string(args, 0, ctx)?;
+    let cap = &cap.current();
+    cap.host.doc.borrow_mut().set_nonce(cap.node, value);
+    cap.host.mark_dirty();
+    Ok(JsValue::undefined())
 }
 
 fn el_get_id(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Context) -> JsResult2<JsValue> {

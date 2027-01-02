@@ -96,6 +96,7 @@ pub struct Document {
     stylesheet_disabled_overrides: BTreeMap<NodeId, bool>,
     explicitly_enabled_stylesheet_links: BTreeSet<NodeId>,
     started_scripts: BTreeSet<NodeId>,
+    nonce_overrides: BTreeMap<NodeId, String>,
     non_forced_async_scripts: BTreeSet<NodeId>,
     pub(crate) pending_toggle_tasks: VecDeque<(NodeId, bool, bool)>,
     pub(crate) open_dialogs: Vec<NodeId>,
@@ -264,6 +265,7 @@ impl Document {
             stylesheet_disabled_overrides: BTreeMap::new(),
             explicitly_enabled_stylesheet_links: BTreeSet::new(),
             started_scripts: BTreeSet::new(),
+            nonce_overrides: BTreeMap::new(),
             non_forced_async_scripts: BTreeSet::new(),
             pending_toggle_tasks: VecDeque::new(),
             open_dialogs: Vec::new(),
@@ -731,6 +733,16 @@ impl Document {
         let connection = self.frame_connections.get_mut(&node).unwrap();
         connection.initialization = FrameInitializationState::Pending(initialization);
         connection.target_name = Some(name);
+    }
+
+    /// Assigning the nonce IDL property does not expose its value as an attribute.
+    pub fn nonce(&self, node: NodeId) -> Option<&str> {
+        self.nonce_overrides.get(&node).map(String::as_str)
+            .or_else(|| self.get_attribute(node, "nonce"))
+    }
+
+    pub fn set_nonce(&mut self, node: NodeId, value: String) {
+        self.nonce_overrides.insert(node, value);
     }
 
     /// Whether the script has been prepared already or was parsed inert.
@@ -1287,6 +1299,9 @@ impl Document {
                 }
             }
         }
+        if let Some(nonce) = self.nonce_overrides.get(&id).cloned() {
+            self.set_nonce(nid, nonce);
+        }
         if self.script_already_started(id) {
             self.mark_script_started(nid);
         }
@@ -1337,6 +1352,9 @@ impl Document {
                 let imported = self.import_node(source, child, true);
                 self.append_child(root, imported);
             }
+        }
+        if let Some(nonce) = source.nonce_overrides.get(&id) {
+            self.set_nonce(copy, nonce.clone());
         }
         if source.script_already_started(id) {
             self.mark_script_started(copy);
@@ -1498,6 +1516,9 @@ impl Document {
             }
             if let Some(assigned) = source.manual_slot_nodes.remove(&id) {
                 self.manual_slot_nodes.insert(mapped, assigned.into_iter().filter_map(|node| nodes.get(&node).copied()).collect());
+            }
+            if let Some(nonce) = source.nonce_overrides.remove(&id) {
+                self.set_nonce(mapped, nonce);
             }
             if source.started_scripts.remove(&id) {
                 self.mark_script_started(mapped);
@@ -1849,6 +1870,9 @@ impl Document {
 
     fn update_null_namespace_attribute(&mut self, id: NodeId, name_lc: &str, replaced: bool, null_namespace: bool) {
         if null_namespace {
+            if name_lc == "nonce" {
+                self.nonce_overrides.remove(&id);
+            }
             self.frame_name_attribute_changed(id, name_lc);
         }
         if null_namespace && name_lc == "href" && self.is_html_element(id, "base") {

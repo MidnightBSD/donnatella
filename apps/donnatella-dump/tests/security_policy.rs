@@ -235,11 +235,13 @@ fn response_sandbox_isolates_origin_and_site_storage() {
     }
 }
 
-#[test]
-fn frame_get_form_does_not_follow_a_blocked_redirect() {
+fn run_with_resources(
+    name: &str,
+    respond: impl Fn(&str, &str, &mut std::net::TcpStream) + Send + 'static,
+) -> (Vec<String>, String) {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", server.local_addr().unwrap());
-    let allowed = format!("{url}submit");
+    let base = url.clone();
     let (done, stop) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || {
         server.set_nonblocking(true).unwrap();
@@ -266,20 +268,11 @@ fn frame_get_form_does_not_follow_a_blocked_redirect() {
             let request = String::from_utf8(request).unwrap();
             let path = request.split_whitespace().nth(1).unwrap();
             paths.push(path.to_owned());
-            if path.starts_with("/submit?") {
-                stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: /denied\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
-            } else {
-                let body = if path == "/" {
-                    "<iframe name=result></iframe><form id=f target=result action=/submit><input name=q value=ok></form><script>document.getElementById('f').submit()</script>"
-                } else {
-                    "<script>console.log('redirect script executed')</script>"
-                };
-                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Security-Policy: form-action {allowed}; frame-src 'self'\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-            }
+            respond(&base, path, &mut stream);
         }
         paths
     });
-    let dir = std::env::temp_dir().join(format!("donna-form-policy-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("donna-{name}-{}", std::process::id()));
     let output = Command::new(env!("CARGO_BIN_EXE_donnatella-dump"))
         .env("XDG_DATA_HOME", &dir)
         .env("XDG_CACHE_HOME", &dir)
@@ -294,5 +287,122 @@ fn frame_get_form_does_not_follow_a_blocked_redirect() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    (paths, String::from_utf8_lossy(&output.stderr).into_owned())
+}
+
+#[test]
+fn frame_get_form_does_not_follow_a_blocked_redirect() {
+    let (paths, _) = run_with_resources("form-policy", |base, path, stream| {
+        if path.starts_with("/submit?") {
+            stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: /denied\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        } else {
+            let body = if path == "/" {
+                "<iframe name=result></iframe><form id=f target=result action=/submit><input name=q value=ok></form><script>document.getElementById('f').submit()</script>"
+            } else {
+                "<script>console.log('redirect script executed')</script>"
+            };
+            let allowed = format!("{base}submit");
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Security-Policy: form-action {allowed}; frame-src 'self'\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
     assert_eq!(paths, ["/", "/submit?q=ok"]);
+}
+
+fn script_page(name: &str, policy: &'static str, html: &'static str) -> (Vec<String>, String) {
+    run_with_resources(name, move |_, path, stream| {
+        if path == "/redirect" {
+            stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: /final.js\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            return;
+        }
+        let (kind, body) = match path {
+            "/" => ("text/html", html.to_string()),
+            "/module.js" => (
+                "text/javascript",
+                "import './dependency.js';console.log('module-ok')".into(),
+            ),
+            _ => ("text/javascript", format!("console.log('loaded {path}')")),
+        };
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Security-Policy: {policy}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    })
+}
+
+#[test]
+fn strict_dynamic_distinguishes_parser_scripts_and_dependencies() {
+    let (mut paths, console) = script_page(
+        "strict",
+        "script-src 'nonce-Yes' 'strict-dynamic' 'unsafe-inline' 'self'",
+        r#"
+        <body><script src=/untrusted.js></script>
+        <script nonce=yes src=/wrong.js></script>
+        <script>console.log('untrusted inline')</script>
+        <script nonce=Yes src=/redirect></script>
+        <script nonce=Yes type=module src=/module.js></script>
+        <script nonce=Yes>
+          document.write('<script src=/written.js><' + '/script>');
+          const child = document.createElement('script');
+          child.src = '/dynamic.js';
+          document.body.appendChild(child);
+        </script>"#,
+    );
+    paths.sort();
+    assert_eq!(
+        paths,
+        [
+            "/",
+            "/dependency.js",
+            "/dynamic.js",
+            "/final.js",
+            "/module.js",
+            "/redirect"
+        ],
+        "{console}"
+    );
+    for marker in [
+        "loaded /final.js",
+        "loaded /dynamic.js",
+        "loaded /dependency.js",
+        "module-ok",
+    ] {
+        assert!(console.contains(marker), "{console}");
+    }
+    assert!(!console.contains("untrusted inline"), "{console}");
+}
+
+#[test]
+fn external_nonce_is_request_local_and_cannot_override_other_policies() {
+    let (paths, console) = script_page(
+        "external-nonce",
+        "script-src 'nonce-a', script-src 'nonce-b' 'self'",
+        r#"
+        <script nonce=a crossorigin src=/redirect></script>
+        <script nonce=b src=/denied.js></script>
+        <script src=/redirect></script>"#,
+    );
+    assert_eq!(paths, ["/", "/redirect", "/final.js"], "{console}");
+    assert!(console.contains("loaded /final.js"), "{console}");
+}
+
+#[test]
+fn nonce_property_authorizes_only_the_prepared_dynamic_script() {
+    let (paths, console) = script_page(
+        "property-nonce",
+        "script-src 'nonce-ok'",
+        r#"
+        <body><script nonce=ok>
+          const template = document.createElement('script');
+          template.nonce = 'ok';
+          if (template.getAttribute('nonce') === null) console.log('private-property');
+          const good = template.cloneNode(false);
+          good.src = '/allowed.js';
+          document.body.appendChild(good);
+          good.nonce = 'wrong';
+          const bad = document.createElement('script');
+          bad.src = '/denied.js';
+          document.body.appendChild(bad);
+          bad.nonce = 'ok';
+        </script>"#,
+    );
+    assert_eq!(paths, ["/", "/allowed.js"], "{console}");
+    assert!(console.contains("private-property"), "{console}");
+    assert!(console.contains("loaded /allowed.js"), "{console}");
 }

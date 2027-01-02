@@ -65,6 +65,8 @@ impl From<donnatella_net::FetchResponse> for ScriptResource {
 }
 
 pub type ScriptResourceLoader = Rc<dyn Fn(&str) -> Option<ScriptResource>>;
+/// The policy includes the script element's nonce and insertion mode.
+pub type PolicyScriptLoader = Rc<dyn Fn(&str, &donnatella_dom::Policy) -> Option<ScriptResource>>;
 /// A separate, one-use result from the same CORS fetch as an HTTP module load.
 pub type ModulePrefetch = Rc<dyn Fn(&str) -> Option<Option<ScriptResource>>>;
 
@@ -247,7 +249,7 @@ pub struct DomHost {
     #[unsafe_ignore_trace]
     pub loader: Option<Loader>,
     #[unsafe_ignore_trace]
-    pub(crate) script_loader: Rc<RefCell<Option<ScriptResourceLoader>>>,
+    pub(crate) script_loader: Rc<RefCell<Option<PolicyScriptLoader>>>,
     #[unsafe_ignore_trace]
     pub(crate) script_cors_client: RefCell<Option<donnatella_net::Client>>,
     #[unsafe_ignore_trace]
@@ -507,8 +509,8 @@ impl DomHost {
 
     pub fn with_storage(mut doc: Document, loader: Option<Loader>, store: Option<Arc<donnatella_storage::Store>>) -> Rc<DomHost> {
         doc.enable_text_track_events();
-        let script_loader = loader.clone().map(|load| -> ScriptResourceLoader {
-            Rc::new(move |url| {
+        let script_loader = loader.clone().map(|load| -> PolicyScriptLoader {
+            Rc::new(move |url, _| {
                 load(url).map(|body| ScriptResource {
                     body,
                     content_type: None,

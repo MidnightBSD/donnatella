@@ -546,11 +546,13 @@ impl Child {
                 let script_client = donnatella_net::Client { policy: client.policy.clone().destination("script-src-elem"), ..client.clone() };
                 engine.set_script_cors_client(script_client.clone());
                 let loader_origin = security_url.clone();
-                engine.set_script_resource_loader(Rc::new(move |url| {
+                engine.set_policy_script_loader(Rc::new(move |url, policy| {
                     if !embedded::allowed_from(&loader_origin, url) {
                         return None;
                     }
-                    let response = donnatella_net::fetch_with(&script_client, url).ok()?;
+                    let mut client = script_client.clone();
+                    client.policy = client.policy.with_csp(policy);
+                    let response = donnatella_net::fetch_with(&client, url).ok()?;
                     ((200..300).contains(&response.status)
                         && embedded::allowed_from(&loader_origin, &response.final_url.to_string()))
                         .then(|| response.into())

@@ -64,6 +64,7 @@ pub(crate) struct PreparedScript {
     kind: Kind,
     timing: Timing,
     source: ScriptSource,
+    policy: donnatella_dom::Policy,
 }
 
 enum ScriptSource {
@@ -180,7 +181,7 @@ fn resolve_script_url(doc: &Document, node: NodeId, source: &str) -> Option<Stri
 }
 
 fn prepare(host: &Rc<DomHost>, node: NodeId, parser_inserted: bool) -> Option<PreparedScript> {
-    let (kind, timing, source) = {
+    let (kind, timing, source, policy) = {
         let mut doc = host.doc.borrow_mut();
         if !doc.scripting_enabled
             || !doc.is_live_node(node)
@@ -206,7 +207,9 @@ fn prepare(host: &Rc<DomHost>, node: NodeId, parser_inserted: bool) -> Option<Pr
         if !external && text.is_empty() {
             return None;
         }
-        if !external && !doc.policy.inline("script-src-elem", &text, doc.get_attribute(node, "nonce")) {
+        let nonce = doc.nonce(node);
+        let policy = doc.policy.for_script(nonce, parser_inserted);
+        if !external && !policy.inline("script-src-elem", &text, nonce) {
             doc.mark_script_started(node);
             return None;
         }
@@ -217,7 +220,7 @@ fn prepare(host: &Rc<DomHost>, node: NodeId, parser_inserted: bool) -> Option<Pr
                 .unwrap_or(UTF_8);
             ScriptSource::External {
                 url: resolve_script_url(&doc, node, src)
-                    .filter(|url| doc.policy.allows("script-src-elem", url)),
+                    .filter(|url| policy.allows("script-src-elem", url)),
                 encoding,
                 cors: classic_cors_mode(&doc, node),
             }
@@ -254,13 +257,14 @@ fn prepare(host: &Rc<DomHost>, node: NodeId, parser_inserted: bool) -> Option<Pr
         if skip_classic {
             return None;
         }
-        (kind, timing, source)
+        (kind, timing, source, policy)
     };
     Some(PreparedScript {
         node,
         kind,
         timing,
         source,
+        policy,
     })
 }
 
@@ -288,8 +292,11 @@ pub fn document_script_urls(doc: &Document) -> Vec<String> {
                     || !doc.has_attribute(node, "nomodule") && legacy_event_script(doc, node)),
             Some(Kind::Module | Kind::ImportMap) | None => false,
         })
-        .filter_map(|node| resolve_script_url(doc, node, doc.get_attribute(node, "src")?))
-        .filter(|url| doc.policy.allows("script-src-elem", url))
+        .filter_map(|node| {
+            let url = resolve_script_url(doc, node, doc.get_attribute(node, "src")?)?;
+            doc.policy.for_script(doc.nonce(node), true)
+                .allows("script-src-elem", &url).then_some(url)
+        })
         .collect()
 }
 
@@ -301,8 +308,11 @@ pub fn document_module_urls(doc: &Document) -> Vec<String> {
     doc.get_elements_by_tag_name("script").into_iter()
         .filter(|&node| is_script(doc, node) && !doc.script_already_started(node))
         .filter(|&node| script_kind(doc, node) == Some(Kind::Module))
-        .filter_map(|node| resolve_script_url(doc, node, doc.get_attribute(node, "src")?))
-        .filter(|url| doc.policy.allows("script-src-elem", url))
+        .filter_map(|node| {
+            let url = resolve_script_url(doc, node, doc.get_attribute(node, "src")?)?;
+            doc.policy.for_script(doc.nonce(node), true)
+                .allows("script-src-elem", &url).then_some(url)
+        })
         .collect()
 }
 
@@ -378,18 +388,18 @@ fn document_matches_script_origin(host: &DomHost, url: &str) -> bool {
     document_origin(host).is_some_and(|origin| origin.same_origin(&script_origin))
 }
 
-fn load_raw_script(host: &DomHost, url: &str) -> Option<ScriptResource> {
+fn load_raw_script(host: &DomHost, url: &str, policy: &donnatella_dom::Policy) -> Option<ScriptResource> {
     let loader = host.script_loader.borrow().clone()?;
-    let resource = loader(url)?;
+    let resource = loader(url, policy)?;
     if let Some(target) = resource.final_url.as_deref() {
-        if !host.doc.borrow().policy.allows("script-src-elem", target) { return None; }
+        if !policy.allows("script-src-elem", target) { return None; }
     }
     Some(resource)
 }
 
-fn load_cors_script(host: &DomHost, url: &Url, mode: CorsMode) -> Option<ScriptResource> {
+fn load_cors_script(host: &DomHost, url: &Url, mode: CorsMode, policy: &donnatella_dom::Policy) -> Option<ScriptResource> {
     let mut client = host.script_cors_client.borrow().clone()?;
-    client.policy = client.policy.with_csp(&host.doc.borrow().policy).destination("script-src-elem");
+    client.policy = client.policy.with_csp(policy).destination("script-src-elem");
     let origin = document_origin(host)?;
     // Use the actual realm origin, even for inherited about:blank and srcdoc.
     // An opaque HTTPS document still supplies its scheme for mixed content.
@@ -403,14 +413,20 @@ fn load_cors_script(host: &DomHost, url: &Url, mode: CorsMode) -> Option<ScriptR
 }
 
 pub(crate) fn load_module_resource(host: &DomHost, url: &str) -> Option<ScriptResource> {
-    if !host.doc.borrow().policy.allows("script-src-elem", url) { return None; }
+    // Dependencies and dynamic imports are not parser-inserted elements.
+    let policy = host.doc.borrow().policy.for_script(None, false);
+    load_module_with_policy(host, url, &policy)
+}
+
+fn load_module_with_policy(host: &DomHost, url: &str, policy: &donnatella_dom::Policy) -> Option<ScriptResource> {
+    if !policy.allows("script-src-elem", url) { return None; }
     if let Some(http) = http_url(url).filter(|_| host.script_cors_client.borrow().is_some()) {
         if let Some(prefetched) = host.module_prefetch.borrow().as_ref().and_then(|load| load(url)) {
             return prefetched;
         }
-        return load_cors_script(host, &http, CorsMode::Anonymous);
+        return load_cors_script(host, &http, CorsMode::Anonymous, policy);
     }
-    load_raw_script(host, url)
+    load_raw_script(host, url, policy)
 }
 
 /// An opaque HTTP response must not reveal its response URL through a relative
@@ -463,11 +479,11 @@ fn execute(host: &Rc<DomHost>, script: PreparedScript, ctx: &mut Context) -> JsR
             let cors_request = cors.zip(http_url(&url));
             let cors_readable = cors_request.is_some() && host.script_cors_client.borrow().is_some();
             let resource = match cors_request {
-                Some((mode, request)) if cors_readable => load_cors_script(host, &request, mode),
+                Some((mode, request)) if cors_readable => load_cors_script(host, &request, mode, &script.policy),
                 Some(_) if document_matches_script_origin(host, &url) => {
                     // A trusted embedder may supply same-origin bytes without
                     // HTTP response metadata. Its loader cannot validate CORS.
-                    load_raw_script(host, &url).filter(|response| {
+                    load_raw_script(host, &url, &script.policy).filter(|response| {
                         !response.crossed_origin
                             && response.final_url.as_deref().is_none_or(|target| {
                                 document_matches_script_origin(host, target)
@@ -475,7 +491,7 @@ fn execute(host: &Rc<DomHost>, script: PreparedScript, ctx: &mut Context) -> JsR
                     })
                 }
                 Some(_) => None,
-                None => load_raw_script(host, &url),
+                None => load_raw_script(host, &url, &script.policy),
             };
             let Some(resource) = resource else {
                 return notify(host, node, "error", ctx);
@@ -516,7 +532,9 @@ fn execute(host: &Rc<DomHost>, script: PreparedScript, ctx: &mut Context) -> JsR
             evaluate_module(host, module, ctx).is_ok()
         }
         None => {
-            let module = module_loader::load_url(&url, &ctx.realm().clone(), ctx);
+            let module = module_loader::load_url_with(&url, &ctx.realm().clone(), ctx, |_| {
+                load_module_with_policy(host, &url, &script.policy)
+            });
             match module.transpose() {
                 None => false,
                 Some(module) => evaluate_module(host, module, ctx).is_ok(),

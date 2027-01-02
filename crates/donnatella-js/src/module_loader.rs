@@ -81,6 +81,13 @@ fn resolve_specifier(realm: &Realm, referrer: Option<&Path>, specifier: &str) ->
 /// Fetch or reuse a module in this realm. Cache by the requested URL, while
 /// imports and import.meta.url use the final response URL.
 pub(crate) fn load_url(url: &str, realm: &Realm, ctx: &mut Context) -> JsResult<Option<Module>> {
+    load_url_with(url, realm, ctx, |loader| loader.and_then(|load| load(url)))
+}
+
+pub(crate) fn load_url_with(
+    url: &str, realm: &Realm, ctx: &mut Context,
+    fetch: impl FnOnce(Option<ScriptResourceLoader>) -> Option<crate::ScriptResource>,
+) -> JsResult<Option<Module>> {
     let loader = {
         let data = realm.host_defined();
         let environment = data.get::<ModuleEnvironment>().ok_or_else(|| {
@@ -92,7 +99,7 @@ pub(crate) fn load_url(url: &str, realm: &Realm, ctx: &mut Context) -> JsResult<
         note_fetched(url, &environment.mute_errors);
         environment.loader.clone()
     };
-    let Some(resource) = loader.and_then(|load| load(url)) else {
+    let Some(resource) = fetch(loader) else {
         return Ok(None);
     };
     let javascript = match resource.content_type.as_deref() {

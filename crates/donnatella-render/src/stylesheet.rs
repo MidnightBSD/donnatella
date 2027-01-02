@@ -192,7 +192,7 @@ fn stylesheet_candidate_with_base(doc: &Document, node: NodeId, base: &str) -> O
     let document_encoding = Encoding::for_label(doc.character_encoding.as_bytes()).unwrap_or(UTF_8);
     if doc.is_css_style_element(node) {
         let text = doc.child_text_content(node);
-        if !doc.policy.inline("style-src-elem", &text, doc.get_attribute(node, "nonce")) {
+        if !doc.policy.inline("style-src-elem", &text, doc.nonce(node)) {
             return None;
         }
         return Some(AuthorSheet::Inline {

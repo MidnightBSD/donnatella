@@ -3118,20 +3118,26 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 return;
             }
         };
-        engine.set_script_resource_loader(Rc::new(move |u: &str| {
+        engine.set_policy_script_loader(Rc::new(move |u: &str, policy| {
             if let Some((_, resource)) = js_cache
                 .lock()
                 .unwrap()
                 .iter()
-                .find(|(k, _)| k == u)
+                .find(|(k, _)| !policy.active() && k == u)
             {
                 return Some(resource.clone());
             }
             let asked = Instant::now();
-            let response = script_prefetch.response(u).unwrap_or_else(|| fetch_kind(u, "script-src-elem"));
+            let response = if policy.active() {
+                let mut client = page_client();
+                client.policy = client.policy.with_csp(policy).destination("script-src-elem");
+                donnatella_net::fetch_with(&client, u).ok()
+            } else {
+                script_prefetch.response(u).unwrap_or_else(|| fetch_kind(u, "script-src-elem"))
+            };
             script_waited.set(script_waited.get() + asked.elapsed());
             let response = response.filter(|response| (200..300).contains(&response.status))?;
-            let reusable = !response.disallows_unvalidated_reuse();
+            let reusable = !policy.active() && !response.disallows_unvalidated_reuse();
             let resource = donnatella_js::ScriptResource::from(response);
             if reusable {
                 js_cache.lock().unwrap().push((u.to_string(), resource.clone()));
