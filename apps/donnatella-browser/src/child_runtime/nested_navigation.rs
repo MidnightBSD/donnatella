@@ -593,23 +593,15 @@ impl NestedNavigation {
                         initiator,
                         child.scripts.enabled,
                         &|url| {
-                            let response = if embedded::is_http_url(url) {
-                                match navigation.output.refresh_referrer.as_ref().zip(children.image_client.as_ref()) {
-                                    Some((referrer, _)) => {
-                                        let mut client = crate::page_client();
-                                        client.policy = client.policy.with_csp(&document.policy).destination(embedded::navigation_directive(document, node));
-                                        referrer.fetch(url, &client)
-                                    }
-                                    None if children.image_client.is_some() && embedded::navigation_directive(document, node) == "object-src" => {
-                                        crate::fetch_kind(url, "object-src").map(|response| EmbeddedResponse::from_fetch(response, "text/html"))
-                                    }
-                                    None => fetch(url),
-                                }
+                            let directive = embedded::navigation_directive(document, node);
+                            let response = if let Some(referrer) = navigation.output.refresh_referrer.as_ref() {
+                                referrer.fetch_navigation(url, directive, children.image_client.is_some(), fetch)
+                            } else if children.image_client.is_some() && embedded::is_http_url(url) && directive == "object-src" {
+                                crate::fetch_kind(url, directive).map(|response| EmbeddedResponse::from_fetch(response, "text/html"))
                             } else {
                                 fetch(url)
                             }?;
-                            (sibling.as_ref().is_none_or(|target| target.allows(&response.url))
-                                && navigation.output.refresh_referrer.as_ref().is_none_or(|referrer| referrer.allows_form_action(&response.url))).then_some(response)
+                            sibling.as_ref().is_none_or(|target| target.allows(&response.url)).then_some(response)
                         },
                     ) {
                         self.begin_document(node, update, entry);
@@ -836,6 +828,43 @@ pub(crate) fn reload_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_get_checks_form_policy_at_redirects_without_an_image_client() {
+        let (start, finish, referrer, server) = super::super::form_redirect_server();
+        let parent_url = start.as_str();
+        let mut doc = donnatella_html::parse("<iframe id=child></iframe>");
+        doc.set_url(Some(parent_url.into()));
+        let node = doc.get_element_by_id("child").unwrap();
+        let mut navigation = NestedNavigation::default();
+        navigation.sources.insert(node, LiveSource::of(&doc, node).unwrap());
+        let mut children = ChildDocuments::default();
+        let token = children.render(
+            node, 0, super::super::Source::Inline { markup: "<p>Initial</p>", inherited_base: parent_url },
+            parent_url, None, super::super::ScriptSettings::for_frame(false, None),
+            [160, 100], (None, None), &|_| None, &|_| None,
+        ).unwrap().document_token;
+        let mut navigate = |url: &str| {
+            navigation.apply_outputs(
+                &mut children, &doc, parent_url, None,
+                &|_| panic!("form bypassed policy-aware fetch"),
+                [super::super::Navigation {
+                    node,
+                    token: token.clone(),
+                    output: super::super::HistoryOutput {
+                        request: Some(NavigationRequest::Load { url: url.into(), replace: false, initiator: None }),
+                        refresh_referrer: Some(referrer.clone()),
+                        ..Default::default()
+                    },
+                }],
+                None,
+            )
+        };
+
+        assert!(!navigate(&start));
+        assert!(navigate(&finish));
+        server.join().unwrap();
+    }
 
     #[test]
     fn reload_skips_post_resubmission_and_rejects_non_http_redirects() {

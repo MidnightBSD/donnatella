@@ -302,14 +302,9 @@ impl Child {
                     Some(&fetched)
                 }
                 Source::Refresh(url, referrer) => {
-                    if !referrer.allows_form_action(url) { return Err(ChildLoadError::Failed); }
                     if !embedded::allowed_from(parent, url) || !parent_csp.allows("frame-src", url) { return Err(ChildLoadError::Failed); }
-                    fetched = if images.is_some() && embedded::is_http_url(url) {
-                        referrer.fetch(url, &donnatella_net::Client { policy: crate::PAGE_POLICY.with_borrow(|policy| policy.clone().destination("frame-src")), ..crate::page_client() })
-                    } else {
-                        fetch_document(url)
-                    }.ok_or(ChildLoadError::Failed)?;
-                    if !referrer.allows_form_action(&fetched.url) { return Err(ChildLoadError::Failed); }
+                    fetched = referrer.fetch_navigation(url, "frame-src", images.is_some(), fetch_document)
+                        .ok_or(ChildLoadError::Failed)?;
                     Some(&fetched)
                 }
                 Source::Posted(response) => Some(response),
@@ -3340,6 +3335,22 @@ mod tests {
     }
 
     #[test]
+    fn targeted_get_checks_redirects_without_an_image_client() {
+        let (start, finish, referrer, server) = super::form_redirect_server();
+        let mut children = ChildDocuments::default();
+        let render = |children: &mut ChildDocuments, url: &str| {
+            children.render(
+                1, 0, Source::Refresh(url, &referrer), &start, None,
+                ScriptSettings::for_frame(false, None), [160, 100], (None, None),
+                &|_| panic!("form bypassed policy-aware fetch"), &|_| None,
+            )
+        };
+        assert!(render(&mut children, &start).is_none());
+        assert_eq!(render(&mut children, &finish).unwrap().url, finish);
+        server.join().unwrap();
+    }
+
+    #[test]
     fn runtime_and_fetched_document_survive_resize_but_restart_on_navigation() {
         let mut children = ChildDocuments::default();
         let fetches = Cell::new(0);
@@ -3626,4 +3637,42 @@ mod tests {
         assert_eq!(cache.len(), 128);
         assert!(cache.bytes() <= embedded::MAX_NESTED_RESPONSE_CACHE_BYTES);
     }
+}
+
+// The second request must be the allowed control, never the 302 target.
+#[cfg(test)]
+fn form_redirect_server() -> (String, String, RefreshReferrer, std::thread::JoinHandle<()>) {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let start = format!("{base}/start");
+    let finish = format!("{base}/finish");
+    let policy = donnatella_dom::Policy::response(&start, &[
+        ("Content-Security-Policy".into(), format!("form-action {start} {finish}")),
+    ]);
+    let server = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        for path in ["/start", "/finish"] {
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                        std::thread::sleep(Duration::from_millis(5)),
+                    Err(error) => panic!("waiting for {path}: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut lines = BufReader::new(&stream).lines();
+            let request = lines.next().unwrap().unwrap();
+            assert_eq!(request.split_whitespace().nth(1), Some(path));
+            for line in lines {
+                if line.unwrap().is_empty() { break; }
+            }
+            let status = if path == "/start" { "302 Found\r\nLocation: /blocked" } else { "200 OK" };
+            write!(stream, "HTTP/1.1 {status}\r\nCache-Control: no-store\r\nContent-Type: text/html\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone").unwrap();
+        }
+    });
+    (start, finish, RefreshReferrer::for_form(Arc::new(policy)), server)
 }

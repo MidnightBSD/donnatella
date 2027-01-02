@@ -38,7 +38,7 @@ fn parse(header: &str) -> Option<(i64, bool)> {
 pub(crate) struct Dispatch(Option<(std::sync::Arc<donnatella_storage::Store>, String)>);
 
 impl Dispatch {
-    pub(crate) fn check(&self) -> std::io::Result<Option<std::sync::RwLockReadGuard<'_, ()>>> {
+    pub(crate) fn check(&self) -> std::io::Result<Option<donnatella_storage::HttpDispatch<'_>>> {
         let Some((store, host)) = &self.0 else {
             return Ok(None);
         };
@@ -56,7 +56,7 @@ impl Dispatch {
 }
 
 impl Client {
-    fn hsts_store(&self) -> Option<&std::sync::Arc<donnatella_storage::Store>> {
+    pub(super) fn hsts_store(&self) -> Option<&std::sync::Arc<donnatella_storage::Store>> {
         self.transport_store.as_ref().or(self.cookies.as_ref())
     }
 
@@ -86,7 +86,16 @@ impl Client {
         Ok(())
     }
 
-    pub(super) fn learn_hsts(&self, response: &FetchResponse) -> super::Result<()> {
+    /// A server may already have committed a submission. A local storage
+    /// failure must not turn its response into a retryable network error.
+    pub(super) fn received(&self, response: FetchResponse) -> FetchResponse {
+        if let Err(error) = self.learn_hsts(&response) {
+            eprintln!("[donnatella-net] {error}");
+        }
+        response
+    }
+
+    fn learn_hsts(&self, response: &FetchResponse) -> super::Result<()> {
         if response.final_url.scheme() != "https" {
             return Ok(());
         }
@@ -153,6 +162,28 @@ mod tests {
         client.upgrade(&mut url).unwrap();
         assert_eq!(url.scheme(), "https");
         assert!(client.dispatch(&url).check().unwrap().is_none());
+    }
+
+    #[test]
+    fn completed_submission_survives_hsts_persistence_failure() {
+        let dir = std::env::temp_dir().join(format!("donna-post-hsts-{}", std::process::id()));
+        let store = donnatella_storage::Store::open(&dir.join("profile.sqlite")).unwrap();
+        let client = Client {
+            transport_store: Some(std::sync::Arc::new(store)),
+            ..Default::default()
+        };
+        // Force a lock file error independently of the test user's privileges.
+        std::fs::create_dir(dir.join("profile.sqlite.hsts-lock")).unwrap();
+        let mut response = super::super::fetch("data:,receipt").unwrap();
+        response.final_url = Url::parse("https://example.org/submit").unwrap();
+        response.status = 201;
+        response.headers = vec![("Strict-Transport-Security".into(), "max-age=600".into())];
+        assert!(client.learn_hsts(&response).is_err());
+        let receipt = client.received(response);
+        assert_eq!(receipt.status, 201);
+        assert_eq!(receipt.body, b"receipt");
+        drop(client);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

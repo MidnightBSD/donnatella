@@ -315,7 +315,7 @@ fn send_script_hop(
         http1::send_with_body(stream, &req, &authority, body, client.max_response_bytes, client.dispatch(url))?
     };
     let response = into_fetch(response, url.clone(), client.max_response_bytes)?;
-    client.learn_hsts(&response)?;
+    let response = client.received(response);
     if let Some(store) = &client.cookies {
         for (name, value) in &response.headers {
             if name.eq_ignore_ascii_case("set-cookie") {
@@ -723,8 +723,7 @@ fn fetch_pooled(client: &Client, url: &Url, cookie: Option<&str>, extra: &[(&'st
 
 fn fetch_network(client: &Client, url: &Url, cookie: Option<&str>, extra: &[(&'static str, String)]) -> Result<FetchResponse> {
     let response = fetch_network_inner(client, url, cookie, extra)?;
-    client.learn_hsts(&response)?;
-    Ok(response)
+    Ok(client.received(response))
 }
 
 fn fetch_network_inner(client: &Client, url: &Url, cookie: Option<&str>, extra: &[(&'static str, String)]) -> Result<FetchResponse> {
@@ -829,8 +828,7 @@ fn post_http(client: &Client, url: &Url, post: PostBody<'_>) -> Result<FetchResp
         http1::send_with_body(stream, &req, &authority, post.body, client.max_response_bytes, client.dispatch(url))?
     };
     let response = into_fetch(resp, url.clone(), client.max_response_bytes)?;
-    client.learn_hsts(&response)?;
-    Ok(response)
+    Ok(client.received(response))
 }
 
 fn http1_req(method: &str, url: &Url, target: &str, version: Version, client: &Client, cookie: Option<&str>) -> http1::Request {

@@ -1195,19 +1195,25 @@ fn concurrent_requests_share_one_http2_connection() {
             });
         }
     });
-    let client = Client { h2c_prior_knowledge: true, ..Default::default() };
-    for _ in 0..2 {
-        thread::scope(|scope| {
-            for n in 0..6 {
-                let (client, url) = (&client, &url);
-                scope.spawn(move || {
-                    let response = fetch_with(client, &format!("{url}{n}")).unwrap();
-                    assert_eq!(response.text(), format!("/{n}"));
-                });
-            }
-        });
+    let client = Client { h2c_prior_knowledge: true, timeout: Some(Duration::from_secs(10)), ..Default::default() };
+    // Each profile needs its own socket-level dispatch check. Within a
+    // profile, concurrent requests should still share one connection.
+    for store in [None, Some(Arc::new(donnatella_storage::Store::in_memory().unwrap())),
+                  Some(Arc::new(donnatella_storage::Store::in_memory().unwrap()))] {
+        let client = Client { transport_store: store, ..client.clone() };
+        for _ in 0..2 {
+            thread::scope(|scope| {
+                for n in 0..6 {
+                    let (client, url) = (&client, &url);
+                    scope.spawn(move || {
+                        let response = fetch_with(client, &format!("{url}{n}")).unwrap();
+                        assert_eq!(response.text(), format!("/{n}"));
+                    });
+                }
+            });
+        }
     }
-    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    assert_eq!(accepted.load(Ordering::SeqCst), 3);
 }
 
 struct CacheDir(std::path::PathBuf);

@@ -77,6 +77,10 @@ pub struct BlockingIo<S> {
 impl<S: NonBlock + Send + 'static> BlockingIo<S> {
     /// Wrap `stream`; spawns the background IO thread.
     pub fn new(stream: S) -> BlockingIo<S> {
+        Self::with_dispatch(stream, Default::default())
+    }
+
+    pub(crate) fn with_dispatch(stream: S, dispatch: crate::client::hsts::Dispatch) -> BlockingIo<S> {
         let (op_tx, op_rx) = channel::<Op>();
         let (read_tx, read_rx) = channel::<io::Result<Vec<u8>>>();
         let read_waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
@@ -97,7 +101,13 @@ impl<S: NonBlock + Send + 'static> BlockingIo<S> {
                 loop {
                     match op_rx.try_recv() {
                         Ok(Op::Write(data, resp)) => {
-                            let r = stream.write_all(&data).and_then(|_| stream.flush()).map(|_| data.len());
+                            // The h2 sender only queues frames. Serialize each
+                            // plaintext write with HSTS changes at the socket.
+                            let r = dispatch.check().and_then(|_permit| {
+                                stream.write_all(&data)?;
+                                stream.flush()?;
+                                Ok(data.len())
+                            });
                             let _ = resp.send(r);
                             // wake without clearing: the client still needs the rx
                             if let Some((_, w)) = ws.lock().unwrap().as_ref() {
@@ -295,5 +305,64 @@ impl<S: NonBlock + Send + 'static> tokio::io::AsyncWrite for BlockingIo<S> {
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let _ = self.ops.send(Op::Shutdown);
         Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWrite;
+
+    struct PausedSocket {
+        resume: Receiver<()>,
+        bytes: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl NonBlock for PausedSocket {
+        fn set_nonblocking(&self, _: bool) -> io::Result<()> {
+            self.resume.recv_timeout(Duration::from_secs(10)).unwrap();
+            Ok(())
+        }
+
+        fn shutdown(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Read for PausedSocket {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+    }
+
+    impl Write for PausedSocket {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.bytes.lock().unwrap().write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn queued_cleartext_frames_recheck_hsts_on_the_io_thread() {
+        let (resume, wait) = channel();
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let store = Arc::new(donnatella_storage::Store::in_memory().unwrap());
+        let client = crate::Client { transport_store: Some(store.clone()), ..Default::default() };
+        let url = crate::Url::parse("http://example.org/").unwrap();
+        let socket = PausedSocket { resume: wait, bytes: bytes.clone() };
+        let mut io = BlockingIo::with_dispatch(socket, client.dispatch(&url));
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(Pin::new(&mut io).poll_write(&mut cx, b"frame").is_pending());
+        store.set_hsts("example.org", 60, true).unwrap();
+        resume.send(()).unwrap();
+        let result = futures::executor::block_on(std::future::poll_fn(|cx| {
+            Pin::new(&mut io).poll_write(cx, b"frame")
+        }));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(bytes.lock().unwrap().is_empty());
     }
 }

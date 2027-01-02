@@ -54,8 +54,25 @@ impl RefreshReferrer {
         Self { referrer: None, form_policy: Some(policy) }
     }
 
-    pub(crate) fn allows_form_action(&self, url: &str) -> bool {
+    fn allows_form_action(&self, url: &str) -> bool {
         self.form_policy.as_ref().is_none_or(|policy| policy.allows("form-action", url))
+    }
+
+    /// A custom fixture loader cannot enforce policy on intermediate hops.
+    /// Always route HTTP form submissions through the policy-aware client.
+    pub(crate) fn fetch_navigation(
+        &self, url: &str, directive: &'static str, network: bool,
+        fallback: impl FnOnce(&str) -> Option<EmbeddedResponse>,
+    ) -> Option<EmbeddedResponse> {
+        if !self.allows_form_action(url) {
+            return None;
+        }
+        if is_http_url(url) && (network || self.form_policy.is_some()) {
+            let mut client = crate::page_client();
+            client.policy = client.policy.destination(directive);
+            return self.fetch(url, &client);
+        }
+        fallback(url).filter(|response| self.allows_form_action(&response.url))
     }
 
     pub(crate) fn fetch(&self, url: &str, client: &Client) -> Option<EmbeddedResponse> {

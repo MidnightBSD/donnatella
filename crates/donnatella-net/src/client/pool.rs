@@ -303,10 +303,16 @@ fn open(client: &Client, url: &Url) -> Result<Opened> {
         None
     };
     let socket = connect_http(url, client)?;
+    let dispatch = (tls.is_none() && client.hsts_store().is_some()).then(|| client.dispatch(url));
     socket.set_nonblocking(true)?;
     let timeout = client.timeout;
     run(async move {
         let connect = async move {
+            if let Some(dispatch) = dispatch {
+                // Keep blocking profile I/O off the shared async runtime.
+                let io = crate::sync_io::BlockingIo::with_dispatch(socket, dispatch);
+                return Ok(Opened::Http2(handshake(io).await?));
+            }
             let socket = tokio::net::TcpStream::from_std(socket)?;
             let Some((name, config)) = tls else {
                 return Ok(Opened::Http2(handshake(socket).await?));
@@ -339,7 +345,14 @@ pub(super) enum Sent {
 /// necessary.
 pub(super) fn send_http2(client: &Client, url: &Url, request: &http::Request<()>) -> Result<Sent> {
     static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let origin = origin_key(client, url);
+    let mut origin = origin_key(client, url);
+    // A plaintext driver retains its profile for every write. Never share
+    // that connection with another profile or an unguarded client.
+    if url.scheme() == "http" {
+        if let Some(store) = client.hsts_store() {
+            origin.push_str(&format!(" profile={:p}", std::sync::Arc::as_ptr(store)));
+        }
+    }
     let mut retried = false;
     loop {
         let (existing, announce) = shared_connection(&origin);
@@ -365,7 +378,7 @@ pub(super) fn send_http2(client: &Client, url: &Url, request: &http::Request<()>
                 }
             }
         };
-        match run(h2client::exchange(shared.sender, request.clone(), client.max_response_bytes, client.timeout, client.dispatch(url)))? {
+        match run(h2client::exchange(shared.sender, request.clone(), client.max_response_bytes, client.timeout))? {
             Ok(response) => return Ok(Sent::Http2(response)),
             Err(failure) => {
                 if failure.connection {
