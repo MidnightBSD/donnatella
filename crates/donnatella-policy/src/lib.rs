@@ -206,6 +206,36 @@ impl Policy {
             .enumerate().any(|(i, rule)| !self.details[i].1 && rule.contains_key("upgrade-insecure-requests"))
     }
 
+    fn requires_script(list: &Directives) -> bool {
+        list.get("require-trusted-types-for").is_some_and(|tokens| tokens.iter().any(|s| s == "'script'"))
+    }
+
+    pub fn requires_trusted_types(&self) -> bool {
+        self.rules.iter().enumerate().any(|(i, rule)| !self.details[i].1 && Self::requires_script(rule))
+    }
+
+    pub fn observe_trusted_sink(&self) {
+        for (i, rule) in self.rules.iter().enumerate() {
+            if self.details[i].1 && Self::requires_script(rule) {
+                self.record(i, "require-trusted-types-for", "trusted-types-sink");
+            }
+        }
+    }
+
+    pub fn allows_trusted_type_policy(&self, name: &str, duplicate: bool) -> bool {
+        let mut permitted = true;
+        for (i, rule) in self.rules.iter().enumerate() {
+            let Some(tokens) = rule.get("trusted-types") else { continue };
+            if (duplicate && !tokens.iter().any(|s| s == "'allow-duplicates'"))
+                || !tokens.iter().any(|s| s == "*" || s == name)
+            {
+                self.record(i, "trusted-types", "trusted-types-policy");
+                permitted &= self.details[i].1;
+            }
+        }
+        permitted
+    }
+
     /// Frame-ancestors overrides XFO, including when its source list is empty.
     /// Each ancestor must match every enforced frame-ancestors directive.
     pub fn embedded(&self, parent: &Self) -> Option<Self> {

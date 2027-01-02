@@ -42,11 +42,16 @@ pub(super) fn install(
         Ok(js_string!(text).into())
     });
     let set_text = NativeFunction::from_fn_ptr(|this, args, ctx| {
-        receiver(this, Interface::Script, ctx)?;
-        let input = args.first().cloned().unwrap_or_else(JsValue::undefined);
-        let value = input.to_string(ctx)?.to_std_string_escaped();
         let (host, node) = receiver(this, Interface::Script, ctx)?;
+        let cap = super::ElCap::new(host.clone(), node);
+        let input = args.first().cloned().unwrap_or_else(JsValue::undefined);
+        let value = crate::trusted_types::convert(&host, &input, "TrustedScript", "HTMLScriptElement text", ctx)?;
+        let current = super::after_conversion(&cap)?;
+        let (host, node) = (current.host.clone(), current.node);
         host.doc.borrow_mut().set_text_content(node, &value);
+        if host.doc.borrow().policy.requires_trusted_types() {
+            host.trusted_script_text.borrow_mut().insert(node, value);
+        }
         host.mark_dirty();
         crate::script::changed(&host, node, ctx)?;
         Ok(JsValue::undefined())

@@ -543,7 +543,7 @@
       const outside = /^(beforebegin|afterend)$/i.test(position);
       const context = outside ? this.parentNode : this;
       const holder = document.createElement(context && context.nodeType === 1 && context.localName !== 'html' ? context.localName : 'body');
-      holder.innerHTML = String(html);
+      holder.innerHTML = html;
       const fragment = document.createDocumentFragment();
       while (holder.firstChild) fragment.appendChild(holder.firstChild);
       this.insertAdjacentElement(position, fragment);

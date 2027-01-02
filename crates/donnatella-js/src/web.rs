@@ -39,6 +39,7 @@ fn parse_pi_attributes(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRe
 
 /// Runs after every binding the script builds on, events and XHR included.
 pub(crate) fn install(host: &std::rc::Rc<crate::host::DomHost>, ctx: &mut Context) -> JsResult<()> {
+    crate::trusted_types::install(host, ctx)?;
     crate::history_state::install_clone_intrinsics(ctx)?;
     let random = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(random)).build();
     let supports = FunctionObjectBuilder::new(ctx.realm(), NativeFunction::from_fn_ptr(supports))

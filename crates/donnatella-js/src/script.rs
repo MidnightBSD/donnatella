@@ -211,6 +211,15 @@ fn prepare(host: &Rc<DomHost>, node: NodeId, parser_inserted: bool) -> Option<Pr
         let integrity = doc.get_attribute(node, "integrity").unwrap_or("").to_owned();
         let nonce = doc.nonce(node);
         let policy = doc.policy.for_script(nonce, parser_inserted);
+        // Child text can also arrive through appendChild, CharacterData
+        // edits or adoption, bypassing the script element's IDL setters.
+        if !external && !parser_inserted && policy.requires_trusted_types()
+            && host.trusted_script_text.borrow_mut().remove(&node).as_ref() != Some(&text)
+        {
+            policy.report_violation("require-trusted-types-for", "trusted-types-sink");
+            doc.mark_script_started(node);
+            return None;
+        }
         if !external && !policy.inline("script-src-elem", &text, nonce) {
             doc.mark_script_started(node);
             return None;

@@ -948,7 +948,9 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
                 }
                 let undefined = JsValue::undefined();
                 let input = args.first().unwrap_or(&undefined);
+                let protected = (interface == Interface::Script && attribute == "src") || attribute == "srcdoc";
                 let value = match reflection {
+                    _ if protected => Some(super::trusted_attribute_value(&ElCap::new(host.clone(), node), attribute, input, ctx)?),
                     Boolean => input.to_boolean().then(String::new),
                     Unsigned => {
                         let number = input.to_u32(ctx)?;
@@ -983,7 +985,13 @@ pub(super) fn install(ctx: &mut Context, cap: &super::Cap, legacy_html_compatibi
                     EnumeratedDefaults { missing: None, .. } if input.is_null() || input.is_undefined() => None,
                     _ => Some(input.to_string(ctx)?.to_std_string_escaped()),
                 };
-                let (host, node) = if matches!(interface, Interface::Script | Interface::Image) {
+                let (host, node) = if protected {
+                    let current = receiver(this, interface, ctx)?;
+                    if !std::rc::Rc::ptr_eq(&host, &current.0) && current.0.doc.borrow().policy.requires_trusted_types() {
+                        return Err(JsNativeError::typ().with_message("Trusted Types target changed during conversion").into());
+                    }
+                    current
+                } else if matches!(interface, Interface::Script | Interface::Image) {
                     receiver(this, interface, ctx)?
                 } else {
                     (host, node)

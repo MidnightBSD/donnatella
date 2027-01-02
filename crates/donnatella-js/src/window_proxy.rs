@@ -40,6 +40,12 @@ impl HostHooks for WindowHooks {
         &self, realm: Realm, _: &[JsString], _: &JsString, _: bool, _: &mut Context,
     ) -> JsResult<()> {
         let host = realm.host_defined().get::<crate::NavigationHost>().and_then(|host| host.0.upgrade());
+        if let Some(host) = host.as_ref() {
+            if host.doc.try_borrow().is_ok_and(|doc| doc.policy.requires_trusted_types()) {
+                host.doc.borrow().policy.report_violation("require-trusted-types-for", "trusted-types-sink");
+                return Err(JsNativeError::typ().with_message("Trusted Types required for string compilation").into());
+            }
+        }
         if host.is_some_and(|host| !host.doc.try_borrow().is_ok_and(|doc| doc.policy.allows_eval())) {
             return Err(JsNativeError::eval().with_message("Content Security Policy blocks string compilation").into());
         }

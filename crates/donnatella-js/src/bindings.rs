@@ -964,11 +964,9 @@ fn define_reflected_accessor(
         NativeFunction::from_copy_closure_with_captures(
             |_t, args: &[JsValue], cap: &AttrCap, ctx: &mut Context| {
                 let el = cap.capture.resolved();
-                let value = args
-                    .first()
-                    .map(|v| v.to_string(ctx).map(|s| s.to_std_string_escaped()))
-                    .transpose()?
-                    .unwrap_or_default();
+                let attr = cap.name.to_std_string_escaped();
+                let value = trusted_attribute_value(&el, &attr, args.get_or_undefined(0), ctx)?;
+                let el = after_conversion(&el)?;
                 el.host.doc.borrow_mut().set_attribute(
                     el.node,
                     &cap.name.to_std_string_escaped(),
@@ -1163,6 +1161,9 @@ fn build_element_object(cap: &ElCap, ctx: &mut Context) -> JsResult2<JsObject> {
         accessor("namespaceURI", el_get_namespace_uri, None)?;
         accessor("prefix", el_get_prefix, None)?;
         accessor("textContent", el_get_text_content, Some(el_set_text_content))?;
+        if host.doc.borrow().is_html_element(node, "script") {
+            accessor("innerText", el_get_text_content, Some(el_set_text_content))?;
+        }
         accessor("innerHTML", el_get_inner_html, Some(el_set_inner_html))?;
         accessor("outerHTML", el_get_outer_html, None)?;
         accessor("parentNode", el_get_parent, None)?;
@@ -1333,8 +1334,9 @@ fn el_get_attribute(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Conte
 
 fn el_set_attribute(this: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let name = arg_string(args, 0, ctx)?;
-    let value = arg_string(args, 1, ctx)?;
     let cap = &cap.current();
+    let value = trusted_attribute_value(cap, &name, args.get_or_undefined(1), ctx)?;
+    let cap = &after_conversion(cap)?;
     let track_source = text_tracks::loading::attribute_source(cap, &name);
     {
         let mut doc = cap.host.doc.borrow_mut();
@@ -1362,16 +1364,46 @@ fn el_set_attribute(this: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Con
     Ok(JsValue::undefined())
 }
 
+// Conversion can run user code, including adoption into a different document.
+// Always resolve the live node again before writing to its arena.
+fn after_conversion(cap: &ElCap) -> JsResult2<ElCap> {
+    let current = cap.current();
+    if !Rc::ptr_eq(&current.host, &cap.host) && current.host.doc.borrow().policy.requires_trusted_types() {
+        return Err(JsNativeError::typ().with_message("Trusted Types target changed during conversion").into());
+    }
+    Ok(current)
+}
+
+fn trusted_attribute_value(cap: &ElCap, name: &str, value: &JsValue, ctx: &mut Context) -> JsResult2<String> {
+    let lower = name.to_ascii_lowercase();
+    let kind = if lower.starts_with("on") {
+        Some("TrustedScript")
+    } else if lower == "srcdoc" && cap.host.doc.borrow().is_html_element(cap.node, "iframe") {
+        Some("TrustedHTML")
+    } else if lower == "src" && cap.host.doc.borrow().is_html_element(cap.node, "script") {
+        Some("TrustedScriptURL")
+    } else {
+        None
+    };
+    if let Some(kind) = kind {
+        crate::trusted_types::convert(&cap.host, value, kind, &format!("Element {name}"), ctx)
+    } else {
+        Ok(value.to_string(ctx)?.to_std_string_escaped())
+    }
+}
+
 fn el_set_attribute_ns(_: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
     let [namespace, name, value, ..] = args else {
         return Err(JsNativeError::typ().with_message("setAttributeNS requires three arguments").into());
     };
     let namespace = nullable_namespace(namespace, ctx)?;
     let name = name.to_string(ctx)?.to_std_string_escaped();
-    let value = value.to_string(ctx)?.to_std_string_escaped();
     let (local, namespace, prefix) = parse_namespace_name(namespace, &name, ctx)?;
     let namespace = (!namespace.as_str().is_empty()).then_some(namespace);
     let cap = cap.current();
+    let value = if namespace.is_none() { trusted_attribute_value(&cap, local, value, ctx)? }
+        else { value.to_string(ctx)?.to_std_string_escaped() };
+    let cap = after_conversion(&cap)?;
     if !cap.host.doc.borrow().is_element(cap.node) || cap.host.doc.borrow().is_document_fragment(cap.node) {
         return Err(JsNativeError::typ().with_message("setAttributeNS requires an Element").into());
     }
@@ -1861,13 +1893,19 @@ fn el_get_text_content(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Con
 }
 
 fn el_set_text_content(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let v = match args.first() {
+    let cap = &cap.current();
+    let v = if cap.host.doc.borrow().is_html_element(cap.node, "script") {
+        crate::trusted_types::convert(&cap.host, args.get_or_undefined(0), "TrustedScript", "HTMLScriptElement textContent", ctx)?
+    } else { match args.first() {
         Some(value) if value.is_null() => String::new(),
         _ => arg_string(args, 0, ctx)?,
-    };
-    let cap = &cap.current();
+    }};
+    let cap = &after_conversion(cap)?;
     data_will_be_replaced(cap, &v, ctx)?;
     cap.host.doc.borrow_mut().set_text_content(cap.node, &v);
+    if cap.host.doc.borrow().is_html_element(cap.node, "script") && cap.host.doc.borrow().policy.requires_trusted_types() {
+        cap.host.trusted_script_text.borrow_mut().insert(cap.node, v);
+    }
     cap.host.mark_dirty();
     crate::script::text_changed(&cap.host, cap.node, ctx)?;
     Ok(JsValue::undefined())
@@ -1884,9 +1922,14 @@ fn el_get_inner_html(_t: &JsValue, _a: &[JsValue], cap: &ElCap, _ctx: &mut Conte
 }
 
 fn el_set_inner_html(_t: &JsValue, args: &[JsValue], cap: &ElCap, ctx: &mut Context) -> JsResult2<JsValue> {
-    let html = arg_string(args, 0, ctx)?;
     let cap = &cap.current();
+    let kind = if cap.host.doc.borrow().is_html_element(cap.node, "script") { "TrustedScript" } else { "TrustedHTML" };
+    let html = crate::trusted_types::convert(&cap.host, args.get_or_undefined(0), kind, "Element innerHTML", ctx)?;
+    let cap = &after_conversion(cap)?;
     replace_inner_html(cap, &html, false);
+    if kind == "TrustedScript" && cap.host.doc.borrow().policy.requires_trusted_types() {
+        cap.host.trusted_script_text.borrow_mut().insert(cap.node, html);
+    }
     crate::script::text_changed(&cap.host, cap.node, ctx)?;
     Ok(JsValue::undefined())
 }
@@ -2665,8 +2708,9 @@ fn el_set_attr_string(
     cap: &ElCap,
     ctx: &mut Context,
 ) -> JsResult2<JsValue> {
-    let v = arg_string(args, 0, ctx)?;
     let cap = &cap.current();
+    let v = trusted_attribute_value(cap, attr, args.get_or_undefined(0), ctx)?;
+    let cap = &after_conversion(cap)?;
     cap.host.doc.borrow_mut().set_attribute(cap.node, attr, &v);
     invalidate_image_request(cap, attr);
     cap.host.mark_dirty();
@@ -4413,6 +4457,12 @@ pub(crate) fn detached_clear_timer(_: &JsValue, args: &[JsValue], ctx: &mut Cont
 fn schedule_window_timer(
     args: &[JsValue], host: &Rc<DomHost>, repeating: bool, ctx: &mut Context,
 ) -> JsResult2<JsValue> {
+    let converted;
+    let args = if args.first().is_some_and(|value| value.as_callable().is_none()) {
+        let source = crate::trusted_types::convert(host, &args[0], "TrustedScript", if repeating { "Window setInterval" } else { "Window setTimeout" }, ctx)?;
+        converted = std::iter::once(JsValue::from(JsString::from(source))).chain(args.iter().skip(1).cloned()).collect::<Vec<_>>();
+        converted.as_slice()
+    } else { args };
     let (handler, delay) = convert_timer_arguments(args, ctx)?;
     if host.retired.get() || !host.has_browsing_context.get() {
         return Ok(JsValue::from(0));
@@ -5101,7 +5151,8 @@ fn write_html(
     // Join UTF-16 code units before decoding, since a pair can span arguments.
     let mut markup = Vec::new();
     for arg in args {
-        markup.extend(arg.to_string(ctx)?.as_str().iter());
+        let value = crate::trusted_types::convert_string(host, arg, "TrustedHTML", "Document write", ctx)?;
+        markup.extend(value.as_str().iter());
     }
     if newline {
         markup.push(u16::from(b'\n'));
