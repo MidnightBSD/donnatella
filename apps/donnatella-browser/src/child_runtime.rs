@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use donnatella_dom::{DOCUMENT_NODE, Document, NodeId};
 use donnatella_js::{DeclarativeRefresh, DocumentRealm, HistoryPosition, HistoryScrollRestoration, InitialFrame, JsEngine, NavigationInitiator, NavigationRequest, UiEvent, WindowProxy};
-use donnatella_render::{DecodedImageResource, ImageViewport};
+use donnatella_render::{DecodedImageResource, ImageRequestOptions, ImageViewport};
 
 use crate::embedded::{self, EmbeddedDocument, EmbeddedKind, EmbeddedResponse, ObjectSource};
 use crate::{child_events, child_history, refresh_referrer::{self, RefreshReferrer}};
@@ -159,7 +159,7 @@ struct Child {
     nested_responses: embedded::NestedResponseCache,
     nested_iframes: crate::nested_iframes::NestedIframes,
     live_iframes: crate::frame_loading::FrameLoads,
-    image_cache: HashMap<String, Option<DecodedImageResource>>,
+    image_cache: ImageCache,
     marquees: Option<Box<crate::marquee_animation::Animations>>,
 }
 
@@ -522,17 +522,18 @@ impl Child {
         let events = child_events::State::default();
         let mut static_refresh = DeclarativeRefresh::default();
         let mut image_cache: HashMap<_, _> = history_response.navigation_image.clone()
-            .into_iter().map(|(url, image)| (url, Some(image))).collect();
+            .into_iter().map(|(url, image)| ((url, ImageRequestOptions::default()), Some(image))).collect();
         let initial_image_viewport = image_viewport(viewport, dpr);
         // Use the committed response base even when a restored history entry
         // has a same-document URL changed by script.
-        let preload_urls = history_response.image_preloads.urls(&history_response.document, initial_image_viewport);
+        let preload_urls = history_response.image_preloads.requests(&history_response.document, initial_image_viewport);
         let preload = |cache: &mut HashMap<_, _>| {
             if !preload_urls.is_empty() {
                 let client = image_client_for_document(images, &history_response.document, scripts.opaque_origin);
                 if client.is_some() {
-                    for url in &preload_urls {
-                        let _ = cached_image(cache, client.as_deref(), &security_url, url);
+                    let origin = (!scripts.opaque_origin).then(|| donnatella_render::image_origin_for_document(&history_response.document)).flatten();
+                    for (url, options) in &preload_urls {
+                        let _ = cached_image(cache, client.as_deref(), &security_url, url, *options, origin.as_ref());
                     }
                 }
             }
@@ -863,13 +864,14 @@ fn pump_images(
     client: Option<&donnatella_net::Client>,
     security_url: &str,
     opaque: bool,
-    cache: &mut HashMap<String, Option<DecodedImageResource>>,
+    cache: &mut ImageCache,
 ) {
     if client.is_none() && cache.is_empty() { return; }
     let client = image_client_for_document(client, &engine.host.doc.borrow(), opaque);
     let cache = std::cell::RefCell::new(cache);
-    let _ = engine.pump_image_tasks(viewport, &|url| {
-        cached_image(&mut cache.borrow_mut(), client.as_deref(), security_url, url)
+    let origin = engine.image_origin();
+    let _ = engine.pump_selected_image_tasks(viewport, &|url, options| {
+        cached_image(&mut cache.borrow_mut(), client.as_deref(), security_url, url, options, origin.as_ref())
     });
 }
 
@@ -896,18 +898,22 @@ pub(crate) fn image_client_for_document<'a>(
     }))
 }
 
+type ImageCache = HashMap<(String, ImageRequestOptions), Option<DecodedImageResource>>;
+
 fn cached_image(
-    cache: &mut HashMap<String, Option<DecodedImageResource>>,
+    cache: &mut ImageCache,
     client: Option<&donnatella_net::Client>,
     security_url: &str,
     url: &str,
+    options: ImageRequestOptions,
+    origin: Option<&donnatella_net::Url>,
 ) -> Option<DecodedImageResource> {
     if !embedded::allowed_from(security_url, url) {
         return None;
     }
-    cache.entry(url.to_owned()).or_insert_with(|| {
+    cache.entry((url.to_owned(), options)).or_insert_with(|| {
         let allow_file = donnatella_net::Url::parse(security_url).is_ok_and(|url| url.scheme() == "file");
-        donnatella_render::fetch_decoded_image(client?, url, allow_file)
+        donnatella_render::fetch_image_request(client?, url, allow_file, origin, origin.is_none(), options)
     }).clone()
 }
 
@@ -934,7 +940,7 @@ fn has_nested_objects(document: &Document) -> bool {
 fn finish_window_load(
     engine: &mut JsEngine, fire_load: bool, viewport: ImageViewport,
     images: Option<&donnatella_net::Client>, security_url: &str, opaque: bool,
-    cache: &mut HashMap<String, Option<DecodedImageResource>>,
+    cache: &mut ImageCache,
 ) {
     if fire_load {
         let _ = engine.dispatch_event(DOCUMENT_NODE, "load");
@@ -1019,8 +1025,9 @@ impl ChildDocuments {
                 Some(client), &engine.host.doc.borrow(), engine.origin().is_opaque(),
             );
             let cache = std::cell::RefCell::new(HashMap::new());
-            let _ = engine.pump_image_tasks_before_navigation(viewport, &|url| {
-                cached_image(&mut cache.borrow_mut(), client.as_deref(), security_url, url)
+            let origin = engine.image_origin();
+            let _ = engine.pump_image_tasks_before_navigation(viewport, &|url, options| {
+                cached_image(&mut cache.borrow_mut(), client.as_deref(), security_url, url, options, origin.as_ref())
             });
         });
     }
@@ -1621,7 +1628,7 @@ impl ChildDocuments {
                 let requests = engine.host.image_requests.borrow();
                 let mut snapshot = embedded::EmbeddedImageRequests { deferred, ..Default::default() };
                 for (node, source) in sources {
-                    let Some(request) = requests.get(&node).filter(|request| request.url == source.url) else { continue };
+                    let Some(request) = requests.get(&node).filter(|request| request.url == source.url && request.options == source.options) else { continue };
                     if let (Some(bitmap), Some(size)) = (&request.bitmap, request.natural_size) {
                         snapshot.images.insert(node, bitmap.clone());
                         snapshot.natural.insert(node, size);
@@ -1650,8 +1657,9 @@ impl ChildDocuments {
             );
             let client = image_client_for_document(images, &document, child.scripts.opaque_origin);
             let cache = std::cell::RefCell::new(&mut child.image_cache);
-            let decoded = donnatella_render::load_selected_images(&sources, &|url| {
-                cached_image(&mut cache.borrow_mut(), client.as_deref(), security_url, url)
+            let origin = (!child.scripts.opaque_origin).then(|| donnatella_render::image_origin_for_document(&document)).flatten();
+            let decoded = donnatella_render::load_selected_image_requests(&sources, &|source| {
+                cached_image(&mut cache.borrow_mut(), client.as_deref(), security_url, &source.url, source.options, origin.as_ref())
                     .map(|resource| resource.image)
             });
             let natural = donnatella_render::image_intrinsic_sizes(&decoded, &sources);

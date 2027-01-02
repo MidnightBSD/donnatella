@@ -52,7 +52,7 @@ pub(crate) struct Snapshot {
 /// What has been loaded so far, by URL. Failures are recorded as `None`.
 #[derive(Default)]
 pub(crate) struct Loaded {
-    images: HashMap<String, Option<Image>>,
+    images: HashMap<(String, donnatella_render::ImageRequestOptions), Option<Image>>,
     /// Still encoded, as CSS images are looked up.
     backgrounds: HashMap<String, Vec<u8>>,
 }
@@ -107,11 +107,11 @@ impl Snapshot {
     /// them.
     pub(crate) fn paint(&self, metrics: &PangoMetrics, loaded: &Loaded) -> Option<EarlyPaint> {
         let (doc, viewport) = (&self.doc, self.viewport);
-        let mut images = donnatella_render::load_selected_images(&self.sources, &|url| loaded.images.get(url)?.clone());
+        let mut images = donnatella_render::load_selected_image_requests(&self.sources, &|source| loaded.images.get(&(source.url.clone(), source.options))?.clone());
         let mut sizes = donnatella_render::image_intrinsic_sizes(&images, &self.sources);
         let mut unavailable = donnatella_render::image::unavailable_images(doc, &images);
         for (&node, source) in &self.sources {
-            if !loaded.images.contains_key(&source.url) {
+            if !loaded.images.contains_key(&(source.url.clone(), source.options)) {
                 sizes.insert(node, (0, 0));
                 unavailable.remove(&node);
             }
@@ -155,6 +155,10 @@ impl Snapshot {
 
     /// Those that need no scrolling, or at most one screen of it. They would
     /// otherwise wait until every script has run.
+    pub(crate) fn image_options(&self, node: NodeId) -> donnatella_render::ImageRequestOptions {
+        self.sources.get(&node).map_or_else(Default::default, |source| source.options)
+    }
+
     fn visible_lazy_images(&self, root: &donnatella_layout::BoxNode) -> HashMap<NodeId, String> {
         let mut found = HashMap::new();
         let Some(height) = self.viewport.height else { return found };
@@ -173,7 +177,7 @@ impl Snapshot {
 }
 
 enum Message {
-    Image(String, Option<Image>),
+    Image(String, donnatella_render::ImageRequestOptions, Option<Image>),
     Background(String, Vec<u8>),
     Start(Box<Snapshot>),
     ObjectStandby(Box<Snapshot>),
@@ -193,11 +197,10 @@ pub(crate) struct Painter {
 pub(crate) struct ImageReports(Sender<Message>);
 
 impl ImageReports {
-    pub(crate) fn report(&self, url: &str, image: Option<Image>) {
-        let _ = self.0.send(Message::Image(url.to_owned(), image));
+    pub(crate) fn report(&self, url: &str, options: donnatella_render::ImageRequestOptions, image: Option<Image>) {
+        let _ = self.0.send(Message::Image(url.to_owned(), options, image));
     }
-
-    /// Report a response if it could be a CSS background image.
+    /// Report a separately loaded CSS background response.
     pub(crate) fn report_response(&self, url: &str, response: &donnatella_net::FetchResponse) {
         if (200..300).contains(&response.status)
             && response.header("content-type").is_some_and(|kind| kind.starts_with("image/"))
@@ -205,6 +208,7 @@ impl ImageReports {
             let _ = self.0.send(Message::Background(url.to_owned(), response.body.clone()));
         }
     }
+
 }
 
 impl Painter {
@@ -227,8 +231,8 @@ impl Painter {
                     None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
                 };
                 match message {
-                    Ok(Message::Image(url, image)) => {
-                        loaded.images.insert(url, image);
+                    Ok(Message::Image(url, options, image)) => {
+                        loaded.images.insert((url, options), image);
                         due.get_or_insert_with(|| Instant::now() + GATHER);
                     }
                     Ok(Message::Background(url, bytes)) => {
@@ -330,13 +334,13 @@ mod tests {
         let (painter, reports) = Painter::new(move |paint| sender.send(paint).unwrap());
         // It may finish before the page is ready to be painted.
         let green = Image::from_rgba(1, 1, vec![0, 255, 0, 255].repeat(1600));
-        reports.report("http://example.test/a.png", Some(Image::from_rgba(40, 40, green.rgba)));
+        reports.report("http://example.test/a.png", Default::default(), Some(Image::from_rgba(40, 40, green.rgba)));
         painter.start(snapshot);
         let paint = receiver.recv_timeout(Duration::from_secs(20)).unwrap();
         assert!(!paint.first);
         assert_eq!(pixel(&paint, 20, 20), [0, 255, 0, 255]);
         painter.stop();
-        reports.report("http://example.test/b.png", None);
+        reports.report("http://example.test/b.png", Default::default(), None);
         assert!(receiver.recv_timeout(GATHER * 3).is_err());
     }
 

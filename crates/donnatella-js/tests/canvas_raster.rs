@@ -179,6 +179,7 @@ fn unclean_image_pixels_block_all_readback_and_taint_canvas_copies() {
         .update_image_requests([(
             image,
             donnatella_js::ImageRequest {
+                options: Default::default(),
                 url: "https://other.example/image.png".into(),
                 natural_size: Some((1, 1)),
                 bitmap: Some(donnatella_render::Image::from_rgba(1, 1, vec![255, 128, 32, 255])),
@@ -426,6 +427,7 @@ fn create_image_bitmap_rasterizes_svg_at_requested_size() {
             (
                 doc.get_element_by_id(id).unwrap(),
                 donnatella_js::ImageRequest {
+                    options: Default::default(),
                     url: format!("https://example.test/{id}.svg"),
                     natural_size: Some(image.natural_size()),
                     bitmap: Some(image),

@@ -23,7 +23,7 @@ pub(crate) struct NestedIframes {
     next_id: u64,
     completed: Vec<(NodeId, u64)>,
     started_image_preloads: HashSet<u64>,
-    image_resources: HashMap<(u64, String), Option<Arc<[u8]>>>,
+    image_resources: HashMap<(u64, String, donnatella_render::ImageRequestOptions), Option<Arc<[u8]>>>,
     image_resource_bytes: usize,
     marquees: Option<Box<PreviewMarquees>>,
 }
@@ -91,7 +91,7 @@ impl NestedIframes {
         if self.started_image_preloads.is_empty() && self.image_resources.is_empty() { return; }
         let active: HashSet<_> = self.slots.values().filter_map(|nav| Some(nav.current.as_ref()?.id)).collect();
         self.started_image_preloads.retain(|id| active.contains(id));
-        self.image_resources.retain(|(id, _), bytes| {
+        self.image_resources.retain(|(id, _, _), bytes| {
             let retain = active.contains(id);
             if !retain {
                 self.image_resource_bytes -= bytes.as_ref().map_or(0, |bytes| bytes.len());
@@ -138,9 +138,9 @@ impl NestedIframes {
     }
 
     pub(crate) fn image_resource(
-        &mut self, id: u64, url: &str, load: impl FnOnce() -> Option<Vec<u8>>,
+        &mut self, id: u64, url: &str, options: donnatella_render::ImageRequestOptions, load: impl FnOnce() -> Option<Vec<u8>>,
     ) -> Option<Arc<[u8]>> {
-        let key = (id, url.to_owned());
+        let key = (id, url.to_owned(), options);
         if let Some(resource) = self.image_resources.get(&key) {
             return resource.clone();
         }

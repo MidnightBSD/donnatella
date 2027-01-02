@@ -176,8 +176,9 @@ impl ImageTasks<'_> {
             client.policy = client.policy.for_document(url).with_csp(&doc.policy).destination("img-src");
             donnatella_net::Url::parse(url).is_ok_and(|u| u.scheme() == "file")
         };
-        let _ = engine.pump_image_tasks(self.viewport, &|url| {
-            donnatella_render::fetch_decoded_image(&client, url, allow_file)
+        let origin = engine.image_origin();
+        let _ = engine.pump_selected_image_tasks(self.viewport, &|url, options| {
+            donnatella_render::fetch_image_request(&client, url, allow_file, origin.as_ref(), origin.is_none(), options)
         });
     }
 }
@@ -565,15 +566,17 @@ fn main() -> ExitCode {
     let allow_file_images = doc.url.as_deref().is_none_or(|url| {
         donnatella_net::Url::parse(url).is_ok_and(|url| url.scheme() == "file")
     });
-    let load_image = |url: &str| {
-        image_cache.borrow_mut().entry(url.to_owned()).or_insert_with(|| {
-            donnatella_render::fetch_decoded_image(&image_client, url, allow_file_images)
+    let image_origin = donnatella_render::image_origin_for_document(&doc);
+    let image_opaque = doc.policy.sandboxed_origin() || image_origin.is_none();
+    let load_image = |url: &str, options| {
+        image_cache.borrow_mut().entry((url.to_owned(), options)).or_insert_with(|| {
+            donnatella_render::fetch_image_request(&image_client, url, allow_file_images, image_origin.as_ref(), image_opaque, options)
         }).clone()
     };
-    let image_loader = |url: &str| load_image(url).map(|resource| resource.image);
+    let image_loader = |url: &str| load_image(url, Default::default()).map(|resource| resource.image);
     if render.is_some() || run_scripts && scripting {
-        for url in image_preloads.urls(&doc, viewport) {
-            let _ = load_image(&url);
+        for (url, options) in image_preloads.requests(&doc, viewport) {
+            let _ = load_image(&url, options);
         }
     }
 
@@ -639,14 +642,14 @@ fn main() -> ExitCode {
 
         let _ = engine.pump_timers_until_quiet(50);
         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "DOMContentLoaded");
-        let _ = engine.pump_image_tasks(viewport, &load_image);
+        let _ = engine.pump_selected_image_tasks(viewport, &load_image);
         let _ = engine.pump_stylesheet_tasks();
         let frame_base = engine.host.doc.borrow().url.clone().unwrap_or_default();
         frames.load(&mut engine, &frame_base, &images);
         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "load");
-        let _ = engine.pump_image_tasks(viewport, &load_image);
+        let _ = engine.pump_selected_image_tasks(viewport, &load_image);
         let _ = engine.pump_animation_frame();
-        let _ = engine.pump_image_tasks(viewport, &load_image);
+        let _ = engine.pump_selected_image_tasks(viewport, &load_image);
         let _ = engine.pump_stylesheet_tasks();
         // Observers see the final layout, and may adjust the page to it in
         // the next animation frame.
@@ -658,7 +661,7 @@ fn main() -> ExitCode {
             let _ = engine.pump_animation_frame();
             let _ = engine.pump_timers_until_quiet(50);
             let _ = engine.pump_requests(request_wait);
-            let _ = engine.pump_image_tasks(viewport, &load_image);
+            let _ = engine.pump_selected_image_tasks(viewport, &load_image);
         }
         if let Some(ms) = wait {
             let deadline = Instant::now() + Duration::from_millis(ms);
@@ -667,7 +670,7 @@ fn main() -> ExitCode {
                     break;
                 }
                 let _ = engine.pump_animation_frame();
-                let _ = engine.pump_image_tasks(viewport, &load_image);
+                let _ = engine.pump_selected_image_tasks(viewport, &load_image);
                 let _ = engine.pump_stylesheet_tasks();
                 let added = frames.load(&mut engine, &frame_base, &images);
                 let in_frames = frames.pump(&mut engine, &images);
@@ -724,18 +727,24 @@ fn main() -> ExitCode {
         }
         // Register fonts before measuring the content width for sizes=auto.
         let nfonts = donnatella_render::webfont::install_webfonts_with_policy(&css, doc.url.as_deref(), &doc.policy, &|u| {
-            fetch_for_page(&page_url, u, &doc.policy, "font-src").map(|r| r.body)
+            let client = donnatella_net::Client {
+                policy: donnatella_net::ResourcePolicy::default().for_document(&page_url)
+                    .with_csp(&doc.policy).destination("font-src"),
+                cookies: Some(store()),
+                ..Default::default()
+            };
+            donnatella_render::webfont::fetch_font(&client, &page_url, &map_url(u))
         });
         eprintln!("[{} webfonts installed]", nfonts);
         let metrics = donnatella_render::PangoMetrics::new();
         // fetch + decode <img> resources (http(s), file, data: URIs)
         if !run_scripts || !scripting {
-            for (_, url) in donnatella_render::image_preloads(&doc, viewport) {
-                let _ = load_image(&url);
+            for (_, (url, options)) in donnatella_render::image_preloads(&doc, viewport) {
+                let _ = load_image(&url, options);
             }
         }
         let sources = donnatella_render::select_images_for_layout(&doc, &css, viewport, &metrics);
-        let mut images = donnatella_render::load_selected_images(&sources, &image_loader);
+        let mut images = donnatella_render::load_selected_image_requests(&sources, &|source| load_image(&source.url, source.options).map(|resource| resource.image));
         images.extend(blob_images);
         let unavailable = donnatella_render::image::unavailable_images(&doc, &images);
         images.extend(canvas_bitmaps.into_iter().map(|(node, bitmap)| {

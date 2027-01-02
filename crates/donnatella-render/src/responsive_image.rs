@@ -8,10 +8,27 @@ use donnatella_dom::{Document, Namespace, NodeId};
 use donnatella_layout::{BoxKind, BoxNode, FontMetrics, Layout};
 use donnatella_net::Url;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ImageRequestOptions {
+    pub cors: Option<donnatella_net::CorsMode>,
+    pub responsive: bool,
+}
+
+impl ImageRequestOptions {
+    pub fn for_element(doc: &Document, node: NodeId) -> Self {
+        let cors = cors_mode(doc.get_attribute(node, "crossorigin"));
+        let responsive = is_html(doc, node, "link") && doc.has_attribute(node, "imagesrcset")
+            || is_html(doc, node, "img") && (doc.has_attribute(node, "srcset")
+            || doc.parent(node).is_some_and(|parent| is_html(doc, parent, "picture")));
+        Self { cors, responsive }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SelectedImage {
     pub url: String,
     pub density: f64,
+    pub options: ImageRequestOptions,
 }
 
 impl SelectedImage {
@@ -36,6 +53,16 @@ impl SelectedImage {
     }
 }
 
+pub(crate) fn cors_mode(value: Option<&str>) -> Option<donnatella_net::CorsMode> {
+    value.map(|value| {
+        if value.eq_ignore_ascii_case("use-credentials") {
+            donnatella_net::CorsMode::UseCredentials
+        } else {
+            donnatella_net::CorsMode::Anonymous
+        }
+    })
+}
+
 fn is_html(doc: &Document, node: NodeId, tag: &str) -> bool {
     doc.element_name(node) == Some(tag) && doc.element_namespace(node) == Some(&Namespace::Html)
 }
@@ -48,10 +75,9 @@ pub fn select_image_sources(
     select_image_requests(doc, viewport, &[])
 }
 
-/// Select the URL of a connected image preload that can use the regular image loader.
+/// Select the URL of a connected image preload.
 pub fn image_preload_url(doc: &Document, node: NodeId, viewport: ImageViewport) -> Option<String> {
     if !doc.is_connected(node) || doc.in_dormant_object_declaration(node)
-        || doc.has_attribute(node, "crossorigin")
         || ["integrity", "referrerpolicy"].into_iter().any(|name| {
             doc.get_attribute(node, name).is_some_and(|value| !value.trim().is_empty())
         })
@@ -65,11 +91,15 @@ pub fn image_preload_url(doc: &Document, node: NodeId, viewport: ImageViewport) 
     matches!(url.scheme(), "http" | "https" | "file" | "data").then(|| url.to_string())
 }
 
+pub fn image_preload_request(doc: &Document, node: NodeId, viewport: ImageViewport) -> Option<(String, ImageRequestOptions)> {
+    Some((image_preload_url(doc, node, viewport)?, ImageRequestOptions::for_element(doc, node)))
+}
+
 /// Image preload links in document order, including links in a connected shadow tree.
-pub fn image_preloads(doc: &Document, viewport: ImageViewport) -> Vec<(NodeId, String)> {
+pub fn image_preloads(doc: &Document, viewport: ImageViewport) -> Vec<(NodeId, (String, ImageRequestOptions))> {
     doc.shadow_including_elements().into_iter()
         .filter(|&node| doc.is_html_element(node, "link"))
-        .filter_map(|node| Some((node, image_preload_url(doc, node, viewport)?)))
+        .filter_map(|node| Some((node, image_preload_request(doc, node, viewport)?)))
         .collect()
 }
 
@@ -109,7 +139,7 @@ pub fn select_sized_image_requests(
         };
         if let Some((url, density)) = candidate {
             if let Some(url) = resolve_url(url, base.as_ref(), Some(doc.character_encoding)) {
-                sources.insert(node, SelectedImage { url, density });
+                sources.insert(node, SelectedImage { url, density, options: ImageRequestOptions::for_element(doc, node) });
             }
         }
     }
@@ -126,7 +156,7 @@ pub fn select_sized_image_requests(
                 .filter(|value| !value.is_empty())
         }) {
             if let Some(url) = resolve_url(url, base.as_ref(), None) {
-                sources.insert(node, SelectedImage { url, density: 1.0 });
+                sources.insert(node, SelectedImage { url, density: 1.0, options: ImageRequestOptions::for_element(doc, node) });
             }
         }
     }
@@ -231,7 +261,7 @@ mod tests {
         for (fit, url, density) in cases {
             let css = format!("{css} #target {{ object-fit: {fit} }}");
             let selected = select_images_for_layout(&doc, &css, viewport, &donnatella_layout::MockMetrics);
-            assert_eq!(selected[&node], SelectedImage { url: url.to_owned(), density });
+            assert_eq!(selected[&node], SelectedImage { url: url.to_owned(), density, options: ImageRequestOptions::for_element(&doc, node) });
         }
     }
 }
@@ -281,6 +311,7 @@ pub fn select_video_posters(doc: &Document) -> HashMap<NodeId, SelectedImage> {
                     SelectedImage {
                         url: url.to_string(),
                         density: 1.0,
+                        options: Default::default(),
                     },
                 )
             })

@@ -3,7 +3,7 @@
 use super::{Client, FetchResponse, fetch_http};
 use crate::{Error, Result, Url};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CorsMode {
     SameOrigin,
     Anonymous,

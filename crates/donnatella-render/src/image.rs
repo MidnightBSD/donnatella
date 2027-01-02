@@ -144,7 +144,10 @@ pub fn collect_images(
         height: None,
         device_pixel_ratio: 1.0,
     });
-    load_selected_images(&sources, &|url| loader(url).and_then(|bytes| decode_image(&bytes)))
+    load_selected_image_requests(&sources, &|source| {
+        // A byte-only callback cannot verify CORS.
+        source.options.cors.is_none().then(|| loader(&source.url)).flatten().and_then(|bytes| decode_image(&bytes))
+    })
 }
 
 /// Fetch a paint resource while keeping HTTP redirects within HTTP(S).
@@ -170,6 +173,8 @@ fn fetch_paint_response(client: &donnatella_net::Client, url: &str) -> Option<do
 /// Shared pixels and fetch provenance for painting and canvas imports.
 #[derive(Clone)]
 pub struct DecodedImageResource {
+    cors_origin: Option<donnatella_net::Url>,
+    cors_opaque: bool,
     pub image: Image,
     final_url: donnatella_net::Url,
     crossed_origin: bool,
@@ -179,11 +184,13 @@ impl DecodedImageResource {
     /// The decoded body of a navigation belongs to the new document's final
     /// URL. Reusing it as the document's image does not make a second request.
     pub fn from_navigation(image: Image, final_url: donnatella_net::Url) -> Self {
-        Self { image, final_url, crossed_origin: false }
+        Self { image, final_url, crossed_origin: false, cors_origin: None, cors_opaque: false }
     }
 
     pub fn origin_clean(&self, document_url: Option<&donnatella_net::Url>) -> bool {
-        !self.crossed_origin && (self.final_url.scheme() == "data"
+        self.cors_opaque && document_url.is_none()
+            || document_url.zip(self.cors_origin.as_ref()).is_some_and(|(document, initiator)| document.same_http_origin(initiator))
+            || !self.crossed_origin && (self.final_url.scheme() == "data"
             || document_url.is_some_and(|document| document.same_http_origin(&self.final_url)))
     }
 }
@@ -193,16 +200,61 @@ pub fn fetch_decoded_image(
     url: &str,
     allow_file: bool,
 ) -> Option<DecodedImageResource> {
-    if !allow_file && donnatella_net::Url::parse(url).ok()?.scheme() == "file" {
-        return None;
-    }
-    // An image response can contain decodable pixels even for an HTTP error.
-    let response = fetch_paint_response(client, url)?;
+    fetch_image_request(client, url, allow_file, None, false, Default::default())
+}
+
+/// Fetch a selected image using its CORS mode and mixed-content policy.
+pub fn fetch_image_request(
+    client: &donnatella_net::Client,
+    url: &str,
+    allow_file: bool,
+    initiator: Option<&donnatella_net::Url>,
+    opaque_origin: bool,
+    options: crate::ImageRequestOptions,
+) -> Option<DecodedImageResource> {
+    let response = fetch_image_request_response(client, url, allow_file, initiator, opaque_origin, options)?;
+    let cors = options.cors.is_some() && matches!(response.final_url.scheme(), "http" | "https");
     Some(DecodedImageResource {
+        cors_origin: cors.then_some(initiator).flatten().filter(|_| !opaque_origin).cloned(),
+        cors_opaque: cors && opaque_origin,
         image: decode_image(&response.body)?,
         final_url: response.final_url,
         crossed_origin: response.crossed_origin,
     })
+}
+
+/// Fetch encoded pixels for preview caches with the selected request policy.
+pub fn fetch_image_request_response(
+    client: &donnatella_net::Client,
+    url: &str,
+    allow_file: bool,
+    initiator: Option<&donnatella_net::Url>,
+    opaque_origin: bool,
+    options: crate::ImageRequestOptions,
+) -> Option<donnatella_net::FetchResponse> {
+    let parsed = donnatella_net::Url::parse(url).ok()?;
+    if parsed.scheme() == "file" && (!allow_file || options.cors.is_some()) {
+        return None;
+    }
+    let mut client = client.clone();
+    client.policy = client.policy.destination("img-src");
+    if options.responsive {
+        client.policy = client.policy.block_mixed_upgrade();
+    }
+    let cors = options.cors.filter(|_| matches!(parsed.scheme(), "http" | "https"));
+    if let Some(mode) = cors {
+        donnatella_net::fetch_cors_with(&client, &parsed, initiator, mode, opaque_origin).ok()
+    } else {
+        fetch_paint_response(&client, url)
+    }
+}
+
+/// Origin fallback for static documents. An authored base resolves image
+/// URLs without changing this origin.
+pub fn image_origin_for_document(doc: &donnatella_dom::Document) -> Option<donnatella_net::Url> {
+    let url = doc.inherited_referrer_url().or(doc.url.as_deref())?;
+    let parsed = donnatella_net::Url::parse(url).ok()?;
+    matches!(parsed.scheme(), "http" | "https").then_some(parsed)
 }
 
 /// Load only the winning resource for each element. The loader may reuse
@@ -211,10 +263,18 @@ pub fn load_selected_images(
     sources: &HashMap<NodeId, crate::SelectedImage>,
     loader: &dyn Fn(&str) -> Option<Image>,
 ) -> HashMap<NodeId, Image> {
+    load_selected_image_requests(sources, &|source| loader(&source.url))
+}
+
+/// Load the selected requests with their element-specific fetch options.
+pub fn load_selected_image_requests(
+    sources: &HashMap<NodeId, crate::SelectedImage>,
+    loader: &dyn Fn(&crate::SelectedImage) -> Option<Image>,
+) -> HashMap<NodeId, Image> {
     let mut requests: Vec<_> = sources.iter().collect();
     requests.sort_unstable_by_key(|&(node, _)| *node);
     requests.into_iter().filter_map(|(&node, source)| {
-        loader(&source.url).map(|image| (node, image))
+        loader(source).map(|image| (node, image))
     }).collect()
 }
 

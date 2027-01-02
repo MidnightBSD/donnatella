@@ -460,3 +460,100 @@ fn only_header_policies_hide_nonces_on_connection() {
         assert!(output.contains("[console.log] cleared"), "{output}");
     }
 }
+
+#[test]
+fn image_cors_modes_stay_separate_for_events_and_canvas() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let image_origin = format!("http://{}", server.local_addr().unwrap());
+    let page_origin = "http://127.0.0.1:1";
+    let (done, stop) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        server.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut requests = Vec::new();
+        while std::time::Instant::now() < deadline {
+            let Ok((mut stream, _)) = server.accept() else {
+                if stop.try_recv().is_ok() { break; }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            let request = String::from_utf8(request).unwrap();
+            let path = request.split_whitespace().nth(1).unwrap();
+            let origin = request.lines().find_map(|header| {
+                let (name, value) = header.split_once(':')?;
+                name.eq_ignore_ascii_case("origin").then(|| value.trim())
+            });
+            requests.push((path.to_owned(), origin.map(str::to_owned)));
+            let cors = match path {
+                "/plain.svg" => String::new(),
+                "/shared.svg" => "Access-Control-Allow-Origin: *\r\n".to_owned(),
+                "/credentialed.svg" => format!("Access-Control-Allow-Origin: {page_origin}\r\nAccess-Control-Allow-Credentials: true\r\n"),
+                _ => panic!("unexpected image path {path}"),
+            };
+            let body = r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1" fill="red"/></svg>"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nCache-Control: no-store\r\n{cors}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+        requests
+    });
+
+    let directory = std::env::temp_dir().join(format!("donna-image-cors-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let markup_path = directory.join("images.html");
+    std::fs::write(&markup_path, format!(r#"<body><script>
+        function image(label, path, mode) {{
+            const img = new Image();
+            if (mode !== null) img.crossOrigin = mode;
+            img.onload = () => {{
+                const canvas = document.createElement("canvas");
+                const context = canvas.getContext("2d");
+                context.drawImage(img, 0, 0);
+                try {{
+                    console.log(label + "-" + context.getImageData(0, 0, 1, 1).data[0]);
+                }} catch (e) {{
+                    console.log(label + "-" + e.name);
+                }}
+            }};
+            img.onerror = () => console.log(label + "-error");
+            img.src = "{image_origin}" + path;
+            document.body.appendChild(img);
+        }}
+        image("plain", "/plain.svg", null);
+        image("missing", "/plain.svg", "anonymous");
+        image("anonymous", "/shared.svg", "anonymous");
+        image("bad-credentials", "/shared.svg", "use-credentials");
+        image("credentials", "/credentialed.svg", "use-credentials");
+        </script>"#)).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_donnatella-dump"))
+        .env("XDG_DATA_HOME", &directory)
+        .env("XDG_CACHE_HOME", &directory)
+        .args(["--run-scripts", "--url", page_origin])
+        .arg(&markup_path)
+        .output()
+        .unwrap();
+    let _ = done.send(());
+    let requests = worker.join().unwrap();
+    let _ = std::fs::remove_dir_all(directory);
+
+    let console = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{console}");
+    for message in [
+        "plain-SecurityError",
+        "missing-error",
+        "anonymous-255",
+        "bad-credentials-error",
+        "credentials-255",
+    ] {
+        assert!(console.contains(&format!("[console.log] {message}")), "{console}");
+    }
+    assert!(requests.contains(&("/plain.svg".to_owned(), None)));
+    assert!(requests.contains(&("/plain.svg".to_owned(), Some(page_origin.to_owned()))));
+    assert_eq!(requests.iter().filter(|(path, _)| path == "/shared.svg").count(), 2);
+}

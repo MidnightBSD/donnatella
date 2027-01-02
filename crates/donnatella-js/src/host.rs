@@ -143,6 +143,7 @@ pub(crate) struct ResizeObserverEntry {
 
 /// The current image request reported by the front end.
 pub struct ImageRequest {
+    pub options: donnatella_render::ImageRequestOptions,
     pub url: String,
     pub natural_size: Option<(u32, u32)>,
     pub bitmap: Option<donnatella_render::Image>,
@@ -278,7 +279,7 @@ pub struct DomHost {
     #[unsafe_ignore_trace]
     pub image_requests: RefCell<HashMap<NodeId, ImageRequest>>,
     #[unsafe_ignore_trace]
-    pub(crate) completed_image_preloads: RefCell<HashMap<NodeId, String>>,
+    pub(crate) completed_image_preloads: RefCell<HashMap<NodeId, (String, donnatella_render::ImageRequestOptions)>>,
     #[unsafe_ignore_trace]
     pub(crate) script_images: RefCell<BTreeSet<NodeId>>,
     pub(crate) image_decodes: GcRefCell<Vec<crate::image_loading::DecodeTask>>,

@@ -839,6 +839,7 @@ mod tests {
         engine.update_image_requests([(
             foreign,
             crate::ImageRequest {
+                options: Default::default(),
                 url: "https://other.test/image.png".into(),
                 natural_size: Some((1, 1)),
                 bitmap: Some(donnatella_render::Image::from_rgba(1, 1, vec![255, 0, 0, 255])),

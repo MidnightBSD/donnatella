@@ -21,6 +21,7 @@ pub(crate) use view::{ControlSeek, MediaView, Scrub};
 pub(crate) struct Request {
     pub(crate) node: NodeId,
     origin: Url,
+    cors: Option<donnatella_net::CorsMode>,
     policy: donnatella_dom::Policy,
     urls: Vec<Url>,
     kind: Kind,
@@ -38,6 +39,7 @@ impl Request {
 
     pub(crate) fn same_resource(&self, other: &Self) -> bool {
         self.node == other.node && self.urls == other.urls && self.kind == other.kind
+            && self.cors == other.cors && self.origin == other.origin && self.policy == other.policy
     }
 }
 
@@ -169,6 +171,13 @@ fn resolve_request(doc: &Document, node: NodeId) -> Option<Request> {
     }
     Some(Request {
         policy: doc.policy.clone(),
+        cors: doc.get_attribute(node, "crossorigin").map(|value| {
+            if value.eq_ignore_ascii_case("use-credentials") {
+                donnatella_net::CorsMode::UseCredentials
+            } else {
+                donnatella_net::CorsMode::Anonymous
+            }
+        }),
         origin,
         node,
         urls,
@@ -201,7 +210,12 @@ pub(crate) fn fetch(request: &Request) -> Result<Vec<u8>, String> {
     };
     for url in &request.urls {
         let body = match url.scheme() {
-            "http" | "https" => donnatella_net::fetch_http_with(&client, &url.to_string()),
+            "http" | "https" => match request.cors {
+                Some(mode) => donnatella_net::fetch_cors_with(
+                    &client, url, Some(&request.origin), mode, request.policy.sandboxed_origin(),
+                ),
+                None => donnatella_net::fetch_http_with(&client, &url.to_string()),
+            },
             _ => donnatella_net::fetch_with(&client, &url.to_string()),
         };
         let Ok(response) = body else { continue };
@@ -652,6 +666,20 @@ fn video_texture(sample: &gst::Sample) -> Option<gdk::MemoryTexture> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_cors_mode_invalidates_previous_load() {
+        let mut doc = donnatella_html::parse("<video id=v src=movie.webm></video>");
+        doc.set_url(Some("https://page.test/".into()));
+        let node = doc.get_element_by_id("v").unwrap();
+        let initial = resolve_request(&doc, node).unwrap();
+        doc.set_attribute(node, "crossorigin", "");
+        let anonymous = resolve_request(&doc, node).unwrap();
+        assert_eq!(anonymous.cors, Some(donnatella_net::CorsMode::Anonymous));
+        assert!(!initial.same_resource(&anonymous));
+        doc.set_attribute(node, "crossorigin", "use-credentials");
+        assert!(!anonymous.same_resource(&resolve_request(&doc, node).unwrap()));
+    }
 
     #[test]
     fn automatic_selection_prioritizes_autoplay_over_metadata_and_respects_preload_none() {

@@ -12,7 +12,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 
 use donnatella_net::FetchResponse;
-use donnatella_render::DecodedImageResource;
+use donnatella_render::{DecodedImageResource, ImageRequestOptions};
 
 /// Connections per page, close to what other browsers open per host.
 const WORKERS: usize = 6;
@@ -21,7 +21,7 @@ const WORKERS: usize = 6;
 enum Kind {
     Response,
     Module,
-    Image,
+    Image(ImageRequestOptions),
 }
 
 type Key = (Kind, String);
@@ -46,7 +46,7 @@ struct State {
 }
 
 type FetchFn = dyn Fn(&str) -> Option<FetchResponse> + Send + Sync;
-type ImageFn = dyn Fn(&str) -> Option<DecodedImageResource> + Send + Sync;
+type ImageFn = dyn Fn(&str, ImageRequestOptions) -> Option<DecodedImageResource> + Send + Sync;
 
 struct Shared {
     referer: Option<String>,
@@ -65,7 +65,7 @@ impl Prefetch {
         referer: Option<String>,
         fetch: impl Fn(&str) -> Option<FetchResponse> + Send + Sync + 'static,
         fetch_module: impl Fn(&str) -> Option<FetchResponse> + Send + Sync + 'static,
-        fetch_image: impl Fn(&str) -> Option<DecodedImageResource> + Send + Sync + 'static,
+        fetch_image: impl Fn(&str, ImageRequestOptions) -> Option<DecodedImageResource> + Send + Sync + 'static,
     ) -> Self {
         Prefetch(Arc::new(Shared {
             referer,
@@ -79,22 +79,22 @@ impl Prefetch {
 
     /// Start loading stylesheets, scripts, fonts or background images.
     pub fn request_responses(&self, urls: impl IntoIterator<Item = String>) {
-        self.request(Kind::Response, urls);
+        self.request(urls.into_iter().map(|url| (Kind::Response, url)));
     }
 
     /// Speculate with module CORS policy in a separate response slot.
     pub fn request_modules(&self, urls: impl IntoIterator<Item = String>) {
-        self.request(Kind::Module, urls);
+        self.request(urls.into_iter().map(|url| (Kind::Module, url)));
     }
 
-    /// Start loading and decoding images.
-    pub fn request_images(&self, urls: impl IntoIterator<Item = String>) {
-        self.request(Kind::Image, urls);
+    /// Start loading and decoding images using the selected fetch options.
+    pub fn request_image_sources(&self, sources: impl IntoIterator<Item = (String, ImageRequestOptions)>) {
+        self.request(sources.into_iter().map(|(url, options)| (Kind::Image(options), url)));
     }
 
-    fn request(&self, kind: Kind, urls: impl IntoIterator<Item = String>) {
+    fn request(&self, requests: impl IntoIterator<Item = Key>) {
         let mut state = self.0.state.lock().unwrap();
-        for url in urls {
+        for (kind, url) in requests {
             // Local files and data: URLs gain nothing, and file access is
             // subject to checks that belong to the page's own loaders.
             if !(url.starts_with("http://") || url.starts_with("https://")) {
@@ -132,8 +132,8 @@ impl Prefetch {
     }
 
     /// Like [`Prefetch::response`], for decoded images.
-    pub fn image(&self, url: &str) -> Option<Option<DecodedImageResource>> {
-        match self.take(Kind::Image, url)? {
+    pub fn image(&self, url: &str, options: ImageRequestOptions) -> Option<Option<DecodedImageResource>> {
+        match self.take(Kind::Image(options), url)? {
             Loaded::Image(image) => Some(image),
             Loaded::Response(_) => None,
         }
@@ -202,7 +202,7 @@ impl Shared {
             let loaded = match key.0 {
                 Kind::Response => Loaded::Response((self.fetch)(&key.1)),
                 Kind::Module => Loaded::Response((self.fetch_module)(&key.1)),
-                Kind::Image => Loaded::Image((self.fetch_image)(&key.1)),
+                Kind::Image(options) => Loaded::Image((self.fetch_image)(&key.1, options)),
             };
             unfinished.1 = None;
             self.state.lock().unwrap().slots.insert(key, Slot::Done(loaded));
@@ -238,7 +238,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
             ACTIVE.fetch_sub(1, Ordering::SeqCst);
             Some(response(url))
-        }, |_| None, |_| None);
+        }, |_| None, |_, _| None);
         let urls: Vec<_> = (0..4).map(|n| format!("http://example.test/{n}")).collect();
         prefetch.request_responses(urls.clone());
         // Give the workers time to claim everything; an unclaimed URL is
@@ -254,7 +254,7 @@ mod tests {
 
     #[test]
     fn failures_are_reported_and_other_schemes_are_left_alone() {
-        let prefetch = Prefetch::new(None, |_| None, |_| None, |_| None);
+        let prefetch = Prefetch::new(None, |_| None, |_| None, |_, _| None);
         prefetch.request_responses(["https://example.test/a".into(), "file:///etc/passwd".into()]);
         std::thread::sleep(Duration::from_millis(50));
         assert!(matches!(prefetch.response("https://example.test/a"), Some(None)));
@@ -268,7 +268,7 @@ mod tests {
             let mut module = response(url);
             module.status = 206;
             Some(module)
-        }, |_| None);
+        }, |_, _| None);
         prefetch.request_responses([url.to_owned()]);
         prefetch.request_modules([url.to_owned()]);
 
@@ -285,8 +285,39 @@ mod tests {
     }
 
     #[test]
+    fn image_prefetch_does_not_reuse_a_response_from_another_request_mode() {
+        let url = "https://example.test/sample.png";
+        let anonymous = ImageRequestOptions {
+            cors: Some(donnatella_net::CorsMode::Anonymous), responsive: false,
+        };
+        let responsive = ImageRequestOptions { responsive: true, ..Default::default() };
+        let prefetch = Prefetch::new(None, |_| None, |_| None, |url, options| {
+            (options == ImageRequestOptions::default()).then(|| {
+                DecodedImageResource::from_navigation(
+                    donnatella_render::Image::from_rgba(1, 1, vec![255, 0, 0, 255]),
+                    donnatella_net::Url::parse(url).unwrap(),
+                )
+            })
+        });
+        prefetch.request_image_sources([
+            (url.to_owned(), Default::default()),
+            (url.to_owned(), anonymous),
+            (url.to_owned(), responsive),
+        ]);
+        let state = prefetch.0.state.lock().unwrap();
+        let (state, _) = prefetch.0.finished.wait_timeout_while(state, Duration::from_secs(1), |state| {
+            state.slots.values().any(|slot| !matches!(slot, Slot::Done(_)))
+        }).unwrap();
+        drop(state);
+
+        assert!(matches!(prefetch.image(url, Default::default()), Some(Some(_))));
+        assert!(matches!(prefetch.image(url, anonymous), Some(None)));
+        assert!(matches!(prefetch.image(url, responsive), Some(None)));
+    }
+
+    #[test]
     fn a_panicking_load_does_not_strand_the_page() {
-        let prefetch = Prefetch::new(None, |_| panic!("decoder bug"), |_| None, |_| None);
+        let prefetch = Prefetch::new(None, |_| panic!("decoder bug"), |_| None, |_, _| None);
         prefetch.request_responses(["https://example.test/a".into()]);
         std::thread::sleep(Duration::from_millis(50));
         assert!(prefetch.response("https://example.test/a").is_none());

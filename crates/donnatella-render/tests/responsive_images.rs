@@ -61,6 +61,7 @@ fn sizes_and_pixel_ratio_select_candidates_without_fetching_fallbacks() {
     assert_eq!(
         high_density[&id],
         SelectedImage {
+            options: donnatella_render::ImageRequestOptions { responsive: true, ..Default::default() },
             url: "https://example.test/folder/large.png".into(),
             density: 2.0,
         }

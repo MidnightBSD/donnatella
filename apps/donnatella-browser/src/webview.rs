@@ -53,7 +53,7 @@ pub struct PageState {
     pub js_cache: std::sync::Arc<std::sync::Mutex<Vec<(String, donnatella_js::ScriptResource)>>>,
     /// Decoded images (resolved URL -> image, None = failed), cached.
     pub img_cache: std::sync::Arc<
-        std::sync::Mutex<std::collections::HashMap<String, Option<donnatella_render::DecodedImageResource>>>>,
+        std::sync::Mutex<std::collections::HashMap<(String, donnatella_render::ImageRequestOptions), Option<donnatella_render::DecodedImageResource>>>>,
     pub resize_scheduled: Cell<bool>,
     pub(crate) lazy_images: crate::lazy_images::LazyImages,
     pub(crate) lazy_iframes: crate::lazy_images::LazyLoads<u64>,

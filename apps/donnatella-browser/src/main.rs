@@ -2627,11 +2627,11 @@ fn report_frame_names(engine: &JsEngine, tab_id: usize, navigation: u64) {
 fn finish_page_load(
     engine: &mut JsEngine,
     viewport: donnatella_render::ImageViewport,
-    load_image: &dyn Fn(&str) -> Option<donnatella_render::DecodedImageResource>,
+    load_image: &dyn Fn(&str, donnatella_render::ImageRequestOptions) -> Option<donnatella_render::DecodedImageResource>,
 ) {
     let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "load");
     engine.finish_initial_image_loading();
-    let _ = engine.pump_image_tasks(viewport, load_image);
+    let _ = engine.pump_selected_image_tasks(viewport, load_image);
     engine.refresh_document_loaded();
 }
 
@@ -3027,6 +3027,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         };
         let (early_painter, image_reports) = early_paint::Painter::new(show_early);
         let module_origin = page_referer.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok());
+        let image_origin = module_origin.clone();
+        let image_opaque = doc.policy.sandboxed_origin();
         let prefetch = Rc::new(prefetch::Prefetch::new(page_referer, {
             let image_reports = image_reports.clone();
             move |url| {
@@ -3046,17 +3048,19 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             }
         }, {
             let client = image_client.clone();
-            move |url| {
-                let resource = donnatella_render::fetch_decoded_image(&client, url, false);
-                image_reports.report(url, resource.as_ref().map(|resource| resource.image.clone()));
+            let origin = image_origin.clone();
+            let image_reports = image_reports.clone();
+            move |url, options| {
+                let resource = donnatella_render::fetch_image_request(&client, url, false, origin.as_ref(), image_opaque, options);
+                image_reports.report(url, options, resource.as_ref().map(|resource| resource.image.clone()));
                 resource
             }
         }));
         let initial_viewport = donnatella_render::ImageViewport {
             width, height: (vh > 0.0).then_some(vh), device_pixel_ratio: dpr,
         };
-        let header_images = image_preloads.urls(&doc, initial_viewport);
-        prefetch.request_images(header_images.iter().cloned());
+        let header_images = image_preloads.requests(&doc, initial_viewport);
+        prefetch.request_image_sources(header_images.iter().cloned());
         if !use_frameset {
             let sheets = donnatella_render::author_sheets(&doc).into_iter().filter_map(|(_, sheet)| match sheet {
                 donnatella_render::AuthorSheet::Linked { url, .. } => Some(url),
@@ -3075,7 +3079,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 .collect();
             images.sort_unstable_by_key(|&(node, _)| node);
             let preloads = donnatella_render::image_preloads(&doc, initial_viewport).into_iter().map(|(_, url)| url);
-            prefetch.request_images(preloads.chain(images.into_iter().map(|(_, image)| image.url)));
+            prefetch.request_image_sources(preloads);
+            prefetch.request_image_sources(images.into_iter().map(|(_, image)| (image.url, image.options)));
         }
 
         // Stylesheets the early paint has loaded, for the script engine to take.
@@ -3107,7 +3112,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             });
             if let Some(mut paint) = snapshot.paint(metrics, &Default::default()) {
                 visible_lazy_images = std::mem::take(&mut paint.visible_lazy_images);
-                prefetch.request_images(visible_lazy_images.values().cloned());
+                prefetch.request_image_sources(visible_lazy_images.iter().map(|(&node, url)| (url.clone(), snapshot.image_options(node))));
                 show_early(paint);
             }
             if speculative { prefetch.request_responses(snapshot.background_urls()); }
@@ -3221,25 +3226,27 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let _ = engine.pump_timers_until_quiet(50);
         eprintln!("[donnatella] render tab={} phase=scripts done waited={:.2?}", tab_id, script_wait.get());
         let allow_file_images = donnatella_net::Url::parse(&url).is_ok_and(|url| url.scheme() == "file");
-        let load_image = |url: &str| {
+        let load_image = |url: &str, options| {
             if !allow_file_images && donnatella_net::Url::parse(url).ok()?.scheme() == "file" {
                 return None;
             }
             let mut cache = img_cache.lock().unwrap();
-            cache.entry(url.to_owned()).or_insert_with(|| {
-                prefetch.image(url).unwrap_or_else(|| {
-                    donnatella_render::fetch_decoded_image(&image_client, url, allow_file_images)
+            cache.entry((url.to_owned(), options)).or_insert_with(|| {
+                prefetch.image(url, options).unwrap_or_else(|| {
+                    let resource = donnatella_render::fetch_image_request(&image_client, url, allow_file_images, image_origin.as_ref(), image_opaque, options);
+                    image_reports.report(url, options, resource.as_ref().map(|resource| resource.image.clone()));
+                    resource
                 })
             }).clone()
         };
-        let image_loader = |url: &str| load_image(url).map(|resource| resource.image);
+        let image_loader = |url: &str| load_image(url, Default::default()).map(|resource| resource.image);
         // From here on, paint and answer the user while scripts are busy.
         engine.set_task_slice(Duration::from_millis(100));
         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "DOMContentLoaded");
-        for url in header_images {
-            let _ = load_image(&url);
+        for (url, options) in header_images {
+            let _ = load_image(&url, options);
         }
-        let _ = engine.pump_image_tasks(viewport, &load_image);
+        let _ = engine.pump_selected_image_tasks(viewport, &load_image);
         let _ = engine.pump_stylesheet_tasks();
         let mut window_loaded = false;
         if use_frameset {
@@ -3260,7 +3267,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     let _ = engine.dispatch_viewport_resize();
                 }
                 pump_page_frame(&mut engine, tab_id, navigation, &dom_slot);
-                let _ = engine.pump_image_tasks(viewport, &load_image);
+                let _ = engine.pump_selected_image_tasks(viewport, &load_image);
                 children.set_visible_images(request.dpr, request.visible_child_lazy_images.clone());
                 let mut load_repaints = 0;
                 loop {
@@ -3365,7 +3372,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                             }
                             pump_page_frame(&mut engine, tab_id, navigation, &dom_slot);
                             let _ = engine.pump_timers();
-                            let _ = engine.pump_image_tasks(viewport, &load_image);
+                            let _ = engine.pump_selected_image_tasks(viewport, &load_image);
                             dirty = children.pump_timers(Some(&mut engine));
                             report_child_navigations(tab_id, navigation, &mut engine, &frame_state, &mut children, focus);
                         }
@@ -3856,7 +3863,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                             let _ = engine.pump_timers();
                         }
                         if engine.host.dirty.get() {
-                            let _ = engine.pump_image_tasks(viewport, &load_image);
+                            let _ = engine.pump_selected_image_tasks(viewport, &load_image);
                         }
                         #[cfg(feature = "media")]
                         captions.publish(&mut engine, tab_id, navigation);
@@ -3926,7 +3933,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         pump_page_frame(&mut engine, tab_id, navigation, &dom_slot);
         frame_due = Instant::now() + FRAME_INTERVAL;
         let _ = engine.pump_stylesheet_tasks();
-        let _ = engine.pump_image_tasks(viewport, &load_image);
+        let _ = engine.pump_selected_image_tasks(viewport, &load_image);
         report(&mut engine, tab_id, navigation);
         engine.take_dirty();
         // paint a copy; the live document stays with the scripts
@@ -3952,7 +3959,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let mut sources = engine.selected_images(&doc, viewport);
         let mut deferred = engine.deferred_images(&doc, &sources);
         sources.retain(|node, _| !deferred.contains_key(node));
-        let mut images = donnatella_render::load_selected_images(&sources, &image_loader);
+        let mut images = donnatella_render::load_selected_image_requests(&sources, &|source| load_image(&source.url, source.options).map(|resource| resource.image));
         images.extend(engine.blob_images(&sources));
         let mut unavailable = donnatella_render::image::unavailable_images(&doc, &images);
         unavailable.retain(|node| !deferred.contains_key(node));
@@ -4034,15 +4041,12 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let fonts = donnatella_css::collect_font_faces(&css);
         early_painter.stop();
         if fonts != installed_fonts {
-            if speculative {
-                prefetch.request_responses(donnatella_render::webfont::missing_webfont_urls(&css, doc.url.as_deref()));
-            }
+            // A URL-only speculative response cannot demonstrate CORS approval.
+            let mut font_client = page_client();
+            font_client.policy = font_client.policy.with_csp(&doc.policy).destination("font-src");
             let nfonts = donnatella_render::webfont::install_webfonts_with_policy(&css, doc.url.as_deref(), &doc.policy, &|u| {
-                if speculative {
-                    resource(u)
-                } else if embedded::allowed_from(&url, u) {
-                    fetch_kind(u, "font-src").map(|response| response.body)
-                } else { None }
+                if !embedded::allowed_from(&url, u) { return None; }
+                donnatella_render::webfont::fetch_font(&font_client, &url, u)
             });
             eprintln!("[donnatella] render tab={} webfonts={}", tab_id, nfonts);
             installed_fonts = fonts;
