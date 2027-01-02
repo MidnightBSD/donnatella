@@ -647,3 +647,52 @@ fn stylesheet_cors_controls_cssom_and_cross_origin_integrity() {
     assert!(requests.contains(&("/shared.css".to_owned(), Some(page_origin.to_owned()))));
     assert_eq!(requests.iter().filter(|(path, _)| path == "/shared.css").count(), 2);
 }
+
+#[test]
+fn report_only_delivers_an_event_and_a_credentialless_post() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", server.local_addr().unwrap());
+    let worker = std::thread::spawn(move || {
+        server.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        while std::time::Instant::now() < deadline {
+            let Ok((mut stream, _)) = server.accept() else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+            let mut request = vec![];
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            let headers = String::from_utf8(request).unwrap().to_ascii_lowercase();
+            if headers.starts_with("post /report ") {
+                let length = headers.lines().find_map(|line| line.strip_prefix("content-length: ")).unwrap();
+                let mut body = vec![0; length.parse().unwrap()];
+                stream.read_exact(&mut body).unwrap();
+                write!(stream, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").unwrap();
+                assert!(headers.contains("content-type: application/csp-report"));
+                assert!(!headers.contains("\r\ncookie:"));
+                return String::from_utf8(body).unwrap();
+            }
+            let html = r#"<script>document.addEventListener("securitypolicyviolation", e => console.log("observed:" + e.disposition + ":" + e.blockedURI)); console.log("ran");</script>"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Security-Policy-Report-Only: script-src 'none'; report-uri /report\r\nSet-Cookie: private=1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}", html.len()).unwrap();
+        }
+        panic!("no report received");
+    });
+    let dir = std::env::temp_dir().join(format!("donna-report-{}", std::process::id()));
+    let output = Command::new(env!("CARGO_BIN_EXE_donnatella-dump"))
+        .env("XDG_DATA_HOME", &dir)
+        .env("XDG_CACHE_HOME", &dir)
+        .args(["--run-scripts", "--fetch", &url])
+        .output().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+    let console = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success() && console.contains("[console.log] ran"), "{console}");
+    assert!(console.contains("observed:report:inline"), "{console}");
+    let body = worker.join().unwrap();
+    assert!(body.contains("\"blocked-uri\":\"inline\"") && body.contains("\"disposition\":\"report\""), "{body}");
+}

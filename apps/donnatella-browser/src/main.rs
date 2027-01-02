@@ -412,6 +412,7 @@ fn main() {
     let temp = Rc::new(RefCell::new(None));
     let font_cache = temp.clone();
     app.connect_startup(move |_| {
+        donnatella_net::reporting::enable_reporting(store);
         let private = visited_links::is_private();
         let session = private_cache::startup(private).unwrap_or_else(|err| {
             if private { panic!("cannot isolate private fonts: {err}"); }

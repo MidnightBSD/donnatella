@@ -5,6 +5,9 @@ use ring::digest;
 use std::{collections::HashMap, sync::Arc};
 use url::Url;
 
+mod reporting;
+pub use reporting::{Violation, set_report_sender};
+
 type Directives = HashMap<String, Vec<String>>;
 
 /// Permissions granted by a sandbox. Multiple sandbox sources intersect.
@@ -58,6 +61,9 @@ impl Sandbox {
 pub struct Policy {
     owner: Option<Arc<Url>>,
     rules: Arc<Vec<Directives>>,
+    details: Arc<Vec<(String, bool)>>,
+    endpoints: Arc<HashMap<String, String>>,
+    queue: reporting::Queue,
     ancestors: Arc<Vec<Option<Arc<Url>>>>,
     framing: Framing,
     sandbox: Option<Sandbox>,
@@ -95,7 +101,16 @@ impl Policy {
                 result.header_delivered |= value.split(',').any(|part| !part.trim().is_empty());
             }
             if name.eq_ignore_ascii_case("content-security-policy") {
-                result.add(value, false);
+                result.add(value, false, false);
+            } else if name.eq_ignore_ascii_case("content-security-policy-report-only") {
+                result.add(value, false, true);
+            } else if name.eq_ignore_ascii_case("reporting-endpoints") {
+                for part in value.split(',') {
+                    let Some((name, endpoint)) = part.split_once('=') else { continue };
+                    if let Some(url) = endpoint.trim().strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+                        Arc::make_mut(&mut result.endpoints).insert(name.trim().into(), url.into());
+                    }
+                }
             } else if name.eq_ignore_ascii_case("x-frame-options") {
                 options.extend(
                     value
@@ -121,28 +136,29 @@ impl Policy {
     }
 
     pub fn add_meta(&mut self, content: &str) {
-        self.add(content, true);
+        self.add(content, true, false);
     }
 
-    fn add(&mut self, content: &str, meta: bool) {
+    fn add(&mut self, content: &str, meta: bool, report_only: bool) {
         for policy in content.split(',') {
             let mut directives = Directives::new();
             for directive in policy.split(';') {
                 let mut words = directive.split_ascii_whitespace();
                 let Some(name) = words.next() else { continue };
                 let name = name.to_ascii_lowercase();
-                if meta && matches!(name.as_str(), "frame-ancestors" | "sandbox" | "report-uri") {
+                if meta && matches!(name.as_str(), "frame-ancestors" | "sandbox" | "report-uri" | "report-to") {
                     continue;
                 }
                 directives
                     .entry(name)
                     .or_insert_with(|| words.map(str::to_owned).collect());
             }
-            if let Some(tokens) = directives.get("sandbox") {
+            if let Some(tokens) = directives.get("sandbox").filter(|_| !report_only) {
                 self.restrict_sandbox(Sandbox::from_tokens(tokens.iter().map(String::as_str)));
             }
             if !directives.is_empty() {
                 Arc::make_mut(&mut self.rules).push(directives);
+                Arc::make_mut(&mut self.details).push((policy.trim().into(), report_only));
             }
         }
     }
@@ -155,6 +171,7 @@ impl Policy {
     /// Blank and srcdoc documents inherit the policy and origin of their creator.
     pub fn inherited(&self) -> Self {
         let mut child = self.clone();
+        child.queue = reporting::Queue::default();
         Arc::make_mut(&mut child.ancestors).push(self.ancestor_url());
         child
     }
@@ -186,7 +203,7 @@ impl Policy {
     pub fn upgrades(&self) -> bool {
         self.rules
             .iter()
-            .any(|rule| rule.contains_key("upgrade-insecure-requests"))
+            .enumerate().any(|(i, rule)| !self.details[i].1 && rule.contains_key("upgrade-insecure-requests"))
     }
 
     /// Frame-ancestors overrides XFO, including when its source list is empty.
@@ -196,20 +213,22 @@ impl Policy {
         let mut chain = parent.ancestors.clone();
         Arc::make_mut(&mut chain).push(parent.ancestor_url());
         let mut has_ancestors = false;
-        for rule in self.rules.iter() {
+        let mut denied = false;
+        for (i, rule) in self.rules.iter().enumerate() {
             if let Some(list) = rule.get("frame-ancestors") {
-                has_ancestors = true;
+                let enforced = !self.details[i].1;
+                has_ancestors |= enforced;
                 for ancestor in chain.iter() {
-                    let url = ancestor.as_ref()?;
-                    if !list
-                        .iter()
-                        .any(|src| matches_source(src, self.owner.as_deref(), url))
-                    {
-                        return None;
+                    if !ancestor.as_ref().is_some_and(|url| list.iter()
+                        .any(|src| matches_source(src, self.owner.as_deref(), url))) {
+                        self.record(i, "frame-ancestors", "");
+                        denied |= enforced;
+                        break;
                     }
                 }
             }
         }
+        if denied { return None; }
         if !has_ancestors {
             match self.framing {
                 Framing::Deny => return None,
@@ -235,9 +254,10 @@ impl Policy {
         Some(child)
     }
 
-    fn lists<'a>(&'a self, kind: &'a str) -> impl Iterator<Item = &'a Vec<String>> {
-        self.rules.iter().filter_map(move |rule| {
-            rule.get(kind)
+    fn check_lists(&self, kind: &str, blocked: &str, permits: impl Fn(&[String]) -> bool) -> bool {
+        let mut allowed = true;
+        for (i, rule) in self.rules.iter().enumerate() {
+            let list = rule.get(kind)
                 .or_else(|| match kind {
                     "script-src-elem" | "script-src-attr" => rule.get("script-src"),
                     "style-src-elem" | "style-src-attr" => rule.get("style-src"),
@@ -247,8 +267,13 @@ impl Policy {
                 .or_else(|| match kind {
                     "base-uri" | "form-action" | "frame-ancestors" => None,
                     _ => rule.get("default-src"),
-                })
-        })
+                });
+            if list.is_some_and(|sources| !permits(sources)) {
+                self.record(i, kind, blocked);
+                allowed &= self.details[i].1;
+            }
+        }
+        allowed
     }
 
     /// Capture element metadata at preparation time. Only this request and
@@ -292,7 +317,7 @@ impl Policy {
             }
             url
         });
-        self.lists(kind).all(|list| {
+        self.check_lists(kind, target, |list| {
             if kind == "script-src-elem" {
                 if let Some(nonce) = self.script.as_ref().and_then(|s| s.nonce.as_deref()) {
                     if list.iter().any(|token| nonce_source(token) == Some(nonce)) {
@@ -315,9 +340,7 @@ impl Policy {
 
     pub fn allows_eval(&self) -> bool {
         self.scripts_allowed()
-            && self
-                .lists("script-src")
-                .all(|list| list.iter().any(|s| s.eq_ignore_ascii_case("'unsafe-eval'")))
+            && self.check_lists("script-src", "eval", |list| list.iter().any(|s| s.eq_ignore_ascii_case("'unsafe-eval'")))
     }
 
     pub fn inline(&self, kind: &str, text: &str, nonce: Option<&str>) -> bool {
@@ -325,7 +348,7 @@ impl Policy {
             return false;
         }
         let attribute = kind.ends_with("-attr");
-        self.lists(kind).all(|list| {
+        self.check_lists(kind, "inline", |list| {
             let mut unrestricted = false;
             let mut pinned = false;
             let hashes = !attribute

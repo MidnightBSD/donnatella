@@ -567,6 +567,21 @@ impl JsEngine {
     }
 
     pub fn pump_timers(&mut self) -> JsResult<usize> {
+        let violations = self.host.doc.borrow().policy.take_violations();
+        for violation in violations {
+            let event = bindings::simple_event(&mut self.ctx, &self.host, "securitypolicyviolation", true, true)?;
+            for (name, value) in [
+                ("documentURI", violation.document.as_str()),
+                ("blockedURI", violation.blocked.as_str()),
+                ("effectiveDirective", violation.directive.as_str()),
+                ("violatedDirective", violation.directive.as_str()),
+                ("originalPolicy", violation.original.as_str()),
+                ("disposition", violation.disposition),
+            ] {
+                event.create_data_property_or_throw(boa_engine::JsString::from(name), boa_engine::JsString::from(value), &mut self.ctx)?;
+            }
+            events::dispatch_object(&mut self.ctx, &self.host, DOCUMENT_NODE, &event)?;
+        }
         mutation::schedule(&self.host, &mut self.ctx);
         self.ctx.run_jobs()?;
         let (started, slice) = (Instant::now(), self.task_slice);
