@@ -998,6 +998,7 @@ fn responsive_image_properties_reflect_the_current_request_and_load_once() {
     let node = e.host.doc.borrow().get_element_by_id("art").unwrap();
     for _ in 0..2 {
         e.update_image_requests([(node, donnatella_js::ImageRequest {
+            options: Default::default(),
             url: "https://example.test/wide.png".into(),
             natural_size: Some((200, 100)),
             bitmap: None,
@@ -1020,6 +1021,7 @@ fn image_submit_coordinates_follow_allowed_clicks_and_formdata() {
     );
     let node = engine.host.doc.borrow().get_elements_by_tag_name("input")[0];
     engine.update_image_requests([(node, donnatella_js::ImageRequest {
+        options: Default::default(),
         url: "https://example.test/map.png".into(),
         natural_size: Some((100, 100)),
         bitmap: None,
@@ -1086,12 +1088,14 @@ fn image_button_dimensions_and_broken_alt_follow_request_completion() {
     };
     e.update_image_requests([
         (button, donnatella_js::ImageRequest {
+            options: Default::default(),
             url: "https://example.test/map.png".into(),
             natural_size: Some((120, 40)),
             bitmap: None,
             origin_clean: false,
         }),
         (missing, donnatella_js::ImageRequest {
+            options: Default::default(),
             url: "https://example.test/missing.png".into(),
             natural_size: None,
             bitmap: None,

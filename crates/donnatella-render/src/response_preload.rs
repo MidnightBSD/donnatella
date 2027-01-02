@@ -19,6 +19,7 @@ struct ImagePreload {
     sizes: Option<String>,
     media: Option<String>,
     media_type: Option<String>,
+    cors: Option<donnatella_net::CorsMode>,
 }
 
 impl ResponseImagePreloads {
@@ -45,6 +46,11 @@ impl ResponseImagePreloads {
     /// Select each entry once for the document's initial viewport. Resolving
     /// through the same base as markup lets both consumers share image data.
     pub fn urls(&self, doc: &Document, viewport: ImageViewport) -> Vec<String> {
+        self.requests(doc, viewport).into_iter()
+            .filter_map(|(url, options)| options.cors.is_none().then_some(url)).collect()
+    }
+
+    pub fn requests(&self, doc: &Document, viewport: ImageViewport) -> Vec<(String, crate::ImageRequestOptions)> {
         let Some(links) = &self.0 else {
             return Vec::new();
         };
@@ -63,7 +69,7 @@ impl ResponseImagePreloads {
                     viewport,
                 )?;
                 let url = Url::parse_with_base(selected, base.as_ref()).ok()?;
-                matches!(url.scheme(), "http" | "https" | "data").then(|| url.to_string())
+                matches!(url.scheme(), "http" | "https" | "data").then(|| (url.to_string(), crate::ImageRequestOptions { cors: link.cors, responsive: link.srcset.is_some() }))
             })
             .filter(|url| seen.insert(url.clone()))
             .collect()
@@ -88,7 +94,6 @@ fn parse_image_preload(value: &str) -> Option<ImagePreload> {
         .any(|rel| rel.eq_ignore_ascii_case("preload"))
         || !parameters.get("as")?.eq_ignore_ascii_case("image")
         || parameters.contains_key("anchor")
-        || parameters.contains_key("crossorigin")
         || ["integrity", "referrerpolicy"].iter().any(|key| {
             parameters
                 .get(*key)
@@ -98,12 +103,14 @@ fn parse_image_preload(value: &str) -> Option<ImagePreload> {
         return None;
     }
     let mut take = |name| parameters.remove(name).map(Cow::into_owned);
+    let cors = crate::responsive_image::cors_mode(take("crossorigin").as_deref());
     let srcset = take("imagesrcset");
     if href.is_empty() && srcset.is_none() {
         return None;
     }
     Some(ImagePreload {
         href: href.to_owned(),
+        cors,
         srcset,
         sizes: take("imagesizes"),
         media: take("media"),

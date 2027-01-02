@@ -11,6 +11,7 @@ pub struct ResourcePolicy {
     destination: Option<&'static str>,
     subresource: bool,
     secure: bool,
+    block_passive_upgrade: bool,
     cross_site: bool,
 }
 
@@ -66,9 +67,16 @@ impl ResourcePolicy {
         self
     }
 
+    /// Responsive images are blockable mixed content. Explicit CSP and
+    /// HSTS upgrades still apply before the mixed content check.
+    pub fn block_mixed_upgrade(mut self) -> Self {
+        self.block_passive_upgrade = true;
+        self
+    }
+
     pub(super) fn upgrades(&self, target: &Url) -> bool {
         (self.subresource && self.csp.upgrades())
-            || (self.secure
+            || (self.secure && !self.block_passive_upgrade
                 && matches!(self.destination, Some("img-src" | "media-src"))
                 && !trustworthy_local(target.host_str())
                 && matches!(url::Host::parse(target.host_str()), Ok(url::Host::Domain(_))))
@@ -137,6 +145,7 @@ mod tests {
         }
         let url = Url::parse("http://localhost.example.org/").unwrap();
         assert!(image.upgrades(&url));
+        assert!(!image.block_mixed_upgrade().upgrades(&url));
         assert!(policy.clone().destination("media-src").upgrades(&url));
         assert!(!policy.clone().destination("script-src-elem").upgrades(&url));
         assert!(policy.check(&url).is_err());

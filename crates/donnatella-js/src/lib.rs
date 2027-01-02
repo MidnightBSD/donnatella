@@ -380,7 +380,12 @@ impl JsEngine {
         let allow_local_files = !opaque_origin
             && local_file_policy.unwrap_or_else(|| doc.url.as_deref().is_none_or(is_file_url));
         let loader = loader.map(|loader| confine_to_origin_kind(allow_local_files, loader));
+        let sandbox = doc.policy.sandbox();
         let host = DomHost::with_storage(doc, loader, store);
+        if let Some(sandbox) = sandbox {
+            host.navigation_sandbox.set(host.navigation_sandbox.get().restrict(sandbox.top, sandbox.top_with_activation));
+            host.forms_allowed.set(sandbox.forms);
+        }
         host.ready_state.set(script::ReadyState::Loading);
         {
             let mut doc = host.doc.borrow_mut();
@@ -1029,12 +1034,24 @@ impl JsEngine {
         hashchange::dispatch(&mut self.ctx, &self.host, old_url, new_url)
     }
 
+    pub fn image_origin(&self) -> Option<donnatella_net::Url> {
+        donnatella_net::Url::parse(&self.origin().serialize()).ok()
+    }
+
     /// Complete selected image requests through the front end's paint loader.
     /// Callbacks and timers can enqueue further requests in subsequent rounds.
     pub fn pump_image_tasks(
         &mut self,
         viewport: donnatella_render::ImageViewport,
         load: &dyn Fn(&str) -> Option<donnatella_render::DecodedImageResource>,
+    ) -> JsResult<()> {
+        self.pump_selected_image_tasks(viewport, &|url, options| options.cors.is_none().then(|| load(url)).flatten())
+    }
+
+    pub fn pump_selected_image_tasks(
+        &mut self,
+        viewport: donnatella_render::ImageViewport,
+        load: &dyn Fn(&str, donnatella_render::ImageRequestOptions) -> Option<donnatella_render::DecodedImageResource>,
     ) -> JsResult<()> {
         self.pump_image_tasks_with_timers(viewport, load, true)
     }
@@ -1044,7 +1061,7 @@ impl JsEngine {
     pub fn pump_image_tasks_before_navigation(
         &mut self,
         viewport: donnatella_render::ImageViewport,
-        load: &dyn Fn(&str) -> Option<donnatella_render::DecodedImageResource>,
+        load: &dyn Fn(&str, donnatella_render::ImageRequestOptions) -> Option<donnatella_render::DecodedImageResource>,
     ) -> JsResult<()> {
         self.pump_image_tasks_with_timers(viewport, load, false)
     }
@@ -1052,7 +1069,7 @@ impl JsEngine {
     fn pump_image_tasks_with_timers(
         &mut self,
         viewport: donnatella_render::ImageViewport,
-        load: &dyn Fn(&str) -> Option<donnatella_render::DecodedImageResource>,
+        load: &dyn Fn(&str, donnatella_render::ImageRequestOptions) -> Option<donnatella_render::DecodedImageResource>,
         pump_timers: bool,
     ) -> JsResult<()> {
         let mut metrics = None;
@@ -1095,7 +1112,7 @@ impl JsEngine {
                 let url = if self.host.opaque_origin.get() {
                     None
                 } else {
-                    doc.url.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok())
+                    self.image_origin()
                 };
                 (selected, broken, url)
             };
@@ -1121,12 +1138,12 @@ impl JsEngine {
                     let clean = bitmap.is_some();
                     (bitmap, clean)
                 } else {
-                    let resource = load(&source.url);
+                    let resource = load(&source.url, source.options);
                     let clean = resource.as_ref().is_some_and(|image| image.origin_clean(document_url.as_ref()));
                     (resource.map(|resource| resource.image), clean)
                 };
                 let natural_size = bitmap.as_ref().map(|image| source.intrinsic_size(image.width, image.height));
-                (node, ImageRequest { url: source.url, natural_size, bitmap, origin_clean })
+                (node, ImageRequest { url: source.url, options: source.options, natural_size, bitmap, origin_clean })
             }).chain(broken).collect();
             let count = self.update_image_requests(requests)?;
             let decoded = crate::image_loading::settle_decodes(&self.host, &mut self.ctx)?;
@@ -1188,7 +1205,7 @@ impl JsEngine {
         }
         let mut events: Vec<_> = self.host.image_requests.borrow().iter()
             .filter(|(node, request)| previous.get(node).is_none_or(|old| {
-                old.url != request.url || old.natural_size.is_some() != request.natural_size.is_some()
+                old.url != request.url || old.options != request.options || old.natural_size.is_some() != request.natural_size.is_some()
             }))
             .map(|(&node, request)| (node, if request.natural_size.is_some() { "load" } else { "error" }))
             .collect();
@@ -1227,7 +1244,7 @@ impl JsEngine {
     }
 
     pub fn set_form_submitter(&self, allowed: bool, submit: host::FormSubmitHandler) {
-        self.host.forms_allowed.set(allowed);
+        self.host.forms_allowed.set(allowed && self.host.doc.borrow().policy.forms_allowed());
         *self.host.form_submitter.borrow_mut() = Some(submit);
     }
 
@@ -1256,7 +1273,7 @@ impl JsEngine {
         let inherited = WindowProxy::in_realm(self.ctx.realm())
             .and_then(|window| window.owner_host())
             .map_or_else(Default::default, |host| host.navigation_sandbox.get());
-        self.host.navigation_sandbox.set(inherited.restrict(top, top_with_activation));
+        self.host.navigation_sandbox.set(inherited.intersect(self.host.navigation_sandbox.get()).restrict(top, top_with_activation));
     }
 
     pub fn set_picker_same_origin(&self, same_origin: bool) {

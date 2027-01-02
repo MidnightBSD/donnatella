@@ -274,7 +274,7 @@ enum InboxMsg {
     },
     ChildNavigate { tab_id: usize, navigation: u64, target: child_events::Target, output: child_runtime::HistoryOutput },
     ScriptActions { tab_id: usize, navigation: u64, actions: Vec<ControlAction> },
-    OpenTarget { tab_id: usize, navigation: u64, request: Submission, name: Option<String> },
+    OpenTarget { tab_id: usize, navigation: u64, request: Submission, name: Option<String>, policy: page_runtime::LinkPolicy },
 }
 
 fn inbox() -> &'static Mutex<Vec<InboxMsg>> {
@@ -830,7 +830,7 @@ fn build_ui(app: &Application) {
             let id = next_id.get();
             next_id.set(id + 1);
             let request = Submission::Get { form_policy: None, url: preferences::home_url() };
-            make_tab(&notebook, &url_entry, &status, &tabs, id, request, None, id, None);
+            make_tab(&notebook, &url_entry, &status, &tabs, id, request, None, id, None, None);
         }
     };
     mi_new_tab.connect_clicked({
@@ -1090,7 +1090,10 @@ fn build_ui(app: &Application) {
                 devtools_due = Instant::now() + Duration::from_millis(100);
                 devtools.tick();
             }
-            let open_tab_target = |source: &Tab, request, name: Option<String>| {
+            let open_tab_target = |source: &Tab, request, name: Option<String>, policy: page_runtime::LinkPolicy| {
+                if !policy.permits_top_level(&frames::Target::New(name.clone())) { return; }
+                // A sandboxed source cannot retarget an existing unrelated tab.
+                let name = name.filter(|_| policy == page_runtime::LinkPolicy::Unrestricted);
                 let group = source.context_group;
                 let initiator = Some(source.page.borrow().url.clone());
                 let existing = name.as_ref().and_then(|name| {
@@ -1107,7 +1110,7 @@ fn build_ui(app: &Application) {
                     let id = next_id.get();
                     next_id.set(id + 1);
                     let group = if name.is_some() { group } else { id };
-                    make_tab(&notebook, &url_entry, &status, &tabs, id, request, name, group, initiator);
+                    make_tab(&notebook, &url_entry, &status, &tabs, id, request, name, group, initiator, policy.popup_sandbox());
                 }
             };
             let msgs: Vec<InboxMsg> = std::mem::take(&mut *inbox().lock().unwrap());
@@ -1502,7 +1505,7 @@ fn build_ui(app: &Application) {
                                 if current {
                                     perform_child_action_batch(action, output.additional_actions, &tab,
                                         target.source, &url_entry, &status,
-                                        &|request, name| open_tab_target(&tab, request, name));
+                                        &|request, name, policy| open_tab_target(&tab, request, name, policy));
                                 }
                                 }
                             }
@@ -1544,6 +1547,7 @@ fn build_ui(app: &Application) {
                             tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
                         }).cloned();
                         let Some(tab) = tab else { continue };
+                        let policy = top_link_policy(&tab.page);
                         let mut requests = Vec::new();
                         for action in actions {
                             if tab.page.borrow().navigation_seq != navigation {
@@ -1551,7 +1555,9 @@ fn build_ui(app: &Application) {
                             }
                             if let ControlAction::Navigate { request, target, .. } = action {
                                 let destination = form_destination(&tab.page, target.as_deref());
-                                queue_form_request(&mut requests, destination, request);
+                                if policy.permits_top_level(&destination) {
+                                    queue_form_request(&mut requests, destination, request);
+                                }
                             } else {
                                 perform_control_action(action, &tab.page, &tab.webview, 0.0, 0.0, &url_entry, &status);
                             }
@@ -1575,7 +1581,7 @@ fn build_ui(app: &Application) {
                             load_request(tab_id, &tab.page, request, &url_entry, &status);
                         }
                         for (request, name) in auxiliary_requests {
-                            open_tab_target(&tab, request, name);
+                            open_tab_target(&tab, request, name, policy);
                         }
                     }
                     InboxMsg::ChildInteraction { tab_id, navigation, target, result, output } => {
@@ -1584,7 +1590,7 @@ fn build_ui(app: &Application) {
                         }).cloned();
                         if let Some(tab) = tab {
                             finish_child_interaction(&tab, target, result, output, &url_entry, &status,
-                                &|request, name| open_tab_target(&tab, request, name));
+                                &|request, name, policy| open_tab_target(&tab, request, name, policy));
                         }
                     }
                     InboxMsg::NestedWheel { tab_id, navigation, target, remainder } => {
@@ -1617,7 +1623,7 @@ fn build_ui(app: &Application) {
                             }
                             match external.destination {
                                 frames::Target::Top => top_request = Some(external.request),
-                                frames::Target::New(name) => auxiliary_requests.push((external.request, name)),
+                                frames::Target::New(name) => auxiliary_requests.push((external.request, name, external.policy)),
                                 frames::Target::Frame(_) => continue,
                             }
                         }
@@ -1626,16 +1632,16 @@ fn build_ui(app: &Application) {
                         if let Some(request) = top_request {
                             load_request(tab_id, &tab.page, request, &url_entry, &status);
                         }
-                        for (request, name) in auxiliary_requests {
-                            open_tab_target(&tab, request, name);
+                        for (request, name, policy) in auxiliary_requests {
+                            open_tab_target(&tab, request, name, policy);
                         }
                     }
-                    InboxMsg::OpenTarget { tab_id, navigation, request, name } => {
+                    InboxMsg::OpenTarget { tab_id, navigation, request, name, policy } => {
                         let source = tabs.borrow().iter().find(|tab| {
                             tab.id == tab_id && tab.page.borrow().navigation_seq == navigation
                         }).cloned();
                         if let Some(source) = source {
-                            open_tab_target(&source, request, name);
+                            open_tab_target(&source, request, name, policy);
                         }
                     }
                     InboxMsg::LoadError { tab_id, seq, message } => {
@@ -2017,6 +2023,7 @@ fn make_tab(
     target_name: Option<String>,
     context_group: usize,
     initiator: Option<String>,
+    auxiliary_sandbox: Option<donnatella_dom::Sandbox>,
 ) {
     let url = request.url();
     let webview = WebView::new();
@@ -2026,6 +2033,7 @@ fn make_tab(
     scrolled.set_vexpand(true);
 
     let page = Rc::new(RefCell::new(PageState {
+        auxiliary_sandbox,
         url: url.to_string(),
         title: String::new(),
         history: Default::default(),
@@ -2375,6 +2383,7 @@ fn load_request_with_visit(
     let network_get = matches!(&request, Submission::Get { url, .. } if embedded::is_http_url(url));
     // Browsers send the previous page's URL as Referer on navigation.
     let navigation_referer = page.borrow().url.clone();
+    let sandbox = page.borrow().auxiliary_sandbox;
     let seq = {
         let mut page = page.borrow_mut();
         page.navigation_seq += 1;
@@ -2407,13 +2416,15 @@ fn load_request_with_visit(
         let response = match request {
             Submission::Get { url, .. } if url == "about:home" || url == "about:blank" => {
                 let html = if url == "about:home" { HOME_HTML } else { "<html><body></body></html>" };
+                let mut policy = donnatella_dom::Policy::default();
+                if let Some(sandbox) = sandbox { policy.restrict_sandbox(sandbox); }
                 inbox().lock().unwrap().push(InboxMsg::Loaded {
                     tab_id, seq, requested_url, history, network_get, private, visit: None, url,
                     html: html.into(), content_type: "text/html".into(),
                     character_encoding: "UTF-8",
                     refresh_header: None,
                     default_style: None,
-                    policy: Default::default(),
+                    policy,
                     referrer_policy: None,
                     image_preloads: Default::default(),
                 });
@@ -2432,7 +2443,8 @@ fn load_request_with_visit(
         };
         let url = response.final_url.to_string();
         let content_type = response.header("content-type").unwrap_or("text/html");
-        let policy = response.document_policy();
+        let mut policy = response.document_policy();
+        if let Some(sandbox) = sandbox { policy.restrict_sandbox(sandbox); }
         let decoded = donnatella_html::decode_markup_with_scripting(
             &response.body, content_type, content_type.to_ascii_lowercase().contains("xml") || url.ends_with(".xhtml"),
             None, SCRIPTING_ENABLED.load(Ordering::Relaxed) && policy.scripts_allowed(),
@@ -2615,11 +2627,11 @@ fn report_frame_names(engine: &JsEngine, tab_id: usize, navigation: u64) {
 fn finish_page_load(
     engine: &mut JsEngine,
     viewport: donnatella_render::ImageViewport,
-    load_image: &dyn Fn(&str) -> Option<donnatella_render::DecodedImageResource>,
+    load_image: &dyn Fn(&str, donnatella_render::ImageRequestOptions) -> Option<donnatella_render::DecodedImageResource>,
 ) {
     let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "load");
     engine.finish_initial_image_loading();
-    let _ = engine.pump_image_tasks(viewport, load_image);
+    let _ = engine.pump_selected_image_tasks(viewport, load_image);
     engine.refresh_document_loaded();
 }
 
@@ -3015,6 +3027,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         };
         let (early_painter, image_reports) = early_paint::Painter::new(show_early);
         let module_origin = page_referer.as_deref().and_then(|url| donnatella_net::Url::parse(url).ok());
+        let image_origin = module_origin.clone();
+        let image_opaque = doc.policy.sandboxed_origin();
         let prefetch = Rc::new(prefetch::Prefetch::new(page_referer, {
             let image_reports = image_reports.clone();
             move |url| {
@@ -3034,17 +3048,19 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             }
         }, {
             let client = image_client.clone();
-            move |url| {
-                let resource = donnatella_render::fetch_decoded_image(&client, url, false);
-                image_reports.report(url, resource.as_ref().map(|resource| resource.image.clone()));
+            let origin = image_origin.clone();
+            let image_reports = image_reports.clone();
+            move |url, options| {
+                let resource = donnatella_render::fetch_image_request(&client, url, false, origin.as_ref(), image_opaque, options);
+                image_reports.report(url, options, resource.as_ref().map(|resource| resource.image.clone()));
                 resource
             }
         }));
         let initial_viewport = donnatella_render::ImageViewport {
             width, height: (vh > 0.0).then_some(vh), device_pixel_ratio: dpr,
         };
-        let header_images = image_preloads.urls(&doc, initial_viewport);
-        prefetch.request_images(header_images.iter().cloned());
+        let header_images = image_preloads.requests(&doc, initial_viewport);
+        prefetch.request_image_sources(header_images.iter().cloned());
         if !use_frameset {
             let sheets = donnatella_render::author_sheets(&doc).into_iter().filter_map(|(_, sheet)| match sheet {
                 donnatella_render::AuthorSheet::Linked { url, .. } => Some(url),
@@ -3063,7 +3079,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                 .collect();
             images.sort_unstable_by_key(|&(node, _)| node);
             let preloads = donnatella_render::image_preloads(&doc, initial_viewport).into_iter().map(|(_, url)| url);
-            prefetch.request_images(preloads.chain(images.into_iter().map(|(_, image)| image.url)));
+            prefetch.request_image_sources(preloads);
+            prefetch.request_image_sources(images.into_iter().map(|(_, image)| (image.url, image.options)));
         }
 
         // Stylesheets the early paint has loaded, for the script engine to take.
@@ -3095,7 +3112,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             });
             if let Some(mut paint) = snapshot.paint(metrics, &Default::default()) {
                 visible_lazy_images = std::mem::take(&mut paint.visible_lazy_images);
-                prefetch.request_images(visible_lazy_images.values().cloned());
+                prefetch.request_image_sources(visible_lazy_images.iter().map(|(&node, url)| (url.clone(), snapshot.image_options(node))));
                 show_early(paint);
             }
             if speculative { prefetch.request_responses(snapshot.background_urls()); }
@@ -3168,7 +3185,8 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
             early.unwrap_or_else(|| load_stylesheet(url))
         }));
         let script_actions = Rc::new(ScriptActions::default());
-        script_actions.attach(&engine, true, page_runtime::LinkPolicy::Unrestricted);
+        let link_policy = page_runtime::LinkPolicy::from_document(&engine.host.doc.borrow());
+        script_actions.attach(&engine, true, link_policy);
         engine.set_viewport(width, (vh > 0.0).then_some(vh));
         engine.set_device_pixel_ratio(dpr);
         engine.set_requester(donnatella_js::network_requester(page_client()));
@@ -3208,25 +3226,27 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let _ = engine.pump_timers_until_quiet(50);
         eprintln!("[donnatella] render tab={} phase=scripts done waited={:.2?}", tab_id, script_wait.get());
         let allow_file_images = donnatella_net::Url::parse(&url).is_ok_and(|url| url.scheme() == "file");
-        let load_image = |url: &str| {
+        let load_image = |url: &str, options| {
             if !allow_file_images && donnatella_net::Url::parse(url).ok()?.scheme() == "file" {
                 return None;
             }
             let mut cache = img_cache.lock().unwrap();
-            cache.entry(url.to_owned()).or_insert_with(|| {
-                prefetch.image(url).unwrap_or_else(|| {
-                    donnatella_render::fetch_decoded_image(&image_client, url, allow_file_images)
+            cache.entry((url.to_owned(), options)).or_insert_with(|| {
+                prefetch.image(url, options).unwrap_or_else(|| {
+                    let resource = donnatella_render::fetch_image_request(&image_client, url, allow_file_images, image_origin.as_ref(), image_opaque, options);
+                    image_reports.report(url, options, resource.as_ref().map(|resource| resource.image.clone()));
+                    resource
                 })
             }).clone()
         };
-        let image_loader = |url: &str| load_image(url).map(|resource| resource.image);
+        let image_loader = |url: &str| load_image(url, Default::default()).map(|resource| resource.image);
         // From here on, paint and answer the user while scripts are busy.
         engine.set_task_slice(Duration::from_millis(100));
         let _ = engine.dispatch_event(donnatella_dom::DOCUMENT_NODE, "DOMContentLoaded");
-        for url in header_images {
-            let _ = load_image(&url);
+        for (url, options) in header_images {
+            let _ = load_image(&url, options);
         }
-        let _ = engine.pump_image_tasks(viewport, &load_image);
+        let _ = engine.pump_selected_image_tasks(viewport, &load_image);
         let _ = engine.pump_stylesheet_tasks();
         let mut window_loaded = false;
         if use_frameset {
@@ -3247,7 +3267,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                     let _ = engine.dispatch_viewport_resize();
                 }
                 pump_page_frame(&mut engine, tab_id, navigation, &dom_slot);
-                let _ = engine.pump_image_tasks(viewport, &load_image);
+                let _ = engine.pump_selected_image_tasks(viewport, &load_image);
                 children.set_visible_images(request.dpr, request.visible_child_lazy_images.clone());
                 let mut load_repaints = 0;
                 loop {
@@ -3352,7 +3372,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                             }
                             pump_page_frame(&mut engine, tab_id, navigation, &dom_slot);
                             let _ = engine.pump_timers();
-                            let _ = engine.pump_image_tasks(viewport, &load_image);
+                            let _ = engine.pump_selected_image_tasks(viewport, &load_image);
                             dirty = children.pump_timers(Some(&mut engine));
                             report_child_navigations(tab_id, navigation, &mut engine, &frame_state, &mut children, focus);
                         }
@@ -3843,7 +3863,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
                             let _ = engine.pump_timers();
                         }
                         if engine.host.dirty.get() {
-                            let _ = engine.pump_image_tasks(viewport, &load_image);
+                            let _ = engine.pump_selected_image_tasks(viewport, &load_image);
                         }
                         #[cfg(feature = "media")]
                         captions.publish(&mut engine, tab_id, navigation);
@@ -3913,7 +3933,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         pump_page_frame(&mut engine, tab_id, navigation, &dom_slot);
         frame_due = Instant::now() + FRAME_INTERVAL;
         let _ = engine.pump_stylesheet_tasks();
-        let _ = engine.pump_image_tasks(viewport, &load_image);
+        let _ = engine.pump_selected_image_tasks(viewport, &load_image);
         report(&mut engine, tab_id, navigation);
         engine.take_dirty();
         // paint a copy; the live document stays with the scripts
@@ -3939,7 +3959,7 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let mut sources = engine.selected_images(&doc, viewport);
         let mut deferred = engine.deferred_images(&doc, &sources);
         sources.retain(|node, _| !deferred.contains_key(node));
-        let mut images = donnatella_render::load_selected_images(&sources, &image_loader);
+        let mut images = donnatella_render::load_selected_image_requests(&sources, &|source| load_image(&source.url, source.options).map(|resource| resource.image));
         images.extend(engine.blob_images(&sources));
         let mut unavailable = donnatella_render::image::unavailable_images(&doc, &images);
         unavailable.retain(|node| !deferred.contains_key(node));
@@ -4021,15 +4041,12 @@ fn render_page(tab_id: usize, page: &Rc<RefCell<PageState>>, width: f64, icon_na
         let fonts = donnatella_css::collect_font_faces(&css);
         early_painter.stop();
         if fonts != installed_fonts {
-            if speculative {
-                prefetch.request_responses(donnatella_render::webfont::missing_webfont_urls(&css, doc.url.as_deref()));
-            }
+            // A URL-only speculative response cannot demonstrate CORS approval.
+            let mut font_client = page_client();
+            font_client.policy = font_client.policy.with_csp(&doc.policy).destination("font-src");
             let nfonts = donnatella_render::webfont::install_webfonts_with_policy(&css, doc.url.as_deref(), &doc.policy, &|u| {
-                if speculative {
-                    resource(u)
-                } else if embedded::allowed_from(&url, u) {
-                    fetch_kind(u, "font-src").map(|response| response.body)
-                } else { None }
+                if !embedded::allowed_from(&url, u) { return None; }
+                donnatella_render::webfont::fetch_font(&font_client, &url, u)
             });
             eprintln!("[donnatella] render tab={} webfonts={}", tab_id, nfonts);
             installed_fonts = fonts;
@@ -5878,9 +5895,9 @@ fn perform_control_action(
                 widget.queue_draw();
             }
         },
-        ControlAction::Navigate { request, target, .. } => follow_target(page, request, target, entry, status, false),
+        ControlAction::Navigate { request, target, .. } => follow_target(page, request, target, entry, status, false, top_link_policy(page)),
         ControlAction::FollowLink(link) => {
-            follow_target(page, Submission::Get { form_policy: None, url: link.url }, link.target, entry, status, link.user_activation);
+            follow_target(page, Submission::Get { form_policy: None, url: link.url }, link.target, entry, status, link.user_activation, link.policy);
         }
         ControlAction::Download(download) => begin_download(page, download, status),
         ControlAction::Refresh => rerender_page(page),
@@ -6559,7 +6576,10 @@ fn step_select(doc: &mut Document, forms: &mut FormState, select: NodeId, forwar
 }
 
 fn link_action(doc: &Document, node: NodeId, url: String) -> ControlAction {
-    if let Some(download) = downloads::Request::from_link(doc, node, &url) {
+    let policy = page_runtime::LinkPolicy::from_document(doc);
+    if let Some(mut download) = downloads::Request::from_link(doc, node, &url) {
+        if !policy.allows_downloads() { return ControlAction::None; }
+        download.opaque_origin = doc.policy.sandboxed_origin();
         return ControlAction::Download(download);
     }
     if !allows_local_navigation(doc) && donnatella_net::Url::parse(&url).is_ok_and(|url| url.scheme() == "file") {
@@ -6567,7 +6587,7 @@ fn link_action(doc: &Document, node: NodeId, url: String) -> ControlAction {
     }
     ControlAction::FollowLink(page_runtime::ScriptedLink {
         url, target: frames::link_target(doc, node).map(str::to_owned),
-        user_activation: true, policy: page_runtime::LinkPolicy::Unrestricted,
+        user_activation: true, policy,
     })
 }
 
@@ -6599,18 +6619,19 @@ fn navigation_action(request: Submission, target: Option<&str>, allow_local_file
     ControlAction::Navigate { request, target: target.map(str::to_owned), user_activation }
 }
 
-fn open_target(page: &Rc<RefCell<PageState>>, request: Submission, name: Option<String>) {
+fn open_target(page: &Rc<RefCell<PageState>>, request: Submission, name: Option<String>, policy: page_runtime::LinkPolicy) {
     let page = page.borrow();
     inbox().lock().unwrap().push(InboxMsg::OpenTarget {
         tab_id: page.tab_id,
         navigation: page.navigation_seq,
         request,
         name,
+        policy,
     });
 }
 
 fn open_link(page: &Rc<RefCell<PageState>>, url: String, name: Option<String>) {
-    open_target(page, Submission::Get { url, form_policy: None }, name);
+    open_target(page, Submission::Get { url, form_policy: None }, name, top_link_policy(page));
 }
 
 fn form_destination(page: &Rc<RefCell<PageState>>, target: Option<&str>) -> frames::Target {
@@ -6620,6 +6641,10 @@ fn form_destination(page: &Rc<RefCell<PageState>>, target: Option<&str>) -> fram
         .unwrap_or_else(|| frames::top_level_target(&state.slots, target))
 }
 
+fn top_link_policy(page: &Rc<RefCell<PageState>>) -> page_runtime::LinkPolicy {
+    page.borrow().policy.sandbox().map_or(page_runtime::LinkPolicy::Unrestricted, page_runtime::LinkPolicy::Sandboxed)
+}
+
 fn follow_target(
     page: &Rc<RefCell<PageState>>,
     request: Submission,
@@ -6627,8 +6652,11 @@ fn follow_target(
     entry: &Entry,
     status: &Label,
     from_link: bool,
+    policy: page_runtime::LinkPolicy,
 ) {
-    match form_destination(page, target.as_deref()) {
+    let destination = form_destination(page, target.as_deref());
+    if !policy.permits_top_level(&destination) { return; }
+    match destination {
         frames::Target::Top => {
             let (id, visit) = {
                 let page = page.borrow();
@@ -6643,7 +6671,7 @@ fn follow_target(
         frames::Target::Frame(node) => {
             navigate_child_request(page, frames::Focus::Inline(node), request, status, None, None);
         }
-        frames::Target::New(name) => open_target(page, request, name),
+        frames::Target::New(name) => open_target(page, request, name, policy),
     }
 }
 
@@ -7704,14 +7732,7 @@ fn follow_child_link(
     entry: &Entry,
     status: &Label,
 ) -> bool {
-    let Some((policy, opaque_origin)) = with_document(page, |doc| {
-        let sandbox = doc.is_html_element(source.node(), "iframe")
-            .then(|| doc.content_attribute(source.node(), "sandbox"))
-            .flatten();
-        let opaque_origin = sandbox.is_some_and(|tokens| !tokens.split_ascii_whitespace()
-            .any(|token| token.eq_ignore_ascii_case("allow-same-origin")));
-        (page_runtime::LinkPolicy::from_sandbox(sandbox), opaque_origin)
-    }) else { return false };
+    let Some((policy, opaque_origin)) = child_link_policy(page, source) else { return false };
 
     if let Some(mut download) = link.download {
         if policy.allows_downloads() {
@@ -7724,6 +7745,15 @@ fn follow_child_link(
         return false;
     }
     navigate_child_link(page, source, link.target, link.url, entry, status)
+}
+
+fn child_link_policy(
+    page: &Rc<RefCell<PageState>>, source: frames::Focus,
+) -> Option<(page_runtime::LinkPolicy, bool)> {
+    let page = page.borrow();
+    let state = page.child_frames(source).lock().unwrap();
+    let frame = state.child(source.node())?;
+    Some((page_runtime::LinkPolicy::from_document(&frame.document), frame.document.policy.sandboxed_origin()))
 }
 
 fn child_navigation_initiator(
@@ -7770,7 +7800,9 @@ fn navigate_child_target(
             true
         }
         frames::Target::New(name) => {
-            open_target(page, request, name);
+            if let Some((policy, _)) = child_link_policy(page, source) {
+                open_target(page, request, name, policy);
+            }
             false
         }
     }
@@ -8324,17 +8356,18 @@ fn perform_child_action_batch(
     source: frames::Focus,
     entry: &Entry,
     status: &Label,
-    open_auxiliary: &dyn Fn(Submission, Option<String>),
+    open_auxiliary: &dyn Fn(Submission, Option<String>, page_runtime::LinkPolicy),
 ) -> bool {
     if additional.is_empty() {
         return perform_child_control_action(first, &tab.page, &tab.webview, source, entry, status);
     }
     let navigation = tab.page.borrow().navigation_seq;
+    let Some((policy, _)) = child_link_policy(&tab.page, source) else { return false };
     let mut requests = Vec::new();
     let mut navigating = false;
     for action in std::iter::once(first).chain(additional) {
-        if let ControlAction::Navigate { request, target, .. } = action {
-            if let Some(destination) = child_form_destination(&tab.page, source, target.as_deref(), status) {
+        if let ControlAction::Navigate { request, target, user_activation } = action {
+            if let Some(destination) = child_form_destination(&tab.page, source, target.as_deref(), user_activation, status) {
                 queue_form_request(&mut requests, destination, request);
             }
         } else {
@@ -8358,7 +8391,7 @@ fn perform_child_action_batch(
         navigating = true;
     }
     for (request, name) in auxiliary_requests {
-        open_auxiliary(request, name);
+        open_auxiliary(request, name, policy);
     }
     navigating
 }
@@ -8370,7 +8403,7 @@ fn finish_child_interaction(
     output: child_runtime::HistoryOutput,
     entry: &Entry,
     status: &Label,
-    open_auxiliary: &dyn Fn(Submission, Option<String>),
+    open_auxiliary: &dyn Fn(Submission, Option<String>, page_runtime::LinkPolicy),
 ) {
     use child_events::Effect;
     let source = target.source;
@@ -8661,23 +8694,16 @@ fn choose_child_files(
 
 /// Returns whether this action already requested an enclosing render or navigation.
 fn child_form_destination(
-    page: &Rc<RefCell<PageState>>, source: frames::Focus, name: Option<&str>, status: &Label,
+    page: &Rc<RefCell<PageState>>, source: frames::Focus, name: Option<&str>, user_activation: bool, status: &Label,
 ) -> Option<frames::Target> {
-    let sandbox = match source {
-        frames::Focus::Frameset(_) => None,
-        frames::Focus::Inline(node) => with_document(page, |doc| doc.get_attribute(node, "sandbox").map(str::to_owned))?,
-    };
-    let destination = {
-        let page = page.borrow();
-        let state = page.child_frames(source).lock().unwrap();
-        frames::target(&state.slots, source.node(), name)
-    };
-    if let Some(sandbox) = sandbox {
-        let allows_forms = sandbox.split_ascii_whitespace().any(|value| value.eq_ignore_ascii_case("allow-forms"));
-        if !allows_forms || destination != frames::Target::Frame(source.node()) {
-            status.set_label("Sandboxed frame blocked the form submission");
-            return None;
-        }
+    let page = page.borrow();
+    let state = page.child_frames(source).lock().unwrap();
+    let frame = state.child(source.node())?;
+    let policy = page_runtime::LinkPolicy::from_document(&frame.document);
+    let destination = frames::target(&state.slots, source.node(), name);
+    if !frame.document.policy.forms_allowed() || !policy.permits(source.node(), &destination, user_activation) {
+        status.set_label("Sandboxed frame blocked the form submission");
+        return None;
     }
     Some(destination)
 }
@@ -8748,13 +8774,14 @@ fn perform_child_control_action(
                 let state = page.child_frames(source).lock().unwrap();
                 frames::target(&state.slots, source.node(), link.target.as_deref())
             };
-            if !link.policy.permits(source.node(), &destination, link.user_activation) {
+            let Some((current, _)) = child_link_policy(page, source) else { return false };
+            if !current.intersect(link.policy).permits(source.node(), &destination, link.user_activation) {
                 return false;
             }
             return navigate_child_link(page, source, destination, link.url, entry, status);
         }
-        ControlAction::Navigate { request, target, .. } => {
-            return child_form_destination(page, source, target.as_deref(), status).is_some_and(|destination| {
+        ControlAction::Navigate { request, target, user_activation } => {
+            return child_form_destination(page, source, target.as_deref(), user_activation, status).is_some_and(|destination| {
                 navigate_child_target(page, source, destination, request, entry, status)
             });
         }

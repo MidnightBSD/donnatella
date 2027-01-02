@@ -1070,39 +1070,45 @@ fn load_static_document_images(
     });
     let client = crate::child_runtime::image_client_for_document(nested.image_client, doc, opaque_origin);
     let frames = std::cell::RefCell::new(&mut *nested.iframes);
-    let load_resource = |url: &str| {
+    let origin = (!opaque_origin && !doc.policy.sandboxed_origin())
+        .then(|| donnatella_render::image_origin_for_document(doc)).flatten();
+    let allow_file = donnatella_net::Url::parse(security_url).is_ok_and(|url| url.scheme() == "file");
+    let load_resource = |url: &str, options: donnatella_render::ImageRequestOptions| {
         if !allowed_from(security_url, url) || !doc.policy.allows("img-src", url) {
             return None;
         }
         let load = || match client.as_deref() {
-            Some(client) => donnatella_render::image::fetch_image_resource(client, url),
-            None => load(url),
+            Some(client) => donnatella_render::image::fetch_image_request_response(
+                client, url, allow_file, origin.as_ref(), origin.is_none(), options,
+            ).map(|response| response.body),
+            None if options.cors.is_none() => load(url),
+            None => None,
         };
         match preview {
-            Some(preview) => frames.borrow_mut().image_resource(preview.id, url, load),
+            Some(preview) => frames.borrow_mut().image_resource(preview.id, url, options, load),
             None => load().map(Arc::from),
         }
     };
-    let decoded = std::cell::RefCell::new(HashMap::<String, Option<Image>>::new());
-    let load_decoded = |url: &str| {
-        decoded.borrow_mut().entry(url.to_owned()).or_insert_with(|| {
-            donnatella_render::decode_image(&load_resource(url)?)
+    let decoded = std::cell::RefCell::new(HashMap::<_, Option<Image>>::new());
+    let load_decoded = |url: &str, options| {
+        decoded.borrow_mut().entry((url.to_owned(), options)).or_insert_with(|| {
+            donnatella_render::decode_image(&load_resource(url, options)?)
         }).clone()
     };
     let sources = donnatella_render::select_images_for_layout(doc, css, viewport, metrics);
     if let Some(preloads) = preloads {
-        let used: HashSet<_> = sources.values().map(|source| source.url.as_str()).collect();
-        for url in preloads.urls(doc, viewport) {
-            if used.contains(url.as_str()) {
+        let used: HashSet<_> = sources.values().map(|source| (source.url.as_str(), source.options)).collect();
+        for (url, options) in preloads.requests(doc, viewport) {
+            if used.contains(&(url.as_str(), options)) {
                 // Reuse the decoded bitmap in this paint even when the
                 // retained byte cache has reached its size limit.
-                let _ = load_decoded(&url);
+                let _ = load_decoded(&url, options);
             } else {
-                let _ = load_resource(&url);
+                let _ = load_resource(&url, options);
             }
         }
     }
-    let images = donnatella_render::load_selected_images(&sources, &load_decoded);
+    let images = donnatella_render::load_selected_image_requests(&sources, &|source| load_decoded(&source.url, source.options));
     let natural = donnatella_render::image_intrinsic_sizes(&images, &sources);
     EmbeddedImageRequests { images, natural, deferred: HashMap::new() }
 }

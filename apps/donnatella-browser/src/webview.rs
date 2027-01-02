@@ -34,6 +34,8 @@ pub struct PageState {
     pub(crate) refresh_header: Option<String>,
     pub(crate) default_style: Option<String>,
     pub(crate) policy: donnatella_dom::Policy,
+    /// A sandbox inherited when this auxiliary browsing context was created.
+    pub(crate) auxiliary_sandbox: Option<donnatella_dom::Sandbox>,
     pub(crate) referrer_policy: Option<String>,
     pub(crate) image_preloads: donnatella_render::ResponseImagePreloads,
     pub(crate) style_sets: crate::page_styles::StyleSets,
@@ -51,7 +53,7 @@ pub struct PageState {
     pub js_cache: std::sync::Arc<std::sync::Mutex<Vec<(String, donnatella_js::ScriptResource)>>>,
     /// Decoded images (resolved URL -> image, None = failed), cached.
     pub img_cache: std::sync::Arc<
-        std::sync::Mutex<std::collections::HashMap<String, Option<donnatella_render::DecodedImageResource>>>>,
+        std::sync::Mutex<std::collections::HashMap<(String, donnatella_render::ImageRequestOptions), Option<donnatella_render::DecodedImageResource>>>>,
     pub resize_scheduled: Cell<bool>,
     pub(crate) lazy_images: crate::lazy_images::LazyImages,
     pub(crate) lazy_iframes: crate::lazy_images::LazyLoads<u64>,

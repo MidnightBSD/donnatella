@@ -952,6 +952,7 @@ mod tests {
         let queued = |document: &Document, token: Arc<()>| RoutedExternalNavigation {
             path: vec![embedded::LiveHop::from_runtime(document, node, token).unwrap()],
             navigation: crate::child_events::ExternalNavigation {
+                policy: crate::page_runtime::LinkPolicy::Unrestricted,
                 request: Submission::Get { form_policy: None, url: url.into() },
                 destination: crate::frames::Target::Top,
             },

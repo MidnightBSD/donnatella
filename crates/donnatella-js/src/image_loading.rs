@@ -107,6 +107,7 @@ pub(crate) fn broken_image_requests(
                     .is_some_and(|srcset| !srcset.trim().is_empty())).then_some("")
             })?;
             Some((node, ImageRequest {
+                options: Default::default(),
                 url: source.to_owned(), natural_size: None, bitmap: None, origin_clean: false,
             }))
         })
@@ -204,14 +205,12 @@ impl LazyImages {
             .filter(|&(node, request)| {
                 request.natural_size.is_some()
                     && doc.is_live_node(*node)
-                    && !doc.has_attribute(*node, "crossorigin")
             })
-            .map(|(_, request)| request.url.as_str())
+            .map(|(_, request)| (request.url.as_str(), request.options))
             .collect();
         sources.retain(|&node, source| {
             let reuse = !self.waiting.contains_key(&node)
-                && !doc.has_attribute(node, "crossorigin")
-                && available.contains(source.url.as_str());
+                && available.contains(&(source.url.as_str(), source.options));
             if !reuse && self.defers(doc, node, &source.url, requests.get(&node)) {
                 self.waiting
                     .entry(node)
@@ -266,7 +265,7 @@ impl JsEngine {
     pub(crate) fn pump_image_preloads(
         &mut self,
         viewport: ImageViewport,
-        load: &dyn Fn(&str) -> Option<donnatella_render::DecodedImageResource>,
+        load: &dyn Fn(&str, donnatella_render::ImageRequestOptions) -> Option<donnatella_render::DecodedImageResource>,
     ) -> crate::JsResult<usize> {
         if !self.host.has_browsing_context.get() || self.host.retired.get() {
             return Ok(0);
@@ -277,17 +276,17 @@ impl JsEngine {
         self.host.completed_image_preloads.borrow_mut().retain(|node, _| active.contains(node));
 
         let mut completed = 0;
-        for (node, url) in candidates {
-            if !allow_file && crate::is_file_url(&url) {
+        for (node, request) in candidates {
+            if !allow_file && crate::is_file_url(&request.0) {
                 continue;
             }
-            if self.host.completed_image_preloads.borrow().get(&node) == Some(&url)
-                || donnatella_render::image_preload_url(&self.host.doc.borrow(), node, viewport).as_ref() != Some(&url)
+            if self.host.completed_image_preloads.borrow().get(&node) == Some(&request)
+                || donnatella_render::image_preload_request(&self.host.doc.borrow(), node, viewport).as_ref() != Some(&request)
             {
                 continue;
             }
-            let success = load(&url).is_some();
-            self.host.completed_image_preloads.borrow_mut().insert(node, url);
+            let success = load(&request.0, request.1).is_some();
+            self.host.completed_image_preloads.borrow_mut().insert(node, request);
             self.dispatch_ui_event(node, crate::UiEvent {
                 kind: if success { "load" } else { "error" },
                 bubbles: false,
@@ -448,6 +447,7 @@ mod tests {
             auto_selections: HashMap::new(),
         };
         let candidate = SelectedImage {
+            options: Default::default(),
             url: "sample.png".into(),
             density: 1.0,
         };
@@ -458,6 +458,7 @@ mod tests {
         let available = HashMap::from([(
             eager,
             ImageRequest {
+                options: Default::default(),
                 url: candidate.url.clone(),
                 natural_size: Some((10, 10)),
                 bitmap: None,

@@ -131,6 +131,22 @@ fn cache_path(url: &str) -> PathBuf {
     cache_dir().join(format!("{:016x}.font", h.finish()))
 }
 
+/// Web fonts always use anonymous CORS, even without a crossorigin attribute.
+pub fn fetch_font(client: &donnatella_net::Client, base: &str, url: &str) -> Option<Vec<u8>> {
+    use donnatella_net::{Url, CorsMode};
+    let target = Url::parse(url).ok()?;
+    let page = Url::parse(base).ok();
+    let response = match target.scheme() {
+        "http" | "https" => donnatella_net::fetch_cors_with(
+            client, &target, page.as_ref(), CorsMode::Anonymous, client.policy.csp().sandboxed_origin(),
+        ),
+        "data" => donnatella_net::fetch_with(client, url),
+        "file" if page.as_ref().is_some_and(|p| p.scheme() == "file") => donnatella_net::fetch_with(client, url),
+        _ => return None,
+    }.ok()?;
+    (200..300).contains(&response.status).then_some(response.body)
+}
+
 // A decoded font can bypass the network cache. Keep entries fetched
 // without downgrade checks out of the secure cache, including legacy entries.
 fn font_key(base: Option<&str>, url: &str) -> Option<String> {
@@ -139,11 +155,9 @@ fn font_key(base: Option<&str>, url: &str) -> Option<String> {
     if let Ok(target) = donnatella_net::Url::parse(url) {
         policy.check(&target).ok()?;
     }
-    Some(if donnatella_net::Url::parse(base).is_ok_and(|u| u.scheme() == "https") {
-        format!("secure:{url}")
-    } else {
-        url.to_owned()
-    })
+    let origin = donnatella_net::Url::parse(base).ok()
+        .map(|p| format!("{}://{}", p.scheme(), p.authority())).unwrap_or_default();
+    Some(format!("cors-v1:{origin:?}:{url}"))
 }
 
 /// URLs that [`install_webfonts`] would have to download, so that a front
@@ -189,7 +203,8 @@ pub fn install_webfonts_with_policy(
         let abs = absolute_url(&src, base_url);
         // Enforce before consulting the decoded cache as well as on the wire.
         if !policy.allows("font-src", &abs) { continue; }
-        let Some(key) = font_key(base_url, &abs) else { continue };
+        let Some(mut key) = font_key(base_url, &abs) else { continue };
+        if policy.sandboxed_origin() { key.insert_str(0, "opaque:"); }
         if !seen.insert(key.clone()) {
             continue;
         }
@@ -244,6 +259,7 @@ mod tests {
         let font = "https://cdn.example.org/a.ttf";
         assert!(super::font_key(secure, "http://cdn.example.org/a.ttf").is_none());
         assert_ne!(super::font_key(secure, font), super::font_key(insecure, font));
+        assert_ne!(super::font_key(secure, font), super::font_key(Some("https://other.example/"), font));
     }
 
     #[test]
